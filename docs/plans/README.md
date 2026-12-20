@@ -102,6 +102,7 @@
 | [云账号登录与官方 Relay 鉴权](2026-11-30-cloud-auth.md) | 开源 Cloudflare Worker + D1 账号服务（Google / GitHub / 知乎 OAuth + Ed25519 JWT）、Relay 三态验签（自建默认关）与三端 PKCE 登录 |
 | [iOS 出包与 TestFlight](2026-11-13-ios-release.md) | Apple 账号准备、签名归档与 TestFlight 上传指引 |
 | [IM](2026-11-04-im.md) | 微信、飞书、钉钉、企业微信、QQ、Telegram、Discord、Slack 双向桥接与配对边界 |
+| [Slack IM 能力对齐](2026-12-21-slack-im-parity.md) | Slack 唤醒词触发、参与过的 thread 隐式触发、频道回复走 thread、bot 作者免配对受理与互唤醒限流、最近 50 条频道历史作为 context-only 上下文 |
 | [对外统一 API](2026-11-21-external-api.md) | 持锁宿主自建本机网关（默认关闭、`127.0.0.1:17830`）：独立可撤销 Bearer Token、Scope × 目标白名单与隐私隔离、统一 `Run` 状态机、`/v1/*` REST+SSE、`/mcp` Streamable HTTP、薄层 `ds-bot` CLI 与可选 OpenAI 兼容层 |
 
 ### 7. 界面与交互

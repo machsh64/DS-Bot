@@ -20,6 +20,21 @@ const teardown = terminateSocket
 const API = 'https://slack.com/api/'
 const TEXT_LIMIT = 4000
 const CHANNEL_TITLES_MAX = 500
+// Wake names used when the connection sets none (older connections predate the
+// field, and an empty field means "use the default").
+const DEFAULT_WAKE_NAMES = ['renpc', 'renpc-Cheif']
+// How many recent channel messages ride along as context with a wake-up.
+const HISTORY_LIMIT = 50
+const HISTORY_MESSAGE_LIMIT = 500
+// Bot-authored triggers are rate limited so two bots cannot loop: at most two
+// answers per channel in a minute, and at most three in a row inside one thread.
+// A human message in the thread resets that thread's streak; human triggers are
+// never limited.
+const BOT_CHANNEL_WINDOW_MS = 60_000
+const BOT_CHANNEL_MAX = 2
+const BOT_THREAD_MAX = 3
+const PARTICIPATED_MAX = 500
+const RECENT_EVENTS_MAX = 500
 // How long a fresh socket gets to deliver the Socket Mode `hello` envelope.
 // Without this deadline a server that accepts the connection but never speaks
 // held the adapter open forever: no close event, no reconnect, no status.
@@ -159,6 +174,51 @@ export default {
     let helloTimer
     let reconnectAttempt = 0
     let selfId = ''
+    // Bot ids this connection posted as (learned from auth.test and our own
+    // chat.postMessage answers): their events are our own echo and are ignored.
+    const selfBotIds = new Set()
+    const wakeNames = parseWakeNames(fields.wakeNames)
+    // In-memory, per connection (documented limitation): threads this Bot has
+    // spoken in, keyed `channel:threadTs`. A reply inside one of them triggers
+    // the Bot without an @mention or a wake name.
+    const participated = new Map()
+    const rememberParticipated = (channel, threadTs) => {
+      if (!channel || !threadTs) return
+      const key = `${channel}:${threadTs}`
+      participated.delete(key)
+      participated.set(key, Date.now())
+      while (participated.size > PARTICIPATED_MAX) participated.delete(participated.keys().next().value)
+    }
+    // Bot-trigger rate limits: sliding one-minute window per channel, consecutive
+    // streak per thread. Both are in-memory and forget on reconnect.
+    const botChannelHits = new Map()
+    const botThreadStreak = new Map()
+    const botMayTrigger = (channelId, threadRoot) => {
+      const now = Date.now()
+      const hits = (botChannelHits.get(channelId) ?? []).filter(at => now - at < BOT_CHANNEL_WINDOW_MS)
+      const threadKey = `${channelId}:${threadRoot ?? ''}`
+      const streak = botThreadStreak.get(threadKey) ?? 0
+      if (hits.length >= BOT_CHANNEL_MAX || streak >= BOT_THREAD_MAX) {
+        botChannelHits.set(channelId, hits)
+        return false
+      }
+      hits.push(now)
+      botChannelHits.delete(channelId)
+      botChannelHits.set(channelId, hits)
+      while (botChannelHits.size > CHANNEL_TITLES_MAX) botChannelHits.delete(botChannelHits.keys().next().value)
+      botThreadStreak.delete(threadKey)
+      botThreadStreak.set(threadKey, streak + 1)
+      while (botThreadStreak.size > CHANNEL_TITLES_MAX) botThreadStreak.delete(botThreadStreak.keys().next().value)
+      return true
+    }
+    // Slack sends both an app_mention and a message.channels event for one
+    // @mention; the message ts is the same, so the event is handled once.
+    const recentEvents = new Set()
+    const rememberEvent = (ts) => {
+      if (ts === '') return
+      recentEvents.add(ts)
+      while (recentEvents.size > RECENT_EVENTS_MAX) recentEvents.delete(recentEvents.values().next().value)
+    }
 
     // Slack's events carry the channel id, never the channel's name. It is
     // read once per channel through conversations.info and kept for the life
@@ -227,12 +287,74 @@ export default {
       return run
     }
 
+    // The last HISTORY_LIMIT messages of a channel before `currentTs`, rendered
+    // as a context block with time and author. It is context only: triggers are
+    // decided from the triggering message alone, before this is ever fetched, and
+    // a failure here never blocks the message.
+    const historyContextOf = async (channel, currentTs) => {
+      try {
+        const answer = await api('conversations.history', { channel, limit: HISTORY_LIMIT }, 'get')
+        const messages = Array.isArray(answer?.messages) ? answer.messages : []
+        const lines = []
+        for (const item of messages.slice().reverse()) {
+          if (item === null || typeof item !== 'object') continue
+          if (String(item.ts ?? '') === currentTs) continue
+          const subtype = item.subtype
+          if (subtype !== undefined && subtype !== 'file_share' && subtype !== 'thread_broadcast' && subtype !== 'bot_message') continue
+          const raw = typeof item.text === 'string' ? item.text.replace(/\s+/g, ' ').trim() : ''
+          if (raw === '') continue
+          const text = raw.length > HISTORY_MESSAGE_LIMIT ? `${raw.slice(0, HISTORY_MESSAGE_LIMIT)}…` : raw
+          const from = item.bot_id !== undefined || subtype === 'bot_message'
+            ? `bot ${item.username ?? item.bot_id ?? '?'}`
+            : `user ${item.user ?? item.username ?? '?'}`
+          lines.push(`[${slackTime(item.ts)}] ${from}: ${text}`)
+        }
+        return lines.length === 0 ? undefined : lines.join('\n')
+      } catch (error) {
+        // A missing history scope, a slow API or stop() all land here: the
+        // message still goes through, just without the context block.
+        env.log?.warn?.('ds-bot im: slack history for %s failed: %s', channel, error?.message ?? error)
+        return undefined
+      }
+    }
+
     const onEvent = async (event) => {
-      // Bots and message subtypes (joins, edits) are not user messages.
-      if (event.bot_id !== undefined || (event.subtype !== undefined && event.subtype !== 'file_share')) return
-      const direct = event.type === 'message' && event.channel_type === 'im'
-      const mentioned = event.type === 'app_mention'
-      if (!direct && !mentioned) return
+      if (event === null || typeof event !== 'object') return
+      if (event.type !== 'message' && event.type !== 'app_mention') return
+      // Plain messages, file shares, bot messages and thread broadcasts are read;
+      // joins, edits, deletes and the rest are not messages a person wrote.
+      const subtype = event.subtype
+      if (subtype !== undefined && subtype !== 'file_share' && subtype !== 'bot_message' && subtype !== 'thread_broadcast') return
+      const channelId = String(event.channel ?? '')
+      const eventTs = String(event.ts ?? '')
+      const direct = event.channel_type === 'im' || (event.channel_type === undefined && channelId.startsWith('D'))
+      if (eventTs !== '' && recentEvents.has(eventTs)) return
+      const botAuthor = event.bot_id !== undefined || subtype === 'bot_message'
+      const authorId = String(event.user ?? event.bot_id ?? '')
+      // Our own posts come back as events: never answer ourselves.
+      if (authorId === '' || authorId === selfId || (event.bot_id !== undefined && selfBotIds.has(String(event.bot_id)))) return
+
+      const threadRoot = direct ? undefined : (String(event.thread_ts ?? eventTs) || undefined)
+      const inParticipatedThread = !direct && event.thread_ts !== undefined && participated.has(`${channelId}:${String(event.thread_ts)}`)
+      // A person speaking in a thread clears the Bot streak there (whether or
+      // not that message itself triggers anything).
+      if (!botAuthor && !direct && event.thread_ts !== undefined) botThreadStreak.delete(`${channelId}:${String(event.thread_ts)}`)
+
+      const rawText = String(event.text ?? '').replaceAll(`<@${selfId}>`, '')
+      const mentionEvent = event.type === 'app_mention'
+      const woke = mentionsWake(rawText, wakeNames)
+      // A direct message from a person always talks to the Bot; in channels it
+      // takes an @mention, a wake name, or a reply in a thread the Bot joined.
+      // A bot author has to earn the turn the same way even in a DM, so two bots
+      // never ping-pong on every message.
+      const triggered = direct
+        ? (!botAuthor || mentionEvent || woke)
+        : (mentionEvent || woke || inParticipatedThread)
+      if (!triggered) return
+      // Only bot-authored triggers are rate limited; a person is never throttled.
+      if (botAuthor && !botMayTrigger(channelId, threadRoot)) return
+      rememberEvent(eventTs)
+
       const images = []
       const files = []
       for (const file of event.files ?? []) {
@@ -249,17 +371,27 @@ export default {
       // answers them without one — so a direct chat keeps the empty title the
       // settings page reads as a direct message. A group channel is titled by
       // its real name, or by its id when the name cannot be read.
-      const key = String(event.channel ?? '')
+      const key = channelId
       const title = direct || key.startsWith('D')
         ? ''
         : (await channelTitle(key)) || key
       if (stopped) return
-      const text = String(event.text ?? '').replaceAll(`<@${selfId}>`, '').trim()
+      const text = rawText.trim()
+      // Channel history is fetched only after the trigger was decided from this
+      // message alone; it can never be the reason the Bot woke up.
+      const historyContext = direct ? undefined : await historyContextOf(key, eventTs)
+      if (stopped) return
+      const mentioned = !direct || mentionEvent
       await handlers.onMessage({
-        chat: { key, kind: direct ? 'direct' : 'group', title },
-        sender: { id: String(event.user ?? ''), name: String(event.user ?? '') },
+        chat: { key, kind: direct ? 'direct' : 'group', title, ...(threadRoot !== undefined ? { threadTs: threadRoot } : {}) },
+        sender: {
+          id: authorId,
+          name: String(botAuthor ? (event.username ?? authorId) : authorId),
+          ...(botAuthor ? { bot: true } : {}),
+        },
         text, images, files, mentioned,
-        messageId: String(event.ts ?? ''),
+        messageId: eventTs,
+        ...(historyContext !== undefined ? { historyContext } : {}),
       })
     }
 
@@ -278,8 +410,10 @@ export default {
         ? (named !== '' ? named : (await channelTitle(key)) || key)
         : ''
       if (stopped) return
+      // A button pressed on a card that lives in a thread answers in that thread.
+      const actionThreadTs = group ? String(payload.message?.thread_ts ?? payload.message?.ts ?? '') : ''
       await handlers.onAction({
-        chat: { key, kind: group ? 'group' : 'direct', title },
+        chat: { key, kind: group ? 'group' : 'direct', title, ...(actionThreadTs !== '' ? { threadTs: actionThreadTs } : {}) },
         sender: { id: String(payload.user?.id ?? ''), name: String(payload.user?.name ?? payload.user?.id ?? '') },
         data: String(action.value ?? action.action_id ?? ''),
         messageId: String(payload.message?.ts ?? ''),
@@ -408,6 +542,7 @@ export default {
       try {
         const me = await api('auth.test', {})
         selfId = String(me?.user_id ?? '')
+        if (me?.bot_id !== undefined) selfBotIds.add(String(me.bot_id))
       } catch { /* the socket still tells us what it is */ }
       if (!stopped) await open()
     })()
@@ -438,6 +573,7 @@ export default {
         const rawText = String(text ?? '')
         const chunks = chunkMarkdown(text, TEXT_LIMIT)
         const done = delivered.get(message)?.text === rawText ? delivered.get(message) : undefined
+        const threadTs = typeof chat?.threadTs === 'string' && chat.threadTs !== '' ? chat.threadTs : undefined
         let count = done?.count ?? 0
         let messageId = done?.messageId
         try {
@@ -448,12 +584,19 @@ export default {
               channel: chat.key,
               text: chunk,
               blocks: blocksFor(toMrkdwn(chunk), index === chunks.length - 1 ? buttons : undefined),
+              // A group reply stays in the thread the trigger came from; a DM
+              // keeps Slack's flat layout (no thread_ts).
+              ...(threadTs !== undefined ? { thread_ts: threadTs } : {}),
             })
+            if (result?.message?.bot_id !== undefined) selfBotIds.add(String(result.message.bot_id))
             messageId = String(result?.ts ?? messageId ?? '')
             count += 1
             delivered.set(message, { text: rawText, count, messageId })
           }
           delivered.delete(message)
+          // Speaking in a thread is what makes later replies there address the
+          // Bot without an @mention or a wake name.
+          if (threadTs !== undefined && chat.kind === 'group') rememberParticipated(chat.key, threadTs)
           return { messageId }
         } catch (error) {
           if ((stopped || stopping.signal.aborted) && error?.permanent !== true && error?.unknown !== true) throw interruptedByStopError()
@@ -465,6 +608,7 @@ export default {
         if (bytes.byteLength === 0) throw Object.assign(new Error('Empty image'), { permanent: true })
         if (stopped || stopping.signal.aborted) throw stoppedError()
         const name = image.name || 'image.png'
+        const threadTs = typeof chat?.threadTs === 'string' && chat.threadTs !== '' ? chat.threadTs : undefined
         const imageTimeoutMs = fetchTimeoutOf(env, 30_000)
         try {
           const { response: metaResp, body: meta } = await fetchWithDeadline(env.fetch, `${apiBase(env)}files.getUploadURLExternal`, {
@@ -507,7 +651,11 @@ export default {
             ({ response: doneResp, body: done } = await fetchWithDeadline(env.fetch, `${apiBase(env)}files.completeUploadExternal`, {
               method: 'POST',
               headers: { authorization: `Bearer ${botToken}`, 'content-type': 'application/json; charset=utf-8' },
-              body: JSON.stringify({ files: [{ id: meta.file_id, title: image.alt || name }], channel_id: chat.key }),
+              body: JSON.stringify({
+                files: [{ id: meta.file_id, title: image.alt || name }],
+                channel_id: chat.key,
+                ...(threadTs !== undefined ? { thread_ts: threadTs } : {}),
+              }),
               signal: stopping.signal,
             }, async (response, signal) => {
               return { response, body: await readSlackJson(response, signal, { unknownOnOkError: 'Slack did not finish answering the image send' }) }
@@ -532,6 +680,7 @@ export default {
             throw error
           }
           if (!doneResp.ok || !done?.ok) throw fail(done?.error ?? `HTTP ${doneResp.status}`, doneResp.status, doneResp.headers)
+          if (threadTs !== undefined && chat.kind === 'group') rememberParticipated(chat.key, threadTs)
           return { messageId: String(meta.file_id) }
         } catch (error) {
           if ((stopped || stopping.signal.aborted) && error?.permanent !== true && error?.unknown !== true) throw interruptedByStopError()
@@ -748,3 +897,47 @@ function clipText(text, limit) {
 }
 
 const isHighSurrogate = code => code >= 0xd800 && code <= 0xdbff
+
+// `wakeNames` is a comma/space separated list (ASCII or full-width separators),
+// matched case-insensitively and deduplicated. An empty or missing value keeps
+// the default names, so a connection saved before the field existed still works.
+export function parseWakeNames(raw) {
+  const seen = new Set()
+  const names = []
+  for (const part of String(raw ?? '').split(/[\s,，、;；]+/)) {
+    const name = part.trim()
+    if (name === '') continue
+    const key = name.toLowerCase()
+    if (seen.has(key)) continue
+    seen.add(key)
+    names.push(name)
+  }
+  return names.length > 0 ? names : [...DEFAULT_WAKE_NAMES]
+}
+
+// Wake names only count in what the sender wrote in this message: quoted lines
+// (`> …`, the shape reply fallbacks take) and fenced code blocks are dropped
+// first, so a pasted log or an old message can never address the Bot.
+export function mentionsWake(text, wakeNames) {
+  let fenced = false
+  const visible = []
+  for (const line of String(text ?? '').split('\n')) {
+    const trimmed = line.trimStart()
+    if (trimmed.startsWith(FENCE)) {
+      fenced = !fenced
+      continue
+    }
+    if (fenced || trimmed.startsWith('>')) continue
+    visible.push(trimmed)
+  }
+  const body = visible.join('\n').toLowerCase()
+  if (body === '') return false
+  return wakeNames.some(name => body.includes(name.toLowerCase()))
+}
+
+// `1712345678.000100` → `2026-12-21 09:15 UTC`, so a context line says when it was said.
+function slackTime(ts) {
+  const seconds = Number(ts)
+  if (!Number.isFinite(seconds) || seconds <= 0) return 'unknown time'
+  return `${new Date(seconds * 1000).toISOString().slice(0, 16).replace('T', ' ')} UTC`
+}

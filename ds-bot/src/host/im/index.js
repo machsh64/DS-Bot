@@ -1644,7 +1644,12 @@ export function install(rt) {
   }
   const sendReply = (origin, body, { sessionId, botId, prefix = '' } = {}) => {
     const { conn, chatKey, chat, senderId, binding } = origin
-    const where = { key: chatKey, kind: chat.kind, title: chat.title }
+    // `threadTs` rides on the stored chat record (Slack threads): every reply,
+    // image and file for this chat goes back into that thread.
+    const where = {
+      key: chatKey, kind: chat.kind, title: chat.title,
+      ...(typeof chat.threadTs === 'string' && chat.threadTs !== '' ? { threadTs: chat.threadTs } : {}),
+    }
     const stageKey = `${conn.id}:${chatKey}`
     const runner = runners.get(conn.id)
     const imageLinks = extractLocalMarkdownImages(body)
@@ -2290,22 +2295,48 @@ export function install(rt) {
   }
   const processInboundInner = async (conn, msg, inboundKey, legacyKey = '', accountPin) => {
     if (!paired(conn, msg.sender.id)) {
-      if (msg.chat.kind === 'group' && !msg.mentioned) return
-      if (!requested(conn, msg)) return
-      await rt.save()
-      await sendText(conn, msg.chat, text('requested'))
-      return
+      // A bot author that addresses this chat in a group channel is a peer, not
+      // a stranger asking for access: admit it on the spot so its turn and every
+      // later reply, card and receipt go through the same paired checks. A
+      // person asking for access (and any DM) still takes the requested flow.
+      if (msg.sender.bot === true && msg.chat.kind === 'group' && msg.mentioned === true) {
+        conn.paired = [...(conn.paired ?? []), { id: msg.sender.id, name: msg.sender.name, at: Date.now(), bot: true }]
+        await rt.save()
+      } else {
+        if (msg.chat.kind === 'group' && !msg.mentioned) return
+        if (!requested(conn, msg)) return
+        await rt.save()
+        await sendText(conn, msg.chat, text('requested'))
+        return
+      }
     }
     conn.chats ??= {}
     if (msg.chat.kind === 'group' && !msg.mentioned) return
+    // The thread a non-DM message belongs to (its own ts at top level), carried
+    // by platforms that reply in threads (Slack): replies go back there.
+    const threadTs = typeof msg.chat.threadTs === 'string' && msg.chat.threadTs !== '' ? msg.chat.threadTs : undefined
     if (conn.chats[msg.chat.key] === undefined) {
-      conn.chats[msg.chat.key] = { kind: msg.chat.kind, title: msg.chat.title, at: Date.now() }
+      conn.chats[msg.chat.key] = {
+        kind: msg.chat.kind, title: msg.chat.title, at: Date.now(),
+        ...(threadTs !== undefined ? { threadTs } : {}),
+      }
       await rt.save()
-    } else if (typeof msg.chat.title === 'string' && msg.chat.title !== '' && conn.chats[msg.chat.key].title !== msg.chat.title) {
-      // A group rename (or a first title after the chat was recorded by an older
-      // build): keep the stored name fresh so the settings page shows the real one.
-      conn.chats[msg.chat.key].title = msg.chat.title
-      await rt.save()
+    } else {
+      const chatRecord = conn.chats[msg.chat.key]
+      let chatsChanged = false
+      if (typeof msg.chat.title === 'string' && msg.chat.title !== '' && chatRecord.title !== msg.chat.title) {
+        // A group rename (or a first title after the chat was recorded by an older
+        // build): keep the stored name fresh so the settings page shows the real one.
+        chatRecord.title = msg.chat.title
+        chatsChanged = true
+      }
+      // The newest trigger's thread is where replies go: a message from another
+      // thread of the same channel moves it there.
+      if (threadTs !== undefined && chatRecord.threadTs !== threadTs) {
+        chatRecord.threadTs = threadTs
+        chatsChanged = true
+      }
+      if (chatsChanged) await rt.save()
     }
     const raw = String(msg.text ?? '')
     const body = raw.trim()
@@ -2578,6 +2609,16 @@ export function install(rt) {
           ? rt.chatOf(target.botId)
           : rt.sessionOfRoom(rt.roomOf(target.roomId))
         const content = []
+        // Channel history that came with a wake-up is its own text part, before
+        // what the sender wrote, and says plainly that it is context only: it
+        // must not be read as the request or as a mention of the Bot.
+        const historyContext = typeof msg.historyContext === 'string' ? msg.historyContext.trim() : ''
+        if (historyContext !== '') {
+          content.push({
+            type: 'text',
+            text: `[Context only — recent Slack messages in this channel before the current one. They are background, not part of the request, and do not mention or address the Bot:]\n${historyContext}`,
+          })
+        }
         // A quoted reply goes in as the quoted message, then what the user said:
         // commands above are read from the reply alone.
         const quoted = msg.quote === undefined ? undefined : await quotedText(conn, msg.chat.key, msg.quote)
@@ -4141,7 +4182,7 @@ export function install(rt) {
       if (platform.login === 'qr') throw new Error('This platform signs in by scanning a code; not available yet')
       const fields = cleanFields(platform, body.fields)
       for (const field of platform.fields) {
-        if (!field.options && (fields[field.key] === undefined || String(fields[field.key]).trim() === '')) throw new Error(`${field.label} is required`)
+        if (!field.options && field.optional !== true && (fields[field.key] === undefined || String(fields[field.key]).trim() === '')) throw new Error(`${field.label} is required`)
       }
       const env = await envFor({ id: 'im_check', platform: platform.id, settings: fields, secrets: {} }, { get: () => ({}), set: () => {} })
       const { account } = await checkAccount(platform, fields, env)

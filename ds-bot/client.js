@@ -429,8 +429,10 @@ var init_zh = __esm({
       "Invite the bot to your server with the bot scope.": "用 bot 权限范围把机器人邀请进你的服务器。",
       "Create an app and turn on Socket Mode.": "创建应用，打开 Socket Mode。",
       "Make an app-level token with connections:write.": "生成带 connections:write 的 App-Level Token。",
-      "Add the scopes app_mentions:read, chat:write, im:history and files:read, and subscribe to app_mention and message.im.": "添加 app_mentions:read、chat:write、im:history、files:read 权限，订阅 app_mention 和 message.im 事件。",
+      "Add the scopes app_mentions:read, chat:write, im:history, channels:history, groups:history, channels:read, groups:read and files:read, and subscribe to app_mention, message.im, message.groups (private channels) and message.channels (public channels).": "添加 app_mentions:read、chat:write、im:history、channels:history、groups:history、channels:read、groups:read、files:read 权限，订阅 app_mention、message.im、message.groups（私有频道）和 message.channels（公开频道）事件。",
       "Install the app to the workspace and paste both tokens.": "把应用安装到工作区，粘贴两个 token。",
+      "Wake names are optional: leave the field empty to answer to renpc and renpc-Cheif, or give your own comma-separated names.": "唤醒词为可选项：留空时响应 renpc 和 renpc-Cheif，也可以填写自己的唤醒词，用逗号分隔。",
+      "Wake names": "唤醒词",
       "Talks to": "对话对象",
       "Bound to": "绑定到",
       "Not bound": "未绑定",
@@ -4827,8 +4829,10 @@ var init_ja = __esm({
       "Invite the bot to your server with the bot scope.": "bot スコープでボットをサーバーに招待します。",
       "Create an app and turn on Socket Mode.": "アプリを作成し、Socket Mode をオンにします。",
       "Make an app-level token with connections:write.": "connections:write 権限を持つ App-Level Token を作成します。",
-      "Add the scopes app_mentions:read, chat:write, im:history and files:read, and subscribe to app_mention and message.im.": "app_mentions:read、chat:write、im:history、files:read スコープを追加し、app_mention と message.im イベントを購読します。",
+      "Add the scopes app_mentions:read, chat:write, im:history, channels:history, groups:history, channels:read, groups:read and files:read, and subscribe to app_mention, message.im, message.groups (private channels) and message.channels (public channels).": "app_mentions:read、chat:write、im:history、channels:history、groups:history、channels:read、groups:read、files:read のスコープを追加し、app_mention、message.im、message.groups（プライベートチャンネル）、message.channels（パブリックチャンネル）を購読します。",
       "Install the app to the workspace and paste both tokens.": "アプリをワークスペースにインストールし、両方のトークンを貼り付けます。",
+      "Wake names are optional: leave the field empty to answer to renpc and renpc-Cheif, or give your own comma-separated names.": "呼び名は任意です。空欄なら renpc と renpc-Cheif に反応し、カンマ区切りで独自の名前を指定できます。",
+      "Wake names": "呼び名",
       "Talks to": "会話先",
       "Bound to": "バインド先",
       "Not bound": "未バインド",
@@ -9483,8 +9487,10 @@ var init_ko = __esm({
       "Invite the bot to your server with the bot scope.": "bot 권한 범위로 봇을 서버에 초대합니다.",
       "Create an app and turn on Socket Mode.": "앱을 만들고 Socket Mode를 켭니다.",
       "Make an app-level token with connections:write.": "connections:write 권한이 있는 App-Level Token을 생성합니다.",
-      "Add the scopes app_mentions:read, chat:write, im:history and files:read, and subscribe to app_mention and message.im.": "app_mentions:read, chat:write, im:history, files:read 권한을 추가하고 app_mention 및 message.im 이벤트를 구독합니다.",
+      "Add the scopes app_mentions:read, chat:write, im:history, channels:history, groups:history, channels:read, groups:read and files:read, and subscribe to app_mention, message.im, message.groups (private channels) and message.channels (public channels).": "app_mentions:read, chat:write, im:history, channels:history, groups:history, channels:read, groups:read, files:read 범위를 추가하고 app_mention, message.im, message.groups(비공개 채널), message.channels(공개 채널) 이벤트를 구독하세요.",
       "Install the app to the workspace and paste both tokens.": "워크스페이스에 앱을 설치하고 두 토큰을 모두 붙여넣습니다.",
+      "Wake names are optional: leave the field empty to answer to renpc and renpc-Cheif, or give your own comma-separated names.": "호출 이름은 선택 사항입니다. 비워 두면 renpc와 renpc-Cheif에 응답하고, 쉼표로 구분해 원하는 이름을 지정할 수 있습니다.",
+      "Wake names": "호출 이름",
       "Talks to": "대화 상대",
       "Bound to": "연결 대상",
       "Not bound": "연결 안 됨",
@@ -14182,8 +14188,10 @@ var init_es = __esm({
       "Invite the bot to your server with the bot scope.": "Invita al bot a tu servidor con el permiso bot.",
       "Create an app and turn on Socket Mode.": "Crea una aplicación y activa Socket Mode.",
       "Make an app-level token with connections:write.": "Crea un token de nivel de aplicación con connections:write.",
-      "Add the scopes app_mentions:read, chat:write, im:history and files:read, and subscribe to app_mention and message.im.": "Añade los permisos app_mentions:read, chat:write, im:history y files:read, y suscríbete a app_mention y message.im.",
+      "Add the scopes app_mentions:read, chat:write, im:history, channels:history, groups:history, channels:read, groups:read and files:read, and subscribe to app_mention, message.im, message.groups (private channels) and message.channels (public channels).": "Añade los permisos app_mentions:read, chat:write, im:history, channels:history, groups:history, channels:read, groups:read y files:read, y suscríbete a app_mention, message.im, message.groups (canales privados) y message.channels (canales públicos).",
       "Install the app to the workspace and paste both tokens.": "Instala la aplicación en el espacio de trabajo y pega ambos tokens.",
+      "Wake names are optional: leave the field empty to answer to renpc and renpc-Cheif, or give your own comma-separated names.": "Los nombres de activación son opcionales: déjalo vacío para responder a renpc y renpc-Cheif, o indica tus propios nombres separados por comas.",
+      "Wake names": "Nombres de activación",
       "Talks to": "Habla con",
       "Bound to": "Vinculado a",
       "Not bound": "Sin vincular",
@@ -18879,8 +18887,10 @@ var init_fr = __esm({
       "Invite the bot to your server with the bot scope.": "Invitez le bot sur votre serveur avec la portée bot.",
       "Create an app and turn on Socket Mode.": "Créez une application et activez le Socket Mode.",
       "Make an app-level token with connections:write.": "Créez un jeton au niveau de l’application avec connections:write.",
-      "Add the scopes app_mentions:read, chat:write, im:history and files:read, and subscribe to app_mention and message.im.": "Ajoutez les portées app_mentions:read, chat:write, im:history et files:read, puis abonnez-vous à app_mention et message.im.",
+      "Add the scopes app_mentions:read, chat:write, im:history, channels:history, groups:history, channels:read, groups:read and files:read, and subscribe to app_mention, message.im, message.groups (private channels) and message.channels (public channels).": "Ajoutez les autorisations app_mentions:read, chat:write, im:history, channels:history, groups:history, channels:read, groups:read et files:read, et abonnez-vous à app_mention, message.im, message.groups (canaux privés) et message.channels (canaux publics).",
       "Install the app to the workspace and paste both tokens.": "Installez l’application dans l’espace de travail et collez les deux jetons.",
+      "Wake names are optional: leave the field empty to answer to renpc and renpc-Cheif, or give your own comma-separated names.": "Les noms d’activation sont facultatifs : laissez le champ vide pour répondre à renpc et renpc-Cheif, ou indiquez vos propres noms séparés par des virgules.",
+      "Wake names": "Noms d’activation",
       "Talks to": "Discute avec",
       "Bound to": "Lié à",
       "Not bound": "Non lié",
@@ -23535,8 +23545,10 @@ var init_de = __esm({
       "Invite the bot to your server with the bot scope.": "Lade den Bot mit der Berechtigung „bot“ auf deinen Server ein.",
       "Create an app and turn on Socket Mode.": "Erstelle eine App und aktiviere den Socket Mode.",
       "Make an app-level token with connections:write.": "Erstelle ein App-Level-Token mit der Berechtigung connections:write.",
-      "Add the scopes app_mentions:read, chat:write, im:history and files:read, and subscribe to app_mention and message.im.": "Füge die Berechtigungen app_mentions:read, chat:write, im:history und files:read hinzu und abonniere app_mention sowie message.im.",
+      "Add the scopes app_mentions:read, chat:write, im:history, channels:history, groups:history, channels:read, groups:read and files:read, and subscribe to app_mention, message.im, message.groups (private channels) and message.channels (public channels).": "Füge die Scopes app_mentions:read, chat:write, im:history, channels:history, groups:history, channels:read, groups:read und files:read hinzu und abonniere app_mention, message.im, message.groups (private Kanäle) und message.channels (öffentliche Kanäle).",
       "Install the app to the workspace and paste both tokens.": "Installiere die App im Workspace und füge beide Tokens ein.",
+      "Wake names are optional: leave the field empty to answer to renpc and renpc-Cheif, or give your own comma-separated names.": "Wecknamen sind optional: Leer lassen, um auf renpc und renpc-Cheif zu reagieren, oder eigene Namen durch Kommas getrennt angeben.",
+      "Wake names": "Wecknamen",
       "Talks to": "Spricht mit",
       "Bound to": "Gebunden an",
       "Not bound": "Nicht gebunden",
@@ -52007,7 +52019,8 @@ var IM_PLATFORMS = [
     name: "Slack",
     fields: [
       { key: "appToken", label: "App-Level Token", secret: true, hint: "xapp-" },
-      { key: "botToken", label: "Bot Token", secret: true, hint: "xoxb-" }
+      { key: "botToken", label: "Bot Token", secret: true, hint: "xoxb-" },
+      { key: "wakeNames", label: "Wake names", hint: "renpc, renpc-Cheif", optional: true }
     ],
     buttons: true,
     groups: true
@@ -94354,8 +94367,9 @@ var GUIDES = {
     steps: [
       "Create an app and turn on Socket Mode.",
       "Make an app-level token with connections:write.",
-      "Add the scopes app_mentions:read, chat:write, im:history and files:read, and subscribe to app_mention and message.im.",
-      "Install the app to the workspace and paste both tokens."
+      "Add the scopes app_mentions:read, chat:write, im:history, channels:history, groups:history, channels:read, groups:read and files:read, and subscribe to app_mention, message.im, message.groups (private channels) and message.channels (public channels).",
+      "Install the app to the workspace and paste both tokens.",
+      "Wake names are optional: leave the field empty to answer to renpc and renpc-Cheif, or give your own comma-separated names."
     ]
   }
 };
@@ -94575,7 +94589,7 @@ function AddView({ platform, roster, actions, onBack }) {
   const [busy, setBusy] = (0, import_react86.useState)(false);
   const [error, setError] = (0, import_react86.useState)(null);
   const set = (key, value) => setFields((current2) => ({ ...current2, [key]: value }));
-  const missing = shown.fields.some((field) => !field.options && String(fields[field.key] ?? "").trim() === "");
+  const missing = shown.fields.some((field) => !field.options && field.optional !== true && String(fields[field.key] ?? "").trim() === "");
   const add = () => {
     if (busy || botId === "" || missing) return;
     setBusy(true);
@@ -94596,10 +94610,11 @@ function AddView({ platform, roster, actions, onBack }) {
       );
     }
     const label = t(field.label);
+    const placeholder = `${field.hint ?? label}${field.optional === true ? ` · ${t("Optional")}` : ""}`;
     return (0, import_react86.createElement)(
       Row2,
       { key: field.key, label, className: "bt-im-field" },
-      field.secret ? (0, import_react86.createElement)("span", { className: "bt-q-field bt-secret-field bt-im-secret" }, (0, import_react86.createElement)(MaskedInput, { value: fields[field.key] ?? "", onChange: (value) => set(field.key, value), onEnter: add, label: field.hint ? `${field.hint}…` : label })) : (0, import_react86.createElement)("input", { className: "bt-input", "aria-label": label, placeholder: label, spellCheck: false, autoComplete: "off", value: fields[field.key] ?? "", onChange: (event) => set(field.key, event.target.value), onKeyDown: (event) => {
+      field.secret ? (0, import_react86.createElement)("span", { className: "bt-q-field bt-secret-field bt-im-secret" }, (0, import_react86.createElement)(MaskedInput, { value: fields[field.key] ?? "", onChange: (value) => set(field.key, value), onEnter: add, label: field.hint ? `${field.hint}…` : label })) : (0, import_react86.createElement)("input", { className: "bt-input", "aria-label": `${label}${field.optional === true ? ` (${t("Optional")})` : ""}`, placeholder, title: field.optional === true ? t("Optional") : void 0, spellCheck: false, autoComplete: "off", value: fields[field.key] ?? "", onChange: (event) => set(field.key, event.target.value), onKeyDown: (event) => {
         if (event.key === "Enter" && !event.nativeEvent.isComposing) add();
       } })
     );

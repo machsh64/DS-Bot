@@ -74,6 +74,7 @@ export const IM_PLATFORMS = [
     fields: [
       { key: 'appToken', label: 'App-Level Token', secret: true, hint: 'xapp-' },
       { key: 'botToken', label: 'Bot Token', secret: true, hint: 'xoxb-' },
+      { key: 'wakeNames', label: 'Wake names', hint: 'renpc, renpc-Cheif', optional: true },
     ],
     buttons: true,
     groups: true,

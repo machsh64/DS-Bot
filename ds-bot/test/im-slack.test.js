@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { createRuntime } from '../index.js'
-import slack from '../src/host/im/platforms/slack.js'
+import slack, { mentionsWake, parseWakeNames } from '../src/host/im/platforms/slack.js'
 import { fakeContext } from './fake-ctx.js'
 import { fakeWsServer, rawWsServer } from './fake-ws.js'
 import { clearProxyEnv } from './proxy-fixture.js'
@@ -23,8 +23,16 @@ async function fakeSlack() {
     let body = ''
     req.on('data', chunk => { body += chunk })
     req.on('end', () => {
-      const method = req.url.slice(1)
-      const params = JSON.parse(body || '{}')
+      const url = new URL(req.url, 'http://fixture')
+      const method = url.pathname.slice(1)
+      // Slack's read methods (conversations.info, conversations.history) take
+      // their arguments as query parameters; write methods send a JSON body.
+      let params = {}
+      if (body !== '') {
+        try { params = JSON.parse(body) } catch { params = Object.fromEntries(new URLSearchParams(body)) }
+      } else if ([...url.searchParams.keys()].length > 0) {
+        params = Object.fromEntries(url.searchParams)
+      }
       calls.push({ method, params, auth: req.headers.authorization })
       let answer = replies[method]
       if (answer === undefined && method === 'auth.test') answer = { result: { ok: true, user_id: 'U81', user: 'fakebot' } }
@@ -1254,4 +1262,189 @@ test('a disconnect frame over a blackholed close handshake reconnects in seconds
   const second = await until(() => raw.connections[1], 120)
   assert.ok(second, 'the bounded terminate() delivers the close event and the reconnect lands in seconds')
   assert.equal(await until(() => statuses.filter(status => status.state === 'ready').length >= 2, 120), true, 'the replacement socket reaches ready')
+})
+
+test('parseWakeNames splits on commas and spaces, dedupes case-insensitively and falls back to the default', () => {
+  assert.deepEqual(parseWakeNames(undefined), ['renpc', 'renpc-Cheif'])
+  assert.deepEqual(parseWakeNames(''), ['renpc', 'renpc-Cheif'])
+  assert.deepEqual(parseWakeNames('  ,，  '), ['renpc', 'renpc-Cheif'])
+  assert.deepEqual(parseWakeNames('Alpha, beta  ALPHA  alpha，Gamma'), ['Alpha', 'beta', 'Gamma'])
+  assert.equal(mentionsWake('> renpc said\n```\nrenpc --help\n```\njust a note', ['renpc']), false)
+  assert.equal(mentionsWake('please ask RENPC-Cheif now', ['renpc', 'renpc-Cheif']), true)
+})
+
+test('a channel message with a wake name triggers, a plain one stays ignored', async (t) => {
+  const fake = await fakeSlack()
+  const messages = []
+  const handle = slack.connect(FIELDS, env(fake), { onMessage: msg => { messages.push(msg) }, onAction() {}, onStatus() {} })
+  t.after(() => { handle.stop(); fake.close() })
+  const ws = await until(() => fake.sockets[0])
+  fake.push(ws, envelope({ type: 'message', channel_type: 'channel', channel: 'C1', user: 'U2', text: 'just chatting here', ts: '20.1' }))
+  fake.push(ws, envelope({ type: 'message', channel_type: 'channel', channel: 'C1', user: 'U2', text: 'hey renpc can you check the deploy', ts: '20.2' }))
+  fake.push(ws, envelope({ type: 'message', channel_type: 'group', channel: 'G1', user: 'U3', text: 'RENPC-CHEIF status?', ts: '20.3' }))
+  await until(() => messages.length === 2)
+  await new Promise(done => setTimeout(done, 120))
+  assert.equal(messages.length, 2, 'a plain channel message is not delivered')
+  assert.equal(messages[0].text, 'hey renpc can you check the deploy')
+  assert.equal(messages[0].mentioned, true, 'a wake name counts as addressing the Bot')
+  assert.equal(messages[0].chat.kind, 'group')
+  assert.equal(messages[0].chat.threadTs, '20.2', 'a top-level message starts its own reply thread')
+  assert.equal(messages[1].chat.key, 'G1')
+  assert.equal(messages[1].mentioned, true)
+})
+
+test('a wake name inside a quote or a code block does not trigger', async (t) => {
+  const fake = await fakeSlack()
+  const messages = []
+  const handle = slack.connect(FIELDS, env(fake), { onMessage: msg => { messages.push(msg) }, onAction() {}, onStatus() {} })
+  t.after(() => { handle.stop(); fake.close() })
+  const ws = await until(() => fake.sockets[0])
+  fake.push(ws, envelope({
+    type: 'message', channel_type: 'channel', channel: 'C1', user: 'U2', ts: '21.1',
+    text: '> renpc said hi earlier\n```\nrenpc --help\n```\njust a normal note',
+  }))
+  await new Promise(done => setTimeout(done, 150))
+  assert.equal(messages.length, 0, 'quoted lines and code blocks are not the sender’s words')
+  fake.push(ws, envelope({ type: 'message', channel_type: 'channel', channel: 'C1', user: 'U2', text: 'renpc please look', ts: '21.2' }))
+  await until(() => messages.length === 1)
+  assert.equal(messages[0].text, 'renpc please look')
+})
+
+test('custom wakeNames replace the default, case-insensitively', async (t) => {
+  const fake = await fakeSlack()
+  const messages = []
+  const fields = { ...FIELDS, wakeNames: 'Alpha, beta  ALPHA' }
+  const handle = slack.connect(fields, env(fake), { onMessage: msg => { messages.push(msg) }, onAction() {}, onStatus() {} })
+  t.after(() => { handle.stop(); fake.close() })
+  const ws = await until(() => fake.sockets[0])
+  fake.push(ws, envelope({ type: 'message', channel_type: 'channel', channel: 'C1', user: 'U2', text: 'renpc still there?', ts: '22.1' }))
+  await new Promise(done => setTimeout(done, 120))
+  assert.equal(messages.length, 0, 'the default names do not apply once wakeNames is set')
+  fake.push(ws, envelope({ type: 'message', channel_type: 'channel', channel: 'C1', user: 'U2', text: 'hey BETA, are you up?', ts: '22.2' }))
+  await until(() => messages.length === 1)
+  assert.equal(messages[0].mentioned, true)
+})
+
+test('a bot author triggers on a wake name, its own echo is ignored, and bot triggers are limited to two a minute per channel', async (t) => {
+  const fake = await fakeSlack()
+  fake.replies['auth.test'] = { result: { ok: true, user_id: 'U81', user: 'fakebot', bot_id: 'B81' } }
+  const messages = []
+  const handle = slack.connect(FIELDS, env(fake), { onMessage: msg => { messages.push(msg) }, onAction() {}, onStatus() {} })
+  t.after(() => { handle.stop(); fake.close() })
+  const ws = await until(() => fake.sockets[0])
+  // Our own user id, our own bot id, and a bot without a wake name or mention: none of these count.
+  fake.push(ws, envelope({ type: 'message', channel_type: 'channel', channel: 'C2', user: 'U81', text: 'renpc echo by user id', ts: '30.1' }))
+  fake.push(ws, envelope({ type: 'message', channel_type: 'channel', channel: 'C2', user: 'U777', bot_id: 'B81', text: 'renpc echo by bot id', ts: '30.2' }))
+  fake.push(ws, envelope({ type: 'message', channel_type: 'channel', channel: 'C2', user: 'U9', bot_id: 'B9', text: 'plain bot line', ts: '30.3' }))
+  // A bot DM is only answered when it carries a wake name.
+  fake.push(ws, envelope({ type: 'message', channel_type: 'im', channel: 'D9', user: 'U9', bot_id: 'B9', text: 'plain dm', ts: '30.4' }))
+  await new Promise(done => setTimeout(done, 150))
+  assert.equal(messages.length, 0)
+  // Three bot-authored triggers in one channel inside a minute: only the first two land.
+  fake.push(ws, envelope({ type: 'message', channel_type: 'channel', channel: 'C2', user: 'U9', bot_id: 'B9', text: 'renpc ping 1', ts: '30.5' }))
+  fake.push(ws, envelope({ type: 'message', channel_type: 'channel', channel: 'C2', user: 'U9', bot_id: 'B9', text: 'renpc ping 2', ts: '30.6' }))
+  fake.push(ws, envelope({ type: 'message', channel_type: 'channel', channel: 'C2', user: 'U9', bot_id: 'B9', text: 'renpc ping 3', ts: '30.7' }))
+  // A person is never rate limited.
+  fake.push(ws, envelope({ type: 'message', channel_type: 'channel', channel: 'C2', user: 'U2', text: 'renpc human here', ts: '30.8' }))
+  await until(() => messages.length === 3)
+  await new Promise(done => setTimeout(done, 120))
+  assert.equal(messages.length, 3, 'the third bot trigger in a minute is refused, the human one is not')
+  assert.deepEqual(messages.map(msg => msg.text), ['renpc ping 1', 'renpc ping 2', 'renpc human here'])
+  assert.equal(messages[0].sender.bot, true)
+  assert.equal(messages[0].sender.id, 'U9')
+  assert.equal(messages[2].sender.bot, undefined)
+})
+
+test('a bot thread stops after three in a row, and a human message resets the streak', async (t) => {
+  const realNow = Date.now
+  let now = realNow()
+  Date.now = () => now
+  t.after(() => { Date.now = realNow })
+  const fake = await fakeSlack()
+  const messages = []
+  const handle = slack.connect(FIELDS, env(fake), { onMessage: msg => { messages.push(msg) }, onAction() {}, onStatus() {} })
+  t.after(() => { handle.stop(); fake.close() })
+  const ws = await until(() => fake.sockets[0])
+  const botLine = ts => envelope({ type: 'message', channel_type: 'channel', channel: 'C3', user: 'U9', bot_id: 'B9', text: `renpc thread ${ts}`, ts, thread_ts: 'T3' })
+  fake.push(ws, botLine('40.1'))
+  fake.push(ws, botLine('40.2'))
+  await until(() => messages.length === 2)
+  now += 61_000
+  fake.push(ws, botLine('40.3'))
+  fake.push(ws, botLine('40.4'))
+  await until(() => messages.length === 3)
+  await new Promise(done => setTimeout(done, 120))
+  assert.equal(messages.length, 3, 'a fourth bot turn in a row in the same thread is refused')
+  // A person speaking in the thread (no wake name, so it is not a trigger) resets the streak.
+  fake.push(ws, envelope({ type: 'message', channel_type: 'channel', channel: 'C3', user: 'U2', text: 'thanks, carry on', ts: '40.5', thread_ts: 'T3' }))
+  await new Promise(done => setTimeout(done, 120))
+  fake.push(ws, botLine('40.6'))
+  await until(() => messages.length === 4)
+  assert.equal(messages.at(-1).text, 'renpc thread 40.6')
+})
+
+test('a reply in a thread the Bot has spoken in triggers without a mention, and sends carry thread_ts', async (t) => {
+  const fake = await fakeSlack()
+  fake.replies['conversations.info'] = { result: { ok: true, channel: { name: 'crew' } } }
+  fake.replies['files.getUploadURLExternal'] = { result: { ok: true, file_id: 'F1', upload_url: `${fake.api}/upload` } }
+  const messages = []
+  const handle = slack.connect(FIELDS, env(fake), { onMessage: msg => { messages.push(msg) }, onAction() {}, onStatus() {} })
+  t.after(() => { handle.stop(); fake.close() })
+  const ws = await until(() => fake.sockets[0])
+  await handle.send({ key: 'C4', kind: 'group', title: 'crew', threadTs: 'T4' }, { text: 'noted' })
+  assert.equal(fake.calls.find(call => call.method === 'chat.postMessage').params.thread_ts, 'T4')
+  await handle.sendImage({ key: 'C4', kind: 'group', title: 'crew', threadTs: 'T4' }, { data: Buffer.from('png'), mediaType: 'image/png', name: 'a.png' })
+  assert.equal(fake.calls.find(call => call.method === 'files.completeUploadExternal').params.thread_ts, 'T4')
+  // No @ and no wake name: the Bot has spoken in T4, so this reply addresses it.
+  fake.push(ws, envelope({ type: 'message', channel_type: 'channel', channel: 'C4', user: 'U2', text: 'sure, go ahead', ts: '50.2', thread_ts: 'T4' }))
+  // A thread the Bot never joined stays quiet even though it is in the same channel.
+  fake.push(ws, envelope({ type: 'message', channel_type: 'channel', channel: 'C4', user: 'U2', text: 'unrelated thread', ts: '50.3', thread_ts: 'T-other' }))
+  await until(() => messages.length === 1)
+  await new Promise(done => setTimeout(done, 120))
+  assert.equal(messages.length, 1)
+  assert.equal(messages[0].text, 'sure, go ahead')
+  assert.equal(messages[0].mentioned, true)
+  assert.equal(messages[0].chat.threadTs, 'T4')
+  assert.equal(messages[0].chat.title, 'crew')
+})
+
+test('a wake-up carries recent channel history as context and history never triggers', async (t) => {
+  const fake = await fakeSlack()
+  fake.replies['conversations.history'] = {
+    result: {
+      ok: true,
+      messages: [
+        { ts: '60.5', user: 'U2', text: 'the current trigger' },
+        { ts: '60.4', user: 'U3', text: 'latest note' },
+        { ts: '60.3', user: 'U9', bot_id: 'B9', username: 'otherbot', text: 'renpc old bot line' },
+        { ts: '60.2', user: 'U2', text: 'renpc old human line' },
+      ],
+    },
+  }
+  const messages = []
+  const handle = slack.connect(FIELDS, env(fake), { onMessage: msg => { messages.push(msg) }, onAction() {}, onStatus() {} })
+  t.after(() => { handle.stop(); fake.close() })
+  const ws = await until(() => fake.sockets[0])
+  // A plain message whose channel history happens to contain the wake name must stay ignored.
+  fake.push(ws, envelope({ type: 'message', channel_type: 'channel', channel: 'C6', user: 'U2', text: 'just a status update', ts: '60.1' }))
+  await new Promise(done => setTimeout(done, 150))
+  assert.equal(messages.length, 0, 'history is never a trigger source')
+  assert.equal(fake.calls.some(call => call.method === 'conversations.history'), false, 'no history is read for an ignored message')
+  fake.push(ws, envelope({ type: 'message', channel_type: 'channel', channel: 'C6', user: 'U2', text: 'renpc status?', ts: '60.5' }))
+  await until(() => messages.length === 1)
+  const call = fake.calls.find(item => item.method === 'conversations.history')
+  assert.equal(call.params.channel, 'C6')
+  assert.equal(call.params.limit, '50')
+  const context = messages[0].historyContext
+  assert.ok(context.includes('[2026-') || /\[\d{4}-\d{2}-\d{2} \d{2}:\d{2} UTC\]/.test(context), 'each line carries a time')
+  assert.ok(context.includes('user U2: renpc old human line'))
+  assert.ok(context.includes('bot otherbot: renpc old bot line'))
+  assert.ok(context.indexOf('old human line') < context.indexOf('old bot line') && context.indexOf('old bot line') < context.indexOf('latest note'), 'history reads oldest first')
+  assert.equal(context.includes('the current trigger'), false, 'the triggering message is left out')
+  // A failing history call never blocks the message.
+  fake.replies['conversations.history'] = { error: 'missing_scope' }
+  fake.push(ws, envelope({ type: 'message', channel_type: 'channel', channel: 'C6', user: 'U2', text: 'renpc again?', ts: '60.7' }))
+  await until(() => messages.length === 2)
+  assert.equal(messages[1].historyContext, undefined)
+  assert.equal(messages[1].text, 'renpc again?')
 })

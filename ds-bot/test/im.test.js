@@ -6698,3 +6698,84 @@ test('#3337: Telegram bound group reply survives workspace instruction load/refr
   await s.flush()
   assert.equal(s.fake.sent.length, beforeRebind, 'rebound group must still not receive the old room reply')
 })
+
+test('slack parity: a bot author in a group is admitted without pairing, threadTs is kept, history is context only', async (t) => {
+  const s = await start()
+  t.after(s.stop)
+  const { id } = await add(s)
+  const one = s.rt.state.im.connections[id]
+  one.chats = { ...one.chats, g1: { kind: 'group', title: 'Group One', target: { botId: 'a' }, at: 1 } }
+  await s.rt.save()
+
+  // An unmentioned message is ignored for people and bots alike.
+  await gm(s, 'u1', 'hello there', { mentioned: false })
+  await gm(s, 'B1', 'idle chatter', { mentioned: false, sender: { id: 'B1', name: 'CI Bot', bot: true } })
+  assert.equal(s.prompts.length, 0)
+  assert.equal(one.requests.length, 0)
+  assert.equal(s.fake.sent.length, 0)
+
+  // A bot author that mentions the group (@, wake name or thread) is admitted on the spot.
+  const chat = { key: 'g1', kind: 'group', title: 'Group One', threadTs: '1700.5' }
+  await gm(s, 'B1', 'build finished', {
+    mentioned: true,
+    sender: { id: 'B1', name: 'CI Bot', bot: true },
+    chat,
+    historyContext: '[2026-12-21 09:15 UTC] user U2: earlier line',
+  })
+  assert.equal(s.prompts.length, 1, 'the bot author starts a turn without pairing')
+  assert.equal(one.requests.length, 0, 'no pairing prompt for a bot author')
+  assert.ok(one.paired.some(entry => entry.id === 'B1' && entry.bot === true), 'the bot author is paired for later replies')
+  assert.equal(one.chats.g1.threadTs, '1700.5', 'the chat remembers the thread')
+  const prompt = s.prompts.at(-1)
+  assert.equal(prompt.content.length, 2, 'context part + the message itself')
+  assert.match(prompt.content[0].text, /Context only/)
+  assert.match(prompt.content[0].text, /earlier line/)
+  assert.doesNotMatch(prompt.content[0].text, /build finished/)
+  assert.deepEqual(prompt.content[1], { type: 'text', text: 'build finished' })
+
+  // The reply goes back into that thread.
+  s.imTurn('a')
+  s.fake.sent.length = 0
+  s.emitEvent('a', 'assistant/message', { message: { content: [{ type: 'text', text: 'thanks, noted' }] } })
+  await s.flush()
+  const reply = s.fake.sent.find(job => job.text === 'thanks, noted')
+  assert.ok(reply, 'the reply went out')
+  assert.equal(reply.chat.key, 'g1')
+  assert.equal(reply.chat.threadTs, '1700.5')
+
+  // A later message from another thread moves the chat's thread pointer.
+  await gm(s, 'B1', 'next thread', {
+    mentioned: true,
+    sender: { id: 'B1', name: 'CI Bot', bot: true },
+    chat: { key: 'g1', kind: 'group', title: 'Group One', threadTs: '1700.9' },
+  })
+  assert.equal(one.chats.g1.threadTs, '1700.9')
+})
+
+test('slack parity: an unpaired person in a group still asks for access, and a paired person is not throttled', async (t) => {  const s = await start()
+  t.after(s.stop)
+  const { id } = await add(s)
+  const one = s.rt.state.im.connections[id]
+  one.chats = { ...one.chats, g1: { kind: 'group', title: 'Group One', target: { botId: 'a' }, at: 1 } }
+  await s.rt.save()
+  await gm(s, 'u1', 'hello', { mentioned: true })
+  assert.equal(one.requests.length, 1)
+  assert.equal(s.prompts.length, 0)
+  assert.match(s.fake.sent[0].text, /connection request/)
+  await s.rt.imEndpoint('im-pair', { id, senderId: 'u1', allow: true })
+  for (let index = 0; index < 4; index += 1) await gm(s, 'u1', `turn ${index}`, { mentioned: true })
+  assert.equal(s.prompts.length, 4, 'a person is never rate limited by the host')
+})
+
+test('slack parity: im-add saves a Slack connection without the optional wake names, and keeps custom ones', async (t) => {
+  const s = await start({ platform: 'slack', adapter: fakeAdapter() })
+  t.after(s.stop)
+  const conn = await s.rt.imEndpoint('im-add', { platform: 'slack', botId: 'a', fields: { appToken: 'xapp-a', botToken: 'xoxb-b' } })
+  const one = s.rt.state.im.connections[conn.id]
+  assert.equal(one.platform, 'slack')
+  assert.equal(one.settings.wakeNames, '', 'an omitted optional field is stored empty and does not block the add')
+  const named = await s.rt.imEndpoint('im-add', {
+    platform: 'slack', botId: 'a', fields: { appToken: 'xapp-c', botToken: 'xoxb-d', wakeNames: 'alpha, beta' },
+  })
+  assert.equal(s.rt.state.im.connections[named.id].settings.wakeNames, 'alpha, beta')
+})
