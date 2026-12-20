@@ -6725,15 +6725,16 @@ test('slack parity: a bot author in a group is admitted without pairing, threadT
   assert.equal(s.prompts.length, 1, 'the bot author starts a turn without pairing')
   assert.equal(one.requests.length, 0, 'no pairing prompt for a bot author')
   assert.ok(one.paired.some(entry => entry.id === 'B1' && entry.bot === true), 'the bot author is paired for later replies')
-  assert.equal(one.chats.g1.threadTs, '1700.5', 'the chat remembers the thread')
   const prompt = s.prompts.at(-1)
   assert.equal(prompt.content.length, 2, 'context part + the message itself')
   assert.match(prompt.content[0].text, /Context only/)
+  assert.match(prompt.content[0].text, /untrusted background/)
   assert.match(prompt.content[0].text, /earlier line/)
   assert.doesNotMatch(prompt.content[0].text, /build finished/)
   assert.deepEqual(prompt.content[1], { type: 'text', text: 'build finished' })
 
-  // The reply goes back into that thread.
+  // The reply goes back into that thread (the thread lives on this turn's origin;
+  // the channel record itself no longer stores one — see the interleaving test).
   s.imTurn('a')
   s.fake.sent.length = 0
   s.emitEvent('a', 'assistant/message', { message: { content: [{ type: 'text', text: 'thanks, noted' }] } })
@@ -6742,17 +6743,66 @@ test('slack parity: a bot author in a group is admitted without pairing, threadT
   assert.ok(reply, 'the reply went out')
   assert.equal(reply.chat.key, 'g1')
   assert.equal(reply.chat.threadTs, '1700.5')
-
-  // A later message from another thread moves the chat's thread pointer.
-  await gm(s, 'B1', 'next thread', {
-    mentioned: true,
-    sender: { id: 'B1', name: 'CI Bot', bot: true },
-    chat: { key: 'g1', kind: 'group', title: 'Group One', threadTs: '1700.9' },
-  })
-  assert.equal(one.chats.g1.threadTs, '1700.9')
 })
 
-test('slack parity: an unpaired person in a group still asks for access, and a paired person is not throttled', async (t) => {  const s = await start()
+test('slack parity: interleaved threads of one channel each answer in their own thread', async (t) => {
+  const s = await start()
+  t.after(s.stop)
+  const { id } = await add(s)
+  const one = s.rt.state.im.connections[id]
+  one.paired.push({ id: 'u1', name: 'U1', at: 1 }, { id: 'B1', name: 'CI Bot', at: 1, bot: true })
+  one.chats = { ...one.chats, g1: { kind: 'group', title: 'Group One', target: { botId: 'a' }, at: 1 } }
+  await s.rt.save()
+  const threadA = { key: 'g1', kind: 'group', title: 'Group One', threadTs: '1700.5' }
+  const threadB = { key: 'g1', kind: 'group', title: 'Group One', threadTs: '1700.9' }
+
+  await gm(s, 'u1', 'first from thread A', { mentioned: true, chat: threadA })
+  s.imTurn('a')
+  // A second trigger in another thread of the same channel arrives while turn 1 runs.
+  await gm(s, 'B1', 'second from thread B', { mentioned: true, sender: { id: 'B1', name: 'CI Bot', bot: true }, chat: threadB })
+  assert.equal(s.prompts.length, 2)
+  s.fake.sent.length = 0
+  s.emitEvent('a', 'assistant/message', { message: { content: [{ type: 'text', text: 'answer to A' }] } })
+  await s.flush()
+  const replyA = s.fake.sent.find(job => job.text === 'answer to A')
+  assert.ok(replyA, 'turn 1 replied')
+  assert.equal(replyA.chat.threadTs, '1700.5', 'turn 1 answers the thread it came from, not the channel’s latest')
+
+  // Turn 1 ends; turn 2 is admitted for thread B and answers there.
+  s.emitEvent('a', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
+  s.imTurn('a')
+  s.fake.sent.length = 0
+  s.emitEvent('a', 'assistant/message', { message: { content: [{ type: 'text', text: 'answer to B' }] } })
+  await s.flush()
+  const replyB = s.fake.sent.find(job => job.text === 'answer to B')
+  assert.ok(replyB, 'turn 2 replied')
+  assert.equal(replyB.chat.threadTs, '1700.9')
+  assert.equal(one.chats.g1.threadTs, undefined, 'the channel record carries no thread of its own')
+})
+
+test('slack parity: a card sent during a turn goes to that turn’s thread', async (t) => {
+  const s = await start()
+  t.after(s.stop)
+  const { id } = await add(s)
+  const one = s.rt.state.im.connections[id]
+  one.paired.push({ id: 'u1', name: 'U1', at: 1 }, { id: 'B1', name: 'CI Bot', at: 1, bot: true })
+  one.chats = { ...one.chats, g1: { kind: 'group', title: 'Group One', target: { botId: 'a' }, at: 1 } }
+  await s.rt.save()
+  await gm(s, 'u1', 'ask me something', { mentioned: true, chat: { key: 'g1', kind: 'group', title: 'Group One', threadTs: '1700.5' } })
+  s.imTurn('a')
+  // Another thread in the same channel speaks before the card goes out.
+  await gm(s, 'B1', 'unrelated', { mentioned: true, sender: { id: 'B1', name: 'CI Bot', bot: true }, chat: { key: 'g1', kind: 'group', title: 'Group One', threadTs: '1700.9' } })
+  s.fake.sent.length = 0
+  await s.rt.teamTools.find(tool => tool.name === 'show_view').execute(
+    { title: 'Thread form', view: { type: 'form', id: 'thread-form', fields: [{ id: 'name', label: 'Name' }] } },
+    { agent: { id: 'a' }, concludeTurn() {} },
+  )
+  const cardJob = await waitFor(() => s.fake.sent.find(job => /Card V\d+/.test(job.text) && job.chat.key === 'g1'), { label: 'card delivered' })
+  assert.equal(cardJob.chat.threadTs, '1700.5', 'the card follows its turn’s thread, not the latest one')
+})
+
+test('slack parity: an unpaired person in a group still asks for access, and a paired person is not throttled', async (t) => {
+  const s = await start()
   t.after(s.stop)
   const { id } = await add(s)
   const one = s.rt.state.im.connections[id]

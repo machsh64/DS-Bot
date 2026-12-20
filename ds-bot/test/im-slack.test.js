@@ -1414,6 +1414,7 @@ test('a wake-up carries recent channel history as context and history never trig
     result: {
       ok: true,
       messages: [
+        { ts: '60.6', user: 'U3', text: 'a later message that must not leak in' },
         { ts: '60.5', user: 'U2', text: 'the current trigger' },
         { ts: '60.4', user: 'U3', text: 'latest note' },
         { ts: '60.3', user: 'U9', bot_id: 'B9', username: 'otherbot', text: 'renpc old bot line' },
@@ -1435,16 +1436,59 @@ test('a wake-up carries recent channel history as context and history never trig
   const call = fake.calls.find(item => item.method === 'conversations.history')
   assert.equal(call.params.channel, 'C6')
   assert.equal(call.params.limit, '50')
+  assert.equal(call.params.latest, '60.5', 'the page stops at the triggering message')
   const context = messages[0].historyContext
   assert.ok(context.includes('[2026-') || /\[\d{4}-\d{2}-\d{2} \d{2}:\d{2} UTC\]/.test(context), 'each line carries a time')
   assert.ok(context.includes('user U2: renpc old human line'))
   assert.ok(context.includes('bot otherbot: renpc old bot line'))
   assert.ok(context.indexOf('old human line') < context.indexOf('old bot line') && context.indexOf('old bot line') < context.indexOf('latest note'), 'history reads oldest first')
   assert.equal(context.includes('the current trigger'), false, 'the triggering message is left out')
+  assert.equal(context.includes('must not leak in'), false, 'nothing at or after the triggering ts is included')
   // A failing history call never blocks the message.
   fake.replies['conversations.history'] = { error: 'missing_scope' }
   fake.push(ws, envelope({ type: 'message', channel_type: 'channel', channel: 'C6', user: 'U2', text: 'renpc again?', ts: '60.7' }))
   await until(() => messages.length === 2)
   assert.equal(messages[1].historyContext, undefined)
   assert.equal(messages[1].text, 'renpc again?')
+})
+
+test('the app_mention and message events of one ts are handled once, in either order', async (t) => {
+  const fake = await fakeSlack()
+  const messages = []
+  const handle = slack.connect(FIELDS, env(fake), { onMessage: msg => { messages.push(msg) }, onAction() {}, onStatus() {} })
+  t.after(() => { handle.stop(); fake.close() })
+  const ws = await until(() => fake.sockets[0])
+  // Order 1: app_mention first, then the channel message with the same ts.
+  fake.push(ws, envelope({ type: 'app_mention', channel_type: 'channel', channel: 'C7', user: 'U2', text: '<@U81> ping one', ts: '70.1' }))
+  fake.push(ws, envelope({ type: 'message', channel_type: 'channel', channel: 'C7', user: 'U2', text: '<@U81> ping one', ts: '70.1' }))
+  await until(() => messages.length === 1)
+  await new Promise(done => setTimeout(done, 150))
+  assert.equal(messages.length, 1, 'app_mention then message: one delivery')
+  assert.equal(messages[0].text, 'ping one')
+  // Order 2: the channel message (wake name) first, then the app_mention with the same ts.
+  fake.push(ws, envelope({ type: 'message', channel_type: 'channel', channel: 'C7', user: 'U2', text: 'renpc ping two', ts: '70.2' }))
+  fake.push(ws, envelope({ type: 'app_mention', channel_type: 'channel', channel: 'C7', user: 'U2', text: '<@U81> renpc ping two', ts: '70.2' }))
+  await until(() => messages.length === 2)
+  await new Promise(done => setTimeout(done, 150))
+  assert.equal(messages.length, 2, 'message then app_mention: one delivery')
+  assert.equal(messages[1].text, 'renpc ping two')
+})
+
+test('a bot-authored app_mention counts as a bot trigger and is rate limited like any bot', async (t) => {
+  const fake = await fakeSlack()
+  const messages = []
+  const handle = slack.connect(FIELDS, env(fake), { onMessage: msg => { messages.push(msg) }, onAction() {}, onStatus() {} })
+  t.after(() => { handle.stop(); fake.close() })
+  const ws = await until(() => fake.sockets[0])
+  const mention = (ts, text) => envelope({ type: 'app_mention', channel_type: 'channel', channel: 'C8', user: 'U9', bot_id: 'B9', username: 'otherbot', text: `<@U81> ${text}`, ts })
+  fake.push(ws, mention('80.1', 'deploy one'))
+  fake.push(ws, mention('80.2', 'deploy two'))
+  fake.push(ws, mention('80.3', 'deploy three'))
+  await until(() => messages.length === 2)
+  await new Promise(done => setTimeout(done, 150))
+  assert.equal(messages.length, 2, 'the third bot app_mention inside a minute is refused')
+  assert.deepEqual(messages.map(msg => msg.text), ['deploy one', 'deploy two'])
+  for (const msg of messages) assert.equal(msg.sender.bot, true, 'a bot-authored app_mention is still a bot')
+  assert.equal(messages[0].sender.id, 'U9')
+  assert.equal(messages[0].mentioned, true)
 })

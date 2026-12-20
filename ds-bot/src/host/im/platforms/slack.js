@@ -293,12 +293,18 @@ export default {
     // a failure here never blocks the message.
     const historyContextOf = async (channel, currentTs) => {
       try {
-        const answer = await api('conversations.history', { channel, limit: HISTORY_LIMIT }, 'get')
+        // `latest` keeps the page from running past the triggering message when
+        // the inbound queue has a backlog (Slack's `latest` is inclusive, so the
+        // trigger and anything at or after it are still filtered out below).
+        const params = { channel, limit: HISTORY_LIMIT, ...(currentTs !== '' ? { latest: currentTs } : {}) }
+        const answer = await api('conversations.history', params, 'get')
         const messages = Array.isArray(answer?.messages) ? answer.messages : []
+        const current = Number(currentTs)
         const lines = []
         for (const item of messages.slice().reverse()) {
           if (item === null || typeof item !== 'object') continue
-          if (String(item.ts ?? '') === currentTs) continue
+          const ts = String(item.ts ?? '')
+          if (ts === currentTs || (currentTs !== '' && Number.isFinite(current) && Number(ts) >= current)) continue
           const subtype = item.subtype
           if (subtype !== undefined && subtype !== 'file_share' && subtype !== 'thread_broadcast' && subtype !== 'bot_message') continue
           const raw = typeof item.text === 'string' ? item.text.replace(/\s+/g, ' ').trim() : ''
