@@ -58,7 +58,7 @@ const GUIDES = {
     steps: [
       'Create an app and turn on Socket Mode.',
       'Make an app-level token with connections:write.',
-      'Add the scopes app_mentions:read, chat:write, im:history, channels:history, groups:history, channels:read, groups:read and files:read, and subscribe to app_mention, message.im, message.groups (private channels) and message.channels (public channels).',
+      'Add the scopes app_mentions:read, chat:write, im:history, channels:history, groups:history, channels:read, groups:read, files:read and reactions:write (for the hourglass reaction), and subscribe to app_mention, message.im, message.groups (private channels) and message.channels (public channels).',
       'Install the app to the workspace and paste both tokens.',
       'Wake names are optional: leave the field empty to answer only to @mentions, or give your own comma-separated names.',
       'Reply mode: Auto answers in the channel, or in the thread when the message is already in one; Thread always replies in a thread; Flat always replies in the channel.',

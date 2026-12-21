@@ -381,7 +381,7 @@ export const ZH = {
   'Invite the bot to your server with the bot scope.': '用 bot 权限范围把机器人邀请进你的服务器。',
   'Create an app and turn on Socket Mode.': '创建应用，打开 Socket Mode。',
   'Make an app-level token with connections:write.': '生成带 connections:write 的 App-Level Token。',
-  'Add the scopes app_mentions:read, chat:write, im:history, channels:history, groups:history, channels:read, groups:read and files:read, and subscribe to app_mention, message.im, message.groups (private channels) and message.channels (public channels).': '添加 app_mentions:read、chat:write、im:history、channels:history、groups:history、channels:read、groups:read、files:read 权限，订阅 app_mention、message.im、message.groups（私有频道）和 message.channels（公开频道）事件。',
+  'Add the scopes app_mentions:read, chat:write, im:history, channels:history, groups:history, channels:read, groups:read, files:read and reactions:write (for the hourglass reaction), and subscribe to app_mention, message.im, message.groups (private channels) and message.channels (public channels).': '添加 app_mentions:read、chat:write、im:history、channels:history、groups:history、channels:read、groups:read、files:read 和 reactions:write（用于沙漏表情回应）权限，订阅 app_mention、message.im、message.groups（私有频道）和 message.channels（公开频道）事件。',
   'Install the app to the workspace and paste both tokens.': '把应用安装到工作区，粘贴两个 token。',
   'Wake names are optional: leave the field empty to answer only to @mentions, or give your own comma-separated names.': '唤醒词为可选项：留空则只在被 @ 时响应，也可以填写自己的唤醒词，用逗号分隔。',
   'Reply mode: Auto answers in the channel, or in the thread when the message is already in one; Thread always replies in a thread; Flat always replies in the channel.': '回复方式：自动（Auto）在频道里回复，原消息已在 thread 里时回到该 thread；线程（Thread）始终在线程里回复；平铺（Flat）始终在频道里回复。',

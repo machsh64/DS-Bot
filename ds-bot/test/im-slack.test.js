@@ -188,6 +188,108 @@ test('a disconnect frame and a dropped socket both reconnect', async (t) => {
   assert.ok(statuses.some(status => status.state === 'ready'))
 })
 
+test('a half-open socket that stops sending frames is terminated and reconnected', async (t) => {
+  const fake = await fakeSlack()
+  const statuses = []
+  const fastEnv = { ...env(fake), config: { api: fake.api, socketIdleTimeoutMs: 80, socketHealthIntervalMs: 20 } }
+  const handle = slack.connect(FIELDS, fastEnv, { onMessage: () => {}, onAction: () => {}, onStatus: status => statuses.push(status) })
+  t.after(() => { handle.stop(); fake.close() })
+  await until(() => fake.sockets[0])
+  await until(() => statuses.some(status => status.state === 'ready'))
+  assert.equal(fake.sockets.length, 1)
+  // The server never closes the TCP connection and sends no frame at all after hello.
+  const replacement = await until(() => fake.sockets[1])
+  assert.ok(replacement, 'the silent (half-open) socket was replaced by a new connection')
+  assert.ok(statuses.some(status => status.state === 'connecting'), 'status moved back to connecting while reconnecting')
+  assert.equal(statuses.some(status => status.state === 'error' && /hello timed out/.test(status.error ?? '')), false, 'the idle check is not the hello timeout')
+})
+
+test('a socket that keeps receiving frames is not treated as half-open', async (t) => {
+  const fake = await fakeSlack()
+  const statuses = []
+  const fastEnv = { ...env(fake), config: { api: fake.api, socketIdleTimeoutMs: 80, socketHealthIntervalMs: 20 } }
+  const handle = slack.connect(FIELDS, fastEnv, { onMessage: () => {}, onAction: () => {}, onStatus: status => statuses.push(status) })
+  t.after(() => { handle.stop(); fake.close() })
+  const ws = await until(() => fake.sockets[0])
+  await until(() => statuses.some(status => status.state === 'ready'))
+  const readyAt = statuses.findIndex(status => status.state === 'ready')
+  // Keep sending frames across more than the idle threshold.
+  for (let index = 0; index < 8; index += 1) {
+    fake.push(ws, { type: 'events_api', payload: { type: 'noop' } })
+    await new Promise(done => setTimeout(done, 25))
+  }
+  assert.equal(fake.sockets.length, 1, 'frames kept the original socket alive')
+  assert.deepEqual(statuses.slice(readyAt + 1), [], 'no reconnect or status change happened while frames kept arriving')
+})
+
+test('a triggered message gets an hourglass reaction and loses it after the reply is sent', async (t) => {
+  const fake = await fakeSlack()
+  fake.replies['conversations.info'] = { result: { ok: true, channel: { name: 'crew' } } }
+  fake.replies['files.getUploadURLExternal'] = { result: { ok: true, file_id: 'F30', upload_url: `${fake.api}/upload` } }
+  const messages = []
+  const handle = slack.connect(FIELDS, env(fake), { onMessage: msg => { messages.push(msg) }, onAction() {}, onStatus() {} })
+  t.after(() => { handle.stop(); fake.close() })
+  const ws = await until(() => fake.sockets[0])
+
+  fake.push(ws, envelope({ type: 'app_mention', channel_type: 'channel', channel: 'C30', user: 'U2', text: '<@U81> status?', ts: '300.1' }))
+  await until(() => messages.length === 1)
+  await until(() => fake.calls.some(call => call.method === 'reactions.add'))
+  const added = fake.calls.find(call => call.method === 'reactions.add')
+  assert.deepEqual(added.params, { channel: 'C30', timestamp: '300.1', name: 'hourglass_flowing_sand' })
+  assert.equal(fake.calls.some(call => call.method === 'reactions.remove'), false, 'the hourglass stays while the Bot works')
+
+  await handle.send(messages[0].chat, { text: 'working on it' })
+  await until(() => fake.calls.some(call => call.method === 'reactions.remove'))
+  const removed = fake.calls.filter(call => call.method === 'reactions.remove').at(-1)
+  assert.deepEqual(removed.params, { channel: 'C30', timestamp: '300.1', name: 'hourglass_flowing_sand' })
+
+  // The image path removes its own pending hourglass too.
+  fake.push(ws, envelope({ type: 'app_mention', channel_type: 'channel', channel: 'C30', user: 'U2', text: '<@U81> draw this', ts: '300.3' }))
+  await until(() => messages.length === 2)
+  await until(() => fake.calls.filter(call => call.method === 'reactions.add').length === 2)
+  assert.deepEqual(fake.calls.filter(call => call.method === 'reactions.add').at(-1).params, { channel: 'C30', timestamp: '300.3', name: 'hourglass_flowing_sand' })
+  await handle.sendImage(messages[1].chat, { data: Buffer.from('png'), mediaType: 'image/png', name: 'a.png' })
+  await until(() => fake.calls.filter(call => call.method === 'reactions.remove').length === 2)
+  assert.deepEqual(fake.calls.filter(call => call.method === 'reactions.remove').at(-1).params, { channel: 'C30', timestamp: '300.3', name: 'hourglass_flowing_sand' })
+
+  // A message that does not trigger gets no reaction.
+  fake.push(ws, envelope({ type: 'message', channel_type: 'channel', channel: 'C30', user: 'U2', text: 'just chatter', ts: '300.2' }))
+  await new Promise(done => setTimeout(done, 150))
+  assert.equal(fake.calls.filter(call => call.method === 'reactions.add').length, 2)
+})
+
+test('failing reactions.add and reactions.remove never block the message or its reply', async (t) => {
+  const fake = await fakeSlack()
+  fake.replies['reactions.add'] = { error: 'missing_scope' }
+  const warnings = []
+  const messages = []
+  const logEnv = { ...env(fake), log: { warn: (...args) => warnings.push(args.map(String).join(' ')) } }
+  const handle = slack.connect(FIELDS, logEnv, { onMessage: msg => { messages.push(msg) }, onAction() {}, onStatus() {} })
+  t.after(() => { handle.stop(); fake.close() })
+  const ws = await until(() => fake.sockets[0])
+
+  // reactions.add fails: the message is still delivered and the reply is still sent.
+  fake.push(ws, envelope({ type: 'app_mention', channel_type: 'channel', channel: 'C31', user: 'U2', text: '<@U81> hello', ts: '310.1' }))
+  await until(() => messages.length === 1)
+  await until(() => warnings.some(line => line.includes('reactions.add')))
+  assert.equal(messages[0].text, 'hello')
+  const first = await handle.send(messages[0].chat, { text: 'still replies' })
+  assert.ok(first.messageId)
+  assert.equal(fake.calls.some(call => call.method === 'chat.postMessage' && call.params.text === 'still replies'), true)
+  assert.equal(fake.calls.some(call => call.method === 'reactions.remove'), false, 'no remove is attempted when the add failed')
+
+  // reactions.remove fails: the reply is still sent and the failure is only a warning.
+  delete fake.replies['reactions.add']
+  fake.replies['reactions.remove'] = { error: 'missing_scope' }
+  fake.push(ws, envelope({ type: 'app_mention', channel_type: 'channel', channel: 'C31', user: 'U2', text: '<@U81> second', ts: '310.2' }))
+  await until(() => messages.length === 2)
+  await until(() => fake.calls.filter(call => call.method === 'reactions.add').length === 2)
+  const second = await handle.send(messages[1].chat, { text: 'second reply' })
+  assert.ok(second.messageId)
+  await until(() => warnings.some(line => line.includes('reactions.remove')))
+  assert.equal(fake.calls.some(call => call.method === 'chat.postMessage' && call.params.text === 'second reply'), true)
+})
+
 test('bold Markdown reaches Slack as bold, not as italic', async (t) => {
   // Slack writes bold as *text* and italic as _text_. The converter used to turn
   // **bold** into *bold* and then read that same *bold* as an italic phrase, so bold

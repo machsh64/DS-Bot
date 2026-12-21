@@ -34,6 +34,22 @@ DS Bot 的 Slack 适配器原本只认两种触发：私聊消息和 `app_mentio
   - 被拒绝的触发不进入 onMessage、不占用配额；
   - 计数都在适配器进程内存里、按连接一份。
 
+### Socket Mode 存活检测（半开连接自愈）
+
+- 问题：长时间锁屏/网络切换后 Socket Mode 可能变成半开（TCP ESTABLISHED 但没有任何帧），既没有 `close` 也没有 `disconnect`；旧实现只有 `disconnect`/`close` 才重连，status 一直停在 `ready`。
+- 修复（`slack.js`）：`lastFrameAt` 在每次收到 WebSocket 帧时刷新——`message` 事件（`hello`、`events_api`、`interactive`、`disconnect`，甚至无法解析的帧）都会刷新；`ws` 实例若提供 `ping`/`pong` 事件（`addEventListener` 或 `.on`）也一并刷新。
+- `hello` 到达后启动每 **30s** 一次的巡检定时器（`SOCKET_HEALTH_INTERVAL`）；若 `now - lastFrameAt > 60s`（`SOCKET_IDLE_TIMEOUT`，Slack 正常几秒一帧），判定为半开：`generation += 1` → `teardown(previous, 4001, 'idle timeout')`（复用 `terminateSocket`/`ws.terminate()`）→ `handlers.onStatus({ state: 'connecting' })` → `scheduleReconnect(generation)`。生成号与 `socket === next` 守卫保证旧定时器/旧 close 事件不会误伤新连接；定时器 `unref()`；`close`、hello 超时、`open()` 替换 socket、`stop()` 都会清掉巡检定时器。原 30s 的 `hello` 超时（`SOCKET_TIMEOUT`）逻辑不变，空闲判定不会触发 hello timeout 的 error 状态。
+- 测试用 `env.config.socketIdleTimeoutMs` / `env.config.socketHealthIntervalMs` 可选调短时间（生产不配置，走 60s/30s）。
+
+### 收到消息加沙漏 reaction，回复发出后去掉
+
+- 需要 Slack app 新增 **`reactions:write`** scope（`reactions.add` / `reactions.remove`，POST JSON），并在 Slack app 配置里 Reinstall app（赫萝转告 Ren 配置）；设置页 `GUIDES.slack` 的 scope 清单与第 3 步文案（六语）已补上 `reactions:write（用于沙漏表情回应）`。缺 scope 时两个 API 会失败，只记 warn，不影响消息与回复。
+- 触发阶段（`slack.js` 的 `onEvent`，在通过触发判定与 bot 限流之后、处理消息之前）：对入站消息调用 `reactions.add { channel, timestamp: event.ts, name: 'hourglass_flowing_sand' }`（best-effort，后台发出，不阻塞消息）。忽略/未触发/被限流的消息不加 reaction。
+- 关联：按 chat key 维护内存 `pendingReactions`（FIFO 列表，每 chat 最多 50 条）；每条记录 `{ channel, ts, at, add, added, released }`。`reactions.add` 失败时 warn 并记 `added=false`，对应回复不再调用 remove。
+- 回复发出后：`send` 与 `sendImage` 成功后从该 chat 的 pending 列表取最早一条，等 `reactions.add` 落定后调用 `reactions.remove { channel, timestamp, name: 'hourglass_flowing_sand' }`（fire-and-forget，remove 失败只 warn，绝不让发送失败/变慢）；`send`/`sendImage` 遇到**确定性终态失败**（`error.permanent === true` 或 `error.unknown === true`）也去掉最早一条 pending；可重试失败（5xx/429 等）保留沙漏给重试，若最终没有回复则由 TTL 清理。
+- 超时/清理：pending 条目超过 **15 分钟**（`REACTION_PENDING_TTL`）视为没有回复，best-effort 去掉 reaction；每连接每 60s 扫一遍所有 chat（`reactionSweep`，`unref`），同一 chat 下一次触发时也会先清理过期条目；`stop()` 清空 pending 并停掉扫描定时器。`block_actions` 没有做 reaction（可选，本版未做）。
+- 测试用 `env.config.reactionPendingTtlMs` / `reactionSweepIntervalMs` 可选调短时间。
+
 ### 频道历史上下文
 
 - 频道（非 DM）触发后调用 `conversations.history`（bot token，`channel` + `limit=<historyLimit>`，GET 查询串），**并带 `latest=<触发消息 ts>`**（Slack 的 `latest` 是 inclusive），抓回来后再过滤掉 `ts >= 当前触发 ts` 的条目：入站队列有积压时，晚于触发消息的内容也不会混进上下文；最后只保留最近的 `historyLimit` 条（即使 Slack 返回更多），按时间升序格式化为 `[YYYY-MM-DD HH:mm UTC] user U…: 文本` 或 `bot 名字: 文本`，单条截到 `historyMessageLimit` 字符（超出加 `…`）。
@@ -115,7 +131,7 @@ DS Bot 的 Slack 适配器原本只认两种触发：私聊消息和 `app_mentio
 - `im-add` 的必填校验与设置页 `missing` 判定跳过 `optional: true` 的字段（留空也能保存）；可选字段的占位提示带 `· Optional`；带 `emptyNote` 的字段把该说明（六语）拼进占位提示——`wakeNames` 是「留空：关闭唤醒词，仍响应 @ 提及」，两个历史字段分别是各自的默认值/范围说明。`field.hint` 里的值只是示例。
 - **已有连接可改可选字段**：详情页（`DetailView`）为 `!field.secret && field.optional === true` 的字段渲染编辑行（目前是 Slack 的 `wakeNames`、`replyMode`、`historyLimit`、`historyMessageLimit`）——标签用 `t(field.label)`；文本字段是输入框（初值 `conn.settings?.[key] ?? ''`，占位提示含示例、`Optional` 与 `emptyNote`）；`replyMode` 用与添加表单相同的 `Segmented` 选择控件（Auto / Thread / Flat，初值取已存值，缺失或非法时显示第一项 `auto`）。有改动时才出现 `Save` 按钮（复用已有 `Save` 文案与 `bt-send bt-soft-sm` 样式），保存只发 `actions.imUpdate(conn.id, { fields: { [key]: value } })`，不回传任何 secret。可选字段清单由共享 helper `editableOptionalFields(platform)`（`src/shared/im-platforms.js`，`secret !== true && optional === true`）给出。
 - **fields-only 更新与立即生效**：宿主 `im-update` 走 `updateConnection` 的已有路径——`cleanFields(platform, body.fields, conn.settings)` 合并旧值（未给的字段保留），`checkAccount` 用 `fields` 中补上的已存 secret（`rt.secretValue(conn.secrets[key])`）做账号校验；没有 secret 变化且账号未变时只更新 `conn.settings`、`rt.save()`。`updateConnection` 结尾会 `stop(conn.id)` 停掉旧 runner，随后 `im-update` 的 `sync()` 用新的 `fieldsOf(conn)` 重新 `connect()`，因此 `wakeNames`、`replyMode`、`historyLimit`、`historyMessageLimit` 在保存返回时已经生效（`slack.js` 在 `connect(fields, …)` 时各读取/解析一次）。副作用是保存会重建连接，连接内存里的参与 thread 集合与 bot 限流计数随之清零（与文档「已知限制」一致）。
-- `GUIDES.slack` 更新：订阅 `app_mention`、`message.im`、`message.groups`（私有）/ `message.channels`（公开）；scopes 含 `app_mentions:read`、`chat:write`、`im:history`、`channels:history`、`groups:history`、`channels:read`、`groups:read`、`files:read`；第 5 步说明 Wake names 留空只在被 @ 时响应，第 6 步说明 Reply mode（Auto 默认：频道主消息或原 thread；Thread 始终在线程里回；Flat 始终平铺频道）。
+- `GUIDES.slack` 更新：订阅 `app_mention`、`message.im`、`message.groups`（私有）/ `message.channels`（公开）；scopes 含 `app_mentions:read`、`chat:write`、`im:history`、`channels:history`、`groups:history`、`channels:read`、`groups:read`、`files:read`、`reactions:write`（沙漏 reaction 用）；第 5 步说明 Wake names 留空只在被 @ 时响应，第 6 步说明 Reply mode（Auto 默认：频道主消息或原 thread；Thread 始终在线程里回；Flat 始终平铺频道）。**新增 `reactions:write` 后需要在 Slack app 配置里加 scope 并 Reinstall app（赫萝转告 Ren 配置）。**
 - 文案在 `locales/{zh,ja,ko,es,fr,de}.js` 全部翻译（`Auto`、`History limit`、`History message length`、两个 `emptyNote`、`Last send failure` 与更新后的 Reply mode 引导），`client.js` 重建。
 
 ## 不做什么
@@ -142,6 +158,9 @@ DS Bot 的 Slack 适配器原本只认两种触发：私聊消息和 `app_mentio
 - **入站去重日志与 TTL 边界**：失败尝试每次记一条 warn；同一 ts 在 24h TTL 内超限被 `dropped` 后不再处理（TTL 过期后旧键会被清掉，理论上有机会重新处理，这是有界清理的取舍）；`seenInbound` 只保留最近 200 条 done 键、`inboundDedupe` 上限 200 条；崩溃时仍在 `pending` 的一次投递不会持久化为 done，重投会重新尝试（DSH 的确定性 requestId 受理会防重复 prompt）。
 - **`lastSendFailure` 只反映最近一次失败**：之后发送成功不会清空它，只在下一次失败时更新；它和连接错误状态（`imStatusView` 的 `state`/`error`）是两条并行显示，互不覆盖。429 只重试一次（等 `Retry-After`，上限 30s；无 header 用 5s），其他可重试错误仍是 4 次；永久错误不重试。
 - **`im_send_message` 的限制**：只允许 Main Bot；连接的 runner 必须在线（不会等待重连）；显式新 chat id 只接受 Slack `C…`/`G…` 频道 id，且不会写进 `conn.chats`；一次调用的长文本由 Slack 适配器拆成多条 `chat.postMessage`，返回的只是最后一段的 ts；工具等待上限 120 秒（超时返回错误，消息可能仍在队列中重试/已进入失败列表，按 chat 查看状态）；工具会出现在所有 Bot 的工具列表里，但非 Main Bot 调用会被拒绝。
+- **沙漏 reaction 需要 `reactions:write` 且已 Reinstall app**：没加 scope / 没 reinstall 时 `reactions.add`/`remove` 返回 `missing_scope` 等错误，适配器只 warn（日志 `ds-bot im: slack reactions.add|remove … failed`），消息与回复照常；补 scope 后需重新安装 Slack app 才生效。
+- **reaction 的 pending 是连接内存态**：进程重启/重连（`connect` 重建）或 `stop()` 后 pending 丢失，之前加上但未去掉的沙漏不会自动移除（下次同 chat 触发也认不出来）；确定性终态失败（permanent/unknown）会去掉，但可重试错误最终耗尽重试时适配器无法知道「终态」，沙漏会留到 15 分钟 TTL 清理（或进程重启丢失）；没有回复的 pending 由 15 分钟 TTL / 下一次同 chat 触发清理；每 chat 最多 50 条 pending，超出时最旧的会立即被去掉。`block_actions` 不参与 reaction。
+- **Socket 存活检测的边界**：只按「收到任何帧」判断存活；如果 Slack 一直不发送任何帧超过 60s 会被当作半开重连（正常 Socket Mode 几秒一帧，不会误触发）；重连前会把状态置为 `connecting`，不会覆盖原有 `hello` 超时的 `error` 状态；`env.config.socketIdleTimeoutMs` / `socketHealthIntervalMs` 仅测试调参使用。
 - `conversations.history` / `conversations.info` 需要相应 scope：缺 scope 时历史上下文缺失（不阻塞消息），频道名回退为频道 id。
 - 被限流拒绝的 bot 消息不会回任何提示（静默丢弃，避免再引发一轮互发）。
 
@@ -171,3 +190,4 @@ npm run lint
 - 2026-12-21：`replyMode` 默认改为 **`auto`**（按原消息位置：顶层回频道、thread 内回原 thread，不再用 `event.ts` 造 thread；`block_actions` 不回落 `message.ts`），仍可显式选 `thread`/`flat`；新增入站去重日志 `conn.inboundDedupe`（pending/retry/done/dropped + attempts≤3 + 第 4 次丢弃并 warn + 24h TTL + 200 条上限）与 Slack 失败重投退避（5s→60s）；出站失败记结构化 warn（status + error code + channel + ts，不含正文）与 `conn.lastSendFailure`，429 按 Retry-After 重试一次，详情页显示「Last send failure」；频道历史默认 50→**15** 条并可配 `historyLimit`（0 关闭，最多 50）/ `historyMessageLimit`（50–2000，默认 500）；UI/六语/文档/用例同步。
 - 2026-12-21：新增 Main Bot 专用 Bot 工具 `im_send_message`（`tools.js` + `rt.imSendMessage`）：以本机已有 IM 连接主动发文本到指定 Slack 频道或已知 chat，始终平铺、保留原生提及、复用发送队列（429/重试/失败日志/`lastSendFailure`），成功返回 message ts；供 Chief 的 08:20 定时任务把运维日报平铺发到 `#ren-agent-home` 并 `@赫萝`。队列终态失败新增可选 `job.onFailed` 钩子。
 - 2026-12-21：`inboundDedupe` 早退清理 —— 未配对群聊未 mentioned、已请求过的发送者、已配对群聊未 mentioned、发完配对请求等「有意忽略」路径会删除刚建的 `pending` 条目并保存，不再占用 200 条日志名额；真实失败仍保留 attempts/retry（`processInbound` 的 catch 语义不变）。
+- 2026-12-21：Slack Socket Mode 半开自愈 —— 收帧刷新 `lastFrameAt`（message/ping/pong），`hello` 后每 30s 巡检，静默超过 60s 则 `terminate` + `generation+1` + `status=connecting` + `scheduleReconnect`；新增 `reactions:write` 相关沙漏 reaction（触发消息 `reactions.add`，回复成功/确定性终态失败后 `reactions.remove`，15 分钟 TTL 清理，失败只 warn），GUIDES 六语补 `reactions:write` 并需 Reinstall Slack app。

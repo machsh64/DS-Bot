@@ -41,6 +41,25 @@ const RECENT_EVENTS_MAX = 500
 // Without this deadline a server that accepts the connection but never speaks
 // held the adapter open forever: no close event, no reconnect, no status.
 const SOCKET_TIMEOUT = 30_000
+// A half-open Socket Mode connection (TCP alive, no close, no frames) used to
+// stay "ready" forever. Any received frame refreshes lastFrameAt, and a health
+// check armed after `hello` tears the socket down once it has been silent longer
+// than SOCKET_IDLE_TIMEOUT. Slack normally sends a frame every few seconds, so
+// 60s of silence is a dead peer, not a quiet channel.
+const SOCKET_IDLE_TIMEOUT = 60_000
+const SOCKET_HEALTH_INTERVAL = 30_000
+// The hourglass reaction put on a triggered message while the Bot works on it.
+const WORKING_REACTION = 'hourglass_flowing_sand'
+// Pending reactions without a reply are cleared after this long (the next
+// trigger in the same channel also prunes them).
+const REACTION_PENDING_TTL = 15 * 60 * 1000
+const REACTION_SWEEP_INTERVAL = 60_000
+const REACTION_PENDING_MAX_PER_CHAT = 50
+
+const positiveMs = (value, fallback) => {
+  const number = Number(value)
+  return Number.isFinite(number) && number > 0 ? number : fallback
+}
 // A section block's `text` is capped at 3000 characters. Slack rejects the whole
 // message with invalid_blocks when one is longer, so the blocks have to be split
 // by that limit even though the message-level `text` field allows more.
@@ -178,8 +197,15 @@ export default {
     let generation = 0
     let reconnectTimer
     let helloTimer
+    let healthTimer
+    let lastFrameAt = 0
     let reconnectAttempt = 0
     let selfId = ''
+    // Optional tuning hooks (tests use short values); production keeps 60s/30s.
+    const socketIdleMs = positiveMs(env.config?.socketIdleTimeoutMs, SOCKET_IDLE_TIMEOUT)
+    const socketHealthMs = positiveMs(env.config?.socketHealthIntervalMs, SOCKET_HEALTH_INTERVAL)
+    const reactionPendingTtlMs = positiveMs(env.config?.reactionPendingTtlMs, REACTION_PENDING_TTL)
+    const reactionSweepMs = positiveMs(env.config?.reactionSweepIntervalMs, REACTION_SWEEP_INTERVAL)
     // Bot ids this connection posted as (learned from auth.test and our own
     // chat.postMessage answers): their events are our own echo and are ignored.
     const selfBotIds = new Set()
@@ -300,6 +326,65 @@ export default {
       return body.url
     }, fetchTimeoutOf(env))
 
+    // ---- working reaction (hourglass) -------------------------------------
+    // Per chat, triggered inbound messages whose reply has not been sent yet.
+    // A successful (or definitively failed) reply removes the oldest pending
+    // reaction for that chat; entries still waiting after the TTL (no reply was
+    // ever produced) are cleaned on the next trigger and by a periodic sweep.
+    // Reaction API failures only log — they never block the message or a send.
+    const pendingReactions = new Map() // channel key -> [{ channel, ts, at, add, added, released }]
+    const releaseReaction = async (entry) => {
+      if (entry === undefined || entry.released === true) return
+      entry.released = true
+      await Promise.resolve(entry.add).catch(() => {})
+      if (entry.added !== true) return
+      try {
+        await api('reactions.remove', { channel: entry.channel, timestamp: entry.ts, name: WORKING_REACTION })
+      } catch (error) {
+        env.log?.warn?.('ds-bot im: slack reactions.remove for %s/%s failed: %s', entry.channel, entry.ts, error?.message ?? error)
+      }
+    }
+    const pruneReactions = (now = Date.now(), onlyChannel) => {
+      const keys = onlyChannel === undefined ? [...pendingReactions.keys()] : [onlyChannel]
+      for (const key of keys) {
+        const list = pendingReactions.get(key)
+        if (list === undefined) continue
+        const kept = []
+        for (const entry of list) {
+          if (now - entry.at > reactionPendingTtlMs) void releaseReaction(entry)
+          else kept.push(entry)
+        }
+        if (kept.length === 0) pendingReactions.delete(key)
+        else pendingReactions.set(key, kept)
+      }
+    }
+    const reactionSweep = setInterval(() => pruneReactions(Date.now()), reactionSweepMs)
+    reactionSweep.unref?.()
+    const addWorkingReaction = (channelId, eventTs) => {
+      if (channelId === '' || eventTs === '') return
+      pruneReactions(Date.now(), channelId)
+      const list = pendingReactions.get(channelId) ?? []
+      // A redelivery of the same message must not stack a second pending entry.
+      if (list.some(entry => entry.ts === eventTs && entry.released !== true)) return
+      const entry = { channel: channelId, ts: eventTs, at: Date.now(), added: undefined, released: false }
+      entry.add = api('reactions.add', { channel: channelId, timestamp: eventTs, name: WORKING_REACTION })
+        .then(() => { entry.added = true })
+        .catch((error) => {
+          entry.added = false
+          env.log?.warn?.('ds-bot im: slack reactions.add for %s/%s failed: %s', channelId, eventTs, error?.message ?? error)
+        })
+      list.push(entry)
+      while (list.length > REACTION_PENDING_MAX_PER_CHAT) void releaseReaction(list.shift())
+      pendingReactions.set(channelId, list)
+    }
+    const settleWorkingReaction = (channelId) => {
+      const list = pendingReactions.get(channelId)
+      if (list === undefined || list.length === 0) return
+      const entry = list.shift()
+      if (list.length === 0) pendingReactions.delete(channelId)
+      void releaseReaction(entry)
+    }
+
     // Inbound envelopes are processed one at a time in socket order. A group
     // mention now awaits its channel's name and downloads await their files,
     // and without the queue a plain direct message that arrived after them
@@ -391,6 +476,9 @@ export default {
       // Only bot-authored triggers are rate limited; a person is never throttled.
       if (botAuthor && !botMayTrigger(channelId, threadRoot)) return
       rememberEvent(eventTs)
+      // Show an hourglass on the triggered message right away; best effort, the
+      // add request runs in the background and is paired with the reply remove.
+      addWorkingReaction(channelId, eventTs)
 
       const images = []
       const files = []
@@ -497,6 +585,36 @@ export default {
       reconnectTimer.unref?.()
     }
 
+    const stopHealthCheck = () => {
+      if (healthTimer !== undefined) clearInterval(healthTimer)
+      healthTimer = undefined
+    }
+    // Armed once `hello` arrives (the socket is then expected to stay alive).
+    // Any frame — message, ping or pong — refreshes lastFrameAt; a silent socket
+    // past the idle threshold is half-open, so tear it down and reconnect. The
+    // generation/socket guards keep a stale timer from touching a replacement.
+    const startHealthCheck = (gen, next) => {
+      stopHealthCheck()
+      lastFrameAt = Date.now()
+      healthTimer = setInterval(() => {
+        if (stopped || generation !== gen || socket !== next) {
+          stopHealthCheck()
+          return
+        }
+        if (Date.now() - lastFrameAt <= socketIdleMs) return
+        generation += 1
+        stopHealthCheck()
+        clearTimeout(helloTimer)
+        helloTimer = undefined
+        const previous = socket
+        socket = undefined
+        try { teardown(previous, 4001, 'idle timeout') } catch { /* already gone */ }
+        handlers.onStatus({ state: 'connecting' })
+        scheduleReconnect(generation)
+      }, socketHealthMs)
+      healthTimer.unref?.()
+    }
+
     // A socket that never delivers its `hello` is torn down like a dropped one:
     // close it (a half-open socket may never answer with a close event, so the
     // generation moves on here rather than waiting for one) and schedule the
@@ -506,6 +624,7 @@ export default {
       generation += 1
       clearTimeout(helloTimer)
       helloTimer = undefined
+      stopHealthCheck()
       const previous = socket
       socket = undefined
       try { teardown(previous, 4001, 'hello timeout') } catch { /* already gone */ }
@@ -518,6 +637,7 @@ export default {
     const open = async () => {
       if (stopped) return
       const gen = ++generation
+      stopHealthCheck()
       const previous = socket
       socket = undefined
       try { teardown(previous, 1000, 'replaced') } catch { /* not open */ }
@@ -554,13 +674,17 @@ export default {
         return
       }
       next.addEventListener('message', (event) => {
-        if (stopped || generation !== gen) return
+        if (stopped || generation !== gen || socket !== next) return
+        // Any frame proves the TCP link is still alive (hello, events_api,
+        // interactive, disconnect, even an unparsable frame).
+        lastFrameAt = Date.now()
         let packet
         try { packet = JSON.parse(String(event.data)) } catch { return }
         if (packet.type === 'hello') {
           clearTimeout(helloTimer)
           helloTimer = undefined
           reconnectAttempt = 0
+          startHealthCheck(gen, next)
           handlers.onStatus({ state: 'ready' })
           return
         }
@@ -587,10 +711,19 @@ export default {
         if (stopped || generation !== gen || socket !== next) return
         clearTimeout(helloTimer)
         helloTimer = undefined
+        stopHealthCheck()
         handlers.onStatus({ state: 'connecting' })
         scheduleReconnect(gen)
       })
       next.addEventListener('error', () => {})
+      // The WHATWG WebSocket has no ping/pong events; a `ws` instance exposes
+      // them through EventEmitter. Refresh the liveness stamp for either when
+      // available (the message listener above covers every actual frame).
+      const touchControlFrame = () => { if (!stopped && generation === gen && socket === next) lastFrameAt = Date.now() }
+      for (const kind of ['ping', 'pong']) {
+        try { next.addEventListener?.(kind, touchControlFrame) } catch { /* not supported */ }
+        try { if (typeof next.on === 'function') next.on(kind, touchControlFrame) } catch { /* not supported */ }
+      }
       // The hello deadline is armed only after the socket exists: constructing
       // it can throw, and a socket that never opens must not double with the
       // close its refusal already produces.
@@ -661,8 +794,12 @@ export default {
           // Speaking in a thread is what makes later replies there address the
           // Bot without an @mention or a wake name. Flat mode never speaks in threads.
           if (allowThreads && threadTs !== undefined && chat.kind === 'group') rememberParticipated(chat.key, threadTs)
+          settleWorkingReaction(chat.key)
           return { messageId }
         } catch (error) {
+          // A definite terminal failure also clears the hourglass; a retryable
+          // failure keeps it for the retry (and for the TTL sweep if it never lands).
+          if (error?.permanent === true || error?.unknown === true) settleWorkingReaction(chat.key)
           if ((stopped || stopping.signal.aborted) && error?.permanent !== true && error?.unknown !== true) throw interruptedByStopError()
           throw error
         }
@@ -745,8 +882,10 @@ export default {
           }
           if (!doneResp.ok || !done?.ok) throw fail(done?.error ?? `HTTP ${doneResp.status}`, doneResp.status, doneResp.headers)
           if (allowThreads && threadTs !== undefined && chat.kind === 'group') rememberParticipated(chat.key, threadTs)
+          settleWorkingReaction(chat.key)
           return { messageId: String(meta.file_id) }
         } catch (error) {
+          if (error?.permanent === true || error?.unknown === true) settleWorkingReaction(chat.key)
           if ((stopped || stopping.signal.aborted) && error?.permanent !== true && error?.unknown !== true) throw interruptedByStopError()
           throw error
         }
@@ -786,6 +925,10 @@ export default {
         clearTimeout(reconnectTimer)
         clearTimeout(helloTimer)
         helloTimer = undefined
+        clearInterval(healthTimer)
+        healthTimer = undefined
+        clearInterval(reactionSweep)
+        pendingReactions.clear()
         const previous = socket
         socket = undefined
         try { teardown(previous, 1000, 'stop') } catch { /* not open */ }
