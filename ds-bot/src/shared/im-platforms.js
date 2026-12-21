@@ -75,6 +75,7 @@ export const IM_PLATFORMS = [
       { key: 'appToken', label: 'App-Level Token', secret: true, hint: 'xapp-' },
       { key: 'botToken', label: 'Bot Token', secret: true, hint: 'xoxb-' },
       { key: 'wakeNames', label: 'Wake names', hint: 'renpc, renpc-Cheif', optional: true },
+      { key: 'replyMode', label: 'Reply mode', options: [['thread', 'Thread'], ['flat', 'Flat']], optional: true },
     ],
     buttons: true,
     groups: true,
@@ -83,12 +84,13 @@ export const IM_PLATFORMS = [
 
 export const imPlatform = id => IM_PLATFORMS.find(platform => platform.id === id)
 
-// Platform fields an existing connection can edit in place: optional, not a
-// secret (the saved credential stays untouched), and not a choice. Slack's
-// wakeNames is the first one.
+// Platform fields an existing connection can edit in place: optional and not a
+// secret (the saved credentials stay untouched). Both plain fields (Slack's
+// wakeNames) and choices (Slack's replyMode) qualify; a required choice or a
+// secret never does.
 export const editableOptionalFields = (platform) => {
   const shown = typeof platform === 'string' ? imPlatform(platform) : platform
-  return (shown?.fields ?? []).filter(field => field.secret !== true && field.optional === true && field.options === undefined)
+  return (shown?.fields ?? []).filter(field => field.secret !== true && field.optional === true)
 }
 
 // The channel a user message came in over. IM messages carry im:<platform>:<uuid> as

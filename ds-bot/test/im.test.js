@@ -6866,22 +6866,52 @@ test('slack parity: an existing connection saves wake names alone, keeps its sec
   assert.equal(s.rt.imStatusView()[conn.id].state, 'ready')
 })
 
-test('im detail: only optional non-secret fields without choices are editable in place', () => {
+test('im detail: optional non-secret plain fields and choices are editable in place, secrets and required fields are not', () => {
   const slack = IM_PLATFORMS.find(platform => platform.id === 'slack')
-  assert.deepEqual(editableOptionalFields(slack).map(field => field.key), ['wakeNames'])
-  assert.deepEqual(editableOptionalFields('slack').map(field => field.key), ['wakeNames'])
+  assert.deepEqual(editableOptionalFields(slack).map(field => field.key), ['wakeNames', 'replyMode'])
+  assert.deepEqual(editableOptionalFields('slack').map(field => field.key), ['wakeNames', 'replyMode'])
+  const replyMode = editableOptionalFields(slack).find(field => field.key === 'replyMode')
+  assert.deepEqual(replyMode.options, [['thread', 'Thread'], ['flat', 'Flat']], 'thread is the first option, so it is the default')
   const mixed = { fields: [
     { key: 'secret', label: 'Secret', secret: true, optional: true },
     { key: 'choice', label: 'Choice', options: [['a', 'A']], optional: true },
     { key: 'wakeNames', label: 'Wake names', optional: true },
+    { key: 'requiredChoice', label: 'Required choice', options: [['a', 'A']] },
     { key: 'required', label: 'Required' },
   ] }
-  assert.deepEqual(editableOptionalFields(mixed).map(field => field.key), ['wakeNames'])
+  assert.deepEqual(editableOptionalFields(mixed).map(field => field.key), ['choice', 'wakeNames'])
   for (const platform of IM_PLATFORMS) {
     for (const field of editableOptionalFields(platform)) {
       assert.equal(field.secret, undefined, `${platform.id}.${field.key}: secrets are never edited in place`)
       assert.equal(field.optional, true)
-      assert.equal(field.options, undefined)
     }
   }
+})
+
+test('slack parity: an existing connection switches reply mode alone, keeps its other settings and reconnects with it', async (t) => {
+  const s = await start({ platform: 'slack', adapter: fakeAdapter() })
+  t.after(s.stop)
+  const conn = await s.rt.imEndpoint('im-add', {
+    platform: 'slack', botId: 'a', fields: { appToken: 'xapp-a', botToken: 'xoxb-b', wakeNames: 'sftc, sftc-D' },
+  })
+  const one = s.rt.state.im.connections[conn.id]
+  assert.equal(one.settings.replyMode, 'thread', 'the first option is saved as the default')
+  const secretNames = { ...one.secrets }
+  const connects = s.fake.connects
+  const stops = s.fake.stopped ?? 0
+
+  const view = await s.rt.imEndpoint('im-update', { id: conn.id, fields: { replyMode: 'flat' } })
+  assert.equal(view.settings.replyMode, 'flat')
+  const updated = s.rt.state.im.connections[conn.id]
+  assert.equal(updated.settings.replyMode, 'flat', 'the new reply mode is persisted')
+  assert.equal(updated.settings.wakeNames, 'sftc, sftc-D', 'another non-secret setting is kept')
+  assert.deepEqual(updated.secrets, secretNames, 'a fields-only update keeps the saved secret references')
+  assert.equal(s.fake.checked.at(-1).appToken, 'xapp-a', 'the account check uses the saved App-Level Token')
+  assert.equal(s.fake.checked.at(-1).botToken, 'xoxb-b', 'the account check uses the saved Bot Token')
+  assert.equal(s.fake.checked.at(-1).replyMode, 'flat')
+  assert.equal(s.fake.stopped, stops + 1, 'the old runner is stopped before the replacement')
+  assert.equal(s.fake.connects, connects + 1, 'the runner reconnects so the adapter re-reads its fields')
+  assert.equal(s.fake.connectFields.at(-1).replyMode, 'flat', 'the replacement adapter reads the new reply mode')
+  assert.equal(s.fake.connectFields.at(-1).wakeNames, 'sftc, sftc-D')
+  assert.equal(s.rt.imStatusView()[conn.id].state, 'ready')
 })

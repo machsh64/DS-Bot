@@ -9,6 +9,7 @@ import slack, { mentionsWake, parseWakeNames } from '../src/host/im/platforms/sl
 import { fakeContext } from './fake-ctx.js'
 import { fakeWsServer, rawWsServer } from './fake-ws.js'
 import { clearProxyEnv } from './proxy-fixture.js'
+import { loadClientBundle, makeStatefulReact } from './stateful-react.js'
 
 clearProxyEnv()
 
@@ -83,7 +84,9 @@ const env = (fake, runtime = {}) => ({
   runtime: { get: () => runtime, set: patch => Object.assign(runtime, patch) },
   log: { warn: (...args) => console.error('[im-slack]', ...args) },
 })
-const FIELDS = { appToken: 'xapp-a', botToken: 'xoxb-b' }
+// Most tests exercise the wake-name channel, so the names are explicit here.
+// Missing and empty wake names (wake names off) have their own tests below.
+const FIELDS = { appToken: 'xapp-a', botToken: 'xoxb-b', wakeNames: 'renpc, renpc-Cheif' }
 
 const until = async (fn, tries = 80) => {
   for (let at = 0; at < tries; at += 1) {
@@ -1264,13 +1267,14 @@ test('a disconnect frame over a blackholed close handshake reconnects in seconds
   assert.equal(await until(() => statuses.filter(status => status.state === 'ready').length >= 2, 120), true, 'the replacement socket reaches ready')
 })
 
-test('parseWakeNames splits on commas and spaces, dedupes case-insensitively and falls back to the default', () => {
-  assert.deepEqual(parseWakeNames(undefined), ['renpc', 'renpc-Cheif'])
-  assert.deepEqual(parseWakeNames(''), ['renpc', 'renpc-Cheif'])
-  assert.deepEqual(parseWakeNames('  ,，  '), ['renpc', 'renpc-Cheif'])
+test('parseWakeNames splits on commas and spaces, dedupes case-insensitively and keeps an empty value empty', () => {
+  assert.deepEqual(parseWakeNames(undefined), [], 'no saved value means no wake names, never a built-in default')
+  assert.deepEqual(parseWakeNames(''), [])
+  assert.deepEqual(parseWakeNames('  ,，  '), [])
   assert.deepEqual(parseWakeNames('Alpha, beta  ALPHA  alpha，Gamma'), ['Alpha', 'beta', 'Gamma'])
   assert.equal(mentionsWake('> renpc said\n```\nrenpc --help\n```\njust a note', ['renpc']), false)
   assert.equal(mentionsWake('please ask RENPC-Cheif now', ['renpc', 'renpc-Cheif']), true)
+  assert.equal(mentionsWake('sftc 在吗', []), false, 'an empty wake-name list never matches')
 })
 
 test('a channel message with a wake name triggers, a plain one stays ignored', async (t) => {
@@ -1310,7 +1314,7 @@ test('a wake name inside a quote or a code block does not trigger', async (t) =>
   assert.equal(messages[0].text, 'renpc please look')
 })
 
-test('custom wakeNames replace the default, case-insensitively', async (t) => {
+test('custom wakeNames replace the other names, case-insensitively', async (t) => {
   const fake = await fakeSlack()
   const messages = []
   const fields = { ...FIELDS, wakeNames: 'Alpha, beta  ALPHA' }
@@ -1319,7 +1323,7 @@ test('custom wakeNames replace the default, case-insensitively', async (t) => {
   const ws = await until(() => fake.sockets[0])
   fake.push(ws, envelope({ type: 'message', channel_type: 'channel', channel: 'C1', user: 'U2', text: 'renpc still there?', ts: '22.1' }))
   await new Promise(done => setTimeout(done, 120))
-  assert.equal(messages.length, 0, 'the default names do not apply once wakeNames is set')
+  assert.equal(messages.length, 0, 'names not in wakeNames do not trigger')
   fake.push(ws, envelope({ type: 'message', channel_type: 'channel', channel: 'C1', user: 'U2', text: 'hey BETA, are you up?', ts: '22.2' }))
   await until(() => messages.length === 1)
   assert.equal(messages[0].mentioned, true)
@@ -1491,4 +1495,221 @@ test('a bot-authored app_mention counts as a bot trigger and is rate limited lik
   for (const msg of messages) assert.equal(msg.sender.bot, true, 'a bot-authored app_mention is still a bot')
   assert.equal(messages[0].sender.id, 'U9')
   assert.equal(messages[0].mentioned, true)
+})
+
+test('no wake names leave only @mentions as the channel trigger, and thread replies still work in thread mode', async (t) => {
+  const fake = await fakeSlack()
+  t.after(() => fake.close())
+  const cases = [
+    ['missing', { appToken: 'xapp-a', botToken: 'xoxb-b' }],
+    ['empty', { appToken: 'xapp-a', botToken: 'xoxb-b', wakeNames: '' }],
+  ]
+  for (const [label, fields] of cases) {
+    const messages = []
+    const before = fake.sockets.length
+    const handle = slack.connect(fields, env(fake), { onMessage: msg => { messages.push(msg) }, onAction() {}, onStatus() {} })
+    t.after(() => { handle.stop() })
+    const ws = await until(() => fake.sockets.length > before && fake.sockets[fake.sockets.length - 1])
+    fake.push(ws, envelope({ type: 'message', channel_type: 'channel', channel: `C20-${label}`, user: 'U2', text: 'sftc 在吗', ts: '200.1' }))
+    fake.push(ws, envelope({ type: 'message', channel_type: 'channel', channel: `C20-${label}`, user: 'U2', text: 'renpc 在吗', ts: '200.2' }))
+    await new Promise(done => setTimeout(done, 150))
+    assert.equal(messages.length, 0, `${label}: neither sftc nor the old default renpc wakes the Bot without wakeNames`)
+    fake.push(ws, envelope({ type: 'app_mention', channel_type: 'channel', channel: `C20-${label}`, user: 'U2', text: '<@U81> 在吗', ts: '200.3' }))
+    await until(() => messages.length === 1)
+    assert.equal(messages[0].text, '在吗')
+    assert.equal(messages[0].mentioned, true)
+    // Thread participation is a separate trigger and still works in thread mode.
+    await handle.send({ key: `C20-${label}`, kind: 'group', title: 'room', threadTs: 'T20' }, { text: 'noted' })
+    fake.push(ws, envelope({ type: 'message', channel_type: 'channel', channel: `C20-${label}`, user: 'U2', text: 'follow-up in the thread', ts: '200.4', thread_ts: 'T20' }))
+    await until(() => messages.length === 2)
+    assert.equal(messages[1].chat.threadTs, 'T20')
+    handle.stop()
+  }
+})
+
+test('flat reply mode keeps sends in the channel and disables thread triggers', async (t) => {
+  const fake = await fakeSlack()
+  fake.replies['files.getUploadURLExternal'] = { result: { ok: true, file_id: 'F11', upload_url: `${fake.api}/upload` } }
+  const messages = []
+  const actions = []
+  const handle = slack.connect({ ...FIELDS, replyMode: 'flat' }, env(fake), { onMessage: msg => { messages.push(msg) }, onAction: action => { actions.push(action) }, onStatus() {} })
+  t.after(() => { handle.stop(); fake.close() })
+  const ws = await until(() => fake.sockets[0])
+
+  await handle.send({ key: 'C11', kind: 'group', title: 'crew', threadTs: 'T11' }, { text: 'flat text' })
+  const post = fake.calls.find(call => call.method === 'chat.postMessage')
+  assert.equal(post.params.channel, 'C11')
+  assert.equal(Object.hasOwn(post.params, 'thread_ts'), false, 'flat chat.postMessage never carries thread_ts')
+
+  await handle.sendImage({ key: 'C11', kind: 'group', title: 'crew', threadTs: 'T11' }, { data: Buffer.from('png'), mediaType: 'image/png', name: 'a.png' })
+  const uploaded = fake.calls.find(call => call.method === 'files.completeUploadExternal')
+  assert.equal(uploaded.params.channel_id, 'C11')
+  assert.equal(Object.hasOwn(uploaded.params, 'thread_ts'), false, 'flat files.completeUploadExternal never carries thread_ts')
+
+  // Sending flat never marks T11 as a participated thread.
+  fake.push(ws, envelope({ type: 'message', channel_type: 'channel', channel: 'C11', user: 'U2', text: 'no mention here', ts: '110.1', thread_ts: 'T11' }))
+  await new Promise(done => setTimeout(done, 150))
+  assert.equal(messages.length, 0, 'flat mode turns off the participated-thread trigger')
+
+  // An @mention inside a thread still triggers, but hands the core no thread.
+  fake.push(ws, envelope({ type: 'app_mention', channel_type: 'channel', channel: 'C11', user: 'U2', text: '<@U81> in a thread', ts: '110.2', thread_ts: 'T11' }))
+  await until(() => messages.length === 1)
+  assert.equal(messages[0].text, 'in a thread')
+  assert.equal(messages[0].chat.threadTs, undefined, 'a flat trigger does not set chat.threadTs')
+
+  // Wake names still trigger in flat mode, still with no thread.
+  fake.push(ws, envelope({ type: 'message', channel_type: 'channel', channel: 'C11', user: 'U2', text: 'renpc flat wake', ts: '110.3' }))
+  await until(() => messages.length === 2)
+  assert.equal(messages[1].chat.threadTs, undefined)
+
+  // A card button pressed in a thread keeps its action flat too.
+  fake.push(ws, { envelope_id: 'e-act', type: 'interactive', payload: { type: 'block_actions', channel: { id: 'C11', name: 'crew' }, user: { id: 'U2', name: 'U2' }, message: { ts: '110.4', thread_ts: 'T11' }, actions: [{ action_id: 'b0', value: 'q:q1:0' }] } })
+  await until(() => actions.length === 1)
+  assert.equal(actions[0].chat.threadTs, undefined, 'flat mode does not carry a thread on card actions')
+})
+
+test('replyMode defaults to thread and an explicit thread mode keeps thread_ts', async (t) => {
+  const fake = await fakeSlack()
+  t.after(() => fake.close())
+  for (const [label, fields] of [['missing', FIELDS], ['thread', { ...FIELDS, replyMode: 'thread' }]]) {
+    const messages = []
+    const before = fake.sockets.length
+    const handle = slack.connect(fields, env(fake), { onMessage: msg => { messages.push(msg) }, onAction() {}, onStatus() {} })
+    t.after(() => { handle.stop() })
+    const ws = await until(() => fake.sockets.length > before && fake.sockets[fake.sockets.length - 1])
+    await handle.send({ key: `C12-${label}`, kind: 'group', title: 'crew', threadTs: 'T12' }, { text: 'threaded' })
+    const post = fake.calls.filter(call => call.method === 'chat.postMessage' && call.params.channel === `C12-${label}`).at(-1)
+    assert.equal(post.params.thread_ts, 'T12', `${label}: thread_ts is sent`)
+    fake.push(ws, envelope({ type: 'message', channel_type: 'channel', channel: `C12-${label}`, user: 'U2', text: 'reply without a mention', ts: '120.1', thread_ts: 'T12' }))
+    await until(() => messages.length === 1)
+    assert.equal(messages[0].chat.threadTs, 'T12', `${label}: the inbound reply keeps its thread`)
+    handle.stop()
+  }
+})
+
+// ---- Settings → IM client views (rendered with the stateful React harness) ----
+
+async function loadImPage() {
+  const code = await loadClientBundle(`export { ImPage } from './src/client/im-page.js'`)
+  const harness = makeStatefulReact()
+  const mod = { exports: {} }
+  const require = (id) => {
+    if (id === 'react') return harness.React
+    if (id === 'react-dom') return { createPortal: el => el }
+    return harness.React
+  }
+  new Function('module', 'exports', 'require', code)(mod, mod.exports, require)
+  return { harness, ...mod.exports }
+}
+
+function findAll(tree, match, out = []) {
+  if (Array.isArray(tree)) {
+    for (const child of tree) findAll(child, match, out)
+    return out
+  }
+  if (!tree || typeof tree !== 'object') return out
+  if (match(tree)) out.push(tree)
+  for (const child of tree.children ?? []) findAll(child, match, out)
+  return out
+}
+const findNode = (tree, match) => findAll(tree, match)[0]
+function textOf(node) {
+  if (node === null || node === undefined || node === false || node === true) return ''
+  if (typeof node === 'string' || typeof node === 'number') return String(node)
+  if (Array.isArray(node)) return node.map(textOf).join('')
+  return (node.children ?? []).map(textOf).join('')
+}
+const buttonWithText = (tree, label) => findNode(tree, node => node.type === 'button' && textOf(node).includes(label))
+const fieldRow = (tree, label) => findNode(tree, node => node.type === 'div' && /bt-im-field/.test(node.props?.className ?? '') && textOf(node.children?.[0]) === label)
+const flushRendered = async (rounds = 4) => { for (let i = 0; i < rounds; i += 1) await Promise.resolve() }
+
+const SLACK_ROSTER = (settings) => ({
+  readOnly: false,
+  bots: [{ id: 'a', name: 'Chief' }],
+  rooms: [],
+  im: {
+    platforms: ['slack'],
+    connections: [{
+      id: 'im-1', platform: 'slack', botId: 'a', account: { id: 'U81', name: '@sftc' },
+      settings: { wakeNames: 'sftc, sftc-D', ...settings },
+      secrets: ['appToken', 'botToken'], enabled: true, paired: [], requests: [], chats: {},
+    }],
+  },
+  imStatus: { 'im-1': { state: 'ready' } },
+})
+
+test('the IM detail page edits wake names and reply mode, and the add form explains an empty wake-name field', async (t) => {
+  const previousWindow = globalThis.window
+  globalThis.window = {
+    visualViewport: undefined, innerWidth: 1000, innerHeight: 800,
+    addEventListener() {}, removeEventListener() {}, matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+  }
+  t.after(() => { globalThis.window = previousWindow })
+  const { harness, ImPage } = await loadImPage()
+  t.after(() => harness.unmount())
+  const updates = []
+  const actions = {
+    imUpdate: async (id, patch) => { updates.push({ id, patch }); return {} },
+    imAdd: async () => ({}), imRetry: async () => {}, imPair: async () => {}, imUnpair: async () => {}, imChat: async () => {}, imRemove: async () => {},
+  }
+  const render = roster => harness.render(harness.React.createElement(ImPage, { roster, actions }))
+
+  // Open the existing Slack connection from the list.
+  let tree = render(SLACK_ROSTER({ replyMode: 'thread' }))
+  findNode(tree, node => node.type === 'button' && /bt-im-bot/.test(node.props?.className ?? '')).props.onClick()
+  tree = render(SLACK_ROSTER({ replyMode: 'thread' }))
+
+  const wakeInput = findNode(tree, node => node.type === 'input' && node.props?.['aria-label'] === 'Wake names (Optional)')
+  assert.ok(wakeInput, 'an existing connection has a Wake names input')
+  assert.equal(wakeInput.props.value, 'sftc, sftc-D')
+  assert.match(wakeInput.props.placeholder, /Leave empty: wake names off, @mentions still work/, 'the placeholder says an empty field turns wake names off')
+  assert.match(wakeInput.props.placeholder, /Optional/)
+
+  const replyRow = fieldRow(tree, 'Reply mode')
+  assert.ok(replyRow, 'an existing connection has a Reply mode row')
+  const replyGroup = findAll(replyRow, node => node.props?.role === 'group' && node.props?.['aria-label'] === 'Reply mode')[0]
+  assert.ok(replyGroup, 'Reply mode uses the Segmented control')
+  const threadButton = findAll(replyGroup, node => node.type === 'button' && textOf(node) === 'Thread')[0]
+  const flatButton = findAll(replyGroup, node => node.type === 'button' && textOf(node) === 'Flat')[0]
+  assert.equal(threadButton.props['aria-pressed'], true, 'the saved thread mode is selected')
+  assert.equal(flatButton.props['aria-pressed'], false)
+  assert.equal(buttonWithText(tree, 'Save'), undefined, 'nothing to save before a change')
+
+  // Pick Flat: Save appears only on the changed row; saving sends only replyMode.
+  flatButton.props.onClick()
+  tree = render(SLACK_ROSTER({ replyMode: 'thread' }))
+  const saveIn = label => findAll(fieldRow(tree, label), node => node.type === 'button' && textOf(node) === 'Save')
+  assert.equal(saveIn('Reply mode').length, 1, 'the changed Reply mode row offers Save')
+  assert.equal(saveIn('Wake names').length, 0, 'an unchanged row has no Save')
+  saveIn('Reply mode')[0].props.onClick()
+  await flushRendered()
+  assert.deepEqual(updates.at(-1), { id: 'im-1', patch: { fields: { replyMode: 'flat' } } })
+
+  // The host refreshes the connection: the saved choice clears the draft and Save.
+  tree = render(SLACK_ROSTER({ replyMode: 'flat' }))
+  assert.equal(buttonWithText(tree, 'Save'), undefined, 'a saved change clears the pending state')
+  const freshReplyGroup = findAll(fieldRow(tree, 'Reply mode'), node => node.props?.role === 'group')[0]
+  assert.equal(findAll(freshReplyGroup, node => node.type === 'button' && textOf(node) === 'Thread')[0].props['aria-pressed'], false)
+  assert.equal(findAll(freshReplyGroup, node => node.type === 'button' && textOf(node) === 'Flat')[0].props['aria-pressed'], true)
+
+  // Edit wake names: only that field is sent, never a secret.
+  findNode(tree, node => node.type === 'input' && node.props?.['aria-label'] === 'Wake names (Optional)').props.onChange({ target: { value: 'renpc, renpc-Cheif' } })
+  tree = render(SLACK_ROSTER({ replyMode: 'flat' }))
+  saveIn('Wake names')[0].props.onClick()
+  await flushRendered()
+  assert.deepEqual(updates.at(-1), { id: 'im-1', patch: { fields: { wakeNames: 'renpc, renpc-Cheif' } } })
+  tree = render(SLACK_ROSTER({ replyMode: 'flat', wakeNames: 'renpc, renpc-Cheif' }))
+  assert.equal(buttonWithText(tree, 'Save'), undefined)
+
+  // The add form shows the same empty-field meaning and the Reply mode control.
+  harness.unmount()
+  tree = render(SLACK_ROSTER({ replyMode: 'thread' }))
+  findNode(tree, node => node.type === 'button' && /bt-app-btn/.test(node.props?.className ?? '')).props.onClick()
+  tree = render(SLACK_ROSTER({ replyMode: 'thread' }))
+  const guideText = textOf(tree)
+  assert.match(guideText, /leave the field empty to answer only to @mentions/)
+  assert.match(guideText, /Reply mode: Thread answers inside the message thread; Flat answers directly in the channel\./)
+  const addWake = findNode(tree, node => node.type === 'input' && node.props?.['aria-label'] === 'Wake names (Optional)')
+  assert.match(addWake.props.placeholder, /Leave empty: wake names off, @mentions still work/, 'the add form placeholder says an empty field turns wake names off')
+  assert.ok(findNode(tree, node => node.props?.role === 'group' && node.props?.['aria-label'] === 'Reply mode'), 'the add form offers Reply mode')
 })

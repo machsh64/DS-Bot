@@ -20,9 +20,6 @@ const teardown = terminateSocket
 const API = 'https://slack.com/api/'
 const TEXT_LIMIT = 4000
 const CHANNEL_TITLES_MAX = 500
-// Wake names used when the connection sets none (older connections predate the
-// field, and an empty field means "use the default").
-const DEFAULT_WAKE_NAMES = ['renpc', 'renpc-Cheif']
 // How many recent channel messages ride along as context with a wake-up.
 const HISTORY_LIMIT = 50
 const HISTORY_MESSAGE_LIMIT = 500
@@ -177,7 +174,14 @@ export default {
     // Bot ids this connection posted as (learned from auth.test and our own
     // chat.postMessage answers): their events are our own echo and are ignored.
     const selfBotIds = new Set()
+    // Empty or missing wake names mean the wake-name channel is off: only an
+    // @mention (or, in thread mode, a reply in a thread this Bot joined) wakes it.
     const wakeNames = parseWakeNames(fields.wakeNames)
+    // `thread` answers inside the triggering thread (the default, including for
+    // connections saved before the field existed); `flat` answers straight in the
+    // channel and never sets thread_ts outbound or joins a thread.
+    const replyMode = fields.replyMode === 'flat' ? 'flat' : 'thread'
+    const threadReplies = replyMode === 'thread'
     // In-memory, per connection (documented limitation): threads this Bot has
     // spoken in, keyed `channel:threadTs`. A reply inside one of them triggers
     // the Bot without an @mention or a wake name.
@@ -341,7 +345,7 @@ export default {
       if (authorId === '' || authorId === selfId || (event.bot_id !== undefined && selfBotIds.has(String(event.bot_id)))) return
 
       const threadRoot = direct ? undefined : (String(event.thread_ts ?? eventTs) || undefined)
-      const inParticipatedThread = !direct && event.thread_ts !== undefined && participated.has(`${channelId}:${String(event.thread_ts)}`)
+      const inParticipatedThread = threadReplies && !direct && event.thread_ts !== undefined && participated.has(`${channelId}:${String(event.thread_ts)}`)
       // A person speaking in a thread clears the Bot streak there (whether or
       // not that message itself triggers anything).
       if (!botAuthor && !direct && event.thread_ts !== undefined) botThreadStreak.delete(`${channelId}:${String(event.thread_ts)}`)
@@ -388,8 +392,11 @@ export default {
       const historyContext = direct ? undefined : await historyContextOf(key, eventTs)
       if (stopped) return
       const mentioned = !direct || mentionEvent
+      // Flat mode carries no thread on the chat, so replies, cards and images the
+      // core derives from this turn stay in the channel instead of a thread.
+      const chatThreadTs = threadReplies ? threadRoot : undefined
       await handlers.onMessage({
-        chat: { key, kind: direct ? 'direct' : 'group', title, ...(threadRoot !== undefined ? { threadTs: threadRoot } : {}) },
+        chat: { key, kind: direct ? 'direct' : 'group', title, ...(chatThreadTs !== undefined ? { threadTs: chatThreadTs } : {}) },
         sender: {
           id: authorId,
           name: String(botAuthor ? (event.username ?? authorId) : authorId),
@@ -416,8 +423,9 @@ export default {
         ? (named !== '' ? named : (await channelTitle(key)) || key)
         : ''
       if (stopped) return
-      // A button pressed on a card that lives in a thread answers in that thread.
-      const actionThreadTs = group ? String(payload.message?.thread_ts ?? payload.message?.ts ?? '') : ''
+      // A button pressed on a card that lives in a thread answers in that thread,
+      // except in flat mode where every answer stays in the channel.
+      const actionThreadTs = threadReplies && group ? String(payload.message?.thread_ts ?? payload.message?.ts ?? '') : ''
       await handlers.onAction({
         chat: { key, kind: group ? 'group' : 'direct', title, ...(actionThreadTs !== '' ? { threadTs: actionThreadTs } : {}) },
         sender: { id: String(payload.user?.id ?? ''), name: String(payload.user?.name ?? payload.user?.id ?? '') },
@@ -579,7 +587,9 @@ export default {
         const rawText = String(text ?? '')
         const chunks = chunkMarkdown(text, TEXT_LIMIT)
         const done = delivered.get(message)?.text === rawText ? delivered.get(message) : undefined
-        const threadTs = typeof chat?.threadTs === 'string' && chat.threadTs !== '' ? chat.threadTs : undefined
+        // Flat mode drops thread_ts on every outbound path, whatever thread the
+        // host hands over (reply, card, approval, image).
+        const threadTs = threadReplies && typeof chat?.threadTs === 'string' && chat.threadTs !== '' ? chat.threadTs : undefined
         let count = done?.count ?? 0
         let messageId = done?.messageId
         try {
@@ -601,8 +611,8 @@ export default {
           }
           delivered.delete(message)
           // Speaking in a thread is what makes later replies there address the
-          // Bot without an @mention or a wake name.
-          if (threadTs !== undefined && chat.kind === 'group') rememberParticipated(chat.key, threadTs)
+          // Bot without an @mention or a wake name. Flat mode never speaks in threads.
+          if (threadReplies && threadTs !== undefined && chat.kind === 'group') rememberParticipated(chat.key, threadTs)
           return { messageId }
         } catch (error) {
           if ((stopped || stopping.signal.aborted) && error?.permanent !== true && error?.unknown !== true) throw interruptedByStopError()
@@ -614,7 +624,7 @@ export default {
         if (bytes.byteLength === 0) throw Object.assign(new Error('Empty image'), { permanent: true })
         if (stopped || stopping.signal.aborted) throw stoppedError()
         const name = image.name || 'image.png'
-        const threadTs = typeof chat?.threadTs === 'string' && chat.threadTs !== '' ? chat.threadTs : undefined
+        const threadTs = threadReplies && typeof chat?.threadTs === 'string' && chat.threadTs !== '' ? chat.threadTs : undefined
         const imageTimeoutMs = fetchTimeoutOf(env, 30_000)
         try {
           const { response: metaResp, body: meta } = await fetchWithDeadline(env.fetch, `${apiBase(env)}files.getUploadURLExternal`, {
@@ -686,7 +696,7 @@ export default {
             throw error
           }
           if (!doneResp.ok || !done?.ok) throw fail(done?.error ?? `HTTP ${doneResp.status}`, doneResp.status, doneResp.headers)
-          if (threadTs !== undefined && chat.kind === 'group') rememberParticipated(chat.key, threadTs)
+          if (threadReplies && threadTs !== undefined && chat.kind === 'group') rememberParticipated(chat.key, threadTs)
           return { messageId: String(meta.file_id) }
         } catch (error) {
           if ((stopped || stopping.signal.aborted) && error?.permanent !== true && error?.unknown !== true) throw interruptedByStopError()
@@ -905,8 +915,10 @@ function clipText(text, limit) {
 const isHighSurrogate = code => code >= 0xd800 && code <= 0xdbff
 
 // `wakeNames` is a comma/space separated list (ASCII or full-width separators),
-// matched case-insensitively and deduplicated. An empty or missing value keeps
-// the default names, so a connection saved before the field existed still works.
+// matched case-insensitively and deduplicated. An empty or missing value turns
+// the wake-name channel off ([]) — there is no built-in fallback name, so a
+// connection saved before the field existed only wakes on an @mention (and, in
+// thread mode, a reply in a thread the Bot joined).
 export function parseWakeNames(raw) {
   const seen = new Set()
   const names = []
@@ -918,7 +930,7 @@ export function parseWakeNames(raw) {
     seen.add(key)
     names.push(name)
   }
-  return names.length > 0 ? names : [...DEFAULT_WAKE_NAMES]
+  return names
 }
 
 // Wake names only count in what the sender wrote in this message: quoted lines
@@ -937,7 +949,7 @@ export function mentionsWake(text, wakeNames) {
     visible.push(trimmed)
   }
   const body = visible.join('\n').toLowerCase()
-  if (body === '') return false
+  if (body === '' || !Array.isArray(wakeNames) || wakeNames.length === 0) return false
   return wakeNames.some(name => body.includes(name.toLowerCase()))
 }
 

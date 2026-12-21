@@ -431,8 +431,12 @@ var init_zh = __esm({
       "Make an app-level token with connections:write.": "生成带 connections:write 的 App-Level Token。",
       "Add the scopes app_mentions:read, chat:write, im:history, channels:history, groups:history, channels:read, groups:read and files:read, and subscribe to app_mention, message.im, message.groups (private channels) and message.channels (public channels).": "添加 app_mentions:read、chat:write、im:history、channels:history、groups:history、channels:read、groups:read、files:read 权限，订阅 app_mention、message.im、message.groups（私有频道）和 message.channels（公开频道）事件。",
       "Install the app to the workspace and paste both tokens.": "把应用安装到工作区，粘贴两个 token。",
-      "Wake names are optional: leave the field empty to answer to renpc and renpc-Cheif, or give your own comma-separated names.": "唤醒词为可选项：留空时响应 renpc 和 renpc-Cheif，也可以填写自己的唤醒词，用逗号分隔。",
+      "Wake names are optional: leave the field empty to answer only to @mentions, or give your own comma-separated names.": "唤醒词为可选项：留空则只在被 @ 时响应，也可以填写自己的唤醒词，用逗号分隔。",
+      "Reply mode: Thread answers inside the message thread; Flat answers directly in the channel.": "回复方式：线程（Thread）在消息线程里回复；平铺（Flat）直接在频道里回复。",
       "Wake names": "唤醒词",
+      "Reply mode": "回复方式",
+      "Thread": "线程",
+      "Leave empty: wake names off, @mentions still work": "留空：关闭唤醒词，仍响应 @ 提及",
       "Talks to": "对话对象",
       "Bound to": "绑定到",
       "Not bound": "未绑定",
@@ -4831,8 +4835,12 @@ var init_ja = __esm({
       "Make an app-level token with connections:write.": "connections:write 権限を持つ App-Level Token を作成します。",
       "Add the scopes app_mentions:read, chat:write, im:history, channels:history, groups:history, channels:read, groups:read and files:read, and subscribe to app_mention, message.im, message.groups (private channels) and message.channels (public channels).": "app_mentions:read、chat:write、im:history、channels:history、groups:history、channels:read、groups:read、files:read のスコープを追加し、app_mention、message.im、message.groups（プライベートチャンネル）、message.channels（パブリックチャンネル）を購読します。",
       "Install the app to the workspace and paste both tokens.": "アプリをワークスペースにインストールし、両方のトークンを貼り付けます。",
-      "Wake names are optional: leave the field empty to answer to renpc and renpc-Cheif, or give your own comma-separated names.": "呼び名は任意です。空欄なら renpc と renpc-Cheif に反応し、カンマ区切りで独自の名前を指定できます。",
+      "Wake names are optional: leave the field empty to answer only to @mentions, or give your own comma-separated names.": "呼び名は任意です。空欄なら @ メンション時のみ反応し、カンマ区切りで独自の名前を指定できます。",
+      "Reply mode: Thread answers inside the message thread; Flat answers directly in the channel.": "返信モード：スレッド（Thread）はメッセージのスレッド内で返信し、フラット（Flat）はチャンネルに直接返信します。",
       "Wake names": "呼び名",
+      "Reply mode": "返信モード",
+      "Thread": "スレッド",
+      "Leave empty: wake names off, @mentions still work": "空欄：呼び名をオフ（@ メンションには引き続き反応）",
       "Talks to": "会話先",
       "Bound to": "バインド先",
       "Not bound": "未バインド",
@@ -9489,8 +9497,12 @@ var init_ko = __esm({
       "Make an app-level token with connections:write.": "connections:write 권한이 있는 App-Level Token을 생성합니다.",
       "Add the scopes app_mentions:read, chat:write, im:history, channels:history, groups:history, channels:read, groups:read and files:read, and subscribe to app_mention, message.im, message.groups (private channels) and message.channels (public channels).": "app_mentions:read, chat:write, im:history, channels:history, groups:history, channels:read, groups:read, files:read 범위를 추가하고 app_mention, message.im, message.groups(비공개 채널), message.channels(공개 채널) 이벤트를 구독하세요.",
       "Install the app to the workspace and paste both tokens.": "워크스페이스에 앱을 설치하고 두 토큰을 모두 붙여넣습니다.",
-      "Wake names are optional: leave the field empty to answer to renpc and renpc-Cheif, or give your own comma-separated names.": "호출 이름은 선택 사항입니다. 비워 두면 renpc와 renpc-Cheif에 응답하고, 쉼표로 구분해 원하는 이름을 지정할 수 있습니다.",
+      "Wake names are optional: leave the field empty to answer only to @mentions, or give your own comma-separated names.": "호출 이름은 선택 사항입니다. 비워 두면 @멘션에만 응답하고, 쉼표로 구분해 원하는 이름을 지정할 수 있습니다.",
+      "Reply mode: Thread answers inside the message thread; Flat answers directly in the channel.": "답장 모드: 스레드(Thread)는 메시지 스레드 안에서 답장하고, 플랫(Flat)은 채널에 바로 답장합니다.",
       "Wake names": "호출 이름",
+      "Reply mode": "답장 모드",
+      "Thread": "스레드",
+      "Leave empty: wake names off, @mentions still work": "비워 두기: 호출 이름 끄기, @멘션에는 계속 응답",
       "Talks to": "대화 상대",
       "Bound to": "연결 대상",
       "Not bound": "연결 안 됨",
@@ -14190,8 +14202,12 @@ var init_es = __esm({
       "Make an app-level token with connections:write.": "Crea un token de nivel de aplicación con connections:write.",
       "Add the scopes app_mentions:read, chat:write, im:history, channels:history, groups:history, channels:read, groups:read and files:read, and subscribe to app_mention, message.im, message.groups (private channels) and message.channels (public channels).": "Añade los permisos app_mentions:read, chat:write, im:history, channels:history, groups:history, channels:read, groups:read y files:read, y suscríbete a app_mention, message.im, message.groups (canales privados) y message.channels (canales públicos).",
       "Install the app to the workspace and paste both tokens.": "Instala la aplicación en el espacio de trabajo y pega ambos tokens.",
-      "Wake names are optional: leave the field empty to answer to renpc and renpc-Cheif, or give your own comma-separated names.": "Los nombres de activación son opcionales: déjalo vacío para responder a renpc y renpc-Cheif, o indica tus propios nombres separados por comas.",
+      "Wake names are optional: leave the field empty to answer only to @mentions, or give your own comma-separated names.": "Los nombres de activación son opcionales: déjalo vacío para responder solo a @menciones, o indica tus propios nombres separados por comas.",
+      "Reply mode: Thread answers inside the message thread; Flat answers directly in the channel.": "Modo de respuesta: Hilo (Thread) responde dentro del hilo del mensaje; Plano (Flat) responde directamente en el canal.",
       "Wake names": "Nombres de activación",
+      "Reply mode": "Modo de respuesta",
+      "Thread": "Hilo",
+      "Leave empty: wake names off, @mentions still work": "Déjalo vacío: nombres de activación desactivados, las @menciones siguen funcionando",
       "Talks to": "Habla con",
       "Bound to": "Vinculado a",
       "Not bound": "Sin vincular",
@@ -18889,8 +18905,12 @@ var init_fr = __esm({
       "Make an app-level token with connections:write.": "Créez un jeton au niveau de l’application avec connections:write.",
       "Add the scopes app_mentions:read, chat:write, im:history, channels:history, groups:history, channels:read, groups:read and files:read, and subscribe to app_mention, message.im, message.groups (private channels) and message.channels (public channels).": "Ajoutez les autorisations app_mentions:read, chat:write, im:history, channels:history, groups:history, channels:read, groups:read et files:read, et abonnez-vous à app_mention, message.im, message.groups (canaux privés) et message.channels (canaux publics).",
       "Install the app to the workspace and paste both tokens.": "Installez l’application dans l’espace de travail et collez les deux jetons.",
-      "Wake names are optional: leave the field empty to answer to renpc and renpc-Cheif, or give your own comma-separated names.": "Les noms d’activation sont facultatifs : laissez le champ vide pour répondre à renpc et renpc-Cheif, ou indiquez vos propres noms séparés par des virgules.",
+      "Wake names are optional: leave the field empty to answer only to @mentions, or give your own comma-separated names.": "Les noms d’activation sont facultatifs : laissez le champ vide pour ne répondre qu’aux @mentions, ou indiquez vos propres noms séparés par des virgules.",
+      "Reply mode: Thread answers inside the message thread; Flat answers directly in the channel.": "Mode de réponse : Fil (Thread) répond dans le fil du message ; Plat (Flat) répond directement dans le canal.",
       "Wake names": "Noms d’activation",
+      "Reply mode": "Mode de réponse",
+      "Thread": "Fil",
+      "Leave empty: wake names off, @mentions still work": "Laisser vide : noms d’activation désactivés, les @mentions fonctionnent toujours",
       "Talks to": "Discute avec",
       "Bound to": "Lié à",
       "Not bound": "Non lié",
@@ -23547,8 +23567,12 @@ var init_de = __esm({
       "Make an app-level token with connections:write.": "Erstelle ein App-Level-Token mit der Berechtigung connections:write.",
       "Add the scopes app_mentions:read, chat:write, im:history, channels:history, groups:history, channels:read, groups:read and files:read, and subscribe to app_mention, message.im, message.groups (private channels) and message.channels (public channels).": "Füge die Scopes app_mentions:read, chat:write, im:history, channels:history, groups:history, channels:read, groups:read und files:read hinzu und abonniere app_mention, message.im, message.groups (private Kanäle) und message.channels (öffentliche Kanäle).",
       "Install the app to the workspace and paste both tokens.": "Installiere die App im Workspace und füge beide Tokens ein.",
-      "Wake names are optional: leave the field empty to answer to renpc and renpc-Cheif, or give your own comma-separated names.": "Wecknamen sind optional: Leer lassen, um auf renpc und renpc-Cheif zu reagieren, oder eigene Namen durch Kommas getrennt angeben.",
+      "Wake names are optional: leave the field empty to answer only to @mentions, or give your own comma-separated names.": "Wecknamen sind optional: Leer lassen, um nur auf @Erwähnungen zu reagieren, oder eigene Namen durch Kommas getrennt angeben.",
+      "Reply mode: Thread answers inside the message thread; Flat answers directly in the channel.": "Antwortmodus: Thread antwortet im Nachrichten-Thread; Flach (Flat) antwortet direkt im Kanal.",
       "Wake names": "Wecknamen",
+      "Reply mode": "Antwortmodus",
+      "Thread": "Thread",
+      "Leave empty: wake names off, @mentions still work": "Leer lassen: Wecknamen aus, @Erwähnungen funktionieren weiterhin",
       "Talks to": "Spricht mit",
       "Bound to": "Gebunden an",
       "Not bound": "Nicht gebunden",
@@ -52020,7 +52044,8 @@ var IM_PLATFORMS = [
     fields: [
       { key: "appToken", label: "App-Level Token", secret: true, hint: "xapp-" },
       { key: "botToken", label: "Bot Token", secret: true, hint: "xoxb-" },
-      { key: "wakeNames", label: "Wake names", hint: "renpc, renpc-Cheif", optional: true }
+      { key: "wakeNames", label: "Wake names", hint: "renpc, renpc-Cheif", optional: true },
+      { key: "replyMode", label: "Reply mode", options: [["thread", "Thread"], ["flat", "Flat"]], optional: true }
     ],
     buttons: true,
     groups: true
@@ -52029,7 +52054,7 @@ var IM_PLATFORMS = [
 var imPlatform = (id) => IM_PLATFORMS.find((platform) => platform.id === id);
 var editableOptionalFields = (platform) => {
   const shown = typeof platform === "string" ? imPlatform(platform) : platform;
-  return (shown?.fields ?? []).filter((field) => field.secret !== true && field.optional === true && field.options === void 0);
+  return (shown?.fields ?? []).filter((field) => field.secret !== true && field.optional === true);
 };
 var viaOf = (source) => {
   const rpcId = typeof source?.rpcId === "string" ? source.rpcId : "";
@@ -94373,7 +94398,8 @@ var GUIDES = {
       "Make an app-level token with connections:write.",
       "Add the scopes app_mentions:read, chat:write, im:history, channels:history, groups:history, channels:read, groups:read and files:read, and subscribe to app_mention, message.im, message.groups (private channels) and message.channels (public channels).",
       "Install the app to the workspace and paste both tokens.",
-      "Wake names are optional: leave the field empty to answer to renpc and renpc-Cheif, or give your own comma-separated names."
+      "Wake names are optional: leave the field empty to answer only to @mentions, or give your own comma-separated names.",
+      "Reply mode: Thread answers inside the message thread; Flat answers directly in the channel."
     ]
   }
 };
@@ -94586,6 +94612,12 @@ function QrLogin({ actions, platform, botId, onDone }) {
     expired2 ? (0, import_react86.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", onClick: () => setRound((value) => value + 1) }, t("Get a new code")) : null
   );
 }
+function fieldPlaceholder(field, label) {
+  const parts = [field.hint ?? label];
+  if (field.optional === true) parts.push(t("Optional"));
+  if (field.optional === true && field.secret !== true && field.options === void 0) parts.push(t("Leave empty: wake names off, @mentions still work"));
+  return parts.join(" · ");
+}
 function AddView({ platform, roster, actions, onBack }) {
   const shown = platformOf(platform);
   const [fields, setFields] = (0, import_react86.useState)({});
@@ -94614,7 +94646,7 @@ function AddView({ platform, roster, actions, onBack }) {
       );
     }
     const label = t(field.label);
-    const placeholder = `${field.hint ?? label}${field.optional === true ? ` · ${t("Optional")}` : ""}`;
+    const placeholder = fieldPlaceholder(field, label);
     return (0, import_react86.createElement)(
       Row2,
       { key: field.key, label, className: "bt-im-field" },
@@ -94683,24 +94715,31 @@ function useRun() {
   return { busy, error, run: run2 };
 }
 function OptionalFieldEditor({ conn, field, busy, readOnly, run: run2, actions }) {
-  const saved = String(conn.settings?.[field.key] ?? "");
+  const options = field.options;
+  const stored = conn.settings?.[field.key];
+  const saved = options === void 0 ? String(stored ?? "") : options.some(([id]) => id === stored) ? String(stored) : String(options[0][0]);
   const [draft, setDraft] = (0, import_react86.useState)(saved);
   (0, import_react86.useEffect)(() => {
     setDraft(saved);
   }, [saved]);
-  const changed = draft.trim() !== saved.trim();
+  const changed = options === void 0 ? draft.trim() !== saved.trim() : draft !== saved;
   const label = t(field.label);
-  const placeholder = `${field.hint ?? label}${field.optional === true ? ` · ${t("Optional")}` : ""}`;
+  const placeholder = fieldPlaceholder(field, label);
   const save = () => {
     if (busy || readOnly || !changed) return;
-    void Promise.resolve(run2(actions.imUpdate(conn.id, { fields: { [field.key]: draft.trim() } })));
+    void Promise.resolve(run2(actions.imUpdate(conn.id, { fields: { [field.key]: options === void 0 ? draft.trim() : draft } })));
   };
+  const control = options !== void 0 ? (0, import_react86.createElement)(
+    Segmented,
+    { label, value: draft },
+    options.map(([id, text]) => (0, import_react86.createElement)("button", { key: id, type: "button", "aria-pressed": draft === id, disabled: busy || readOnly, onClick: () => setDraft(id) }, t(text)))
+  ) : (0, import_react86.createElement)("input", { className: "bt-input", "aria-label": `${label} (${t("Optional")})`, placeholder, title: t("Optional"), spellCheck: false, autoComplete: "off", value: draft, disabled: busy || readOnly, onChange: (event) => setDraft(event.target.value), onKeyDown: (event) => {
+    if (event.key === "Enter" && !event.nativeEvent.isComposing) save();
+  } });
   return (0, import_react86.createElement)(
     Row2,
     { label, className: "bt-im-field" },
-    (0, import_react86.createElement)("input", { className: "bt-input", "aria-label": `${label} (${t("Optional")})`, placeholder, title: t("Optional"), spellCheck: false, autoComplete: "off", value: draft, disabled: busy || readOnly, onChange: (event) => setDraft(event.target.value), onKeyDown: (event) => {
-      if (event.key === "Enter" && !event.nativeEvent.isComposing) save();
-    } }),
+    control,
     changed ? (0, import_react86.createElement)("button", { type: "button", className: "bt-send bt-soft-sm", disabled: busy || readOnly, onClick: save }, t("Save")) : null
   );
 }

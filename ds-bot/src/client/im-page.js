@@ -60,7 +60,8 @@ const GUIDES = {
       'Make an app-level token with connections:write.',
       'Add the scopes app_mentions:read, chat:write, im:history, channels:history, groups:history, channels:read, groups:read and files:read, and subscribe to app_mention, message.im, message.groups (private channels) and message.channels (public channels).',
       'Install the app to the workspace and paste both tokens.',
-      'Wake names are optional: leave the field empty to answer to renpc and renpc-Cheif, or give your own comma-separated names.',
+      'Wake names are optional: leave the field empty to answer only to @mentions, or give your own comma-separated names.',
+      'Reply mode: Thread answers inside the message thread; Flat answers directly in the channel.',
     ],
   },
 }
@@ -230,6 +231,17 @@ function QrLogin({ actions, platform, botId, onDone }) {
     expired ? h('button', { type: 'button', className: 'bt-soft bt-soft-sm', onClick: () => setRound(value => value + 1) }, t('Get a new code')) : null)
 }
 
+// Placeholder for a plain field: its example shape (when it has one), that it is
+// optional, and — for optional non-secret text fields such as Slack's wake names
+// — what leaving it empty means: the wake-name channel is off, an @mention still
+// wakes the Bot.
+function fieldPlaceholder(field, label) {
+  const parts = [field.hint ?? label]
+  if (field.optional === true) parts.push(t('Optional'))
+  if (field.optional === true && field.secret !== true && field.options === undefined) parts.push(t('Leave empty: wake names off, @mentions still work'))
+  return parts.join(' · ')
+}
+
 function AddView({ platform, roster, actions, onBack }) {
   const shown = platformOf(platform)
   const [fields, setFields] = useState({})
@@ -256,7 +268,7 @@ function AddView({ platform, roster, actions, onBack }) {
     const label = t(field.label)
     // A field with a hint shows the expected shape as its placeholder, and an
     // optional one says so there, so an empty box never looks like a mistake.
-    const placeholder = `${field.hint ?? label}${field.optional === true ? ` · ${t('Optional')}` : ''}`
+    const placeholder = fieldPlaceholder(field, label)
     return h(Row, { key: field.key, label, className: 'bt-im-field' },
       field.secret
         ? h('span', { className: 'bt-q-field bt-secret-field bt-im-secret' }, h(MaskedInput, { value: fields[field.key] ?? '', onChange: value => set(field.key, value), onEnter: add, label: field.hint ? `${field.hint}…` : label }))
@@ -303,22 +315,31 @@ function useRun() {
   return { busy, error, run }
 }
 
-// Optional non-secret fields (Slack's wake names) can be changed on an existing
-// connection without re-entering its credentials. The draft resets whenever the
-// saved value changes, so a saved edit clears the pending state.
+// Optional non-secret fields (Slack's wake names and reply mode) can be changed
+// on an existing connection without re-entering its credentials. A plain field
+// gets a text box, a choice field the same Segmented control the add form uses;
+// the draft resets whenever the saved value changes, so a saved edit clears the
+// pending state and the Save button only appears while there is a change.
 function OptionalFieldEditor({ conn, field, busy, readOnly, run, actions }) {
-  const saved = String(conn.settings?.[field.key] ?? '')
+  const options = field.options
+  const stored = conn.settings?.[field.key]
+  const saved = options === undefined
+    ? String(stored ?? '')
+    : (options.some(([id]) => id === stored) ? String(stored) : String(options[0][0]))
   const [draft, setDraft] = useState(saved)
   useEffect(() => { setDraft(saved) }, [saved])
-  const changed = draft.trim() !== saved.trim()
+  const changed = options === undefined ? draft.trim() !== saved.trim() : draft !== saved
   const label = t(field.label)
-  const placeholder = `${field.hint ?? label}${field.optional === true ? ` · ${t('Optional')}` : ''}`
+  const placeholder = fieldPlaceholder(field, label)
   const save = () => {
     if (busy || readOnly || !changed) return
-    void Promise.resolve(run(actions.imUpdate(conn.id, { fields: { [field.key]: draft.trim() } })))
+    void Promise.resolve(run(actions.imUpdate(conn.id, { fields: { [field.key]: options === undefined ? draft.trim() : draft } })))
   }
-  return h(Row, { label, className: 'bt-im-field' },
-    h('input', { className: 'bt-input', 'aria-label': `${label} (${t('Optional')})`, placeholder, title: t('Optional'), spellCheck: false, autoComplete: 'off', value: draft, disabled: busy || readOnly, onChange: event => setDraft(event.target.value), onKeyDown: (event) => { if (event.key === 'Enter' && !event.nativeEvent.isComposing) save() } }),
+  const control = options !== undefined
+    ? h(Segmented, { label, value: draft },
+      options.map(([id, text]) => h('button', { key: id, type: 'button', 'aria-pressed': draft === id, disabled: busy || readOnly, onClick: () => setDraft(id) }, t(text))))
+    : h('input', { className: 'bt-input', 'aria-label': `${label} (${t('Optional')})`, placeholder, title: t('Optional'), spellCheck: false, autoComplete: 'off', value: draft, disabled: busy || readOnly, onChange: event => setDraft(event.target.value), onKeyDown: (event) => { if (event.key === 'Enter' && !event.nativeEvent.isComposing) save() } })
+  return h(Row, { label, className: 'bt-im-field' }, control,
     changed ? h('button', { type: 'button', className: 'bt-send bt-soft-sm', disabled: busy || readOnly, onClick: save }, t('Save')) : null)
 }
 
