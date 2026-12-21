@@ -2,7 +2,7 @@
 // `/api/bot/session` stream with locale chunk loading and initial React mount so cold start
 // renders Sidebar + Chat + messages in one pass instead of a 3-step serial waterfall.
 import { call } from '../../../ds-bot/src/client/api.js'
-import { STORAGE } from '../../../ds-bot/src/client/storage.js'
+import { SESSION_STORAGE, STORAGE } from '../../../ds-bot/src/client/storage.js'
 import { currentPart } from '../../../ds-bot/src/client/text.js'
 
 const PREFETCH_SESSION_TTL_MS = 5_000
@@ -12,20 +12,22 @@ const MAX_PREFETCH_FRAMES = 512
 let pendingState = null
 let prefetchedSession = null
 
-function readStorageSafe(key) {
+function readStorageSafe(key, area = 'local') {
+  if (typeof key !== 'string' || !key) return null
   try {
-    return typeof localStorage !== 'undefined' ? localStorage.getItem(key) : null
+    const store = area === 'session' ? globalThis.sessionStorage : globalThis.localStorage
+    return store ? store.getItem(key) : null
   } catch {
     return null
   }
 }
 
-function predictInitialDmSession(state) {
+export function predictInitialDmSession(state) {
   if (!state || typeof state !== 'object') return null
-  if (readStorageSafe(STORAGE.surfaceMode) === 'agent') return null
+  if (readStorageSafe(STORAGE.surface, 'local') === 'agent') return null
   const bots = Array.isArray(state.bots) ? state.bots : []
   if (bots.length === 0) return null
-  const saved = readStorageSafe(STORAGE.open)
+  const saved = readStorageSafe(SESSION_STORAGE.desktopSession, 'session')
   if (saved) {
     const savedBot = bots.find(b => b?.id === saved || b?.sessionId === saved || (Array.isArray(b?.parts) && b.parts.includes(saved)))
     if (savedBot) return currentPart(savedBot)

@@ -1,22 +1,12 @@
 {
-  "cards": {
-    "ds-bot/src/client/connectors.js": {
-      "bt-q-dock": 2
-    },
-    "ds-bot/src/client/questions.js": {
-      "bt-q-dock": 2
-    },
-    "ds-bot/src/client/secret-card.js": {
-      "bt-q-dock": 1
-    },
-    "ds-bot/src/client/widget-cell.js": {
-      "bt-q-dock": 2
-    }
-  },
+  "approvalCards": {},
+  "cardComponents": {},
+  "cardFrames": {},
+  "cards": {},
+  "composerStatusDocks": {},
   "curves": {
     "app/ui/src/app.css": {
-      "cubic-bezier(.2,0,0,1)": 2,
-      "cubic-bezier(.4,0,1,1)": 1
+      "cubic-bezier(.2,0,0,1)": 2
     },
     "app/ui/src/message-parity.css": {
       "cubic-bezier(.22,1,.36,1)": 1,
@@ -39,10 +29,6 @@
     "ds-bot/src/client/group-settings.js": {
       "cubic-bezier(.22,1,.36,1)": 1,
       "cubic-bezier(.34,1.56,.64,1)": 2
-    },
-    "ds-bot/src/client/member-status.js": {
-      "cubic-bezier(.34,1.56,.64,1)": 1,
-      "cubic-bezier(.4,0,1,1)": 1
     },
     "ds-bot/src/client/schedules.js": {
       "cubic-bezier(.22,1,.36,1)": 1
@@ -69,7 +55,7 @@
       "cubic-bezier(.3,.7,.4,1)": 1,
       "cubic-bezier(.3,1.5,.5,1)": 2,
       "cubic-bezier(.34,1.56,.64,1)": 1,
-      "cubic-bezier(.4,0,1,1)": 7
+      "cubic-bezier(.4,0,1,1)": 5
     },
     "ds-bot/src/client/text-annotation.js": {
       "cubic-bezier(.22,1,.36,1)": 1
@@ -78,74 +64,11 @@
       "cubic-bezier(.22,1,.36,1)": 1
     }
   },
-  "dialogs": {
-    "app/ui/src/engine-settings.js": {
-      "role:'alertdialog'": 1
-    },
-    "app/ui/src/image-lightbox.js": {
-      "role:'dialog'": 1
-    },
-    "app/ui/src/settings-entry-lazy.js": {
-      "role:'dialog'": 1
-    },
-    "ds-bot/src/client/bot-settings.js": {
-      "role:'dialog'": 1
-    },
-    "ds-bot/src/client/create-bot.js": {
-      "role:'dialog'": 1
-    },
-    "ds-bot/src/client/exchange.js": {
-      "role:'dialog'": 1
-    },
-    "ds-bot/src/client/group-search.js": {
-      "role:'dialog'": 1
-    },
-    "ds-bot/src/client/inbox.js": {
-      "role:'dialog'": 1
-    },
-    "ds-bot/src/client/memory-panel.js": {
-      "role:'dialog'": 1
-    },
-    "ds-bot/src/client/new-chat.js": {
-      "role:'dialog'": 1
-    },
-    "ds-bot/src/client/palette.js": {
-      "role:'dialog'": 1
-    },
-    "ds-bot/src/client/providers-page.js": {
-      "role:'alertdialog'": 1
-    },
-    "ds-bot/src/client/reload-recovery.js": {
-      "role:'alertdialog'": 1
-    },
-    "ds-bot/src/client/settings-palette.js": {
-      "role:'dialog'": 1
-    },
-    "ds-bot/src/client/settings-tour.js": {
-      "role:'dialog'": 1
-    },
-    "ds-bot/src/client/settings.js": {
-      "role:'dialog'": 1
-    },
-    "ds-bot/src/client/sidebar.js": {
-      "role:'alertdialog'": 1,
-      "role:'dialog'": 1
-    },
-    "ds-bot/src/client/usage-page.js": {
-      "role:'dialog'": 1
-    },
-    "ds-bot/src/client/user-message.js": {
-      "role:'dialog'": 1
-    },
-    "ds-bot/src/client/voice.js": {
-      "role:'dialog'": 1
-    }
-  },
-  "selects": {
-    "app/ui/src/classic-session-ui.js": {
-      "h('select')": 2
-    }
-  },
+  "deepViewImports": {},
+  "dialogCarrierEscapes": {},
+  "dialogs": {},
+  "layerSpecks": {},
+  "selects": {},
   "sliders": {},
   "switches": {},
   "topBanners": {}

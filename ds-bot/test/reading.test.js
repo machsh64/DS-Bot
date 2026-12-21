@@ -441,5 +441,5 @@ test('the pill is a glass surface that pops in with the tap spring and stays sti
   assert.match(bundle, /\.bt-reading>\.bt-reading-menu\{[^}]*max-width:var\(--bt-reading-max-w\)/)
   assert.match(bundle, /@media \(prefers-reduced-motion:reduce\)\{\.bt-reading\{animation:none\}\}/)
   // A Bot reply carries the guide, idle while it streams or is folded.
-  assert.match(bundle, /\(ReplyGuide, \{ box: bubble, active: !live && !folded \}\)/)
+  assert.match(bundle, /\(ReplyGuide, \{ box: bubble, active: !live\d* && !folded \}\)/)
 })

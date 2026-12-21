@@ -351,3 +351,60 @@ test('loopback MCP body cap: transport guards and auth still answer before the b
     assert.equal(rebind.status, 403)
   })
 })
+
+test('loopback MCP admission epoch: a tools/call whose HTTP headers arrived before cancel is refused even after admission reopens for the next turn', async () => {
+  const calls = []
+  await withServer(async (mcp) => {
+    let sawFirstChunkResolve
+    const sawFirstChunk = new Promise((resolve) => { sawFirstChunkResolve = resolve })
+    mcp.server.once('request', (srvReq) => {
+      srvReq.once('data', () => sawFirstChunkResolve())
+    })
+    const staleBody = JSON.stringify({
+      jsonrpc: '2.0',
+      id: 77,
+      method: 'tools/call',
+      params: { name: 'note_bot', arguments: { message: 'from-dead-turn' } },
+    })
+    const splitAt = Math.floor(staleBody.length / 2)
+    const { req, received } = openPost(mcp, { headers: { 'transfer-encoding': 'chunked' } })
+    req.write(staleBody.slice(0, splitAt))
+    await sawFirstChunk
+
+    // Cancel the turn and then immediately reopen admission for the replacement
+    // prompt BEFORE the stale HTTP request finishes streaming its body.
+    mcp.closeAdmission('interrupted by user')
+    mcp.openAdmission()
+
+    req.end(staleBody.slice(splitAt))
+    const staleRes = await received
+    assert.equal(staleRes.status, 200)
+    const dataLine = staleRes.body.split('\n').find(line => line.startsWith('data: '))
+    assert.ok(dataLine, `expected SSE data line, got: ${staleRes.body}`)
+    const payload = JSON.parse(dataLine.slice('data: '.length))
+    assert.equal(payload.id, 77)
+    assert.equal(payload.result?.isError, true, 'pre-cancel request must be refused with isError: true after admission reopens')
+    assert.equal(calls.length, 0, 'pre-cancel request must never enter onCall after admission reopens')
+
+    // A fresh request arriving after openAdmission() succeeds normally.
+    const freshRes = await postJson(mcp, {
+      jsonrpc: '2.0',
+      id: 78,
+      method: 'tools/call',
+      params: { name: 'note_bot', arguments: { message: 'from-new-turn' } },
+    })
+    assert.equal(freshRes.status, 200)
+    const freshLine = freshRes.body.split('\n').find(line => line.startsWith('data: '))
+    assert.ok(freshLine)
+    const freshPayload = JSON.parse(freshLine.slice('data: '.length))
+    assert.equal(freshPayload.id, 78)
+    assert.equal(freshPayload.result?.isError, false)
+    assert.equal(calls.length, 1)
+    assert.equal(calls[0].arguments.message, 'from-new-turn')
+  }, {
+    onCall: async (call) => {
+      calls.push(call)
+      return { text: `ok:${call.arguments.message}` }
+    },
+  })
+})

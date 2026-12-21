@@ -7,13 +7,16 @@ import { createHash, randomBytes } from 'node:crypto'
 import { existsSync, readFileSync, renameSync } from 'node:fs'
 import { join } from 'node:path'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
-import { validateViewAnswer } from 'deep-view/core'
+import { validateViewAnswer } from '../../deep-view/core.js'
 import { HANDOFF_ACK, REPLY_KIND } from '../constants.js'
 import { viewReply } from '../parts.js'
 import { textOf } from '../text.js'
+import { resolveLogicalSession } from '../threads.js'
 import { turnFailure } from '../turns.js'
 import { usageChunk } from '../usage.js'
 import { sanitizeRunError } from './routes.js'
+
+const EXECUTING_WORK_STATUSES = new Set(['running', 'stopping'])
 
 const EVENT_BUFFER_MAX = 400
 const IDEMPOTENCY_MAX_LEN = 200
@@ -22,6 +25,18 @@ const COMPOSER_REQUEST_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f
 
 const isTerminal = status => TERMINAL_STATUSES.has(status)
 const newRunId = () => `run_${randomBytes(6).toString('hex')}`
+
+// Pure format validation of Idempotency-Key. It is side-effect-free, so it
+// runs BEFORE the streaming SSE lease is acquired: a malformed key must
+// always surface as its own 400 even when every SSE slot is occupied, never
+// as the capacity 429. The replay/conflict lookup itself stays behind the
+// lease because it is part of dispatch.
+function assertValidIdempotencyKey(idempotencyKey) {
+  if (idempotencyKey === undefined || idempotencyKey === null || idempotencyKey === '') return
+  if (String(idempotencyKey).trim().length > IDEMPOTENCY_MAX_LEN) {
+    throw Object.assign(new Error(`Idempotency-Key must be at most ${IDEMPOTENCY_MAX_LEN} characters`), { status: 400, code: 'api/invalid' })
+  }
+}
 const newFileRef = () => `file_${randomBytes(8).toString('hex')}`
 const workIdOf = runId => `api:${runId}`
 
@@ -962,17 +977,111 @@ export function createRunCoordinator(rt, auth) {
     emitRunEvent(tracker, 'run.resumed', { status: 'running' })
   }
 
+  // Approval text crossing the External API is re-masked by the approval's resolved
+  // Bot and room scope, not only by its Session, which may be a retired or switching
+  // part the vault no longer maps to a group.
+  function redactApprovalText(entry, value) {
+    if (typeof value !== 'string' || value === '') return value
+    const sessionId = entry?.ownerSessionId ?? entry?.sessionId
+    if (typeof rt.redactGroupVaultScope === 'function') {
+      return rt.redactGroupVaultScope({ sessionId, botId: entry?.botId, roomId: entry?.roomId }, value)
+    }
+    return rt.redactGroupVault?.(sessionId, value) ?? value
+  }
+
   function approvalActionOf(entry) {
-    const isPrivacyApproval = rt.isPrivacyApproval?.(entry.id) === true
+    const isLocalOnly = rt.isPrivacyApproval?.(entry.id) === true || rt.isLocalOnlyApproval?.(entry.id) === true
+    const reason = redactApprovalText(entry, entry.reason)
     return {
       kind: 'approval',
       actionId: entry.id,
       botId: entry.botId,
       sessionId: entry.sessionId,
-      summary: `${entry.tool || 'tool'}${entry.reason ? `: ${entry.reason}` : ''}`,
+      summary: `${entry.tool || 'tool'}${reason ? `: ${reason}` : ''}`,
       options: ['allow', 'reject'],
-      canRespondViaApi: entry.answerable === true && !isPrivacyApproval,
+      canRespondViaApi: entry.answerable === true && !isLocalOnly,
     }
+  }
+
+  function isArchivedOrSwitchingSession(sid) {
+    if (typeof sid !== 'string' || sid === '') return false
+    return rt.pastOwners?.has(sid) === true || rt.own?.(rt.state?.switching, sid) !== undefined
+  }
+
+  // A retired (`pastOwners`) or in-flight switching part this group Run neither tracks
+  // nor speaks through as the room's current member Session.
+  function isHistoricalGroupSession(tracker, sid) {
+    if (typeof sid !== 'string' || sid === '') return false
+    if (tracker.sessions.has(sid) || tracker.run.sessionId === sid) return false
+    if (rt.groupOwners?.get(sid)?.roomId === tracker.run.target.id) return false
+    return isArchivedOrSwitchingSession(sid)
+  }
+
+  // The segment a room Work belongs to. A Work that is executing stays in the Session it
+  // was claimed into. A Work that is not executing (queued, waiting, paused) is delivered
+  // again through its logical address, like the dispatcher does, so a row still carrying
+  // a retired Session id but re-bound to the member's current part is not historical.
+  function workSegmentOf(work) {
+    if (EXECUTING_WORK_STATUSES.has(work.status)) return work.sessionId
+    const resolve = typeof rt.resolveLogicalSession === 'function'
+      ? rt.resolveLogicalSession
+      : address => resolveLogicalSession(rt, address)
+    const rebound = typeof work.logicalAddress === 'string' ? resolve(work.logicalAddress) : undefined
+    return typeof rebound === 'string' && rebound !== '' ? rebound : work.sessionId
+  }
+
+  // An approval owned by a historical segment of the room. Shared by the pending-action
+  // filter and room settlement so a wait the Run never surfaces can never hold it open.
+  function isHistoricalGroupApproval(tracker, entry) {
+    if (!entry) return false
+    const approvalId = entry.id ?? entry.approvalId
+    if (entry.archived === true || (approvalId !== undefined && rt.approvalById?.(approvalId)?.archived === true)) return true
+    const ownerSid = entry.ownerSessionId ?? entry.sessionId
+    if (ownerSid === undefined) return false
+    if (tracker.sessions.has(ownerSid) || (entry.sessionId !== undefined && tracker.sessions.has(entry.sessionId))) return false
+    if (rt.groupOwners?.get(ownerSid)?.roomId === tracker.run.target.id) return false
+    return isHistoricalGroupSession(tracker, ownerSid) || isHistoricalGroupSession(tracker, entry.sessionId)
+  }
+
+  function matchesGroupApproval(tracker, entry, { workId } = {}) {
+    if (!entry || entry.roomId !== tracker.run.target.id) return false
+    if (entry.taskId !== undefined || (typeof workId === 'string' && workId.startsWith('task:'))) return false
+    return !isHistoricalGroupApproval(tracker, entry)
+  }
+
+  // Projects an open SQLite approval wait onto the live approval it mirrors, so the
+  // ownership checks see the same owner, room, task, and archived flag as the live card.
+  function approvalWaitCandidate(wait) {
+    const meta = wait.meta ?? {}
+    const approvalId = String(meta.approvalId ?? (wait.targetId?.startsWith('approval:') ? wait.targetId.slice(9) : wait.waitId))
+    const liveEntry = rt.approvalById?.(approvalId)
+    const candidate = {
+      ...meta,
+      ...(liveEntry !== undefined ? {
+        id: liveEntry.id,
+        sessionId: liveEntry.sessionId ?? meta.sessionId,
+        ownerSessionId: liveEntry.ownerSessionId ?? meta.ownerSessionId,
+        botId: liveEntry.botId ?? meta.botId,
+        roomId: liveEntry.roomId ?? meta.roomId,
+        taskId: liveEntry.taskId ?? meta.taskId,
+      } : { id: approvalId }),
+      ...(liveEntry?.archived === true || meta.archived === true ? { archived: true } : {}),
+    }
+    return { approvalId, liveEntry, candidate }
+  }
+
+  function matchesRunApproval(tracker, entry, { workId, requireChatTurn = false } = {}) {
+    if (!entry) return false
+    const { run } = tracker
+    if (run.target.kind === 'group') {
+      return matchesGroupApproval(tracker, entry, { workId })
+    }
+    if (run.mode === 'chat') {
+      if (requireChatTurn && tracker.chatTurn === undefined) return false
+      return entry.sessionId === run.sessionId
+    }
+    return tracker.sessions.has(entry.sessionId)
+      || Boolean(run.taskId && (entry.taskId === run.taskId || workId === `task:${run.taskId}`))
   }
 
   // Inspects whether a Bot/session/room currently has any open human-interaction card
@@ -988,10 +1097,7 @@ export function createRunCoordinator(rt, auth) {
     // 1. Open tool approvals (live view, preserving privacy check)
     const approvals = rt.approvalsView?.() ?? []
     for (const entry of approvals) {
-      const match = roomId !== undefined
-        ? entry.roomId === roomId
-        : (sessionIds.includes(entry.sessionId) || (run.taskId && entry.taskId === run.taskId))
-      if (!match) continue
+      if (!matchesRunApproval(tracker, entry)) continue
       return approvalActionOf(entry)
     }
 
@@ -1080,25 +1186,29 @@ export function createRunCoordinator(rt, auth) {
         for (const wait of openWaits) {
           if (wait.kind !== 'approval' && wait.kind !== 'secret' && wait.kind !== 'user_question') continue
           const meta = wait.meta ?? {}
-          const match = roomId !== undefined
-            ? meta.roomId === roomId
-            : (sessionIds.includes(meta.sessionId)
-              || (run.taskId && (meta.taskId === run.taskId || wait.workId === `task:${run.taskId}`)))
-          if (!match) continue
           if (wait.kind === 'approval') {
-            const approvalId = String(meta.approvalId ?? (wait.targetId.startsWith('approval:') ? wait.targetId.slice(9) : wait.waitId))
-            const isPrivacy = meta.privacy === true || rt.isPrivacyApproval?.(approvalId) === true
-            const reason = rt.redactGroupVault?.(meta.sessionId, meta.reason) ?? meta.reason
+            const { approvalId, liveEntry, candidate } = approvalWaitCandidate(wait)
+            if (!matchesRunApproval(tracker, candidate, { workId: wait.workId })) continue
+            const isLocalOnly = meta.privacy === true
+              || meta.localHumanOnly === true
+              || rt.isPrivacyApproval?.(approvalId) === true
+              || rt.isLocalOnlyApproval?.(approvalId) === true
+            const reason = redactApprovalText(candidate, meta.reason)
             return {
               kind: 'approval',
               actionId: approvalId,
-              botId: meta.botId ?? botId ?? null,
-              sessionId: meta.sessionId ?? run.sessionId,
+              botId: candidate.botId ?? botId ?? null,
+              sessionId: candidate.sessionId ?? run.sessionId,
               summary: `${meta.tool || 'tool'}${reason ? `: ${reason}` : ''}`,
               options: ['allow', 'reject'],
-              canRespondViaApi: !isPrivacy && rt.approvalById?.(approvalId)?.answer !== undefined,
+              canRespondViaApi: !isLocalOnly && liveEntry?.answer !== undefined,
             }
           }
+          const match = roomId !== undefined
+            ? matchesGroupApproval(tracker, meta, { workId: wait.workId })
+            : (sessionIds.includes(meta.sessionId)
+              || (run.taskId && (meta.taskId === run.taskId || wait.workId === `task:${run.taskId}`)))
+          if (!match) continue
           if (wait.kind === 'secret') {
             if (roomId !== undefined || meta.roomId !== undefined) continue
             return {
@@ -1186,15 +1296,45 @@ export function createRunCoordinator(rt, auth) {
     const db = readableDb()
     if (db) {
       try {
-        const activeRoomWorks = db.listWorks({ roomId, activeOnly: true, limit: 50 })
+        // Scan every unsettled room Work: historical rows are skipped below, so a capped
+        // page of newer historical rows could hide an older Work that still runs.
+        const activeRoomWorks = db.listWorks({ roomId, activeOnly: true, limit: null })
           .filter(w => w.apiRunId === null && w.originKind !== 'request_dedup' && w.status !== 'idle')
         const priorSecretIds = tracker?.priorGroupSecretIds
+        // Works running in a retired or switching segment, and waiting Works held only by
+        // historical-segment approvals, use the same ownership rule as the pending-action
+        // filter: the Run never surfaces them, so they never hold it open either.
+        const ignorableWait = wait => (wait.kind === 'secret' && priorSecretIds?.has(wait.meta?.requestId) === true)
+          || (tracker !== undefined && wait.kind === 'approval'
+            && isHistoricalGroupApproval(tracker, approvalWaitCandidate(wait).candidate))
+        // A Work is excluded when it runs in a historical segment, or when it only waits
+        // and every open required wait is ignorable or a call whose target Work is itself
+        // excluded. Follows `call.targetWorkId` edges; a revisited Work (a cycle) counts
+        // as a real hold.
+        const excluded = new Map()
+        const visiting = new Set()
+        const isExcludedWork = (work) => {
+          if (excluded.has(work.workId)) return excluded.get(work.workId)
+          if (visiting.has(work.workId)) return false
+          visiting.add(work.workId)
+          let result = false
+          if (tracker !== undefined && isHistoricalGroupSession(tracker, workSegmentOf(work))) {
+            result = true
+          } else if (work.status === 'waiting') {
+            const required = db.listWaits({ workId: work.workId, status: 'open', limit: null }).filter(wait => wait.required)
+            result = required.length > 0 && required.every(wait => {
+              if (ignorableWait(wait)) return true
+              if (tracker === undefined || wait.kind !== 'call' || typeof wait.targetWorkId !== 'string') return false
+              const target = db.getWork(wait.targetWorkId)
+              return target !== undefined && target !== null && isExcludedWork(target)
+            })
+          }
+          visiting.delete(work.workId)
+          excluded.set(work.workId, result)
+          return result
+        }
         for (const work of activeRoomWorks) {
-          if (work.status !== 'waiting' || !priorSecretIds?.size) return false
-          const waits = db.listWaits({ workId: work.workId, status: 'open', limit: 200 })
-          const required = waits.filter(wait => wait.required)
-          if (waits.length === 200 || required.length === 0
-            || required.some(wait => wait.kind !== 'secret' || !priorSecretIds.has(wait.meta?.requestId))) return false
+          if (!isExcludedWork(work)) return false
         }
       } catch { /* best-effort */ }
     }
@@ -1754,20 +1894,23 @@ export function createRunCoordinator(rt, auth) {
   const offApproval = rt.onApproval?.((kind, data) => {
     for (const tracker of active.values()) {
       if (isTerminal(tracker.run.status)) continue
-      const match = tracker.run.target.kind === 'group'
-        ? tracksGroupWork(tracker) && data?.roomId === tracker.run.target.id
-        : tracker.run.mode === 'chat'
-          ? tracker.chatTurn !== undefined && data?.sessionId === tracker.run.sessionId
-          : (tracker.sessions.has(data?.sessionId) || (tracker.run.taskId && data?.taskId === tracker.run.taskId))
-      if (!match) continue
-      if (kind === 'open') {
-        setWaitingHuman(tracker, approvalActionOf(data))
-      } else if (kind === 'settled') {
-        if (tracker.run.pendingAction?.kind === 'approval' && tracker.run.pendingAction.actionId === data?.id) {
-          clearWaitingHuman(tracker)
+      if (kind === 'settled') {
+        // Clear `waiting_human` by the tracked approval id; any closed approval in the
+        // Run's room may also release a SQLite Work hold, so re-check room settlement.
+        const tracked = tracker.run.pendingAction?.kind === 'approval' && tracker.run.pendingAction.actionId === data?.id
+        if (tracked) clearWaitingHuman(tracker)
+        if (tracker.run.target.kind === 'group'
+          && (tracked || (data?.roomId !== undefined && data.roomId === tracker.run.target.id && tracksGroupWork(tracker)))) {
+          scheduleGroupSettleCheck(tracker)
         }
-        if (tracker.run.target.kind === 'group') scheduleGroupSettleCheck(tracker)
+        continue
       }
+      if (kind !== 'open') continue
+      const match = tracker.run.target.kind === 'group'
+        ? tracksGroupWork(tracker) && matchesGroupApproval(tracker, data)
+        : matchesRunApproval(tracker, data, { requireChatTurn: true })
+      if (!match) continue
+      setWaitingHuman(tracker, approvalActionOf(data))
     }
   })
 
@@ -1951,7 +2094,7 @@ export function createRunCoordinator(rt, auth) {
     }
   }
 
-  async function startBotRun({ principal, bot, text, mode = 'chat', title, attachments = [], idempotencyKey, signal }) {
+  async function startBotRun({ principal, bot, text, mode = 'chat', title, attachments = [], idempotencyKey, signal, acquireStreamLease }) {
     if (!writes()) throw Object.assign(new Error('Host is read-only'), { status: 503, code: 'bot/read-only' })
     if (mode === 'task') {
       throw Object.assign(
@@ -1964,6 +2107,13 @@ export function createRunCoordinator(rt, auth) {
     if (cleanText === '' && attachments.length === 0) {
       throw Object.assign(new Error('Message text or attachments required'), { status: 400, code: 'api/invalid' })
     }
+    assertValidIdempotencyKey(idempotencyKey)
+
+    // A streaming caller takes its SSE connection lease here — after every
+    // side-effect-free validation of the request itself, before any run slot,
+    // idempotency replay, or dispatch — so validation failures never consume
+    // or probe the capped SSE slots.
+    if (typeof acquireStreamLease === 'function') acquireStreamLease()
 
     // Idempotency check before acquiring a run slot or sending anything.
     const idemRecord = checkIdempotency({
@@ -2076,30 +2226,44 @@ export function createRunCoordinator(rt, auth) {
     }
   }
 
-  async function startGroupRun({ principal, room, text, mentions = [], attachments = [], idempotencyKey, signal }) {
-    if (!writes()) {
-      releaseAllAttachments(attachments)
-      throw Object.assign(new Error('Host is read-only'), { status: 503, code: 'bot/read-only' })
-    }
-    let cleanText = String(text ?? '').trim()
-    if (cleanText === '' && attachments.length === 0) {
-      releaseAllAttachments(attachments)
-      throw Object.assign(new Error('Message text or attachments required'), { status: 400, code: 'api/invalid' })
-    }
-    // Prepend explicit @mentions if the caller passed `mentions` not already in the body.
-    if (Array.isArray(mentions) && mentions.length > 0) {
-      const prefix = []
-      for (const ref of mentions) {
-        const member = rt.botOf(ref) ?? room.members.map(id => rt.botOf(id)).find(b => b?.name === ref)
-        if (member !== undefined && room.members.includes(member.id) && !cleanText.includes(`@${member.name}`)) {
-          prefix.push(`@${member.name}`)
-        }
-      }
-      if (prefix.length > 0) cleanText = `${prefix.join(' ')} ${cleanText}`.trim()
-    }
-
+  async function startGroupRun({ principal, room, text, mentions = [], attachments = [], idempotencyKey, signal, acquireStreamLease }) {
+    // Until the tracker is persisted and registered, NOTHING owns the
+    // attachments or the acquired run slot yet. A single `finally` umbrella
+    // covers the ENTIRE pre-handoff region — read-only checks, text coercion,
+    // key format validation, SSE lease acquisition, mentions resolution,
+    // idempotency lookup/replay, run-slot acquisition, tracker construction,
+    // and SQLite persistence — so any early return or thrown error releases
+    // both the attachments and any acquired run slot idempotently.
+    let handedOff = false
+    let slot = null
+    let cleanText
     let idemRecord
+    let roomSid
+    let record
+    let launching = false
+    let tracker
     try {
+      if (!writes()) {
+        throw Object.assign(new Error('Host is read-only'), { status: 503, code: 'bot/read-only' })
+      }
+      cleanText = String(text ?? '').trim()
+      if (cleanText === '' && attachments.length === 0) {
+        throw Object.assign(new Error('Message text or attachments required'), { status: 400, code: 'api/invalid' })
+      }
+      assertValidIdempotencyKey(idempotencyKey)
+      if (typeof acquireStreamLease === 'function') acquireStreamLease()
+      // Prepend explicit @mentions if the caller passed `mentions` not already in the body.
+      if (Array.isArray(mentions) && mentions.length > 0) {
+        const prefix = []
+        for (const ref of mentions) {
+          const member = rt.botOf(ref) ?? room.members.map(id => rt.botOf(id)).find(b => b?.name === ref)
+          if (member !== undefined && room.members.includes(member.id) && !cleanText.includes(`@${member.name}`)) {
+            prefix.push(`@${member.name}`)
+          }
+        }
+        if (prefix.length > 0) cleanText = `${prefix.join(' ')} ${cleanText}`.trim()
+      }
+
       idemRecord = checkIdempotency({
         tokenId: principal.keyId,
         targetKind: 'group',
@@ -2107,87 +2271,86 @@ export function createRunCoordinator(rt, auth) {
         idempotencyKey,
         payload: { targetKind: 'group', targetId: room.id, text: cleanText, mentions, attachments: attachments.map(a => a.fingerprint ?? a.id ?? a.name) },
       })
-    } catch (error) {
-      releaseAllAttachments(attachments)
-      throw error
-    }
-    if (idemRecord.replay !== undefined) {
-      for (const attachment of attachments) attachment.markConsumed?.()
-      releaseAllAttachments(attachments)
-      return { run: idemRecord.replay, replayed: true }
-    }
+      if (idemRecord.replay !== undefined) {
+        for (const attachment of attachments) attachment.markConsumed?.()
+        return { run: idemRecord.replay, replayed: true }
+      }
 
-    const slot = auth.acquireRunSlot(principal)
-    if (!slot.ok) {
-      releaseAllAttachments(attachments)
-      throw Object.assign(new Error(slot.message), { status: slot.status, code: slot.code, details: slot.details })
-    }
+      const acquiredSlot = auth.acquireRunSlot(principal)
+      if (!acquiredSlot.ok) {
+        throw Object.assign(new Error(acquiredSlot.message), { status: acquiredSlot.status, code: acquiredSlot.code, details: acquiredSlot.details })
+      }
+      slot = acquiredSlot
 
-    const runId = newRunId()
-    const requestId = `api:${principal.keyId}:${runId}`
-    const now = Date.now()
-    const roomSid = rt.sessionOfRoom(room)
-    const record = {
-      runId,
-      requestId,
-      tokenId: principal.keyId,
-      tokenName: principal.name,
-      target: { kind: 'group', id: room.id, name: room.name },
-      mode: 'chat',
-      status: 'queued',
-      createdAtMs: now,
-      startedAtMs: null,
-      finishedAtMs: null,
-      sessionId: roomSid ?? room.id,
-      partId: roomSid ?? room.id,
-      taskId: null,
-      output: { text: '', truncated: false, fullFileRef: null, messages: [], deliverables: [] },
-      pendingAction: null,
-      usage: { inputTokens: 0, cacheReadTokens: 0, outputTokens: 0, calls: 0 },
-      error: null,
-    }
-    let launching = false
-    const tracker = {
-      run: record,
-      requestId,
-      sessions: new Set([roomSid ?? room.id]),
-      dispatched: false,
-      events: [],
-      eventSeq: 0,
-      listeners: new Set(),
-      waiters: [],
-      settleCheckQueued: false,
-      lastRoomSeq: Number(room.seq ?? 0),
-      roomHeardActivity: false,
-      releaseSlot: slot.release,
-      releaseAttachments: () => releaseAllAttachments(attachments),
-      uploadAbort: new AbortController(),
-      tryLaunch: null,
-      requestSignal: signal,
-    }
-    active.set(runId, tracker)
-    byRequestId.set(requestId, runId)
-    if (idemRecord.key !== undefined) {
-      inflightIdem.set(idemRecord.key, { fingerprint: idemRecord.fingerprint, record })
-    }
+      const runId = newRunId()
+      const requestId = `api:${principal.keyId}:${runId}`
+      const now = Date.now()
+      roomSid = rt.sessionOfRoom(room)
+      record = {
+        runId,
+        requestId,
+        tokenId: principal.keyId,
+        tokenName: principal.name,
+        target: { kind: 'group', id: room.id, name: room.name },
+        mode: 'chat',
+        status: 'queued',
+        createdAtMs: now,
+        startedAtMs: null,
+        finishedAtMs: null,
+        sessionId: roomSid ?? room.id,
+        partId: roomSid ?? room.id,
+        taskId: null,
+        output: { text: '', truncated: false, fullFileRef: null, messages: [], deliverables: [] },
+        pendingAction: null,
+        usage: { inputTokens: 0, cacheReadTokens: 0, outputTokens: 0, calls: 0 },
+        error: null,
+      }
+      tracker = {
+        run: record,
+        requestId,
+        sessions: new Set([roomSid ?? room.id]),
+        dispatched: false,
+        events: [],
+        eventSeq: 0,
+        listeners: new Set(),
+        waiters: [],
+        settleCheckQueued: false,
+        lastRoomSeq: Number(room.seq ?? 0),
+        roomHeardActivity: false,
+        releaseSlot: slot.release,
+        releaseAttachments: () => releaseAllAttachments(attachments),
+        uploadAbort: new AbortController(),
+        tryLaunch: null,
+        requestSignal: signal,
+      }
+      active.set(runId, tracker)
+      byRequestId.set(requestId, runId)
+      if (idemRecord.key !== undefined) {
+        inflightIdem.set(idemRecord.key, { fingerprint: idemRecord.fingerprint, record })
+      }
 
-    // Persist group API work + Idempotency-Key in SQLite BEFORE launching into the room.
-    try {
-      persistCreateWork(record, {
-        idempotencyKey: idemRecord.key ?? null,
-        idempotencyFingerprint: idemRecord.fingerprint,
-        inputText: cleanText,
-        attachmentCount: attachments.length,
-      })
-    } catch (error) {
-      if (idemRecord.key !== undefined) inflightIdem.delete(idemRecord.key)
-      byRequestId.delete(requestId)
-      active.delete(runId)
-      tracker.releaseAttachments?.()
-      tracker.releaseAttachments = null
-      tracker.releaseSlot?.()
-      tracker.releaseSlot = null
-      throw error
+      // Persist group API work + Idempotency-Key in SQLite BEFORE launching into the room.
+      try {
+        persistCreateWork(record, {
+          idempotencyKey: idemRecord.key ?? null,
+          idempotencyFingerprint: idemRecord.fingerprint,
+          inputText: cleanText,
+          attachmentCount: attachments.length,
+        })
+      } catch (error) {
+        if (idemRecord.key !== undefined) inflightIdem.delete(idemRecord.key)
+        byRequestId.delete(requestId)
+        active.delete(runId)
+        tracker.releaseAttachments = null
+        tracker.releaseSlot = null
+        throw error
+      }
+      handedOff = true
+    } finally {
+      if (!handedOff) {
+        releaseAllAttachments(attachments)
+        slot?.release?.()
+      }
     }
 
     const launch = async () => {
@@ -2230,11 +2393,9 @@ export function createRunCoordinator(rt, auth) {
 
   function checkIdempotency({ tokenId, targetKind, targetId, idempotencyKey, payload }) {
     if (!reconciled) reconcileInterruptedApiRuns()
+    assertValidIdempotencyKey(idempotencyKey)
     if (idempotencyKey === undefined || idempotencyKey === null || idempotencyKey === '') return {}
     const clean = String(idempotencyKey).trim()
-    if (clean.length > IDEMPOTENCY_MAX_LEN) {
-      throw Object.assign(new Error(`Idempotency-Key must be at most ${IDEMPOTENCY_MAX_LEN} characters`), { status: 400, code: 'api/invalid' })
-    }
     const key = `${tokenId}\0${targetKind}\0${targetId}\0${clean}`
     const fingerprint = fingerprintOf(payload)
 
@@ -2522,8 +2683,15 @@ export function createRunCoordinator(rt, auth) {
     if (action.kind === 'approval') {
       const live = (rt.approvalsView?.() ?? []).find(entry => entry.id === action.actionId && entry.sessionId === action.sessionId && entry.botId === action.botId && entry.answerable === true)
       if (!live) return { ok: false, status: 409, code: 'run/stale-action', message: 'This approval is no longer open' }
+      const effectiveTracker = tracker ?? { run: record, sessions: new Set(record.sessionId ? [record.sessionId] : []) }
+      if (!matchesRunApproval(effectiveTracker, live)) {
+        return { ok: false, status: 409, code: 'run/stale-action', message: 'This approval is no longer open' }
+      }
       if (rt.isPrivacyApproval?.(live.id) === true) {
         return { ok: false, status: 403, code: 'api/action-not-permitted', message: 'Privacy approvals must be completed by the user on the computer or phone' }
+      }
+      if (rt.isLocalOnlyApproval?.(live.id) === true) {
+        return { ok: false, status: 403, code: 'api/action-not-permitted', message: 'This approval must be completed by the user on the computer or phone' }
       }
     }
     if (action.kind === 'question' && rt.own(state.questions, action.sessionId)?.id !== action.actionId) {
@@ -2541,7 +2709,17 @@ export function createRunCoordinator(rt, auth) {
       if (choice !== 'allow' && choice !== 'reject') {
         return { ok: false, status: 400, code: 'api/invalid', message: 'choice must be "allow" or "reject"' }
       }
-      rt.answerApproval(action.actionId, choice)
+      try {
+        rt.answerApproval(action.actionId, choice, { channel: 'api' })
+      } catch (error) {
+        if (error?.code === 'bot/refused') {
+          return { ok: false, status: 403, code: 'api/action-not-permitted', message: error.message || 'This approval must be completed by the user on the computer or phone' }
+        }
+        if (error?.code === 'bot/stale') {
+          return { ok: false, status: 409, code: 'run/stale-action', message: 'This approval is no longer open' }
+        }
+        throw error
+      }
       if (tracker !== undefined) clearWaitingHuman(tracker)
       return { ok: true, run: toPublicView(record) }
     }
@@ -2591,7 +2769,7 @@ export function createRunCoordinator(rt, auth) {
       }
       delete state.views[action.sessionId]
       try {
-        await rt.ensureCapabilities(action.sessionId)
+        await rt.ensureCapabilities(action.sessionId, { visible: true })
         const agent = await rt.resolveAgent(action.sessionId)
         agent.followup(createUserMessage({ content: [{ type: 'text', text: reply.text }], source: { ...reply.source, rpcId: `api:${principal.keyId}:${record.runId}:v` } }))
         await ctx.sessions.flush(agent.session)

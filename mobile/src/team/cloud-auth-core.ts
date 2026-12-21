@@ -31,15 +31,29 @@ export interface KeyValueStore {
   deleteItemAsync(key: string): Promise<void>
 }
 
+export interface PendingCloudSignIn {
+  provider: CloudAuthProviderId
+  issuer: string
+  authUrl: string
+  pendingOffer: string | null
+  createdAt: number
+  expiresAt: number
+}
+
 interface PendingAuthFlow {
   provider: CloudAuthProviderId
   issuer: string
   state: string
   codeVerifier: string
   redirectUri: string
+  authUrl?: string
   pendingOffer?: string | null
   createdAt: number
 }
+
+export type CompleteCloudSignInResult =
+  | { ok: true; session: StoredCloudSession; pendingOffer: string | null }
+  | { ok: false; error: string; pendingOffer: string | null }
 
 const SESSION_KEY = 'dsbot.cloudAuth'
 const PENDING_KEY = 'dsbot.cloudAuthPending'
@@ -129,6 +143,7 @@ export function isRelayTrustedForIssuer(
 
 const DEFAULT_AUTH_INFO_TIMEOUT_MS = 5_000
 const DEFAULT_TOKEN_TIMEOUT_MS = 15_000
+export const AUTH_INFO_CACHE_MS = 5 * 60_000
 
 async function fetchJsonWithTimeout<T>(
   fetchFn: typeof fetch,
@@ -217,9 +232,13 @@ export function takeWebAuthCallbackParams(
 }
 
 export function parseMobileAuthCallbackUrl(rawUrl: string): { code?: string; error?: string; state: string } | null {
+  const trimmed = typeof rawUrl === 'string' ? rawUrl.trim() : ''
+  if (trimmed === '') return null
   try {
-    const parsed = new URL(rawUrl)
-    if (parsed.protocol !== 'dsbot:' || parsed.host !== 'auth' || parsed.pathname !== '/callback') return null
+    const parsed = new URL(trimmed)
+    if (parsed.username !== '' || parsed.password !== '') return null
+    if (parsed.protocol.toLowerCase() !== 'dsbot:' || parsed.host.toLowerCase() !== 'auth') return null
+    if (parsed.pathname !== '/callback' && parsed.pathname !== '/callback/') return null
     const state = parsed.searchParams.get('state')
     const code = parsed.searchParams.get('code') ?? undefined
     const error = parsed.searchParams.get('error') ?? undefined
@@ -244,7 +263,8 @@ export function createCloudAuthClient(deps: {
   authInfoTimeoutMs?: number
   tokenTimeoutMs?: number
 }) {
-  const listeners = new Set<() => void>()
+  const sessionListeners = new Set<() => void>()
+  const uiListeners = new Set<() => void>()
   const authInfoCache = new Map<string, { at: number; ok: boolean; info: RelayAuthInfo }>()
   const trustedRelaysCache = new Map<string, { at: number; relays: string[] }>()
   let cachedAccess: { issuer: string; token: string; expiresAt: number } | null = null
@@ -252,18 +272,58 @@ export function createCloudAuthClient(deps: {
   // Bumped whenever the session is replaced (signed in or out): a refresh already on
   // the wire carries the old session, and its answer must not overwrite the new one.
   let sessionGen = 0
+  // Bumped whenever an auth flow starts, cancels, or session clears so an in-flight
+  // code exchange from a cancelled attempt never persists after the user moved on.
+  let authGen = 0
+  let lastAuthError: string | null = null
+  let sessionLock: Promise<void> = Promise.resolve()
+  const inflightCompletions = new Map<string, Promise<CompleteCloudSignInResult>>()
+  let recentSuccess: { key: string; result: Extract<CompleteCloudSignInResult, { ok: true }>; at: number } | null = null
   const now = deps.now ?? (() => Date.now())
   const defaultFetch = deps.fetchFn ?? fetch
   const authInfoTimeoutMs = deps.authInfoTimeoutMs ?? DEFAULT_AUTH_INFO_TIMEOUT_MS
   const tokenTimeoutMs = deps.tokenTimeoutMs ?? DEFAULT_TOKEN_TIMEOUT_MS
 
-  const notify = () => {
-    for (const listener of [...listeners]) listener()
+  const withSessionLock = async <T>(fn: () => Promise<T>): Promise<T> => {
+    const prev = sessionLock
+    let release!: () => void
+    sessionLock = new Promise<void>(resolve => { release = resolve })
+    await prev
+    try {
+      return await fn()
+    } finally {
+      release()
+    }
+  }
+
+  const notifyUi = () => {
+    for (const listener of [...uiListeners]) listener()
+  }
+
+  // Only fire session listeners when the persisted account session actually changes
+  // (sign-in committed, sign-out, or 401 expiry). useTeamLink tears down live sockets
+  // on onCloudAuthChange, so pending/error UI updates must stay on notifyUi().
+  const notifySession = () => {
+    for (const listener of [...sessionListeners]) listener()
+    notifyUi()
+  }
+
+  const getLastCloudAuthError = (): string | null => lastAuthError
+
+  const clearCloudAuthError = (): void => {
+    if (lastAuthError === null) return
+    lastAuthError = null
+    notifyUi()
   }
 
   const onCloudAuthChange = (listener: () => void) => {
-    listeners.add(listener)
-    return () => { listeners.delete(listener) }
+    sessionListeners.add(listener)
+    return () => { sessionListeners.delete(listener) }
+  }
+
+  const onCloudAuthUiChange = (listener: () => void) => {
+    uiListeners.add(listener)
+    return () => { uiListeners.delete(listener) }
   }
 
   const invalidateRelayAuthInfo = (relayWsUrl: string): void => {
@@ -273,20 +333,20 @@ export function createCloudAuthClient(deps: {
 
   const probeRelayAuthInfo = async (
     relayWsUrl: string,
-    options: { bypassCache?: boolean; fetchFn?: typeof fetch } = {},
+    options: { bypassCache?: boolean; fetchFn?: typeof fetch; signal?: AbortSignal } = {},
   ): Promise<{ ok: boolean; info: RelayAuthInfo }> => {
     const fetchFn = options.fetchFn ?? defaultFetch
     const url = relayAuthInfoUrl(relayWsUrl)
     if (!url) return { ok: false, info: { authMode: 'off' } }
     if (!options.bypassCache) {
       const cached = authInfoCache.get(url)
-      if (cached && now() - cached.at < 30_000) return { ok: cached.ok, info: cached.info }
+      if (cached && now() - cached.at < AUTH_INFO_CACHE_MS) return { ok: cached.ok, info: cached.info }
     }
     try {
       const res = await fetchJsonWithTimeout<Partial<RelayAuthInfo>>(
         fetchFn,
         url,
-        { headers: { accept: 'application/json' } },
+        { headers: { accept: 'application/json' }, ...(options.signal ? { signal: options.signal } : {}) },
         authInfoTimeoutMs,
       )
       if (!res.ok || !res.json) {
@@ -311,18 +371,18 @@ export function createCloudAuthClient(deps: {
 
   const fetchIssuerTrustedRelays = async (
     authIssuer: string,
-    options: { bypassCache?: boolean; fetchFn?: typeof fetch } = {},
+    options: { bypassCache?: boolean; fetchFn?: typeof fetch; signal?: AbortSignal } = {},
   ): Promise<string[]> => {
     const fetchFn = options.fetchFn ?? defaultFetch
     if (!options.bypassCache) {
       const cached = trustedRelaysCache.get(authIssuer)
-      if (cached && now() - cached.at < 30_000) return cached.relays
+      if (cached && now() - cached.at < AUTH_INFO_CACHE_MS) return cached.relays
     }
     try {
       const res = await fetchJsonWithTimeout<{ trustedRelays?: unknown }>(
         fetchFn,
         `${authIssuer}/v1/providers`,
-        { headers: { accept: 'application/json' } },
+        { headers: { accept: 'application/json' }, ...(options.signal ? { signal: options.signal } : {}) },
         authInfoTimeoutMs,
       )
       if (!res.ok) return []
@@ -346,7 +406,7 @@ export function createCloudAuthClient(deps: {
 
   const resolveRelayTokenIssuer = async (
     relayWsUrl: string,
-    options: { bypassCache?: boolean; fetchFn?: typeof fetch; sessionIssuer?: string } = {},
+    options: { bypassCache?: boolean; fetchFn?: typeof fetch; sessionIssuer?: string; signal?: AbortSignal } = {},
   ): Promise<string | null> => {
     if (!canSendCloudTokenToRelay(relayWsUrl)) return null
     const normalizedSession = options.sessionIssuer !== undefined ? normalizeCloudAuthIssuer(options.sessionIssuer) : null
@@ -425,16 +485,14 @@ export function createCloudAuthClient(deps: {
     }
   }
 
-  const saveCloudSession = async (session: StoredCloudSession, notifyListeners = true): Promise<void> => {
-    await deps.store.setItemAsync(SESSION_KEY, JSON.stringify(session))
-    if (notifyListeners) notify()
-  }
-
   const clearCloudSession = async (): Promise<void> => {
     sessionGen += 1
     cachedAccess = null
-    await deps.store.deleteItemAsync(SESSION_KEY).catch(() => {})
-    notify()
+    recentSuccess = null
+    await withSessionLock(async () => {
+      await deps.store.deleteItemAsync(SESSION_KEY).catch(() => {})
+    })
+    notifySession()
   }
 
   const savePending = async (flow: PendingAuthFlow, isWeb: boolean): Promise<void> => {
@@ -465,6 +523,33 @@ export function createCloudAuthClient(deps: {
     await deps.store.deleteItemAsync(PENDING_KEY).catch(() => {})
   }
 
+  const loadPendingCloudSignIn = async (isWeb: boolean): Promise<PendingCloudSignIn | null> => {
+    const readGen = authGen
+    const pending = await loadPending(isWeb)
+    if (!pending) return null
+    const createdAt = typeof pending.createdAt === 'number' ? pending.createdAt : 0
+    if (now() - createdAt > PENDING_TTL_MS) {
+      if (authGen === readGen) await clearPending(isWeb)
+      return null
+    }
+    return {
+      provider: pending.provider,
+      issuer: pending.issuer,
+      authUrl: typeof pending.authUrl === 'string' ? pending.authUrl : '',
+      pendingOffer: typeof pending.pendingOffer === 'string' ? pending.pendingOffer : null,
+      createdAt,
+      expiresAt: createdAt + PENDING_TTL_MS,
+    }
+  }
+
+  const cancelCloudSignIn = async (isWeb: boolean): Promise<void> => {
+    authGen += 1
+    lastAuthError = null
+    recentSuccess = null
+    await clearPending(isWeb)
+    notifyUi()
+  }
+
   const beginCloudSignIn = async (options: {
     provider: CloudAuthProviderId
     issuer?: string
@@ -476,6 +561,10 @@ export function createCloudAuthClient(deps: {
     if (issuer === null) {
       throw new Error('Auth server address must use https://')
     }
+    authGen += 1
+    const myGen = authGen
+    lastAuthError = null
+    recentSuccess = null
     const state = randomToken(24)
     const codeVerifier = randomToken(48)
     const codeChallenge = await pkceChallengeS256(codeVerifier, deps.digestSha256)
@@ -483,96 +572,218 @@ export function createCloudAuthClient(deps: {
       ? (options.webRedirectUri || 'https://relay.dsbot.app/web/')
       : MOBILE_AUTH_REDIRECT_URI
 
-    await savePending({
-      provider: options.provider,
-      issuer,
-      state,
-      codeVerifier,
-      redirectUri,
-      pendingOffer: options.pendingOffer ?? null,
-      createdAt: now(),
-    }, options.isWeb)
-
     const url = new URL(`${issuer}/v1/oauth/${options.provider}/start`)
     url.searchParams.set('client_type', options.isWeb ? 'web' : 'mobile')
     url.searchParams.set('redirect_uri', redirectUri)
     url.searchParams.set('code_challenge', codeChallenge)
     url.searchParams.set('code_challenge_method', 'S256')
     url.searchParams.set('client_state', state)
-    return url.toString()
+    const authUrl = url.toString()
+
+    if (authGen !== myGen) return authUrl
+    await savePending({
+      provider: options.provider,
+      issuer,
+      state,
+      codeVerifier,
+      redirectUri,
+      authUrl,
+      pendingOffer: options.pendingOffer ?? null,
+      createdAt: now(),
+    }, options.isWeb)
+    if (authGen === myGen) notifyUi()
+    return authUrl
+  }
+
+  const revokeDiscardedRefreshToken = (issuer: string, refreshToken: string, fetchFn: typeof fetch) => {
+    void fetchJsonWithTimeout(fetchFn, `${issuer}/v1/logout`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', accept: 'application/json' },
+      body: JSON.stringify({ refresh_token: refreshToken }),
+    }, tokenTimeoutMs).catch(() => {})
   }
 
   const completeCloudSignIn = async (
     callback: { code?: string; error?: string; state: string },
     options: { isWeb: boolean; fetchFn?: typeof fetch },
-  ): Promise<{ ok: true; session: StoredCloudSession; pendingOffer: string | null } | { ok: false; error: string; pendingOffer: string | null }> => {
-    const fetchFn = options.fetchFn ?? defaultFetch
-    const pending = await loadPending(options.isWeb)
-    if (!pending) {
-      return { ok: false, error: 'Sign-in could not be verified. Please try again.', pendingOffer: null }
+  ): Promise<CompleteCloudSignInResult> => {
+    const dedupKey = `${options.isWeb ? 'w' : 'n'}:${callback.state}:${callback.code ?? ''}:${callback.error ?? ''}`
+    if (recentSuccess && recentSuccess.key === dedupKey && now() - recentSuccess.at < 30_000) {
+      return { ok: true, session: recentSuccess.result.session, pendingOffer: null }
     }
-    if (now() - pending.createdAt > PENDING_TTL_MS) {
-      await clearPending(options.isWeb)
-      return { ok: false, error: 'Sign-in expired. Please try again.', pendingOffer: pending.pendingOffer ?? null }
-    }
-    // Verify state BEFORE clearing pending so a spoofed/unsolicited callback
-    // cannot cancel an in-flight legitimate sign-in attempt.
-    if (pending.state !== callback.state) {
-      return { ok: false, error: 'Sign-in could not be verified. Please try again.', pendingOffer: null }
-    }
-    const safeIssuer = normalizeCloudAuthIssuer(pending.issuer)
-    await clearPending(options.isWeb)
-    const pendingOffer = pending.pendingOffer ?? null
-    if (!safeIssuer) {
-      return { ok: false, error: 'Auth server address must use https://', pendingOffer }
-    }
-    if (callback.error) {
-      return {
-        ok: false,
-        error: callback.error === 'access_denied' ? 'Sign-in was cancelled.' : 'Sign-in failed. Please try again.',
-        pendingOffer,
+    const existing = inflightCompletions.get(dedupKey)
+    if (existing) return existing
+
+    const run = (async (): Promise<CompleteCloudSignInResult> => {
+      // Capture authGen BEFORE any await so cancelCloudSignIn / beginCloudSignIn racing
+      // with loadPending or token exchange cannot let a stale completion commit or clobber state.
+      const myGen = authGen
+      const fetchFn = options.fetchFn ?? defaultFetch
+      const fail = (error: string, pendingOffer: string | null): CompleteCloudSignInResult => {
+        if (authGen === myGen) {
+          lastAuthError = error
+          notifyUi()
+        }
+        return { ok: false, error, pendingOffer }
       }
-    }
-    if (!callback.code) {
-      return { ok: false, error: 'Missing authorization code.', pendingOffer }
-    }
+      const clearPendingIfCurrent = async () => {
+        if (authGen === myGen) await clearPending(options.isWeb)
+      }
 
-    const res = await fetchJsonWithTimeout<{
-      access_token?: string
-      refresh_token?: string
-      expires_in?: number
-      user?: CloudAuthUser
-    }>(fetchFn, `${safeIssuer}/v1/token`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', accept: 'application/json' },
-      body: JSON.stringify({
-        grant_type: 'authorization_code',
-        code: callback.code,
-        redirect_uri: pending.redirectUri,
-        code_verifier: pending.codeVerifier,
-        device_label: options.isWeb ? 'Web remote' : 'Mobile app',
-      }),
-    }, tokenTimeoutMs)
-    const json = res.json
-    if (!res.ok || typeof json?.access_token !== 'string' || typeof json?.refresh_token !== 'string') {
-      return { ok: false, error: 'Could not finish signing in. Please try again.', pendingOffer }
-    }
+      const pending = await loadPending(options.isWeb)
+      if (authGen !== myGen) {
+        return { ok: false, error: 'Sign-in was cancelled.', pendingOffer: null }
+      }
+      if (!pending) {
+        // Avoid surfacing a bogus error banner when an already-signed-in device receives
+        // an unsolicited or stale (>30s) duplicate callback with no active sign-in flow.
+        const existingSession = await loadCloudSession()
+        if (existingSession !== null) {
+          return { ok: false, error: 'Sign-in could not be verified. Please try again.', pendingOffer: null }
+        }
+        return fail('Sign-in could not be verified. Please try again.', null)
+      }
+      if (now() - pending.createdAt > PENDING_TTL_MS) {
+        await clearPendingIfCurrent()
+        return fail('Sign-in expired. Please try again.', pending.pendingOffer ?? null)
+      }
+      // Verify state BEFORE clearing pending so a spoofed/unsolicited callback
+      // cannot cancel an in-flight legitimate sign-in attempt.
+      if (pending.state !== callback.state) {
+        return fail('Sign-in could not be verified. Please try again.', null)
+      }
 
-    const ttlSec = typeof json.expires_in === 'number' && Number.isFinite(json.expires_in) ? json.expires_in : 900
-    sessionGen += 1
-    cachedAccess = {
-      issuer: pending.issuer,
-      token: json.access_token,
-      expiresAt: now() + ttlSec * 1000,
+      const safeIssuer = normalizeCloudAuthIssuer(pending.issuer)
+      const pendingOffer = pending.pendingOffer ?? null
+      if (!safeIssuer) {
+        await clearPendingIfCurrent()
+        return fail('Auth server address must use https://', pendingOffer)
+      }
+      if (callback.error) {
+        await clearPendingIfCurrent()
+        const errorMessage = callback.error === 'access_denied'
+          ? 'Sign-in was cancelled.'
+          : callback.error === 'expired_state'
+            ? 'Sign-in expired. Please try again.'
+            : 'Sign-in failed. Please try again.'
+        return fail(errorMessage, pendingOffer)
+      }
+      if (!callback.code) {
+        await clearPendingIfCurrent()
+        return fail('Missing authorization code.', pendingOffer)
+      }
+
+      let res: {
+        ok: boolean
+        status: number
+        json: {
+          access_token?: string
+          refresh_token?: string
+          expires_in?: number
+          user?: CloudAuthUser
+        } | null
+      }
+      try {
+        res = await fetchJsonWithTimeout(fetchFn, `${safeIssuer}/v1/token`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', accept: 'application/json' },
+          body: JSON.stringify({
+            grant_type: 'authorization_code',
+            code: callback.code,
+            redirect_uri: pending.redirectUri,
+            code_verifier: pending.codeVerifier,
+            device_label: options.isWeb ? 'Web remote' : 'Mobile app',
+          }),
+        }, tokenTimeoutMs)
+      } catch {
+        if (authGen !== myGen) {
+          return { ok: false, error: 'Sign-in was cancelled.', pendingOffer: null }
+        }
+        // Keep pending flow intact on transient network errors so the user can retry.
+        return fail('Could not reach the sign-in server. Check your network and try again.', pendingOffer)
+      }
+
+      const json = res.json
+      if (authGen !== myGen) {
+        if (res.ok && typeof json?.refresh_token === 'string') {
+          revokeDiscardedRefreshToken(safeIssuer, json.refresh_token, fetchFn)
+        }
+        return { ok: false, error: 'Sign-in was cancelled.', pendingOffer: null }
+      }
+      if (!res.ok) {
+        if (res.status >= 500 || res.status === 429) {
+          return fail('Could not reach the sign-in server. Check your network and try again.', pendingOffer)
+        }
+        await clearPendingIfCurrent()
+        return fail('Could not finish signing in. Please try again.', pendingOffer)
+      }
+      if (typeof json?.access_token !== 'string' || typeof json?.refresh_token !== 'string') {
+        await clearPendingIfCurrent()
+        return fail('Could not finish signing in. Please try again.', pendingOffer)
+      }
+
+      const ttlSec = typeof json.expires_in === 'number' && Number.isFinite(json.expires_in) ? json.expires_in : 900
+      const session: StoredCloudSession = {
+        issuer: pending.issuer,
+        refreshToken: json.refresh_token,
+        user: json.user ?? null,
+        updatedAt: now(),
+      }
+      const success: Extract<CompleteCloudSignInResult, { ok: true }> = { ok: true, session, pendingOffer }
+      let commitState: 'committed' | 'cancelled'
+      try {
+        commitState = await withSessionLock(async () => {
+          if (authGen !== myGen) return 'cancelled'
+          let previousRaw: string | null = null
+          try { previousRaw = await deps.store.getItemAsync(SESSION_KEY) } catch { previousRaw = null }
+          if (authGen !== myGen) return 'cancelled'
+          // Persist BEFORE mutating in-memory sessionGen/cachedAccess so storage failure leaves no half-written state.
+          await deps.store.setItemAsync(SESSION_KEY, JSON.stringify(session))
+          if (authGen !== myGen) {
+            if (previousRaw !== null) await deps.store.setItemAsync(SESSION_KEY, previousRaw).catch(() => {})
+            else await deps.store.deleteItemAsync(SESSION_KEY).catch(() => {})
+            return 'cancelled'
+          }
+          sessionGen += 1
+          cachedAccess = {
+            issuer: pending.issuer,
+            token: json.access_token!,
+            expiresAt: now() + ttlSec * 1000,
+          }
+          await clearPending(options.isWeb)
+          lastAuthError = null
+          recentSuccess = { key: dedupKey, result: success, at: now() }
+          return 'committed'
+        })
+      } catch {
+        revokeDiscardedRefreshToken(safeIssuer, json.refresh_token, fetchFn)
+        return fail('Could not finish signing in. Please try again.', pendingOffer)
+      }
+      if (commitState !== 'committed') {
+        revokeDiscardedRefreshToken(safeIssuer, json.refresh_token, fetchFn)
+        return { ok: false, error: 'Sign-in was cancelled.', pendingOffer: null }
+      }
+      notifySession()
+      return success
+    })()
+
+    inflightCompletions.set(dedupKey, run)
+    try {
+      return await run
+    } finally {
+      inflightCompletions.delete(dedupKey)
     }
-    const session: StoredCloudSession = {
-      issuer: pending.issuer,
-      refreshToken: json.refresh_token,
-      user: json.user ?? null,
-      updatedAt: now(),
+  }
+
+  const completeCloudSignInFromUrl = async (
+    rawUrl: string,
+    options: { isWeb?: boolean; fetchFn?: typeof fetch } = {},
+  ): Promise<CompleteCloudSignInResult> => {
+    const parsed = parseMobileAuthCallbackUrl(rawUrl)
+    if (!parsed) {
+      return { ok: false, error: 'That is not a DS Bot sign-in callback link.', pendingOffer: null }
     }
-    await saveCloudSession(session)
-    return { ok: true, session, pendingOffer }
+    return completeCloudSignIn(parsed, { isWeb: options.isWeb ?? false, fetchFn: options.fetchFn })
   }
 
   const getCloudAccessToken = async (
@@ -605,25 +816,40 @@ export function createCloudAuthClient(deps: {
       const json = res.json
       if (gen !== sessionGen) return undefined
       if (!res.ok) {
-        if (res.status === 400 || res.status === 401) await clearCloudSession()
+        if (res.status === 400 || res.status === 401) {
+          const cleared = await withSessionLock(async () => {
+            if (gen !== sessionGen) return false
+            sessionGen += 1
+            cachedAccess = null
+            recentSuccess = null
+            await deps.store.deleteItemAsync(SESSION_KEY).catch(() => {})
+            return true
+          })
+          if (cleared) notifySession()
+        }
         return undefined
       }
       if (typeof json?.access_token !== 'string' || typeof json?.refresh_token !== 'string') return undefined
       const ttlSec = typeof json.expires_in === 'number' && Number.isFinite(json.expires_in) ? json.expires_in : 900
-      cachedAccess = {
-        issuer: session.issuer,
-        token: json.access_token,
-        expiresAt: now() + ttlSec * 1000,
-      }
       // Rotating a refresh token does not change the signed-in session; notifying
       // cloud-auth listeners here would tear down the live or in-flight relay socket.
-      await saveCloudSession({
-        issuer: session.issuer,
-        refreshToken: json.refresh_token,
-        user: json.user ?? session.user,
-        updatedAt: now(),
-      }, false)
-      if (gen !== sessionGen) return undefined
+      const saved = await withSessionLock(async () => {
+        if (gen !== sessionGen) return false
+        await deps.store.setItemAsync(SESSION_KEY, JSON.stringify({
+          issuer: session.issuer,
+          refreshToken: json.refresh_token,
+          user: json.user ?? session.user,
+          updatedAt: now(),
+        }))
+        if (gen !== sessionGen) return false
+        cachedAccess = {
+          issuer: session.issuer,
+          token: json.access_token!,
+          expiresAt: now() + ttlSec * 1000,
+        }
+        return true
+      })
+      if (!saved || gen !== sessionGen) return undefined
       return json.access_token
     })()
       .catch(() => undefined)
@@ -633,7 +859,9 @@ export function createCloudAuthClient(deps: {
   }
 
   const signOutCloudAuth = async (fetchFn: typeof fetch = defaultFetch): Promise<void> => {
+    authGen += 1
     sessionGen += 1
+    lastAuthError = null
     const session = await loadCloudSession()
     await clearCloudSession()
     if (session) {
@@ -647,14 +875,20 @@ export function createCloudAuthClient(deps: {
 
   return {
     onCloudAuthChange,
+    onCloudAuthUiChange,
+    getLastCloudAuthError,
+    clearCloudAuthError,
     invalidateRelayAuthInfo,
     fetchRelayAuthInfo,
     resolveRelayTokenIssuer,
     fetchCloudAuthProviders,
     loadCloudSession,
     clearCloudSession,
+    loadPendingCloudSignIn,
+    cancelCloudSignIn,
     beginCloudSignIn,
     completeCloudSignIn,
+    completeCloudSignInFromUrl,
     getCloudAccessToken,
     signOutCloudAuth,
   }

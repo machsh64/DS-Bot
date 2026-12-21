@@ -10,7 +10,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { cp } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { dirname, join, resolve } from 'node:path'
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
 import { copyPrimaryRuntime, parsePrimaryRuntime, workspaceDependencyPaths } from '@deepseek-ai/dsh-tool-workspace-dependencies'
@@ -167,7 +167,7 @@ async function pythonArchive(target, cache) {
 function primaryRuntimePayloadDigest(target) {
   const { pythonVersion, pythonRelease, nodeVersion, wheels, pythonPackages } = lock
   return createHash('sha256').update(JSON.stringify({
-    format: 7, target, pythonVersion, pythonRelease, nodeVersion,
+    format: 8, target, pythonVersion, pythonRelease, nodeVersion,
     artifact: lock.targets[target], wheels, pythonPackages,
   })).digest('hex')
 }
@@ -190,17 +190,42 @@ export function primaryRuntimeManifest(target, version) {
   }
 }
 
+export const PRIMARY_RUNTIME_PRECOMPILED_MARKER = '.pyc-precompiled'
+// Standard CPython Makefile exclusions anchored to stdlibDir/test/ so parent
+// build/temp directory names (e.g. /tmp/test/badsyntax-build) never exclude real modules.
+export function compileallExcludePattern(stdlibDir) {
+  const escaped = stdlibDir.replaceAll(/[.*+?^${}()|[\]\\]/gu, '\\$&')
+  return `^${escaped}[\\\\/]test[\\\\/](?:bad_coding[^\\\\/]*\\.py|badsyntax[^\\\\/]*\\.py|test_lib2to3[\\\\/]data[\\\\/])`
+}
+
+function precompiledMarkerMatches(root, manifest) {
+  const markerPath = join(root, PRIMARY_RUNTIME_PRECOMPILED_MARKER)
+  if (!existsSync(markerPath)) return false
+  try {
+    const parsed = JSON.parse(readFileSync(markerPath, 'utf8'))
+    return parsed?.payloadDigest === manifest.payloadDigest
+      && Array.isArray(parsed?.opt)
+      && [0, 1, 2].every(level => parsed.opt.includes(level))
+  } catch {
+    return false
+  }
+}
+
 /**
  * Whether an output directory already holds a complete payload for the manifest.
+ * On native hosts, a payload staged cross-platform without precompiled bytecode
+ * is not reused so native packaging always precompiles .pyc before codesign (#2352).
  * @param {string} output - Directory receiving primary-runtime/.
  * @param {object} manifest - The manifest the payload must match.
+ * @param {{ platform?: string, arch?: string }} [host]
  * @returns {boolean}
  */
-export function runtimeReusable(output, manifest) {
+export function runtimeReusable(output, manifest, host = process) {
   const root = join(output, 'primary-runtime')
   let existing
   try { existing = parsePrimaryRuntime(JSON.parse(readFileSync(join(root, 'runtime.json'), 'utf8'))) } catch { return false }
   if (existing.payloadDigest !== manifest.payloadDigest) return false
+  if (canRunPrimaryRuntime(manifest, host) && !precompiledMarkerMatches(root, manifest)) return false
   const entries = workspaceDependencyPaths(root, manifest)
   return [entries.python, entries.node].every(path => existsSync(path)) && existsSync(entries.pythonPackages)
 }
@@ -258,6 +283,69 @@ export function prunePrimaryRuntimePythonTests(sitePackages) {
 }
 
 /**
+ * Whether a payload's target binaries can execute on the current build host.
+ * @param {{ platform: string, arch: string }} manifest
+ * @param {{ platform?: string, arch?: string }} [host]
+ * @returns {boolean}
+ */
+export function canRunPrimaryRuntime(manifest, host = process) {
+  return manifest.platform === host.platform && manifest.arch === host.arch
+}
+
+/**
+ * Precompile bundled Python stdlib and site-packages with PEP 552 hash-based .pyc files
+ * before macOS codesign seals the bundle, so runtime imports never write new bytecode into
+ * primary-runtime even after copies or archive extraction change file mtimes (#2352).
+ * Skipped when the target cannot run on the build host.
+ * @param {string} root - Payload directory containing dependencies/python.
+ * @param {{ platform: string, arch: string, python: string, pythonPackages: Record<string, string> }} manifest
+ * @param {{ execFileSyncImpl?: typeof execFileSync, host?: { platform: string, arch: string } }} [options]
+ * @returns {boolean} whether bytecode precompilation ran
+ */
+export function precompilePrimaryRuntimePython(root, manifest, options = {}) {
+  const host = options.host ?? process
+  const warn = options.warn ?? console.warn
+  const force = options.force !== false
+  if (!canRunPrimaryRuntime(manifest, host)) {
+    warn(`primary-runtime: skipping Python .pyc precompilation for ${manifest.platform}-${manifest.arch} on ${host.platform}-${host.arch} host`)
+    return false
+  }
+  const exec = options.execFileSyncImpl ?? execFileSync
+  const entries = workspaceDependencyPaths(root, manifest)
+  const stdlibDir = dirname(entries.pythonPackages)
+  const targets = [stdlibDir]
+  const relPackages = relative(stdlibDir, entries.pythonPackages)
+  if (relPackages === '' || relPackages.startsWith('..') || isAbsolute(relPackages)) {
+    targets.push(entries.pythonPackages)
+  }
+  try {
+    // Compile optimization levels 0, 1 (-O), and 2 (-OO) with PEP 552 checked-hash
+    // invalidation so even isolated `python -I -O` / `-I -OO` runs never write new
+    // .pyc files into the sealed macOS bundle (#2352).
+    exec(
+      entries.python,
+      [
+        '-I', '-B', '-m', 'compileall', '-q',
+        ...(force ? ['-f'] : []),
+        '-o', '0', '-o', '1', '-o', '2',
+        '--invalidation-mode=checked-hash',
+        '-x', compileallExcludePattern(stdlibDir),
+        '-s', root, ...targets,
+      ],
+      { stdio: 'inherit', timeout: 600_000 },
+    )
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error)
+    throw new Error(`primary runtime: failed to precompile Python bytecode in ${stdlibDir}: ${detail}`, { cause: error })
+  }
+  writeFileSync(
+    join(root, PRIMARY_RUNTIME_PRECOMPILED_MARKER),
+    `${JSON.stringify({ payloadDigest: manifest.payloadDigest, opt: [0, 1, 2] })}\n`,
+  )
+  return true
+}
+
+/**
  * Copy the skill package's complete asset tree to ordinary filesystem resources.
  * @param {string} source - The package's assets directory.
  * @param {string} destination - External Office skill resource directory.
@@ -268,7 +356,8 @@ async function prepareOfficeSkillAssets(source, destination) {
 }
 
 /**
- * Materialize locked interpreters, libraries and Office resources without executing target code.
+ * Materialize locked interpreters, libraries and Office resources, precompiling bundled
+ * Python bytecode when the target matches the build host.
  * @param {{ target: keyof typeof lock.targets, output: string, cache: string, version: string, skillSource?: string }} options
  *   target: payload platform. output: directory receiving primary-runtime/ and office-skills/.
  *   cache: sha256-addressed archive cache. version: the app's version for the manifest.
@@ -283,6 +372,9 @@ export async function preparePrimaryRuntime(options) {
   mkdirSync(paths.downloads, { recursive: true })
   if (runtimeReusable(paths.runtime, manifest)) {
     console.log(`primary-runtime: payload in ${paths.runtime} is current (digest ${manifest.payloadDigest.slice(0, 12)}…)`)
+    // Fast incremental verify/heal pass (without -f) on native hosts fills in any
+    // missing checked-hash bytecode if a cached payload was partially pruned (#2352).
+    precompilePrimaryRuntimePython(join(paths.runtime, 'primary-runtime'), manifest, { force: false })
   } else {
     const staging = mkdtempSync(join(tmpdir(), 'ds-bot-primary-'))
     try {
@@ -299,6 +391,7 @@ export async function preparePrimaryRuntime(options) {
         await unpackPrimaryRuntimeWheel(await downloadPrimaryRuntimeAsset(wheel.url, wheel.sha256, paths.downloads), entries.pythonPackages)
       }
       prunePrimaryRuntimePythonTests(entries.pythonPackages)
+      precompilePrimaryRuntimePython(output, manifest)
       writeFileSync(join(output, 'runtime.json'), `${JSON.stringify(manifest, undefined, 2)}\n`)
       const destination = join(paths.runtime, 'primary-runtime')
       rmSync(destination, { recursive: true, force: true })
@@ -318,7 +411,7 @@ export async function preparePrimaryRuntime(options) {
  */
 function smokePrimaryRuntime(root) {
   const manifest = parsePrimaryRuntime(JSON.parse(readFileSync(join(root, 'runtime.json'), 'utf8')))
-  if (manifest.platform !== process.platform || manifest.arch !== process.arch) return
+  if (!canRunPrimaryRuntime(manifest)) return
   const entries = workspaceDependencyPaths(root, manifest)
   execFileSync(entries.python, ['-I', '-B', '-c', 'import docx, pptx, openpyxl, pandas, lxml, PIL'], { stdio: 'inherit', timeout: 120_000 })
   execFileSync(entries.node, ['--version'], { stdio: 'inherit', timeout: 30_000 })

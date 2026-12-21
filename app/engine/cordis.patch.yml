@@ -29,9 +29,9 @@
       config:
         host: 127.0.0.1
         port: !!js "Number(process.env.DS_BOT_PORT) || 0"
-        compression: gzip
-        compressionLevel: 1
-        compressionThresholdBytes: 1024
+        # Local loopback (127.0.0.1) has multi-GB/s kernel copy bandwidth; gzip
+        # only burns Host zlib + Chromium gunzip CPU on every local API response.
+        compression: none
 
     - id: connection
       name: '@deepseek-ai/dsh-client-connection'

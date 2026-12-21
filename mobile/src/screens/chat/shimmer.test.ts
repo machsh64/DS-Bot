@@ -157,10 +157,10 @@ function walkTsFiles(dir: string): string[] {
 }
 
 function mountActionRowHarness(initial: { reduced?: boolean; platformOs?: 'ios' | 'android' | 'web' } = {}) {
-  const source = readFileSync(new URL('./dock.tsx', import.meta.url), 'utf8')
+  const source = readFileSync(new URL('./action-row.tsx', import.meta.url), 'utf8')
   const start = source.indexOf('export function ActionRow(')
-  const end = source.indexOf('\nconst type =', start)
-  assert.ok(start >= 0 && end > start, 'ActionRow declaration must exist in dock.tsx')
+  const end = source.indexOf('\nconst styles =', start)
+  assert.ok(start >= 0 && end > start, 'ActionRow declaration must exist in action-row.tsx')
   const snippet = source.slice(start, end).replace(/^export /, '')
   const { outputText } = ts.transpileModule(snippet, { compilerOptions: { jsx: ts.JsxEmit.React } })
 
@@ -357,6 +357,16 @@ test('ActionRow on web disables useNativeDriver on an independent Animated.Value
   assert.equal(webRow.fake.values[0].nativeDriven, false)
   webRow.unmount()
   assert.equal(webRow.fake.loops[0].stops, 1)
+})
+
+test('ActionRow hides the green working corner dot (badge=false, no working flag)', () => {
+  const row = mountActionRowHarness({ reduced: false, platformOs: 'android' })
+  const tree = row.render({ doing: 'Thinking about it' }) as { children?: Array<{ type?: unknown; props?: Record<string, unknown> }> }
+  const avatar = tree.children?.find(child => child?.type === 'Avatar')
+  assert.ok(avatar, 'ActionRow should render Avatar')
+  assert.equal(avatar.props?.badge, false)
+  assert.equal(avatar.props?.working, undefined)
+  row.unmount()
 })
 
 test('mobile/src contains zero Reanimated withRepeat looping animations', () => {

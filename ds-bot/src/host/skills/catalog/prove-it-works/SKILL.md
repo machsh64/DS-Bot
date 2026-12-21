@@ -25,4 +25,4 @@ Check behavior from the outside: inputs, outputs, files, messages, screens. A ch
 
 ## Turn lessons into checks
 
-When the same mistake happens twice, do not just remember it: add a test, a lint rule, a script or a note in the project's own instructions so the next attempt fails early. Propose the change and let the user decide whether to keep it.
+When the same mistake happens twice, propose the smallest project change that stops it. Prefer making the mistake impossible at the boundary or in the data model. If that is not practical, use an existing lint, script or behavior test to catch it. Show that the check rejects an example of the old mistake and accepts the intended behavior. Keep guidance for decisions a check cannot make, not as a substitute for a check. Let the user approve the proposal before saving it as a skill or project rule.

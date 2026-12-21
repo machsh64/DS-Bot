@@ -10,10 +10,11 @@ import { FONT_SIZE, fontStack, readAppearance, SURFACE } from '../shared/appeara
 import { surfaceVars, veilColors, washColor } from './themes.js'
 import { lruGet, lruSet } from './lru.js'
 import { mountUserStylesheet } from './theme-css.js'
+import { SESSION_STORAGE } from './storage.js'
 
 const DENSITY = {
-  compact: `.bt-row{min-height:44px;padding:5px 8px}
-.bt-rail .bt-row{width:48px;height:48px;min-height:48px}
+  compact: `.bt-row{min-height:44px;padding:5px 8px;--bt-q-top:1px;--bt-q-hop:-2px}
+.bt-rail .bt-row{width:48px;height:48px;min-height:48px;--bt-q-top:2px;--bt-q-hop:-2px}
 .bt-set-row{min-height:40px;padding:8px 16px}
 .bt-msg-line{gap:6px}`,
   roomy: `.bt-row{min-height:62px;padding:11px 10px}
@@ -290,7 +291,7 @@ export function pictureUrl(id, call, loaded) {
 
 // Safe appearance: Shift held while the window opens. It holds for this window until it
 // closes, through reloads, and never changes the saved settings.
-const SAFE_KEY = 'ds-bot.safe-appearance'
+const SAFE_KEY = SESSION_STORAGE.safeAppearance
 const SAFE_WINDOW_MS = 3000
 const SAFE_HOLD_MS = 600
 let safe = false

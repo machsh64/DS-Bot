@@ -2997,3 +2997,37 @@ test('missing-Session recovery commits replacement ownership before rebinding si
   assert.equal(migratedNotes.length, 1)
   assert.match(migratedNotes[0].bodyPreview, /Survive any crash boundary\./)
 })
+
+// Regression for #1095 (orphan half): buildBot/createRoom archive their Session when
+// the build fails AFTER the id is known, but a failure INSIDE createSession — after
+// sessionController.create has put the Session on disk, before it returns — leaves
+// the id unknown, the catch cannot archive, and the half-made Session becomes an
+// orphan: on disk, invisible in the sidebar, never cleaned up. This is exactly the
+// state the issue reports (session.v4.jsonl.zstd with only a header, zero messages).
+test('a Session whose creation fails mid-way is archived, never orphaned', async (t) => {
+  const { stop, ctx, archived } = start(undefined, { models: ['deepseek-v4-flash'] })
+  t.after(stop)
+  await rt.load()
+  await rt.bootstrap()
+  assert.equal(archived.length, 0)
+
+  // The rename step of createSession now fails (shutdown race, dead controller):
+  // sessionController.create has already put the new Session on disk when it throws.
+  ctx.sessionTitle.rename = async () => { throw new Error('workspace controller is shutting down') }
+  await assert.rejects(rt.createBot({ name: 'Doomed', createdBy: null }), /shutting down/)
+
+  // The half-made Session must not be left as an orphan: it is archived away.
+  assert.equal(archived.length, 1, 'the half-made session of a failed create must be archived')
+  assert.deepEqual((await rt.load(), Object.keys(rt.state.bots)).filter(id => rt.state.bots[id].name === 'Doomed'), [])
+
+  // The room path creates its relay Session through the same createSession: a
+  // mid-create failure there must be archived too, not orphaned either.
+  ctx.sessionTitle.rename = async () => {}
+  const chief = Object.keys(rt.state.bots)[0]
+  await rt.createBot({ name: 'Worker', model: 'deepseek/deepseek-v4-flash', createdBy: null })
+  const worker = Object.values(rt.state.bots).find(bot => bot.name === 'Worker')
+  ctx.sessionTitle.rename = async () => { throw new Error('workspace controller is shutting down') }
+  await assert.rejects(rt.createRoom({ members: [chief, worker.id], createdBy: chief }), /shutting down/)
+  assert.equal(archived.length, 2, 'the half-made relay session of a failed group create must be archived too')
+  assert.equal(Object.keys(rt.state.rooms).length, 0)
+})

@@ -13,6 +13,7 @@ export function syncPluginSideApps(entries) {
         label: entry.meta?.label ?? entry.id,
         icon: entry.meta?.icon,
         width: entry.meta?.width,
+        ...(entry.meta?.teamOnly === true ? { teamOnly: true } : {}),
         source: 'plugin',
       }))
     } catch { /* ignore invalid or colliding plugin sidebar specs */ }

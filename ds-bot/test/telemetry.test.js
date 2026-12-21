@@ -1177,3 +1177,403 @@ test('telemetry blocks noteError and marks private-member rooms and private arch
     rmSync(home, { recursive: true, force: true })
   }
 })
+
+async function waitForPing(env, expectedCount, expectedDay) {
+  for (let i = 0; i < 400; i += 1) {
+    if (env.sent.length >= expectedCount && env.rt.telemetry.status().lastPingDay === expectedDay) {
+      await new Promise(r => setTimeout(r, 20))
+      return
+    }
+    await new Promise(r => setTimeout(r, 10))
+  }
+  assert.fail(`waitForPing timed out waiting for count=${expectedCount} day=${expectedDay} (sent=${env.sent.length}, lastPingDay=${env.rt.telemetry.status().lastPingDay})`)
+}
+
+test('prev_day settlement reports coarse non-private model usage and full turns for full post-consent days only', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'dsb-tel-prevday-'))
+  let currentNow = Date.parse('2026-11-23T09:00:00Z')
+  const env = makeRt(home, { now: () => currentNow })
+  env.rt.isLocalAgentRoute = p => p === 'local-agent-codex'
+  env.rt.state.rooms.rPriv = { id: 'rPriv', name: 'PrivateRoom', members: ['pub1', 'priv1'] }
+  env.rt.usageDayRows = async (day) => {
+    if (day === '2026-11-23') {
+      return [
+        { session: 'pub1', owner: 'pub1', provider: 'deepseek-official', input: 200_000, cacheRead: 0, cacheWrite: 0, output: 20_000, calls: 10 },
+      ]
+    }
+    if (day !== '2026-11-24') return []
+    return [
+      // Public bot on official DeepSeek
+      { session: 'pub1', owner: 'pub1', provider: 'deepseek-official', input: 124_000, cacheRead: 486_000, cacheWrite: 0, output: 31_000, calls: 25 },
+      // Public bot on custom corporate gateway -> must collapse to 'custom'
+      { session: 'pub2', owner: 'pub2', provider: 'my-secret-corp-gateway', input: 52_000, cacheRead: 0, cacheWrite: 11_000, output: 19_000, calls: 8 },
+      // Public bot on local agent route -> must collapse to 'local-agent'
+      { session: 'pub1', owner: 'pub1', provider: 'local-agent-codex', input: 28_000, cacheRead: 12_000, cacheWrite: 0, output: 6_000, calls: 4 },
+      // Private bot direct session -> must be excluded
+      { session: 'priv1', owner: 'priv1', provider: 'anthropic', input: 999_000, cacheRead: 0, cacheWrite: 0, output: 100_000, calls: 50 },
+      // Private archived session -> must be excluded
+      { session: 'archived-sess-1', owner: 'archived-priv', provider: 'openai', input: 888_000, cacheRead: 0, cacheWrite: 0, output: 99_000, calls: 40 },
+      // Private-member room -> must be excluded
+      { session: 'rPriv-sess', owner: 'room:rPriv', provider: 'google', input: 777_000, cacheRead: 0, cacheWrite: 0, output: 88_000, calls: 30 },
+      // Offline/unknown session when private bots exist -> fail-closed excluded
+      { session: 'unknown-offline-sess', owner: '', provider: 'mistral', input: 666_000, cacheRead: 0, cacheWrite: 0, output: 77_000, calls: 20 },
+    ]
+  }
+  try {
+    // Day 1 (Nov 23): opt in.
+    await env.rt.telemetry.update({ noticeAccepted: true, usage: true, errors: false })
+    await waitForPing(env, 1, '2026-11-23')
+    assert.equal(env.sent.length, 1)
+    assert.equal(env.sent[0].prev_day, undefined)
+
+    // Day 2 (Nov 24): opt-in day (Nov 23) may contain pre-consent hours, so MUST NOT be settled.
+    currentNow = Date.parse('2026-11-24T09:00:00Z')
+    assert.equal(await env.rt.telemetry.maybeSendDaily(), true)
+    assert.equal(env.sent.length, 2)
+    assert.equal(env.sent[1].day, '2026-11-24')
+    assert.equal(env.sent[1].turns_bucket, '0')
+    assert.equal(env.sent[1].prev_day, undefined)
+
+    // Simulate 8 public turns and 10 private turns during full post-consent Day 2 (Nov 24).
+    const onSession = env.listeners.get('session/event') ?? []
+    for (let i = 0; i < 8; i += 1) {
+      for (const fn of onSession) fn({ id: 'pub1' }, { type: 'turn/end' })
+    }
+    for (let i = 0; i < 10; i += 1) {
+      for (const fn of onSession) fn({ id: 'priv1' }, { type: 'turn/end' })
+    }
+
+    // Day 3 (Nov 25): settles complete Day 2 (Nov 24).
+    currentNow = Date.parse('2026-11-25T09:00:00Z')
+    const ok = await env.rt.telemetry.maybeSendDaily()
+    assert.equal(ok, true)
+    assert.equal(env.sent.length, 3)
+
+    const p3 = env.sent[2]
+    assert.equal(p3.day, '2026-11-25')
+    assert.deepEqual(p3.prev_day, {
+      day: '2026-11-24',
+      turns_bucket: '6-20',
+      model_usage: [
+        { provider: 'custom', in_10k: 5, cr_10k: 0, cw_10k: 1, out_10k: 2, calls: 8 },
+        { provider: 'deepseek-official', in_10k: 12, cr_10k: 49, cw_10k: 0, out_10k: 3, calls: 25 },
+        { provider: 'local-agent', in_10k: 3, cr_10k: 1, cw_10k: 0, out_10k: 1, calls: 4 },
+      ],
+    })
+    const serialized = JSON.stringify(p3)
+    assert.equal(serialized.includes('my-secret-corp-gateway'), false)
+    assert.equal(serialized.includes('anthropic'), false)
+    assert.equal(serialized.includes('openai'), false)
+    assert.equal(serialized.includes('google'), false)
+    assert.equal(serialized.includes('mistral'), false)
+    assert.equal(validatePayload(p3, currentNow).ok, true)
+
+    // Exact sent payload (including prev_day) is visible in recentSent inspector.
+    const st = env.rt.telemetry.status()
+    assert.deepEqual(st.recentSent[0].payload.prev_day, p3.prev_day)
+  } finally {
+    await env.dispose()
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('prev_day privacy guards: never backfill pre-consent, reset-day, cross-month, in-flight reset race, or legacy migration', async () => {
+  // 1. Fresh opt-in on Nov 25 must NEVER backfill Nov 24 local usage history.
+  {
+    const home = mkdtempSync(join(tmpdir(), 'dsb-tel-preconsent-'))
+    const now = Date.parse('2026-11-25T10:00:00Z')
+    const env = makeRt(home, { now: () => now })
+    env.rt.usageDayRows = async () => [
+      { session: 'pub1', owner: 'pub1', provider: 'deepseek-official', input: 500_000, cacheRead: 0, cacheWrite: 0, output: 50_000, calls: 20 },
+    ]
+    try {
+      await env.rt.telemetry.update({ noticeAccepted: true, usage: true, errors: false })
+      await waitForPing(env, 1, '2026-11-25')
+      assert.equal(env.sent.length, 1)
+      assert.equal(env.sent[0].prev_day, undefined)
+    } finally {
+      await env.dispose()
+      rmSync(home, { recursive: true, force: true })
+    }
+  }
+
+  // 2. Crossing a UTC month boundary (Nov 30 -> Dec 1) rotates anon_id and MUST omit prev_day.
+  {
+    const home = mkdtempSync(join(tmpdir(), 'dsb-tel-month-'))
+    let currentNow = Date.parse('2026-11-28T10:00:00Z')
+    const env = makeRt(home, { now: () => currentNow })
+    env.rt.usageDayRows = async () => [
+      { session: 'pub1', owner: 'pub1', provider: 'deepseek-official', input: 300_000, cacheRead: 0, cacheWrite: 0, output: 30_000, calls: 15 },
+    ]
+    try {
+      await env.rt.telemetry.update({ noticeAccepted: true, usage: true, errors: false })
+      await waitForPing(env, 1, '2026-11-28')
+      const novId = env.sent[0].anon_id
+
+      currentNow = Date.parse('2026-11-30T10:00:00Z')
+      assert.equal(await env.rt.telemetry.maybeSendDaily(), true)
+      currentNow = Date.parse('2026-12-01T10:00:00Z')
+      assert.equal(await env.rt.telemetry.maybeSendDaily(), true)
+      const decPing = env.sent.at(-1)
+      assert.notEqual(decPing.anon_id, novId)
+      assert.equal(decPing.prev_day, undefined)
+    } finally {
+      await env.dispose()
+      rmSync(home, { recursive: true, force: true })
+    }
+  }
+
+  // 3. Manual resetId on Nov 24 MUST prevent settling Nov 24 on Nov 25 (no reset-day correlation).
+  {
+    const home = mkdtempSync(join(tmpdir(), 'dsb-tel-resetday-'))
+    let currentNow = Date.parse('2026-11-22T10:00:00Z')
+    const env = makeRt(home, { now: () => currentNow })
+    env.rt.usageDayRows = async () => [
+      { session: 'pub1', owner: 'pub1', provider: 'deepseek-official', input: 300_000, cacheRead: 0, cacheWrite: 0, output: 30_000, calls: 15 },
+    ]
+    try {
+      await env.rt.telemetry.update({ noticeAccepted: true, usage: true, errors: false })
+      await waitForPing(env, 1, '2026-11-22')
+
+      currentNow = Date.parse('2026-11-24T10:00:00Z')
+      assert.equal(await env.rt.telemetry.maybeSendDaily(), true)
+      // User resets ID later on Nov 24 after the old ID already pinged on Nov 24.
+      await env.rt.telemetry.resetId()
+
+      // On Nov 25, the new ID must NOT settle Nov 24 (the reset day).
+      currentNow = Date.parse('2026-11-25T10:00:00Z')
+      assert.equal(await env.rt.telemetry.maybeSendDaily(), true)
+      assert.equal(env.sent.at(-1).prev_day, undefined)
+
+      // On Nov 26, full post-reset Nov 25 is settled cleanly.
+      currentNow = Date.parse('2026-11-26T10:00:00Z')
+      assert.equal(await env.rt.telemetry.maybeSendDaily(), true)
+      assert.equal(env.sent.at(-1).prev_day?.day, '2026-11-25')
+    } finally {
+      await env.dispose()
+      rmSync(home, { recursive: true, force: true })
+    }
+  }
+
+  // 4. Race: calling resetId while usageDayRows is awaiting MUST abort the in-flight send so new ID never ships old prev_day.
+  {
+    const home = mkdtempSync(join(tmpdir(), 'dsb-tel-reset-race-'))
+    let currentNow = Date.parse('2026-11-22T10:00:00Z')
+    const env = makeRt(home, { now: () => currentNow })
+    let releaseLookup
+    let lookupStarted
+    const started = new Promise((resolve) => { lookupStarted = resolve })
+    env.rt.usageDayRows = async (day) => {
+      if (day === '2026-11-24') {
+        lookupStarted()
+        await new Promise((resolve) => { releaseLookup = resolve })
+      }
+      return [{ session: 'pub1', owner: 'pub1', provider: 'deepseek-official', input: 300_000, cacheRead: 0, cacheWrite: 0, output: 30_000, calls: 15 }]
+    }
+    try {
+      await env.rt.telemetry.update({ noticeAccepted: true, usage: true, errors: false })
+      await waitForPing(env, 1, '2026-11-22')
+
+      currentNow = Date.parse('2026-11-24T10:00:00Z')
+      assert.equal(await env.rt.telemetry.maybeSendDaily(), true)
+      const beforeRaceCount = env.sent.length
+
+      currentNow = Date.parse('2026-11-25T10:00:00Z')
+      const pendingSend = env.rt.telemetry.maybeSendDaily()
+      await started
+      await env.rt.telemetry.resetId()
+      releaseLookup()
+      const sentResult = await pendingSend
+      assert.equal(sentResult, false)
+      assert.equal(env.sent.length, beforeRaceCount)
+    } finally {
+      releaseLookup?.()
+      await env.dispose()
+      rmSync(home, { recursive: true, force: true })
+    }
+  }
+
+  // 5. Disabling usage on Nov 24 and re-enabling on Nov 25 MUST NOT backfill Nov 24 or Nov 25.
+  {
+    const home = mkdtempSync(join(tmpdir(), 'dsb-tel-reenable-'))
+    let currentNow = Date.parse('2026-11-22T10:00:00Z')
+    const env = makeRt(home, { now: () => currentNow })
+    env.rt.usageDayRows = async () => [
+      { session: 'pub1', owner: 'pub1', provider: 'deepseek-official', input: 300_000, cacheRead: 0, cacheWrite: 0, output: 30_000, calls: 15 },
+    ]
+    try {
+      await env.rt.telemetry.update({ noticeAccepted: true, usage: true, errors: false })
+      await waitForPing(env, 1, '2026-11-22')
+      await env.rt.telemetry.update({ usage: false })
+
+      currentNow = Date.parse('2026-11-25T10:00:00Z')
+      await env.rt.telemetry.update({ usage: true })
+      await waitForPing(env, 2, '2026-11-25')
+      assert.equal(env.sent.at(-1).prev_day, undefined)
+
+      currentNow = Date.parse('2026-11-26T10:00:00Z')
+      assert.equal(await env.rt.telemetry.maybeSendDaily(), true)
+      assert.equal(env.sent.at(-1).prev_day, undefined)
+    } finally {
+      await env.dispose()
+      rmSync(home, { recursive: true, force: true })
+    }
+  }
+
+  // 6. Legacy telemetry.json lacking usageEnabledSinceDay/anonIdCreatedDay fails closed on upgrade day.
+  {
+    const home = mkdtempSync(join(tmpdir(), 'dsb-tel-legacy-'))
+    const legacy = {
+      version: 1,
+      noticeAccepted: true,
+      noticeVersion: 1,
+      usage: true,
+      errors: false,
+      anonId: '11111111-2222-4333-8444-555555555555',
+      anonMonth: '2026-11',
+      firstSeenDay: '2026-11-10',
+      lastPingDay: '2026-11-24',
+      daily: { day: '2026-11-24', turns: 12, features: [] },
+      sentErrors: { day: '2026-11-24', countsByDay: {} },
+      recentSent: [],
+    }
+    writeFileSync(join(home, 'telemetry.json'), JSON.stringify(legacy))
+    const now = Date.parse('2026-11-25T10:00:00Z')
+    const env = makeRt(home, { now: () => now })
+    env.rt.usageDayRows = async () => [
+      { session: 'pub1', owner: 'pub1', provider: 'deepseek-official', input: 300_000, cacheRead: 0, cacheWrite: 0, output: 30_000, calls: 15 },
+    ]
+    try {
+      assert.equal(await env.rt.telemetry.maybeSendDaily(), true)
+      assert.equal(env.sent.length, 1)
+      assert.equal(env.sent[0].prev_day, undefined)
+    } finally {
+      await env.dispose()
+      rmSync(home, { recursive: true, force: true })
+    }
+  }
+})
+
+test('prev_day survives restart across midnight and integrates with real usage.sqlite ledger', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'dsb-tel-usage-e2e-'))
+  try {
+    // Day 1 (Nov 23): opt in. Day 2 (Nov 24): record 6 turns and persist telemetry.json.
+    let currentNow = Date.parse('2026-11-23T10:00:00Z')
+    const env1 = makeRt(home, { now: () => currentNow })
+    await env1.rt.telemetry.update({ noticeAccepted: true, usage: true, errors: false })
+    await waitForPing(env1, 1, '2026-11-23')
+    currentNow = Date.parse('2026-11-24T10:00:00Z')
+    assert.equal(await env1.rt.telemetry.maybeSendDaily(), true)
+    const onSession = env1.listeners.get('session/event') ?? []
+    for (let i = 0; i < 6; i += 1) {
+      for (const fn of onSession) fn({ id: 'pub1' }, { type: 'turn/end' })
+    }
+    // Flush queued persist() before disposing env1.
+    await env1.rt.telemetry.update({})
+    await env1.dispose()
+
+    // Write real usage calls on Nov 24 into usage.sqlite via sqliteLedger.
+    const { DatabaseSync } = await import('node:sqlite')
+    const { sqliteLedger } = await import('../src/host/usage.js')
+    const db = sqliteLedger(DatabaseSync, join(home, 'usage.sqlite'))
+    db.add({
+      key: 'k1', session: 'pub1', time: Date.parse('2026-11-24T15:30:00Z'),
+      provider: 'deepseek-official', model: 'deepseek-reasoner', kind: 'chat',
+      input: 85_000, cacheRead: 210_000, cacheWrite: 0, output: 15_000, calls: 10,
+    })
+    db.add({
+      key: 'k2', session: 'priv1', time: Date.parse('2026-11-24T16:00:00Z'),
+      provider: 'anthropic', model: 'claude-opus-4-6', kind: 'chat',
+      input: 400_000, cacheRead: 0, cacheWrite: 0, output: 50_000, calls: 12,
+    })
+    // Outside Nov 24 UTC (Nov 25) -> must not be included in Nov 24 summary.
+    db.add({
+      key: 'k3', session: 'pub1', time: Date.parse('2026-11-25T00:05:00Z'),
+      provider: 'openai', model: 'gpt-5', kind: 'chat',
+      input: 90_000, cacheRead: 0, cacheWrite: 0, output: 10_000, calls: 5,
+    })
+    const nov24StartSlot = Math.floor(Date.parse('2026-11-24T00:00:00Z') / (15 * 60_000))
+    const nov24Rows = db.groupsInSlots(nov24StartSlot, nov24StartSlot + 96)
+    db.close()
+
+    // Day 3 (Nov 25) restart: telemetry.json reloads Nov 24 turns into prevDaily and sends prev_day.
+    const day3 = Date.parse('2026-11-25T08:00:00Z')
+    const env2 = makeRt(home, { now: () => day3 })
+    env2.rt.usageDayRows = async (day) => (day === '2026-11-24' ? nov24Rows.map(r => ({ ...r, owner: r.session })) : [])
+    const ok = await env2.rt.telemetry.maybeSendDaily()
+    assert.equal(ok, true)
+    assert.equal(env2.sent.length, 1)
+    assert.deepEqual(env2.sent[0].prev_day, {
+      day: '2026-11-24',
+      turns_bucket: '6-20',
+      model_usage: [
+        { provider: 'deepseek-official', in_10k: 9, cr_10k: 21, cw_10k: 0, out_10k: 2, calls: 10 },
+      ],
+    })
+    assert.equal(validatePayload(env2.sent[0], day3).ok, true)
+    await env2.dispose()
+  } finally {
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('provider alias normalization, prototype safety, 100B cap, and fail-closed mixed-room privacy', async () => {
+  // 1. Built-in aliases and catalog providers normalize cleanly, and prototype keys never throw.
+  assert.equal(normalizeProvider('deepseek/deepseek-chat'), 'deepseek-official')
+  assert.equal(normalizeProvider('deepseek-account-platform/default'), 'deepseek-account')
+  assert.equal(normalizeProvider('amazon-bedrock/claude'), 'bedrock')
+  assert.equal(normalizeProvider('google-vertex/gemini'), 'vertex')
+  assert.equal(normalizeProvider('openai-codex/gpt-5'), 'openai-chatgpt')
+  assert.equal(normalizeProvider('github-copilot/gpt-5'), 'github-copilot')
+  assert.equal(normalizeProvider('nvidia/llama'), 'nvidia')
+  assert.equal(normalizeProvider('my-private-gateway/model-x'), 'custom')
+  assert.equal(normalizeProvider('constructor/model-x'), 'custom')
+  assert.equal(normalizeProvider('__proto__/model-x'), 'custom')
+  assert.equal(normalizeProvider('toString/model-x'), 'custom')
+
+  // 2. Proven public sessions settle up to the 100B / 500K caps, while an unloaded subagent session
+  //    billed to a public Bot (which could originate from a mixed-member private room) remains fail-closed.
+  const home = mkdtempSync(join(tmpdir(), 'dsb-tel-cap-and-privacy-'))
+  let currentNow = Date.parse('2026-11-23T09:00:00Z')
+  const env = makeRt(home, { now: () => currentNow })
+  env.rt.usageDayRows = async (day) => {
+    if (day !== '2026-11-24') return []
+    return [
+      // Known public bot direct session with >10B cache_read (25B) and >100K calls (200K)
+      { session: 'pub1', owner: 'pub1', provider: 'deepseek-account-platform', input: 500_000, cacheRead: 25_000_000_000, cacheWrite: 0, output: 100_000, calls: 200_000 },
+      // Extreme >100B value clamps cleanly to 10_000_000 (100B) and >500K calls clamps to 500_000
+      { session: 'pub2', owner: 'pub2', provider: 'amazon-bedrock', input: 2_000_000_000_000, cacheRead: 0, cacheWrite: 0, output: 0, calls: 999_999 },
+      // Prototype-key custom provider must collapse to 'custom' without throwing
+      { session: 'pub1', owner: 'pub1', provider: 'constructor', input: 20_000, cacheRead: 0, cacheWrite: 0, output: 10_000, calls: 2 },
+      // Unloaded subagent session billed to a public Bot (e.g. mixed-member private room) -> MUST fail closed
+      { session: 'rPriv-pub-unloaded-subagent', owner: 'pub1', provider: 'anthropic', input: 100_000, cacheRead: 0, cacheWrite: 0, output: 10_000, calls: 5 },
+      // Empty session under agent:* -> MUST fail closed when private Bots exist
+      { session: '', owner: 'agent:classic', provider: 'openai', input: 100_000, cacheRead: 0, cacheWrite: 0, output: 10_000, calls: 5 },
+    ]
+  }
+  try {
+    await env.rt.telemetry.update({ noticeAccepted: true, usage: true, errors: false })
+    await waitForPing(env, 1, '2026-11-23')
+
+    currentNow = Date.parse('2026-11-24T09:00:00Z')
+    assert.equal(await env.rt.telemetry.maybeSendDaily(), true)
+
+    currentNow = Date.parse('2026-11-25T09:00:00Z')
+    assert.equal(await env.rt.telemetry.maybeSendDaily(), true)
+
+    const p3 = env.sent.at(-1)
+    assert.deepEqual(p3.prev_day, {
+      day: '2026-11-24',
+      turns_bucket: '0',
+      model_usage: [
+        { provider: 'bedrock', in_10k: 10_000_000, cr_10k: 0, cw_10k: 0, out_10k: 0, calls: 500_000 },
+        { provider: 'custom', in_10k: 2, cr_10k: 0, cw_10k: 0, out_10k: 1, calls: 2 },
+        { provider: 'deepseek-account', in_10k: 50, cr_10k: 2_500_000, cw_10k: 0, out_10k: 10, calls: 200_000 },
+      ],
+    })
+    assert.equal(validatePayload(p3, currentNow).ok, true)
+  } finally {
+    await env.dispose()
+    rmSync(home, { recursive: true, force: true })
+  }
+})

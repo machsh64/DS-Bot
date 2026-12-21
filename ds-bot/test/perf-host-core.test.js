@@ -1964,8 +1964,9 @@ test('mobile.js bounds string-only avatarRef cache with dispose cleanup and cach
   await ctx.dispose()
 })
 
-test('feed.js refreshes updatedAt on non-text chunks, protects active rt.live turns, evicts orphans, and clears taps on dispose', async (t) => {
+test('feed.js refreshes updatedAt on non-text chunks, protects active rt.live turns, evicts orphans with an end frame, and clears taps on dispose', async (t) => {
   const ctx = fakeContext()
+  const released = []
   const rt = {
     ctx,
     state: seedState(),
@@ -1974,6 +1975,7 @@ test('feed.js refreshes updatedAt on non-text chunks, protects active rt.live tu
     selfOf: id => id,
     onSaved: () => () => {},
     displayItems: () => [],
+    onSessionReleased: listener => { released.push(listener); return () => {} },
   }
   installFeed(rt)
   t.after(() => ctx.dispose())
@@ -1981,6 +1983,11 @@ test('feed.js refreshes updatedAt on non-text chunks, protects active rt.live tu
   const [onStream] = ctx.listeners.get('agent/assistant-stream')
   const [onStatus] = ctx.listeners.get('agent/status')
   const [onDisposed] = ctx.listeners.get('agent/disposed')
+
+  // An attempt that goes away without its own `end` frame still tells a subscriber that has it.
+  const told = []
+  rt.feedTap((ev, data) => { if (ev === 'stream' && data.phase === 'end') told.push(data) })
+  const endsOf = attemptId => told.filter(item => item.attemptId === attemptId)
 
   const replayedStreams = () => {
     const out = []
@@ -1993,14 +2000,23 @@ test('feed.js refreshes updatedAt on non-text chunks, protects active rt.live tu
   onStream({ agent: { id: 'a' }, frame: { type: 'start', attemptId: 'att-1', turn: 1 } })
   onStream({ agent: { id: 'a' }, frame: { type: 'chunk', attemptId: 'att-1', chunk: { type: 'text-delta', text: 'hi' } } })
   onStatus({ agent: { id: 'a' }, status: 'idle' })
+  assert.deepEqual(endsOf('att-1'), [{ botId: 'a', sessionId: 'a', attemptId: 'att-1', phase: 'end' }])
   assert.deepEqual(replayedStreams(), [])
 
   // 2. Evict on agent/disposed.
   onStream({ agent: { id: 'b' }, frame: { type: 'start', attemptId: 'att-2', turn: 1 } })
   onDisposed({ agent: { id: 'b' } })
+  assert.deepEqual(endsOf('att-2'), [{ botId: 'b', sessionId: 'b', attemptId: 'att-2', phase: 'end' }])
   assert.deepEqual(replayedStreams(), [])
 
-  // 3. thinking-delta refreshes updatedAt so entry survives past original 5-min window.
+  // 3. Evict when the Session is released.
+  assert.equal(released.length, 1)
+  onStream({ agent: { id: 'b' }, frame: { type: 'start', attemptId: 'att-3', turn: 2 } })
+  released[0]('b')
+  assert.deepEqual(endsOf('att-3'), [{ botId: 'b', sessionId: 'b', attemptId: 'att-3', phase: 'end' }])
+  assert.deepEqual(replayedStreams(), [])
+
+  // 4. thinking-delta refreshes updatedAt so entry survives past original 5-min window.
   t.mock.timers.enable({ apis: ['Date'] })
   onStream({ agent: { id: 'a' }, frame: { type: 'start', attemptId: 'att-think', turn: 2 } })
   t.mock.timers.tick(4 * 60_000)
@@ -2008,21 +2024,168 @@ test('feed.js refreshes updatedAt on non-text chunks, protects active rt.live tu
   t.mock.timers.tick(2 * 60_000) // 6 min since start, only 2 min since thinking-delta!
   assert.equal(replayedStreams().some(item => item.attemptId === 'att-think'), true, 'thinking-delta must refresh updatedAt')
 
-  // 4. Active rt.live turn is NOT evicted even after >5 min of total silence!
+  // 5. Active rt.live turn is NOT evicted even after >5 min of total silence!
   rt.live.set('a', { turn: 2 })
   t.mock.timers.tick(6 * 60_000)
   assert.equal(replayedStreams().some(item => item.attemptId === 'att-think'), true, 'active rt.live turn must not be evicted past WRITING_TTL_MS')
+  assert.deepEqual(endsOf('att-think'), [])
 
-  // 5. Once rt.live turn clears, truly orphaned entry past 5 min IS evicted.
+  // 6. Once rt.live turn clears, truly orphaned entry past 5 min IS evicted: the subscriber
+  // that had it is told, and a new one has nothing to replay.
   rt.live.delete('a')
   assert.deepEqual(replayedStreams(), [])
+  assert.deepEqual(endsOf('att-think'), [{ botId: 'a', sessionId: 'a', attemptId: 'att-think', phase: 'end' }])
 
-  // 6. Taps cleared on dispose.
+  // 7. Taps cleared on dispose.
   const tapEvents = []
   rt.feedTap((ev, data) => tapEvents.push([ev, data]))
   await ctx.dispose()
   rt.publishFeed('live', {})
   assert.equal(tapEvents.length, 0)
+})
+
+test('feed.js opens a subscriber at hello, with no eviction frame before it', async (t) => {
+  const ctx = fakeContext()
+  const rt = {
+    ctx,
+    state: seedState(),
+    live: new Map(),
+    chatOwners: new Map([['a', 'a']]),
+    selfOf: id => id,
+    onSaved: () => () => {},
+    displayItems: () => [],
+  }
+  installFeed(rt)
+  t.after(() => ctx.dispose())
+  const [onStream] = ctx.listeners.get('agent/assistant-stream')
+  t.mock.timers.enable({ apis: ['Date'] })
+  onStream({ agent: { id: 'a' }, frame: { type: 'start', attemptId: 'stale', turn: 1 } })
+  onStream({ agent: { id: 'a' }, frame: { type: 'chunk', attemptId: 'stale', chunk: { type: 'text-delta', text: 'old' } } })
+  t.mock.timers.tick(6 * 60_000)
+  const told = []
+  rt.feedTap((ev, data) => { if (ev === 'stream') told.push(data) })
+  const seen = []
+  const off = rt.subscribeFeed((event, data) => { seen.push([event, data]) })
+  off()
+  // The eviction still reaches the subscriber that had the attempt; this one starts at hello.
+  assert.deepEqual(told, [{ botId: 'a', sessionId: 'a', attemptId: 'stale', phase: 'end' }])
+  assert.equal(seen[0][0], 'hello')
+  assert.equal(seen.some(([event]) => event === 'stream'), false)
+})
+
+test('feed.js holds live events that arrive while it replays a snapshot, so none is lost or precedes hello', async (t) => {
+  const ctx = fakeContext()
+  const rt = {
+    ctx,
+    state: seedState(),
+    live: new Map(),
+    chatOwners: new Map([['a', 'a']]),
+    selfOf: id => id,
+    onSaved: () => () => {},
+    displayItems: () => [],
+  }
+  installFeed(rt)
+  t.after(() => ctx.dispose())
+  const [onStream] = ctx.listeners.get('agent/assistant-stream')
+  onStream({ agent: { id: 'a' }, frame: { type: 'start', attemptId: 'writing', turn: 1 } })
+  onStream({ agent: { id: 'a' }, frame: { type: 'chunk', attemptId: 'writing', chunk: { type: 'text-delta', text: 'half' } } })
+  const seen = []
+  const off = rt.subscribeFeed((event, data) => {
+    seen.push([event, data])
+    // An event of its own arrives while the snapshot is still being replayed.
+    if (event === 'hello') rt.publishFeed('live', {})
+  })
+  off()
+  assert.deepEqual(seen.map(([event]) => event), ['hello', 'stream', 'stream', 'live'])
+  assert.deepEqual(seen[1][1], { botId: 'a', sessionId: 'a', attemptId: 'writing', phase: 'start' })
+  assert.deepEqual(seen[2][1], { botId: 'a', sessionId: 'a', attemptId: 'writing', text: 'half' })
+})
+
+test('feed.js sends a chunk that arrives during hello once: it is a live event, not part of the snapshot', async (t) => {
+  const ctx = fakeContext()
+  const rt = {
+    ctx,
+    state: seedState(),
+    live: new Map(),
+    chatOwners: new Map([['a', 'a']]),
+    selfOf: id => id,
+    onSaved: () => () => {},
+    displayItems: () => [],
+  }
+  installFeed(rt)
+  t.after(() => ctx.dispose())
+  const [onStream] = ctx.listeners.get('agent/assistant-stream')
+  onStream({ agent: { id: 'a' }, frame: { type: 'start', attemptId: 'writing', turn: 1 } })
+  onStream({ agent: { id: 'a' }, frame: { type: 'chunk', attemptId: 'writing', chunk: { type: 'text-delta', text: 'half' } } })
+  const seen = []
+  const off = rt.subscribeFeed((event, data) => {
+    seen.push([event, data])
+    if (event !== 'hello') return
+    // The reply keeps coming while the handshake is delivered.
+    onStream({ agent: { id: 'a' }, frame: { type: 'chunk', attemptId: 'writing', chunk: { type: 'text-delta', text: ' and more' } } })
+  })
+  off()
+  const texts = seen.filter(([event]) => event === 'stream').map(([, data]) => data.text).filter(Boolean)
+  assert.deepEqual(texts, ['half', ' and more'])
+  assert.deepEqual(seen.map(([event]) => event), ['hello', 'stream', 'stream', 'stream'])
+})
+
+test('feed.js subscribeFeed drains held events in strict FIFO order even when draining publishes synchronously', async (t) => {
+  const ctx = fakeContext()
+  const rt = {
+    ctx,
+    state: seedState(),
+    live: new Map(),
+    chatOwners: new Map([['a', 'a']]),
+    selfOf: id => id,
+    onSaved: () => () => {},
+    displayItems: () => [],
+  }
+  installFeed(rt)
+  t.after(() => ctx.dispose())
+  const seen = []
+  const off = rt.subscribeFeed((event, data) => {
+    seen.push(event === 'hello' ? 'hello' : data?.tag)
+    if (event === 'hello') {
+      rt.publishFeed('live', { tag: 'first' })
+      rt.publishFeed('live', { tag: 'second' })
+    } else if (data?.tag === 'first') {
+      // Must queue behind already-held `second` instead of overtaking it.
+      rt.publishFeed('live', { tag: 'third' })
+    }
+  })
+  off()
+  assert.deepEqual(seen, ['hello', 'first', 'second', 'third'])
+})
+
+test('feed.js replayFeed prunes stale attempts and replays live writing attempts', async (t) => {
+  const ctx = fakeContext()
+  const rt = {
+    ctx,
+    state: seedState(),
+    live: new Map(),
+    chatOwners: new Map([['a', 'a']]),
+    selfOf: id => id,
+    onSaved: () => () => {},
+    displayItems: () => [],
+  }
+  installFeed(rt)
+  t.after(() => ctx.dispose())
+  const [onStream] = ctx.listeners.get('agent/assistant-stream')
+  t.mock.timers.enable({ apis: ['Date'] })
+  onStream({ agent: { id: 'a' }, frame: { type: 'start', attemptId: 'stale', turn: 1 } })
+  onStream({ agent: { id: 'a' }, frame: { type: 'chunk', attemptId: 'stale', chunk: { type: 'text-delta', text: 'old' } } })
+  t.mock.timers.tick(6 * 60_000)
+  onStream({ agent: { id: 'a' }, frame: { type: 'start', attemptId: 'fresh', turn: 2 } })
+  onStream({ agent: { id: 'a' }, frame: { type: 'chunk', attemptId: 'fresh', chunk: { type: 'text-delta', text: 'live' } } })
+
+  const replayed = []
+  rt.replayFeed((event, data) => replayed.push([event, data]))
+  assert.equal(replayed[0][0], 'hello')
+  assert.deepEqual(replayed.slice(1), [
+    ['stream', { botId: 'a', sessionId: 'a', attemptId: 'fresh', phase: 'start' }],
+    ['stream', { botId: 'a', sessionId: 'a', attemptId: 'fresh', text: 'live' }],
+  ])
 })
 
 test('approvals.js removes abort listeners on normal settle and cleans up pending/listeners on dispose', async () => {

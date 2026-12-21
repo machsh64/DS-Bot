@@ -48,7 +48,7 @@ function labelForDef(def, classic = false) {
   return def.labelVars ? t(key, def.labelVars) : t(key)
 }
 
-export function ShortcutsPage({ roster, actions, surfaceMode = 'bot', Section, Row, store = shortcutsStore }) {
+export function ShortcutsPage({ roster, actions, surfaceMode = 'bot', Section, Row, store = shortcutsStore, resetFilterToken = 0 }) {
   const overrides = useShortcutOverrides(store)
   const mac = isMacPlatform()
   const classic = surfaceMode === 'agent'
@@ -61,6 +61,7 @@ export function ShortcutsPage({ roster, actions, surfaceMode = 'bot', Section, R
   const hasGroupSearch = !classic
 
   const [query, setQuery] = useState('')
+  useEffect(() => { if (resetFilterToken) setQuery('') }, [resetFilterToken])
   const [recordingId, setRecordingId] = useState(null)
   const [notice, setNotice] = useState(null) // { id, kind: 'conflict' | 'error', conflict?, binding?, fromReset?, message? }
   const recordingRef = useRef(null)
@@ -228,8 +229,8 @@ export function ShortcutsPage({ roster, actions, surfaceMode = 'bot', Section, R
       ...(classic ? [] : [{ id: 'fixed:mention', label: t('Mention a Bot'), caps: ['@'] }]),
       { id: 'fixed:commands', label: t('Commands'), caps: ['/'] },
       { id: 'fixed:stop-esc', label: t('Stop generating'), caps: ['Esc', 'Esc'] },
-      { id: 'fixed:approval-allow', label: t('Allow approval (card focused)'), caps: ['Enter'] },
-      { id: 'fixed:approval-reject', label: t('Reject approval (card focused)'), caps: ['Esc'] },
+      { id: 'fixed:approval-allow', label: t('Approve focused card'), caps: ['Enter'] },
+      { id: 'fixed:approval-reject', label: t('Reject focused card'), caps: ['Esc'] },
       { id: 'fixed:close-active', label: t('Close active tab or overlay'), caps: [modCap, 'W'] },
       { id: 'fixed:escape', label: t('Close dialog or menu'), caps: ['Esc'] },
     ]
@@ -310,7 +311,7 @@ export function ShortcutsPage({ roster, actions, surfaceMode = 'bot', Section, R
         const isRecording = recordingId === def.id
         const rowNotice = notice?.id === def.id ? notice : null
         const label = labelForDef(def, classic)
-        return h('div', { key: def.id, className: 'bt-sc-item', 'data-shortcut-row': def.id },
+        return h('div', { key: def.id, className: 'bt-sc-item', 'data-shortcut-row': def.id, 'data-setting': `shortcut:${def.id}` },
           h(Row, {
             label: h('span', { className: 'bt-sc-name' },
               label,

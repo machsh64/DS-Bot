@@ -10,7 +10,7 @@ Connectors provide user-managed OAuth, API-key, or custom MCP integrations share
   - Built-in catalog definitions (`CATALOG` in `catalog.js`, including `github`, `mail`, and OAuth / API-key / keyless remote services), plus custom connectors keyed by `customId`.
   - IDE MCP import discovers `claude_desktop_config.json`, `~/.cursor/mcp.json`, and VS Code `mcp.json` when initiated in Settings.
 - **Bot Tools & Per-Bot Filtering:**
-  - `list_connectors` inspects configured connectors and connection status.
+  - `list_connectors` inspects configured connectors, connection status, and per-Bot availability (pass `bot` to inspect one visible Bot).
   - `request_connector` (callable in the Bot's own chat only) asks the user to authorize/connect a needed service in `Settings → Connect → Connectors`.
   - `offFor` hides connector tools (`mcp__<id>__*` and `mail_*`) from Bots that should not access a connector.
 - **Loopback Gateway (`gateway.js`):**
@@ -97,6 +97,6 @@ When registering a bundled skill provider (modeled on `ds-bot/src/host/maintenan
 ### 5. Desktop App Profile, UI/Theme Plugins & Offline Install
 
 - The Desktop App owns profile `'ds-bot'` (`app/src/profile.mjs`), where `claimBundles(dir)` places `BUNDLES = ['@deepseek-ai/dsh-base', 'dsbot-engine', '@deepseek-ai/dsh-experimental-voice-input-bundle', 'ds-bot']` first and preserves user-added plugins afterward.
-- DSH Web frontend entries (`dsh.client`, `@deepseek-ai/dsh-client-ui-theme`, `--dsw-*` skins) do not mount in the Desktop App's own frontend (`app/ui/`). Host tools and custom `cordis.patch.yml` plugins still run and appear in **Settings → Plugins → Engine plugins**.
-- For Desktop UI extensions or custom skins, use **Settings → Appearance** (custom themes / VS Code theme import / `--bt-*` CSS), drop a `manifest.json` (theme JSON or ESM `entry`) into `<DSH_HOME>/ui-plugins/<name>/`, or declare `"dsBot": { "ui": ... }` in an enabled bundle's `package.json`.
+- Enabled third-party DSH Web client bundles (`dsh.client` with `platform: "web"` and `exports["./client"]`) lazy-load in the Desktop App through `app/ui/src/dsh-client-bridge.js`, which maps `--dsw-*` tokens onto `--bt-*` and provides a Cordis-compatible context. Host tools and custom `cordis.patch.yml` plugins appear in **Settings → Plugins**.
+- For native Desktop Side App tabs (`sidebar.right.pane.tab`), UI extensions, or zero-JS themes, see `references/side-apps-and-ui-plugins.md`: drop a `manifest.json` (theme JSON or ESM `entry`) into `<DSH_HOME>/ui-plugins/<name>/` (behind user consent in **Settings → Plugins**), or declare `"dsBot": { "ui": ... }` in an enabled bundle's `package.json`.
 - To install, remove, or enable/disable a DSH plugin live: call `plugin_manager` (`action: 'list_bundles'` first, then `'install_bundle'` / `'remove_bundle'` / `'set_bundle'`; the user approves the inline card, and if the host runs without HMR, tell the user to restart DS Bot when `restart-required` is returned). Only fall back to stopping DSH and running `dsh plugin --profile <profile> add <package-or-tarball>` + `pnpm why @deepseek-ai/` + `npx ds-bot doctor --home <DSH_HOME>` when `pluginManager` is unavailable.

@@ -64,6 +64,7 @@ export function registerSideApp(spec) {
   if (typeof spec.render === 'function') entry.render = spec.render
   if (typeof spec.onOpen === 'function') entry.onOpen = spec.onOpen
   if (typeof spec.pluginId === 'string' && spec.pluginId) entry.pluginId = spec.pluginId
+  if (spec.teamOnly === true) entry.teamOnly = true
   registry.set(id, entry)
   notify()
   let active = true
@@ -90,7 +91,8 @@ export const getSideApp = id => (typeof id === 'string' ? registry.get(id) : und
 export const listSideApps = () => [...registry.values()].sort((a, b) => a.order - b.order || a.id.localeCompare(b.id))
 export const isSideApp = id => typeof id === 'string' && registry.has(id)
 export const isFileApp = id => getSideApp(id)?.files === true
-export const menuSideApps = () => listSideApps().filter(app => app.source === 'plugin' && !app.files && typeof app.render === 'function')
+export const isSideAppAvailable = (app, { hasSubjectDetails = true } = {}) => Boolean(app && (!app.teamOnly || hasSubjectDetails))
+export const menuSideApps = (options) => listSideApps().filter(app => (app.source === 'plugin' || app.menu === true) && !app.files && typeof app.render === 'function' && isSideAppAvailable(app, options))
 export function fileAppForPath(filePath) {
   const ext = /[^./\\](\.[^./\\]+)$/.exec(String(filePath ?? '').trim().toLowerCase())?.[1]
   return ext ? listSideApps().find(app => app.files && app.extensions?.includes(ext)) : undefined

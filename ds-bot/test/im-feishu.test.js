@@ -342,6 +342,85 @@ test('send drops blank lines at the start and end of the text', async (t) => {
   assert.equal(JSON.parse(posts[0].params.content).text, 'first\n\nsecond')
 })
 
+test('sendFile uploads a file as a stream and posts its file_key', async (t) => {
+  const bytes = Buffer.from('quarterly report\n')
+  const fake = await scriptableFeishu(({ req, res, json, canned }) => {
+    if (canned()) return
+    if (req.url === '/open-apis/im/v1/files') {
+      json({ code: 0, data: { file_key: 'file_v3_1' } })
+      return
+    }
+    if (req.url.startsWith('/open-apis/im/v1/messages?')) {
+      json({ code: 0, data: { message_id: 'om_file' } })
+      return
+    }
+    res.writeHead(404)
+    res.end()
+  })
+  t.after(() => fake.close())
+  const { handle } = await boot(t, fake)
+  assert.equal(feishu.fileMaxBytes, 20 * 1024 * 1024, 'the shared outbound pipeline sees the Feishu file size cap')
+  const result = await handle.sendFile({ key: 'oc_1', kind: 'direct' }, {
+    data: bytes,
+    mediaType: 'text/plain',
+    name: 'report.txt',
+  })
+  assert.deepEqual(result, { messageId: 'om_file' })
+  const upload = fake.calls.find(call => call.path === '/open-apis/im/v1/files')
+  assert.ok(upload, 'file upload called')
+  assert.equal(upload.method, 'POST')
+  assert.match(upload.headers['content-type'], /^multipart\/form-data; boundary=/)
+  const multipart = upload.body.toString('utf8')
+  assert.match(multipart, /name="file_type"\r\n\r\nstream\r\n/)
+  assert.match(multipart, /name="file_name"\r\n\r\nreport\.txt\r\n/)
+  assert.match(multipart, /filename="report\.txt"/)
+  assert.match(multipart, /content-type: text\/plain/i)
+  assert.ok(multipart.includes('quarterly report\n'))
+  const post = fake.calls.find(call => call.path.startsWith('/open-apis/im/v1/messages?'))
+  assert.equal(post.params.receive_id, 'oc_1')
+  assert.equal(post.params.msg_type, 'file')
+  assert.deepEqual(JSON.parse(post.params.content), { file_key: 'file_v3_1' })
+})
+
+test('sendFile refuses empty and over-limit files before touching the wire', async (t) => {
+  const fake = await scriptableFeishu(({ res, canned }) => {
+    if (canned()) return
+    res.writeHead(404)
+    res.end()
+  })
+  t.after(() => fake.close())
+  const { handle } = await boot(t, fake)
+  const before = fake.calls.length
+  await assert.rejects(
+    () => handle.sendFile({ key: 'oc_1', kind: 'direct' }, { data: Buffer.alloc(0), name: 'empty.pdf' }),
+    error => error.permanent === true && /Empty file/.test(error.message),
+  )
+  await assert.rejects(
+    () => handle.sendFile({ key: 'oc_1', kind: 'direct' }, { data: Buffer.alloc(feishu.fileMaxBytes + 1), name: 'big.bin' }),
+    error => error.permanent === true && /too large/i.test(error.message),
+  )
+  assert.equal(fake.calls.length, before, 'size validation made no request')
+})
+
+test('a refused file upload is permanent and never posts a file message', async (t) => {
+  const fake = await scriptableFeishu(({ req, res, json, canned }) => {
+    if (canned()) return
+    if (req.url === '/open-apis/im/v1/files') {
+      json({ code: 99991672, msg: 'no im:resource permission' }, { status: 400 })
+      return
+    }
+    res.writeHead(404)
+    res.end()
+  })
+  t.after(() => fake.close())
+  const { handle } = await boot(t, fake)
+  const error = await outcomeOf(handle.sendFile({ key: 'oc_1', kind: 'direct' }, { data: Buffer.from('x'), name: 'a.txt' }))
+  assert.equal(error.status, 400)
+  assert.equal(error.permanent, true)
+  assert.match(error.message, /no im:resource permission/)
+  assert.equal(fake.calls.some(call => call.path.startsWith('/open-apis/im/v1/messages?')), false, 'no message is posted')
+})
+
 test('a dropped socket rediscovers the endpoint while OpenAPI calls still renew expired tokens', async (t) => {
   const fake = await fakeFeishu()
   const handle = feishu.connect(FIELDS, env(fake), { onMessage: () => {}, onAction: () => {}, onStatus: () => {} })
@@ -1239,4 +1318,499 @@ test('a stalled gateway endpoint lookup times out without stop() and the retry r
   }
   await runCase('head')
   await runCase('body')
+})
+
+// ---- outbound timeout, abort and Retry-After classification -----------------
+// Sends go through a scriptable OpenAPI: the token, identity and discovery
+// endpoints answer canned good responses unless the test overrides them, and
+// everything else is the test's own responder — the shape timeout, abort and
+// refusal classification is checked against. These run a real loopback server
+// so the deadlines are exercised against genuine sockets, not in-memory mocks.
+async function scriptableFeishu(respond) {
+  const calls = []
+  const wss = await fakeWsServer({ onSocket() {} })
+  const json = res => (body, { status = 200, headers } = {}) => {
+    res.writeHead(status, { 'content-type': 'application/json', ...headers })
+    res.end(JSON.stringify(body))
+  }
+  const http = createServer((req, res) => {
+    const chunks = []
+    req.on('data', chunk => chunks.push(chunk))
+    req.on('end', () => {
+      // The image upload is multipart, not JSON: only the JSON endpoints parse.
+      let params = {}
+      try { params = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') } catch { /* multipart or empty */ }
+      calls.push({ method: req.method, path: req.url, params, headers: req.headers, body: Buffer.concat(chunks) })
+      const canned = () => {
+        if (req.url === '/open-apis/auth/v3/tenant_access_token/internal') {
+          json(res)({ code: 0, tenant_access_token: `fs-tok-${calls.length}`, expire: 7200 })
+          return true
+        }
+        if (req.url === '/open-apis/bot/v3/info') {
+          json(res)({ code: 0, bot: { open_id: 'ou_bot', app_name: 'fakebot' } })
+          return true
+        }
+        if (req.url === '/callback/ws/endpoint') {
+          json(res)({ code: 0, msg: 'success', data: { URL: wss.url, ClientConfig: { PingInterval: 90 } } })
+          return true
+        }
+        return false
+      }
+      respond({ req, res, params, json: json(res), canned })
+    })
+  })
+  await new Promise(resolve => http.listen(0, '127.0.0.1', resolve))
+  return {
+    api: `http://127.0.0.1:${http.address().port}`,
+    calls,
+    close: () => { wss.close(); http.closeAllConnections?.(); http.close() },
+  }
+}
+
+const scriptableEnv = (fake, extra = {}) => ({
+  fetch: globalThis.fetch,
+  WebSocket: globalThis.WebSocket,
+  config: { api: fake.api, ...extra },
+  runtime: { get: () => ({}), set: () => {} },
+  log: { warn: () => {} },
+})
+
+const boot = async (t, fake, extra = {}) => {
+  const statuses = []
+  const handle = feishu.connect(FIELDS, scriptableEnv(fake, extra), {
+    onMessage() {}, onAction() {}, onStatus: status => statuses.push(status),
+  })
+  t.after(() => { handle.stop(); fake.close() })
+  assert.equal(await until(() => statuses.some(status => status.state === 'ready'), 120), true, 'the connection reaches ready')
+  return { handle, statuses }
+}
+
+const outcomeOf = promise => promise.then(
+  () => ({ resolved: true }),
+  error => error,
+)
+
+// The POST that puts a message into a chat may have landed when its answer
+// never arrives: retrying would post twice, so the timeout is unknown, while a
+// stop() that interrupts the same hung send stays retryable for replay.
+test('a message POST that never answers times out as unknown, never a retryable failure', async (t) => {
+  const fake = await scriptableFeishu(({ req, res, canned }) => {
+    if (canned()) return
+    if (req.url.startsWith('/open-apis/im/v1/messages?')) return // accepted, never answered
+    res.writeHead(404)
+    res.end()
+  })
+  t.after(() => fake.close())
+  const { handle } = await boot(t, fake, { fetchTimeoutMs: 150 })
+  const error = await outcomeOf(handle.send({ key: 'oc_1', kind: 'direct' }, { text: 'hi' }))
+  assert.equal(error.resolved, undefined)
+  assert.equal(error.unknown, true, 'a timed-out delivery is unknown so the queue drops instead of duplicating it')
+  assert.notEqual(error.permanent, true)
+  assert.notEqual(error.stopped, true)
+  assert.match(error.message, /did not answer/i)
+})
+
+test('stop() interrupting a hung message POST rejects retryably, without stopped or unknown', async (t) => {
+  const fake = await scriptableFeishu(({ req, res, canned }) => {
+    if (canned()) return
+    if (req.url.startsWith('/open-apis/im/v1/messages?')) return // accepted, never answered
+    res.writeHead(404)
+    res.end()
+  })
+  t.after(() => fake.close())
+  const { handle } = await boot(t, fake, { fetchTimeoutMs: 60_000 })
+  const pending = outcomeOf(handle.send({ key: 'oc_1', kind: 'direct' }, { text: 'hi' }))
+  assert.equal(await until(() => fake.calls.some(call => call.path.startsWith('/open-apis/im/v1/messages?')), 60), true, 'the message POST is in flight')
+  handle.stop()
+  const error = await pending
+  assert.equal(error.resolved, undefined)
+  assert.match(error.message, /stopped before delivery/)
+  assert.notEqual(error.stopped, true, 'an in-flight send interrupted by stop() is preserved for replay, not dropped')
+  assert.notEqual(error.unknown, true)
+  assert.notEqual(error.permanent, true)
+})
+
+test('send, sendImage, sendFile and edit after stop() reject with stopped before touching the wire', async (t) => {
+  const fake = await scriptableFeishu(({ res, canned }) => {
+    if (canned()) return
+    res.writeHead(404)
+    res.end()
+  })
+  t.after(() => fake.close())
+  const { handle } = await boot(t, fake)
+  handle.stop()
+  const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1])
+  for (const call of [
+    () => handle.send({ key: 'oc_1', kind: 'direct' }, { text: 'hi' }),
+    () => handle.sendImage({ key: 'oc_1', kind: 'direct' }, { data: png, mediaType: 'image/png', name: 'x.png' }),
+    () => handle.sendFile({ key: 'oc_1', kind: 'direct' }, { data: Buffer.from('x'), name: 'a.txt' }),
+    () => handle.edit({ key: 'oc_1', kind: 'direct' }, 'om_1', { text: 'hi' }),
+  ]) {
+    const error = await outcomeOf(call())
+    assert.equal(error.stopped, true, 'a send after stop() carries stopped so the core drops it')
+  }
+  assert.equal(fake.calls.some(entry => entry.path.startsWith('/open-apis/im/v1/messages')), false, 'nothing reached the wire after stop()')
+})
+
+test('an HTTP 2xx message answer whose body stalls or breaks is unknown, because delivery cannot be told', async (t) => {
+  for (const [variant, answer] of [
+    ['stalled', (res) => {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.write('{"code":0,"data":{"message_id":"om_x')
+      res.flushHeaders()
+    }],
+    ['invalid', (res) => {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end('{broken json')
+    }],
+  ]) {
+    const fake = await scriptableFeishu(({ req, res, canned }) => {
+      if (canned()) return
+      if (req.url.startsWith('/open-apis/im/v1/messages?')) { answer(res); return }
+      res.writeHead(404)
+      res.end()
+    })
+    t.after(() => fake.close())
+    const { handle } = await boot(t, fake, { fetchTimeoutMs: 150 })
+    const error = await outcomeOf(handle.send({ key: 'oc_1', kind: 'direct' }, { text: 'hi' }))
+    assert.equal(error.unknown, true, `[${variant}] a 2xx without a readable verdict is unknown — the message may be posted`)
+    assert.notEqual(error.permanent, true)
+    assert.notEqual(error.stopped, true)
+    handle.stop()
+  }
+})
+
+test('a non-2xx message answer whose body stalls keeps its definite rejection and Retry-After hint', async (t) => {
+  for (const [status, headers, permanent] of [
+    [429, { 'retry-after': '2' }, false],
+    [502, {}, false],
+    [403, {}, true],
+  ]) {
+    const fake = await scriptableFeishu(({ req, res, canned }) => {
+      if (canned()) return
+      if (req.url.startsWith('/open-apis/im/v1/messages?')) {
+        res.writeHead(status, { 'content-type': 'application/json', ...headers })
+        res.write('{"msg":"truncated')
+        res.flushHeaders()
+        return
+      }
+      res.writeHead(404)
+      res.end()
+    })
+    t.after(() => fake.close())
+    const { handle } = await boot(t, fake, { fetchTimeoutMs: 150 })
+    const error = await outcomeOf(handle.send({ key: 'oc_1', kind: 'direct' }, { text: 'hi' }))
+    assert.equal(error.resolved, undefined)
+    assert.notEqual(error.unknown, true, `[${status}] a definite refusal is never unknown, even when its body cannot be read`)
+    assert.equal(error.status, status)
+    assert.equal(error.permanent, permanent)
+    if (status === 429) assert.equal(error.retryAfter, 2, 'the parsed Retry-After hint survives the stalled body')
+    handle.stop()
+  }
+})
+
+test('Retry-After is numeric seconds or a future HTTP-date — absent, zero, malformed or past is no hint', async (t) => {
+  let retryAfterHeader
+  const fake = await scriptableFeishu(({ req, res, json, canned }) => {
+    if (canned()) return
+    if (req.url.startsWith('/open-apis/im/v1/messages?')) {
+      json({ msg: 'rate limited' }, { status: 429, headers: retryAfterHeader === undefined ? {} : { 'retry-after': retryAfterHeader } })
+      return
+    }
+    res.writeHead(404)
+    res.end()
+  })
+  t.after(() => fake.close())
+  const { handle } = await boot(t, fake)
+  const send = async () => outcomeOf(handle.send({ key: 'oc_1', kind: 'direct' }, { text: 'hi' }))
+  retryAfterHeader = '3'
+  assert.equal((await send()).retryAfter, 3, 'numeric seconds parse')
+  retryAfterHeader = undefined
+  assert.equal((await send()).retryAfter, undefined, 'a missing header is no hint, not the zero Number(null) used to produce')
+  retryAfterHeader = '0'
+  assert.equal((await send()).retryAfter, undefined, 'zero is no positive hint')
+  retryAfterHeader = 'not-a-date'
+  assert.equal((await send()).retryAfter, undefined, 'a malformed header is no hint, not NaN')
+  retryAfterHeader = new Date(Date.now() - 30_000).toUTCString()
+  assert.equal((await send()).retryAfter, undefined, 'a date in the past is no hint')
+  retryAfterHeader = new Date(Date.now() + 3_000).toUTCString()
+  const hinted = (await send()).retryAfter
+  assert.ok(hinted > 0 && hinted <= 3.5, `an HTTP-date becomes a positive delta in seconds, got ${hinted}`)
+  for (const error of [await send()]) {
+    assert.equal(error.status, 429)
+    assert.equal(error.permanent, false, 'a 429 stays retryable')
+  }
+})
+
+test('a permanent refusal carries no Retry-After steering hint', async (t) => {
+  const fake = await scriptableFeishu(({ req, res, json, canned }) => {
+    if (canned()) return
+    if (req.url.startsWith('/open-apis/im/v1/messages?')) {
+      json({ msg: 'forbidden' }, { status: 403, headers: { 'retry-after': '2' } })
+      return
+    }
+    res.writeHead(404)
+    res.end()
+  })
+  t.after(() => fake.close())
+  const { handle } = await boot(t, fake)
+  const error = await outcomeOf(handle.send({ key: 'oc_1', kind: 'direct' }, { text: 'hi' }))
+  assert.equal(error.permanent, true)
+  assert.equal(error.retryAfter, undefined, 'a permanent error is not retried, so the hint would only mislead')
+})
+
+// The image upload posts nothing into any chat: a timeout there is plainly
+// retryable. Only the message POST behind a successful upload can duplicate.
+test('a file upload timeout is retryable, while a hung final file send is unknown', async (t) => {
+  let hangUpload = true
+  const fake = await scriptableFeishu(({ req, res, json, canned }) => {
+    if (canned()) return
+    if (req.url === '/open-apis/im/v1/files') {
+      if (hangUpload) return // accepted, never answered
+      json({ code: 0, data: { file_key: 'file_v3_hung' } })
+      return
+    }
+    if (req.url.startsWith('/open-apis/im/v1/messages?')) return // accepted, never answered
+    res.writeHead(404)
+    res.end()
+  })
+  t.after(() => fake.close())
+  const { handle } = await boot(t, fake, { fetchTimeoutMs: 150 })
+  const file = { data: Buffer.from('hello'), mediaType: 'text/plain', name: 'x.txt' }
+  const uploadTimeout = await outcomeOf(handle.sendFile({ key: 'oc_1', kind: 'direct' }, file))
+  assert.equal(uploadTimeout.unknown, undefined, 'the upload itself cannot duplicate a message, so its timeout stays retryable')
+  assert.equal(uploadTimeout.name, 'TimeoutError')
+  assert.notEqual(uploadTimeout.permanent, true)
+  hangUpload = false
+  const sendTimeout = await outcomeOf(handle.sendFile({ key: 'oc_1', kind: 'direct' }, file))
+  assert.equal(sendTimeout.unknown, true, 'the file message POST behind the upload is a delivery: its timeout is unknown')
+})
+
+test('an image upload timeout is retryable, while a hung final image send is unknown', async (t) => {
+  let hangUpload = true
+  const fake = await scriptableFeishu(({ req, res, json, canned }) => {
+    if (canned()) return
+    if (req.url === '/open-apis/im/v1/images') {
+      if (hangUpload) return // accepted, never answered
+      json({ code: 0, data: { image_key: 'img_v3_hung' } })
+      return
+    }
+    if (req.url.startsWith('/open-apis/im/v1/messages?')) return // accepted, never answered
+    res.writeHead(404)
+    res.end()
+  })
+  t.after(() => fake.close())
+  const { handle } = await boot(t, fake, { fetchTimeoutMs: 150 })
+  const png = { data: Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1]), mediaType: 'image/png', name: 'x.png' }
+  const uploadTimeout = await outcomeOf(handle.sendImage({ key: 'oc_1', kind: 'direct' }, png))
+  assert.equal(uploadTimeout.unknown, undefined, 'the upload itself cannot duplicate a message, so its timeout stays retryable')
+  assert.equal(uploadTimeout.name, 'TimeoutError')
+  assert.notEqual(uploadTimeout.permanent, true)
+  hangUpload = false
+  const sendTimeout = await outcomeOf(handle.sendImage({ key: 'oc_1', kind: 'direct' }, png))
+  assert.equal(sendTimeout.unknown, true, 'the image message POST behind the upload is a delivery: its timeout is unknown')
+})
+
+test('an image upload 429 carries the parsed Retry-After hint and never a NaN or zero one', async (t) => {
+  let retryAfterHeader
+  const fake = await scriptableFeishu(({ req, res, json, canned }) => {
+    if (canned()) return
+    if (req.url === '/open-apis/im/v1/images') {
+      json({ msg: 'rate limited' }, { status: 429, headers: retryAfterHeader === undefined ? {} : { 'retry-after': retryAfterHeader } })
+      return
+    }
+    res.writeHead(404)
+    res.end()
+  })
+  t.after(() => fake.close())
+  const { handle } = await boot(t, fake)
+  const png = { data: Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1]), mediaType: 'image/png', name: 'x.png' }
+  retryAfterHeader = undefined
+  const missing = await outcomeOf(handle.sendImage({ key: 'oc_1', kind: 'direct' }, png))
+  assert.equal(missing.status, 429)
+  assert.equal(missing.retryAfter, undefined, 'no header is no hint — Number(null) used to turn this into a zero wait')
+  retryAfterHeader = 'junk'
+  const malformed = await outcomeOf(handle.sendImage({ key: 'oc_1', kind: 'direct' }, png))
+  assert.equal(malformed.retryAfter, undefined, 'a malformed header is no hint — Number() used to turn this into NaN')
+  retryAfterHeader = '4'
+  const hinted = await outcomeOf(handle.sendImage({ key: 'oc_1', kind: 'direct' }, png))
+  assert.equal(hinted.retryAfter, 4)
+})
+
+test('an edit PATCH timeout stays retryable because overwriting one message is idempotent', async (t) => {
+  const fake = await scriptableFeishu(({ req, res, canned }) => {
+    if (canned()) return
+    if (req.method === 'PATCH' && req.url.startsWith('/open-apis/im/v1/messages/')) return // accepted, never answered
+    res.writeHead(404)
+    res.end()
+  })
+  t.after(() => fake.close())
+  const { handle } = await boot(t, fake, { fetchTimeoutMs: 150 })
+  const error = await outcomeOf(handle.edit({ key: 'oc_1', kind: 'direct' }, 'om_1', { text: 'hi' }))
+  assert.equal(error.name, 'TimeoutError')
+  assert.notEqual(error.unknown, true, 'a PATCH repeats the same content, so retrying it can never duplicate')
+  assert.notEqual(error.permanent, true)
+})
+
+// The token endpoint got the same bounding as the sends: a stalled socket used
+// to pin the single-flight refresh forever, blocking every outbound send and
+// inbound download behind it, and stop() could not abort it.
+test('check() on a stalled tenant token endpoint times out instead of hanging forever', async (t) => {
+  const fake = await scriptableFeishu(({ req, res }) => {
+    if (req.url === '/open-apis/auth/v3/tenant_access_token/internal') return // accepted, never answered
+    res.writeHead(404)
+    res.end()
+  })
+  t.after(() => fake.close())
+  const started = Date.now()
+  const error = await outcomeOf(feishu.check(FIELDS, scriptableEnv(fake, { fetchTimeoutMs: 150 })))
+  assert.ok(Date.now() - started < 5_000, 'the token lookup died with its deadline, not with the OS')
+  assert.equal(error.name, 'TimeoutError')
+  assert.notEqual(error.permanent, true, 'a token timeout is the service, not the credentials')
+})
+
+test('stop() aborts an in-flight tenant token refresh and the send behind it rejects retryably', async (t) => {
+  const state = { tokens: 0, closed: 0 }
+  const fake = await scriptableFeishu(({ req, res, json, canned }) => {
+    if (req.url === '/open-apis/auth/v3/tenant_access_token/internal') {
+      state.tokens += 1
+      if (state.tokens === 1) { json({ code: 0, tenant_access_token: 'fs-tok-1', expire: 7200 }); return }
+      res.on('close', () => { state.closed += 1 })
+      return // the refresh is accepted and never answered
+    }
+    if (canned()) return
+    res.writeHead(404)
+    res.end()
+  })
+  t.after(() => fake.close())
+  const { handle } = await boot(t, fake, { fetchTimeoutMs: 60_000 })
+  // Two hours later the cached token is dead: the send has to refresh it first,
+  // and that refresh hangs on the wire.
+  const realNow = Date.now
+  Date.now = () => realNow() + 7_300_000
+  t.after(() => { Date.now = realNow })
+  const pending = outcomeOf(handle.send({ key: 'oc_1', kind: 'direct' }, { text: 'hi' }))
+  assert.equal(await until(() => state.tokens >= 2, 60), true, 'the token refresh is in flight')
+  handle.stop()
+  const error = await pending
+  assert.equal(error.resolved, undefined)
+  assert.match(error.message, /stopped before delivery/)
+  assert.notEqual(error.stopped, true)
+  assert.notEqual(error.unknown, true, 'the refresh hangs before any message POST, so nothing is unknown')
+  assert.equal(await until(() => state.closed >= 1, 60), true, 'stop() aborted the hanging refresh instead of leaving it pinned')
+})
+
+test('a malformed expire string does not pin the tenant token forever', async (t) => {
+  const state = { tokens: 0 }
+  const fake = await scriptableFeishu(({ req, res, json, canned }) => {
+    if (req.url === '/open-apis/auth/v3/tenant_access_token/internal') {
+      state.tokens += 1
+      json({ code: 0, tenant_access_token: `fs-tok-${state.tokens}`, expire: 'abc' })
+      return
+    }
+    if (canned()) return
+    if (req.url.startsWith('/open-apis/im/v1/messages?')) {
+      json({ code: 0, data: { message_id: 'om_x' } })
+      return
+    }
+    res.writeHead(404)
+    res.end()
+  })
+  t.after(() => fake.close())
+  const { handle } = await boot(t, fake)
+  await handle.send({ key: 'oc_1', kind: 'direct' }, { text: 'first' })
+  assert.equal(state.tokens, 1)
+  // Two hours later the token must count as expired even though its expire
+  // field never parsed: Math.max(60, NaN) is NaN, and NaN never goes stale.
+  const realNow = Date.now
+  Date.now = () => realNow() + 7_300_000
+  t.after(() => { Date.now = realNow })
+  await handle.send({ key: 'oc_1', kind: 'direct' }, { text: 'second' })
+  assert.equal(state.tokens, 2, 'the malformed-expiry token is refreshed instead of trusted forever')
+})
+
+test('stop() racing a stalled HTTP 200 delivery body keeps unknown: true for send and sendImage', async (t) => {
+  const runCase = async (kind) => {
+    const fake = await scriptableFeishu(({ req, res, json, canned }) => {
+      if (canned()) return
+      if (req.url === '/open-apis/im/v1/images') {
+        json({ code: 0, data: { image_key: 'img_stalled_200' } })
+        return
+      }
+      if (req.url.startsWith('/open-apis/im/v1/messages?')) {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.write('{"code":0,"data":{"message_id":"om_maybe"')
+        return
+      }
+      res.writeHead(404)
+      res.end()
+    })
+    t.after(() => fake.close())
+    let headersArrived
+    const sawHeaders = new Promise(resolve => { headersArrived = resolve })
+    const base = scriptableEnv(fake, { fetchTimeoutMs: 60_000 })
+    const observingFetch = async (url, init) => {
+      const response = await base.fetch(url, init)
+      if (String(url).includes('/open-apis/im/v1/messages?')) headersArrived()
+      return response
+    }
+    const statuses = []
+    const handle = feishu.connect(FIELDS, { ...base, fetch: observingFetch }, {
+      onMessage() {}, onAction() {}, onStatus: status => statuses.push(status),
+    })
+    t.after(() => handle.stop())
+    assert.equal(await until(() => statuses.some(status => status.state === 'ready'), 120), true)
+    const png = { data: Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1]), mediaType: 'image/png', name: 'x.png' }
+    const started = Date.now()
+    const pending = outcomeOf(kind === 'image'
+      ? handle.sendImage({ key: 'oc_1', kind: 'direct' }, png)
+      : handle.send({ key: 'oc_1', kind: 'direct' }, { text: 'hi' }))
+    await sawHeaders
+    handle.stop()
+    const error = await pending
+    assert.ok(Date.now() - started < 5_000, `[${kind}] resolved via stop() abort rather than the 60 s deadline`)
+    assert.equal(error.unknown, true, `[${kind}] 2xx headers already arrived, so stop() cannot turn delivery back into a retryable replay`)
+    assert.notEqual(error.stopped, true)
+    assert.notEqual(error.permanent, true)
+    assert.ok(error.cause !== undefined)
+  }
+  await runCase('text')
+  await runCase('image')
+})
+
+test('a mid-body socket reset on an HTTP 200 delivery reply is classified unknown: true', async (t) => {
+  let activeRes
+  let headersArrived
+  const sawHeaders = new Promise(resolve => { headersArrived = resolve })
+  const fake = await scriptableFeishu(({ req, res, canned }) => {
+    if (canned()) return
+    if (req.url.startsWith('/open-apis/im/v1/messages?')) {
+      activeRes = res
+      res.writeHead(200, { 'content-type': 'application/json', 'content-length': '64' })
+      res.write('{"code":0,"data":')
+      return
+    }
+    res.writeHead(404)
+    res.end()
+  })
+  t.after(() => fake.close())
+  const base = scriptableEnv(fake, { fetchTimeoutMs: 60_000 })
+  const observingFetch = async (url, init) => {
+    const response = await base.fetch(url, init)
+    if (String(url).includes('/open-apis/im/v1/messages?')) headersArrived()
+    return response
+  }
+  const statuses = []
+  const handle = feishu.connect(FIELDS, { ...base, fetch: observingFetch }, {
+    onMessage() {}, onAction() {}, onStatus: status => statuses.push(status),
+  })
+  t.after(() => handle.stop())
+  assert.equal(await until(() => statuses.some(status => status.state === 'ready'), 120), true)
+  const pending = outcomeOf(handle.send({ key: 'oc_1', kind: 'direct' }, { text: 'hi' }))
+  await sawHeaders
+  activeRes.socket.destroy()
+  const error = await pending
+  assert.equal(error.unknown, true, 'a TCP reset mid-2xx-body leaves delivery outcome unknown instead of double-posting')
+  assert.notEqual(error.permanent, true)
+  assert.ok(error.cause instanceof Error)
 })

@@ -24,13 +24,19 @@ For each feature on the map, write the path to check it: the steps a user takes,
 Write the result as a skill with:
 
 - a description that names the project and says when to use it;
-- a "Start" section with the exact commands to run the app;
+- a "Start" section with the exact startup, health check and cleanup steps;
 - the feature map;
 - the checks, each linked to its line on the map;
 - a "Known problems" section for setup traps you hit.
 
-Show the draft to the user and save it only when they agree.
+## 5. Try the skill before handing it over
 
-## 5. Keep it current
+In the isolated test setup, follow the draft from startup through cleanup. Confirm the app is ready, exercise at least one mapped user path on the intended interface, and save evidence outside anything cleanup removes. After cleanup, check that the evidence still opens and that test processes stopped. Record the version, exact steps or command, expected and observed result, and evidence location. Mark paths you did not run as unverified; if you could not exercise any path on the intended interface, label the skill a draft.
+
+Show the skill and evidence to the user. Save the skill only when they agree.
+
+## 6. Keep it current
 
 When a feature changes, update its line and its check in the same piece of work. When a check found a real bug, keep the check. When a setup step changed, fix the "Start" section.
+
+When reviewing the map, compare it with the current implementation and rerun the affected paths. Fix stale instructions, but report a product regression separately rather than weakening the expected result to match it. Say which paths you did not check.

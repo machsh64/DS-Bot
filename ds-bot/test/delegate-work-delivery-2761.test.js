@@ -187,6 +187,28 @@ test('#2761: normal when="now" delegation to idle Bot dispatches and returns del
   assert.equal(rig.agents.get('dm-b').calls.filter(([k]) => k === 'followup').length, 1)
 })
 
+test('#3973: manual new part in a Main Bot DM explains an outstanding delegation after the reply', async (t) => {
+  const { rt, agents, emit, delegate } = await createRig(t)
+  const chief = agents.get('dm-a')
+  const startNewPart = () => rt.recoverNewPart('a', chief.id, { manual: true, clean: true })
+
+  chief.status = 'running'
+  await emit(chief.id, 'turn/start', { turn: 1 })
+  await emit(chief.id, 'user/message', { content: [{ type: 'text', text: 'Ask Writer to audit the flow.' }], source: { kind: 'user' } })
+  assert.match(await delegate({ to: 'Writer', goal: 'Audit the flow' }), /^Delegated work/)
+  assert.equal(rt.coordDb.listWaits({ workId: 'fg:a', kind: 'call', status: 'open' }).length, 1)
+  await assert.rejects(startNewPart, /Wait for the current turn to finish/)
+
+  await emit(chief.id, 'assistant/message', { message: { role: 'assistant', content: [{ type: 'text', text: 'I delegated the audit to Writer.' }] } })
+  chief.status = 'idle'
+  await emit(chief.id, 'turn/end', { turn: 1, reason: { kind: 'completed' } })
+
+  await assert.rejects(startNewPart, {
+    message: 'Wait for the delegated work to finish before starting a new part',
+  })
+  assert.equal(rt.chatOf('a'), chief.id)
+})
+
 test('#2761: pre-enqueue EIO reports queued-for-retry instead of delegated and auto-retries on schedulerRetryInitialMs', async (t) => {
   const rig = await createRig(t, { retryInitialMs: 30 })
   let failWriter = true

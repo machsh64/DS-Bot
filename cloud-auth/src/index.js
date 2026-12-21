@@ -11,6 +11,22 @@ import {
   verifyPkceS256,
 } from './crypto.js'
 import {
+  DSBOT_FAVICON_SVG,
+  htmlResponse,
+  preferredLang,
+  renderErrorPage,
+  renderMobileHandoffPage,
+} from './oauth-pages.js'
+import {
+  DEVICE_GRANT_TYPE,
+  handleDeviceOAuthCallback,
+  handleDeviceStart,
+  handleDeviceTokenExchange,
+  handleDeviceVerifyGet,
+  handleDeviceVerifyPost,
+  revokeUserDeviceSessions,
+} from './device-auth.js'
+import {
   handleOAuth2AuthorizeGet,
   handleOAuth2AuthorizePost,
   handleOAuth2IdpCallback,
@@ -25,7 +41,7 @@ import { getProvider, listConfiguredProviders } from './providers.js'
 const MAX_BODY_BYTES = 16 * 1024
 const AUTH_REQUEST_TTL_MS = 10 * 60_000
 const AUTH_CODE_TTL_MS = 2 * 60_000
-const ACCESS_TOKEN_TTL_SEC = 15 * 60
+const ACCESS_TOKEN_TTL_SEC = 60 * 60
 const REFRESH_TOKEN_TTL_MS = 30 * 24 * 60 * 60 * 1000
 const DEFAULT_AUDIENCE = 'dsbot-cloud'
 const DEFAULT_MOBILE_REDIRECTS = ['dsbot://auth/callback']
@@ -450,6 +466,10 @@ async function handleOAuthStart(request, env, providerId, nowMs) {
   return redirectResponse(authorizeUrl)
 }
 
+function wantsHtml(request) {
+  return (request.headers.get('accept') ?? '').toLowerCase().includes('text/html')
+}
+
 async function handleOAuthCallback(request, env, providerId, nowMs, fetchFn) {
   const provider = getProvider(providerId)
   if (!provider || !provider.isConfigured(env)) {
@@ -462,19 +482,34 @@ async function handleOAuthCallback(request, env, providerId, nowMs, fetchFn) {
   const upstreamError = url.searchParams.get('error')
   const upstreamCode = url.searchParams.get('code') ?? ''
 
-  if (state === '') return jsonResponse({ error: 'invalid_state' }, { status: 400, request, env })
+  const invalidStateResponse = () => {
+    if (wantsHtml(request)) {
+      const lang = preferredLang(request)
+      return htmlResponse(renderErrorPage({
+        title: lang === 'zh' ? '登录链接已失效' : 'Sign-in link expired',
+        message: lang === 'zh'
+          ? '该登录回调已使用或已过期，请返回 DS Bot 重新发起登录。'
+          : 'This sign-in callback has already been used or expired. Return to DS Bot and try again.',
+        code: 'invalid_state',
+        lang,
+      }), { status: 400, extraHeaders: { 'referrer-policy': 'no-referrer' } })
+    }
+    return jsonResponse({ error: 'invalid_state' }, { status: 400, request, env })
+  }
+
+  if (state === '') return invalidStateResponse()
 
   const authReq = await env.DB.prepare(
     'SELECT state, provider, client_type, redirect_uri, client_state, code_challenge, expires_at FROM auth_requests WHERE state = ?',
   ).bind(state).first()
 
   if (!authReq || authReq.provider !== provider.id) {
-    return jsonResponse({ error: 'invalid_state' }, { status: 400, request, env })
+    return invalidStateResponse()
   }
 
   const consumed = await env.DB.prepare('DELETE FROM auth_requests WHERE state = ?').bind(state).run()
   if ((consumed?.meta?.changes ?? 0) !== 1) {
-    return jsonResponse({ error: 'invalid_state' }, { status: 400, request, env })
+    return invalidStateResponse()
   }
 
   if (authReq.client_type === 'oauth_idp') {
@@ -490,26 +525,60 @@ async function handleOAuthCallback(request, env, providerId, nowMs, fetchFn) {
     })
   }
 
+  if (authReq.client_type === 'device') {
+    return handleDeviceOAuthCallback(request, env, {
+      authReq,
+      provider,
+      upstreamError,
+      upstreamCode,
+      issuer: resolveIssuer(request, env),
+      nowMs,
+      fetchFn,
+      upsertIdentity,
+    })
+  }
+
+  const finishClientCallback = (params, { ok, errorCode = '' }) => {
+    const targetUrl = appendRedirectParams(authReq.redirect_uri, params)
+    if (authReq.client_type === 'mobile' && wantsHtml(request)) {
+      const scriptNonce = randomToken(16)
+      return htmlResponse(renderMobileHandoffPage({
+        ok,
+        targetUrl,
+        allowedRedirectUri: authReq.redirect_uri,
+        providerLabel: provider.label,
+        errorCode,
+        lang: preferredLang(request),
+        scriptNonce,
+      }), {
+        status: 200,
+        scriptNonce,
+        extraHeaders: { 'referrer-policy': 'no-referrer' },
+      })
+    }
+    return redirectResponse(targetUrl)
+  }
+
   if (authReq.expires_at < nowMs) {
-    return redirectResponse(appendRedirectParams(authReq.redirect_uri, {
+    return finishClientCallback({
       error: 'expired_state',
       state: authReq.client_state,
-    }))
+    }, { ok: false, errorCode: 'expired_state' })
   }
 
   if (upstreamError) {
     const safeError = upstreamError === 'access_denied' ? 'access_denied' : 'provider_error'
-    return redirectResponse(appendRedirectParams(authReq.redirect_uri, {
+    return finishClientCallback({
       error: safeError,
       state: authReq.client_state,
-    }))
+    }, { ok: false, errorCode: safeError })
   }
 
   if (upstreamCode === '') {
-    return redirectResponse(appendRedirectParams(authReq.redirect_uri, {
+    return finishClientCallback({
       error: 'provider_error',
       state: authReq.client_state,
-    }))
+    }, { ok: false, errorCode: 'provider_error' })
   }
 
   const issuer = resolveIssuer(request, env)
@@ -518,10 +587,10 @@ async function handleOAuthCallback(request, env, providerId, nowMs, fetchFn) {
   try {
     profile = await provider.exchangeAndFetchProfile(env, { code: upstreamCode, callbackUrl, fetchFn })
   } catch {
-    return redirectResponse(appendRedirectParams(authReq.redirect_uri, {
+    return finishClientCallback({
       error: 'provider_error',
       state: authReq.client_state,
-    }))
+    }, { ok: false, errorCode: 'provider_error' })
   }
 
   const nowIso = new Date(nowMs).toISOString()
@@ -546,16 +615,16 @@ async function handleOAuthCallback(request, env, providerId, nowMs, fetchFn) {
       nowIso,
     ).run()
   } catch {
-    return redirectResponse(appendRedirectParams(authReq.redirect_uri, {
+    return finishClientCallback({
       error: 'server_error',
       state: authReq.client_state,
-    }))
+    }, { ok: false, errorCode: 'server_error' })
   }
 
-  return redirectResponse(appendRedirectParams(authReq.redirect_uri, {
+  return finishClientCallback({
     code: oneTimeCode,
     state: authReq.client_state,
-  }))
+  }, { ok: true })
 }
 
 async function handleToken(request, env, nowMs) {
@@ -678,6 +747,19 @@ async function handleToken(request, env, nowMs) {
     return jsonResponse(tokens, { status: 200, request, env })
   }
 
+  if (grantType === DEVICE_GRANT_TYPE) {
+    return handleDeviceTokenExchange(body, env, {
+      request,
+      issuer,
+      audience,
+      signing,
+      nowMs,
+      jsonResponse,
+      loadUserSummary,
+      issueSessionTokens,
+    })
+  }
+
   return jsonResponse({ error: 'unsupported_grant_type' }, { status: 400, request, env })
 }
 
@@ -737,6 +819,7 @@ async function handleLogout(request, env, nowMs) {
       'UPDATE refresh_tokens SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL',
     ).bind(nowIso, verified.claims.sub).run()
     await revokeUserBrowserSessions(env.DB, verified.claims.sub, nowIso)
+    await revokeUserDeviceSessions(env.DB, verified.claims.sub, nowIso)
     return jsonResponse({ ok: true }, { status: 200, request, env })
   }
 
@@ -751,8 +834,41 @@ async function handleLogout(request, env, nowMs) {
   return jsonResponse({ ok: true }, { status: 200, request, env })
 }
 
-export async function handleRequest(request, env, { nowMs = Date.now(), fetchFn = fetch } = {}) {
-  const url = new URL(request.url)
+function isBrowserRoute(pathname) {
+  return pathname === '/oauth2/authorize'
+    || pathname === '/v1/device/verify'
+    || /^\/v1\/oauth\/[a-z0-9_-]+\/start$/.test(pathname)
+    || /^\/oauth\/[a-z0-9_-]+\/callback$/.test(pathname)
+    || /^\/oauth2\/login\/[a-z0-9_-]+$/.test(pathname)
+}
+
+function serviceUnavailableResponse(request, env, pathname) {
+  if (isBrowserRoute(pathname) && wantsHtml(request)) {
+    const lang = preferredLang(request)
+    return htmlResponse(renderErrorPage({
+      title: lang === 'zh' ? '登录服务暂时不可用' : 'Sign-in temporarily unavailable',
+      message: lang === 'zh'
+        ? '账号服务当前繁忙或正在维护，请稍后返回 DS Bot 重试。'
+        : 'The account service is temporarily unavailable. Please wait a moment and try again from DS Bot.',
+      code: 'temporarily_unavailable',
+      lang,
+    }), {
+      status: 503,
+      extraHeaders: {
+        'referrer-policy': 'no-referrer',
+        'retry-after': '60',
+      },
+    })
+  }
+  return jsonResponse({ error: 'temporarily_unavailable' }, {
+    status: 503,
+    request,
+    env,
+    extraHeaders: { 'retry-after': '60' },
+  })
+}
+
+async function routeRequest(request, env, url, { nowMs, fetchFn }) {
 
   if (request.method === 'OPTIONS') {
     const cors = corsHeaders(request, env)
@@ -763,6 +879,17 @@ export async function handleRequest(request, env, { nowMs = Date.now(), fetchFn 
     return new Response('ok\n', {
       status: 200,
       headers: { ...BASE_SECURITY_HEADERS, 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' },
+    })
+  }
+
+  if (request.method === 'GET' && url.pathname === '/dsbot-icon.svg') {
+    return new Response(DSBOT_FAVICON_SVG, {
+      status: 200,
+      headers: {
+        ...BASE_SECURITY_HEADERS,
+        'content-type': 'image/svg+xml; charset=utf-8',
+        'cache-control': 'public, max-age=86400',
+      },
     })
   }
 
@@ -809,6 +936,32 @@ export async function handleRequest(request, env, { nowMs = Date.now(), fetchFn 
   const startMatch = url.pathname.match(/^\/v1\/oauth\/([a-z0-9_-]+)\/start$/)
   if (request.method === 'GET' && startMatch) {
     return enforceWriteQuota('oauth-start') ?? handleOAuthStart(request, env, startMatch[1], nowMs)
+  }
+
+  if (url.pathname === '/v1/device/start') {
+    if (request.method !== 'POST') return new Response(null, { status: 405, headers: { allow: 'POST' } })
+    return enforceWriteQuota('device-start') ?? handleDeviceStart(request, env, {
+      issuer: resolveIssuer(request, env),
+      nowMs,
+      readBoundedJson,
+      jsonResponse,
+    })
+  }
+
+  if (url.pathname === '/v1/device/verify') {
+    if (request.method === 'GET') {
+      return handleDeviceVerifyGet(request, env, {
+        issuer: resolveIssuer(request, env),
+        nowMs,
+      })
+    }
+    if (request.method === 'POST') {
+      return enforceWriteQuota('device-verify') ?? handleDeviceVerifyPost(request, env, {
+        issuer: resolveIssuer(request, env),
+        nowMs,
+      })
+    }
+    return new Response(null, { status: 405, headers: { allow: 'GET, POST' } })
   }
 
   const cbMatch = url.pathname.match(/^\/oauth\/([a-z0-9_-]+)\/callback$/)
@@ -879,6 +1032,27 @@ export async function handleRequest(request, env, { nowMs = Date.now(), fetchFn 
   }
 
   return jsonResponse({ error: 'not_found' }, { status: 404, request, env })
+}
+
+export async function handleRequest(request, env, { nowMs = Date.now(), fetchFn = fetch } = {}) {
+  let url
+  try {
+    url = new URL(request.url)
+  } catch {
+    return jsonResponse({ error: 'invalid_request' }, { status: 400, request, env })
+  }
+  try {
+    return await routeRequest(request, env, url, { nowMs, fetchFn })
+  } catch (err) {
+    console.error('cloud-auth unhandled error:', JSON.stringify({
+      method: request.method,
+      pathname: url.pathname.slice(0, 128),
+      errorName: err?.name ?? 'Error',
+      message: err?.message ?? String(err),
+      stack: typeof err?.stack === 'string' ? err.stack : undefined,
+    }))
+    return serviceUnavailableResponse(request, env, url.pathname)
+  }
 }
 
 export default {

@@ -97,7 +97,7 @@ test('team.js handles selectPanel(account/web-search), reuses blank Classic sess
     write: false,
     logLevel: 'silent',
     nodePaths: [fileURLToPath(new URL('../node_modules', import.meta.url))],
-    external: ['react', 'react-dom', 'deep-view/react', 'deep-view/core', '@deepseek-ai/dsh-client-ui-primitives'],
+    external: ['react', 'react-dom', '@deepseek-ai/dsh-client-ui-primitives'],
     plugins: [{
       name: 'stub-api',
       setup(bundler) {

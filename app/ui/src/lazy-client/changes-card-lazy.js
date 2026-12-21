@@ -1,15 +1,13 @@
-// Desktop-only lazy wrapper for changes-card.js (~4.1 KB). Diff summary cards only
-// render on turns with recorded workspace edits, not on cold start.
-import { createElement as h, Suspense } from 'react'
-import { createChunkLoader, createRetryableLazy } from '../retryable-lazy.js'
+// Desktop-only lazy wrapper for changes-card.js.
+import { createCompactLazy } from './compact-lazy.js'
 
-const loadMod = createChunkLoader(
-  () => import('../../../../ds-bot/src/client/changes-card.js'),
-  /\/changes-card(?:-[^/?#]+)?\.js(?:$|[?#])/i,
-)
-
-const LazyChangesCard = createRetryableLazy(loadMod, m => m.ChangesCard)
-
-export function ChangesCard(props) {
-  return h(Suspense, { fallback: null }, h(LazyChangesCard, props))
-}
+export const ChangesCard = createCompactLazy({
+  name: 'changes-card',
+  load: () => import('../../../../ds-bot/src/client/changes-card.js'),
+  chunkPattern: 'changes-card',
+  pick: m => m.ChangesCard,
+  shouldRender: props => props?.changes !== null
+    && typeof props?.changes === 'object'
+    && Array.isArray(props.changes.files)
+    && props.changes.files.length > 0,
+})

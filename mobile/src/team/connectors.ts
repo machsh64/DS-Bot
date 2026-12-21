@@ -8,6 +8,7 @@ export interface ConnectorAuth {
   keyUrl?: string
   token?: boolean
   client?: { id?: string; deviceFlow?: boolean }
+  allowlist?: { localUrl?: string; docsUrl?: string }
 }
 
 export type ConnectorPending =
@@ -51,6 +52,9 @@ export function connectorActionOf(row: ConnectorRow): ConnectorConnectAction {
  * Mailbox ('mail') setup lives on the computer because it configures IMAP/SMTP
  * or desktop localhost Google OAuth outside the connector catalog rows.
  */
+export const isAllowlistBlocked = (row: ConnectorRow): boolean =>
+  (row.state === 'off' || row.state === 'needs-sign-in') && Boolean(row.auth?.allowlist && !row.auth.client?.id)
+
 export const connectorCanConnectOnMobile = (connectorId: string): boolean => connectorId !== 'mail'
 
 /**

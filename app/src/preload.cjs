@@ -18,6 +18,29 @@ if (startPage !== undefined) {
   }
 } else if (host !== undefined && location.origin === host) {
   let ready = false
+  // The tray's 「Reload team view」 asks the page first. A page that never mounted has nothing
+  // to lose and is reloaded at once; one that holds unsent attachments confirms first.
+  let reloadTeam
+  ipcRenderer.on('ds-bot:reload-team', (_event, payload) => {
+    const id = Number.isSafeInteger(payload?.id) ? payload.id : 0
+    if (id <= 0) return
+    let replied = false
+    const reply = (verdict) => {
+      if (replied && verdict !== 'go' && verdict !== 'cancel') return
+      replied = true
+      ipcRenderer.send('ds-bot:reload-team-reply', { id, verdict })
+    }
+    if (reloadTeam === undefined) { reply('go'); return }
+    let outcome
+    try {
+      outcome = reloadTeam({ go: () => { reply('go') }, cancel: () => { reply('cancel') } })
+    } catch {
+      outcome = undefined
+    }
+    if (outcome === 'confirming') reply('asking')
+    else if (outcome === 'cancelled' || outcome === 'blocked') reply('cancel')
+    else if (outcome !== 'reloaded') reply('go')
+  })
   contextBridge.exposeInMainWorld('dsBotApp', {
     // The team view has mounted: the start window hands over to this one. With it, where the
     // Main Bot's avatar is drawn, for the start window's whale to land on (start-window §8).
@@ -147,6 +170,12 @@ if (startPage !== undefined) {
       ipcRenderer.on('ds-bot:reload-active', handler)
       return () => { ipcRenderer.removeListener('ds-bot:reload-active', handler) }
     },
+    // The tray's reload: `run` gets `go` to call once the page may reload (requestWindowReload).
+    onReloadTeam: (run) => {
+      if (typeof run !== 'function') return () => {}
+      reloadTeam = run
+      return () => { if (reloadTeam === run) reloadTeam = undefined }
+    },
     // Right-panel local integrations: open in external app, native file drag-out, image copy/save.
     openInApp: {
       list: (target) => ipcRenderer.invoke('ds-bot:open-in-app-list', workspaceTargetOf(target)),
@@ -270,7 +299,7 @@ if (startPage !== undefined) {
     const labels = {}
     const rawLabels = !Array.isArray(value) && value.labels !== null && typeof value.labels === 'object' ? value.labels : null
     if (rawLabels !== null) {
-      for (const key of ['recentBots', 'working', 'waiting', 'unread', 'open', 'settings', 'quit', 'stopAll']) {
+      for (const key of ['recentBots', 'working', 'waiting', 'unread', 'open', 'reloadTeam', 'settings', 'quit', 'stopAll']) {
         if (typeof rawLabels[key] === 'string' && rawLabels[key].trim() !== '') {
           labels[key] = rawLabels[key].trim().slice(0, 40)
         }
@@ -781,6 +810,12 @@ function browserBridge() {
       command: (botId, tabId, command) => ipcRenderer.invoke('ds-bot:browser-view-command', String(botId), String(tabId), String(command)),
       focus: (botId, tabId) => ipcRenderer.invoke('ds-bot:browser-view-focus', String(botId), String(tabId)),
       read: (botId, tabId, script) => ipcRenderer.invoke('ds-bot:browser-view-read', String(botId), String(tabId), String(script)),
+      preview: (botId, tabId, options) => ipcRenderer.invoke('ds-bot:browser-view-preview', String(botId), String(tabId), options && typeof options === 'object' ? {
+        ...(typeof options.zoom === 'number' ? { zoom: options.zoom } : {}),
+        ...(typeof options.appearance === 'string' ? { appearance: options.appearance } : {}),
+        ...(options.clearErrors === true ? { clearErrors: true } : {}),
+        ...(typeof options.picking === 'boolean' ? { picking: options.picking } : {}),
+      } : {}),
       close: (botId, tabId) => ipcRenderer.invoke('ds-bot:browser-view-close', String(botId), String(tabId)),
       hold: (botId, held) => ipcRenderer.invoke('ds-bot:browser-view-hold', String(botId), held === true),
       subscribe(listener) { viewListeners.add(listener); return () => viewListeners.delete(listener) },

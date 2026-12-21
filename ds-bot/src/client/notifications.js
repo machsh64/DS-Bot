@@ -22,7 +22,6 @@ export function NotificationsRow() {
   return h('div', { className: 'bt-set-row' },
     h('div', { className: 'bt-set-copy' },
       h('span', null, t('Notifications')),
-      h('span', { className: 'bt-set-hint' }, t('Tell me when a Bot answers while I am looking elsewhere.')),
       denied ? h('span', { className: 'bt-set-hint bt-danger', role: 'alert' }, t('System notifications are turned off for DS Bot. Unread marks still show them.')) : null),
     h('div', { className: 'bt-set-control' }, h(Switch, {
       label: t('Notifications'), on: prefs.enabled === true,

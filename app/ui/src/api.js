@@ -3,10 +3,13 @@
 // for a Session's follow stream (host/session-follow.js).
 const RETRY_MS = [500, 1000, 2000, 5000]
 const HEALTHY_MS = 5_000
+// Must exceed host `OPENING_SNAPSHOT_TIMEOUT_MS` (30s) with room for error-frame delivery so
+// valid slow cold reads complete on the first attempt instead of aborting and restarting.
+const OPENING_FRAME_TIMEOUT_MS = 35_000
 const MAX_SSE_BUFFER_CHARS = 8 * 1024 * 1024
-// A Session that is gone, refused, malformed, stale, or oversized stops the follow loop instead of retrying forever.
+// A Session that is gone, refused, malformed, stale, corrupt, or oversized stops the follow loop instead of retrying forever.
 const STREAM_OVERFLOW_CODE = 'bot/stream-overflow'
-const TERMINAL_SESSION_ERRORS = new Set(['bot/not-found', 'bot/refused', 'bot/invalid', 'bot/stale', STREAM_OVERFLOW_CODE])
+const TERMINAL_SESSION_ERRORS = new Set(['bot/not-found', 'bot/refused', 'bot/invalid', 'bot/stale', 'bot/session-corrupt', STREAM_OVERFLOW_CODE])
 
 function parseEvent(block) {
   let event = 'message'
@@ -21,8 +24,11 @@ function parseEvent(block) {
   try { return { event, id, data: JSON.parse(data.join('\n')) } } catch { return undefined }
 }
 
-async function readEventStream(body, onParsed, onComment) {
+async function readEventStream(body, onParsed, onComment, signal) {
   const reader = body.getReader()
+  const onAbort = () => { void reader.cancel().catch(() => {}) }
+  if (signal?.aborted) onAbort()
+  else signal?.addEventListener?.('abort', onAbort, { once: true })
   const decoder = new TextDecoder()
   /** @type {string[]} */
   const parts = []
@@ -103,6 +109,7 @@ async function readEventStream(body, onParsed, onComment) {
     await reader.cancel().catch(() => {})
     throw error
   } finally {
+    signal?.removeEventListener?.('abort', onAbort)
     try { reader.releaseLock() } catch { /* already released */ }
   }
 }
@@ -193,7 +200,7 @@ export function openFeed(onEvent) {
           onEvent(event, data)
         }, (comment) => {
           if (comment === 'rotate') rotated = true
-        })
+        }, controller.signal)
       } catch (error) {
         rotated = false
         if (error?.code === STREAM_OVERFLOW_CODE) {
@@ -248,11 +255,11 @@ export function openFeed(onEvent) {
  * Reconnects with backoff on transient drops, stops on terminal errors (`bot/not-found`,
  * `bot/refused`, `bot/invalid`, `bot/stale`), and supports an immediate `reopen()` when the window sees
  * a frame gap or a read-only refresh signal.
- * @param {{ sessionId: string, parent?: string, mode?: string, max?: number, after?: () => number, stats?: boolean }} request
+ * @param {{ sessionId: string, parent?: string, mode?: string, max?: number, after?: () => number, stats?: boolean, openingTimeoutMs?: number }} request
  * @param {(event: 'frame' | 'error' | 'end' | 'lost' | 'classic-stats', data: any) => void} onEvent
  * @returns {{ close: () => void, reopen: () => void }}
  */
-export function openSessionFollow({ sessionId, parent, mode, max, after, stats }, onEvent) {
+export function openSessionFollow({ sessionId, parent, mode, max, after, stats, openingTimeoutMs = OPENING_FRAME_TIMEOUT_MS }, onEvent) {
   const followUrl = () => {
     const params = new URLSearchParams({ id: sessionId })
     if (parent) params.set('parent', parent)
@@ -300,6 +307,10 @@ export function openSessionFollow({ sessionId, parent, mode, max, after, stats }
     wakeTimer = setTimeout(() => { wakeTimer = 0; wakeResolve = null; resolve() }, ms)
   })
 
+  const effectiveOpeningTimeoutMs = Number.isFinite(openingTimeoutMs) && openingTimeoutMs > 0
+    ? openingTimeoutMs
+    : OPENING_FRAME_TIMEOUT_MS
+
   const run = async () => {
     if (running) return
     running = true
@@ -309,11 +320,54 @@ export function openSessionFollow({ sessionId, parent, mode, max, after, stats }
         controller = new AbortController()
         const myController = controller
         let sawFrame = false
+        let openingTimer = null
+        const clearOpeningTimer = () => {
+          if (openingTimer !== null) {
+            clearTimeout(openingTimer)
+            openingTimer = null
+          }
+        }
+        openingTimer = setTimeout(() => {
+          openingTimer = null
+          if (!sawFrame && !stopped && !terminal && !myController.signal.aborted) {
+            myController.abort()
+          }
+        }, effectiveOpeningTimeoutMs)
+        openingTimer?.unref?.()
         try {
           const response = await fetch(followUrl(), { signal: myController.signal, cache: 'no-store' })
           if (!response.ok) {
             let body = null
-            try { body = await response.json() } catch { /* plain status */ }
+            try {
+              body = await new Promise((resolve, reject) => {
+                if (myController.signal.aborted) {
+                  void response.body?.cancel?.().catch(() => {})
+                  reject(Object.assign(new Error('Aborted'), { name: 'AbortError' }))
+                  return
+                }
+                const onAbort = () => {
+                  void response.body?.cancel?.().catch(() => {})
+                  reject(Object.assign(new Error('Aborted'), { name: 'AbortError' }))
+                }
+                myController.signal.addEventListener('abort', onAbort, { once: true })
+                Promise.resolve(response.json()).then(
+                  (parsed) => {
+                    myController.signal.removeEventListener('abort', onAbort)
+                    resolve(parsed)
+                  },
+                  (err) => {
+                    myController.signal.removeEventListener('abort', onAbort)
+                    if (myController.signal.aborted) reject(Object.assign(new Error('Aborted'), { name: 'AbortError' }))
+                    else resolve(null)
+                  },
+                )
+              })
+            } catch (err) {
+              if (myController.signal.aborted || err?.name === 'AbortError') throw err
+              body = null
+            }
+            if (myController.signal.aborted) throw Object.assign(new Error('Aborted'), { name: 'AbortError' })
+            clearOpeningTimer()
             const code = body?.error?.code ?? (response.status === 400 ? 'bot/invalid' : 'bot/error')
             const message = body?.error?.message ?? `HTTP ${response.status}`
             if (TERMINAL_SESSION_ERRORS.has(code) || response.status === 400) {
@@ -328,6 +382,7 @@ export function openSessionFollow({ sessionId, parent, mode, max, after, stats }
           await readEventStream(response.body, (event, data) => {
             if (stopped || myController.signal.aborted) return false
             if (event === 'frame') {
+              clearOpeningTimer()
               sawFrame = true
               failures = 0
               onEvent('frame', data)
@@ -338,23 +393,27 @@ export function openSessionFollow({ sessionId, parent, mode, max, after, stats }
               return !reopenNow
             }
             if (event === 'error') {
+              clearOpeningTimer()
               if (TERMINAL_SESSION_ERRORS.has(data?.code)) terminal = true
               onEvent('error', data ?? { code: 'bot/error', message: 'Session follow failed' })
               if (terminal) { myController.abort(); return false }
               return true
             }
             if (event === 'end') {
+              clearOpeningTimer()
               onEvent('end', data ?? {})
               return false
             }
             return true
-          })
+          }, undefined, myController.signal)
         } catch (error) {
           if (error?.code === STREAM_OVERFLOW_CODE) {
             terminal = true
             onEvent('error', { code: STREAM_OVERFLOW_CODE, message: error.message })
           }
-          // Transient abort, network drop, or host restart; loop decides whether to reopen.
+          // Transient abort, opening-snapshot timeout, network drop, or host restart; loop decides whether to reopen.
+        } finally {
+          clearOpeningTimer()
         }
         if (stopped || terminal) break
         if (reopenNow) {

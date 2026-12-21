@@ -9,7 +9,8 @@ import { prepareComputerHelper } from '../../ds-bot/src/host/computer/mac-helper
 
 const BUNDLE = 'a'.repeat(64)
 const EXECUTABLE = join('DSH Computer Use.app', 'Contents', 'MacOS', 'dsh-cua-native')
-const binDir = (runtimeDir, arch = 'arm64') => join(runtimeDir, 'app.asar.unpacked', 'node_modules', '@deepseek-ai', 'dsh-experimental-cua-macos', 'native', 'bin', `darwin-${arch}`)
+const HELPER_PKG_NAMES = ['dsh-cua-macos', 'dsh-experimental-cua-macos']
+const binDir = (runtimeDir, arch = 'arm64', pkgName = 'dsh-experimental-cua-macos') => join(runtimeDir, 'app.asar.unpacked', 'node_modules', '@deepseek-ai', pkgName, 'native', 'bin', `darwin-${arch}`)
 
 function fixture(t, bundle = BUNDLE, content = 'helper v1') {
   const root = mkdtempSync(join(tmpdir(), 'ds-bot-computer-helper-'))
@@ -89,13 +90,17 @@ test('a receipt cannot point out of the helper folder', async (t) => {
   await assert.rejects(prepareComputerHelper({ runtimeDir, home, arch: 'arm64', copy, verify }), /Invalid computer-use helper receipt/)
 })
 
-// The real signed helper, with the real ditto and codesign.
-const packaged = fileURLToPath(new URL('../node_modules/@deepseek-ai/dsh-experimental-cua-macos/native/bin', import.meta.url))
+// The real signed helper, with the real ditto and codesign (supports both 0.3.0 dsh-cua-macos and 0.2.2 dsh-experimental-cua-macos).
+const resolvedPackaged = HELPER_PKG_NAMES
+  .map(pkgName => ({ pkgName, dir: fileURLToPath(new URL(`../node_modules/@deepseek-ai/${pkgName}/native/bin`, import.meta.url)) }))
+  .find(({ dir }) => existsSync(join(dir, `darwin-${process.arch}`, 'current.json')))
+const packaged = resolvedPackaged?.dir ?? fileURLToPath(new URL('../node_modules/@deepseek-ai/dsh-cua-macos/native/bin', import.meta.url))
+const packagedName = resolvedPackaged?.pkgName ?? 'dsh-cua-macos'
 test('a real copy keeps DeepSeek\'s signature and drops quarantine', { skip: process.platform !== 'darwin' || !existsSync(join(packaged, `darwin-${process.arch}`, 'current.json')) }, async (t) => {
   const root = mkdtempSync(join(tmpdir(), 'ds-bot-computer-helper-'))
   t.after(() => rmSync(root, { recursive: true, force: true }))
   const runtimeDir = join(root, 'DS Bot.app', 'Contents', 'Resources')
-  const dir = binDir(runtimeDir, process.arch)
+  const dir = binDir(runtimeDir, process.arch, packagedName)
   mkdirSync(dirname(dir), { recursive: true })
   cpSync(join(packaged, `darwin-${process.arch}`), dir, { recursive: true, verbatimSymlinks: true })
   const { bundle } = JSON.parse(readFileSync(join(dir, 'current.json'), 'utf8'))

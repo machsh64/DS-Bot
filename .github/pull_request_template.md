@@ -25,15 +25,17 @@ Agent: <Agent> (<Model>)
 ## How I checked it / 怎么验证的
 
 - [ ] `npm test` (in `ds-bot/`)
-- [ ] `node scripts/build-client.mjs --check`
+- [ ] `node scripts/build-client.mjs --check` & `node scripts/build-link.mjs --check`
 - [ ] `npm run lint`
-- [ ] Smoke test, for changes to `index.js` or `src/host/` / 改了 `index.js` 或 `src/host/` 时跑冒烟测试
-- [ ] Screenshot attached, for interface changes / 界面改动已附截图
+- [ ] Other touched packages tested (`app/`, `link/`, `mobile/`, `cloud-auth/`, `telemetry/`, `scripts/check-desktop-selectors.mjs`) / 涉及的其他包均已自测
+- [ ] Smoke test (for `ds-bot/index.js` or `src/host/`) or `npm run test:browser` (for `src/host/browser/`) / 改了服务端或浏览器时跑冒烟/浏览器测试
+- [ ] Screenshot or preview attached, for interface changes / 界面改动已附截图或预览
 
 ## Checklist / 检查
 
 - [ ] One issue, one subject. / 只做一件事。
-- [ ] `src/client/` changed → `npm run build` ran and `client.js` is committed. / 改了 `src/client/` 就已重新 build 并提交 `client.js`。
+- [ ] Generated bundles rebuilt and committed (`npm run build` in `ds-bot/` when `src/client/`, `src/deep-view/`, `src/office/`, `src/shared/`, or `link/` changed). / 改动涉及生成产物时已重新 `npm run build` 并提交。
+- [ ] New `t('...')` UI copy translated across all locale packs (`ds-bot/test/i18n.test.js`). / 新增 `t('...')` 界面文案已补齐多语言翻译。
 - [ ] No keys, tokens or personal data, also in screenshots. / 没有密钥、token 或个人信息，截图里也没有。
 - [ ] No AI tool as author or `Co-authored-by`. / 没有把 AI 工具写成作者或 `Co-authored-by`。
 - [ ] Substantive external issue/idea credited with `Co-authored-by` (GitHub noreply, unless opted out), or N/A. / 促成改动的高质量外部 Issue/想法已按规范加 `Co-authored-by`（GitHub noreply 邮箱，对方介意除外），或不适用。

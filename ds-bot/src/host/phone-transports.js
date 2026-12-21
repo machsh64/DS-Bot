@@ -140,37 +140,80 @@ function defaultExecFile(file, args, options) {
   return execFileAsync(file, args, { windowsHide: true, ...options })
 }
 
+// The macOS Tailscale CLI falls back to launching its GUI when the environment has no
+// terminal type — and a Finder/Dock-launched Electron main process has no TERM at all —
+// printing plain text like `The Tailscale GUI failed to start: ...` instead of the JSON
+// the callers parse. Every CLI invocation therefore runs with a guaranteed non-empty
+// TERM, copied into a fresh object so neither the caller's env nor process.env is mutated.
+function tailscaleExecEnv(baseEnv = process.env, platform = process.platform) {
+  const source = baseEnv !== null && typeof baseEnv === 'object' ? baseEnv : process.env
+  const env = { ...source }
+  if (platform === 'win32') {
+    let existing = typeof env.TERM === 'string' && env.TERM.trim() !== '' ? env.TERM : null
+    for (const key of Object.keys(env)) {
+      if (key.toUpperCase() !== 'TERM') continue
+      const value = env[key]
+      if (existing === null && typeof value === 'string' && value.trim() !== '') existing = value
+      delete env[key]
+    }
+    env.TERM = existing ?? 'dumb'
+    return env
+  }
+  if (typeof env.TERM !== 'string' || env.TERM.trim() === '') env.TERM = 'dumb'
+  return env
+}
+
+// Only a plain object is a valid `status --json` payload: arrays, primitives and null
+// are treated exactly like non-JSON noise so the probe never reports garbage as a status.
+function parseStatusJsonObject(raw) {
+  if (typeof raw !== 'string') return null
+  try {
+    const parsed = JSON.parse(raw)
+    return parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null
+  } catch {
+    return null
+  }
+}
+
 export async function probeTailscale({
   execFileFn = defaultExecFile,
   networkInterfacesFn = nodeNetworkInterfaces,
   platform = process.platform,
+  env = process.env,
 } = {}) {
   const candidates = tailscaleCandidates(platform)
+  const cliEnv = tailscaleExecEnv(env, platform)
   let cliPath = null
   let statusJson = null
   let lastCliError = null
 
   for (const bin of candidates) {
     try {
-      const { stdout } = await execFileFn(bin, ['status', '--json'], {
+      const { stdout, stderr } = await execFileFn(bin, ['status', '--json'], {
         timeout: PROBE_TIMEOUT_MS,
         maxBuffer: 2 * 1024 * 1024,
+        env: cliEnv,
       })
       cliPath = bin
-      statusJson = JSON.parse(String(stdout ?? '{}'))
+      statusJson = parseStatusJsonObject(String(stdout ?? ''))
+      if (statusJson !== null) break
+      // The CLI exited 0 but printed no usable JSON (the TERM-less GUI fallback prints
+      // plain text): report the first output line, never a raw JSON SyntaxError.
+      lastCliError = firstErrorLine(stderr, stdout) || 'Tailscale returned invalid status output'
       break
     } catch (error) {
       if (error?.code === 'ENOENT') continue
       // CLI exists but tailscaled may be stopped or logged out; remember it and stop searching.
       if (typeof error?.stdout === 'string' && error.stdout.trim().startsWith('{')) {
-        try {
+        const parsed = parseStatusJsonObject(error.stdout)
+        if (parsed !== null) {
           cliPath = bin
-          statusJson = JSON.parse(error.stdout)
+          statusJson = parsed
           break
-        } catch { /* fall through */ }
+        }
       }
       cliPath = bin
-      lastCliError = firstLine(error?.stderr || error?.message || String(error))
+      lastCliError = firstErrorLine(error?.stderr, error?.stdout, error?.message, String(error)) || null
       break
     }
   }
@@ -247,10 +290,18 @@ export async function probeSsh({ execFileFn = defaultExecFile } = {}) {
 //   { TCP: { "443": { HTTPS: true } },
 //     Web: { "<host>:<port>": { Handlers: { "/": { Proxy: "http://127.0.0.1:8789" } } } } }
 // or the literal `null` when nothing is configured.
-function parseServeStatusJson(stdout) {
+function parseServeStatusJson(stdout, stderr = '') {
   const text = String(stdout ?? '').trim()
-  if (text === '') throw new Error('empty serve status output')
-  const parsed = JSON.parse(text) // invalid JSON must throw so callers fail closed
+  if (text === '') throw new Error(firstErrorLine(stderr) || 'empty serve status output')
+  let parsed
+  try {
+    parsed = JSON.parse(text)
+  } catch {
+    // Invalid JSON must throw so callers fail closed, but the user deserves the
+    // readable first line of CLI output (e.g. the TERM-less GUI fallback text),
+    // never a raw `Unexpected token` SyntaxError.
+    throw new Error(firstErrorLine(stderr, text) || 'invalid serve status output')
+  }
   if (parsed === null) return null
   if (typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('unexpected serve status output')
   return parsed
@@ -392,6 +443,8 @@ export class TailscaleServeBridge {
     servePort = DEFAULT_TAILSCALE_SERVE_PORT,
     localPort,
     execFileFn = defaultExecFile,
+    env = process.env,
+    platform = process.platform,
     previousTargets = [],
     onBeforeWrite,
     onWriteSucceeded,
@@ -401,6 +454,7 @@ export class TailscaleServeBridge {
     this.servePort = normalizePort(servePort, DEFAULT_TAILSCALE_SERVE_PORT)
     this.localPort = normalizePort(localPort, DEFAULT_DIRECT_PORT)
     this.execFileFn = execFileFn
+    this.execEnv = tailscaleExecEnv(env, platform)
     this.previousTargets = Array.isArray(previousTargets)
       ? previousTargets.map(target => (typeof target === 'string' ? target.trim() : '')).filter(isOwnLoopbackTarget)
       : []
@@ -419,11 +473,12 @@ export class TailscaleServeBridge {
   }
 
   async readServeConfig() {
-    const { stdout } = await this.execFileFn(this.cliPath, ['serve', 'status', '--json'], {
+    const { stdout, stderr } = await this.execFileFn(this.cliPath, ['serve', 'status', '--json'], {
       timeout: SERVE_TIMEOUT_MS,
       maxBuffer: 2 * 1024 * 1024,
+      env: this.execEnv,
     })
-    return parseServeStatusJson(stdout)
+    return parseServeStatusJson(stdout, stderr)
   }
 
   async start() {
@@ -433,7 +488,7 @@ export class TailscaleServeBridge {
     try {
       config = await this.readServeConfig()
     } catch (error) {
-      const detail = firstLine(error?.stderr || error?.message || String(error))
+      const detail = firstErrorLine(error?.stderr, error?.stdout, error?.message, String(error))
       throw new Error(detail
         ? `Could not verify existing Tailscale Serve routes, leaving them untouched: ${detail}`
         : 'Could not verify existing Tailscale Serve routes, leaving them untouched')
@@ -477,7 +532,7 @@ export class TailscaleServeBridge {
     }
     if (this.stopped) return
     this.writeInFlight = true
-    const pendingWrite = Promise.resolve().then(() => this.execFileFn(this.cliPath, args, { timeout: SERVE_TIMEOUT_MS }))
+    const pendingWrite = Promise.resolve().then(() => this.execFileFn(this.cliPath, args, { timeout: SERVE_TIMEOUT_MS, env: this.execEnv }))
     this.writePromise = pendingWrite
     try {
       await pendingWrite
@@ -495,7 +550,7 @@ export class TailscaleServeBridge {
       }
       this.active = true
     } catch (error) {
-      const detail = firstLine(error?.stderr || error?.stdout || error?.message || String(error))
+      const detail = firstErrorLine(error?.stderr, error?.stdout, error?.message, String(error))
       throw new Error(detail ? `Tailscale Serve failed: ${detail}` : 'Tailscale Serve failed')
     } finally {
       this.writeInFlight = false
@@ -532,7 +587,7 @@ export class TailscaleServeBridge {
           }
           return
         }
-        await this.execFileFn(this.cliPath, ['serve', `--https=${this.servePort}`, '--set-path=/', 'off'], { timeout: SERVE_TIMEOUT_MS })
+        await this.execFileFn(this.cliPath, ['serve', `--https=${this.servePort}`, '--set-path=/', 'off'], { timeout: SERVE_TIMEOUT_MS, env: this.execEnv })
         try { if (this.onRouteRemoved !== null) await this.onRouteRemoved() } catch { /* best-effort hook */ }
         return
       }
@@ -1003,9 +1058,53 @@ export async function testRelayServer(rawUrl, { fetchFn = fetch } = {}) {
   }
 }
 
+function cleanCliText(text) {
+  const raw = String(text ?? '')
+  let out = ''
+  for (let i = 0; i < raw.length; i += 1) {
+    const code = raw.charCodeAt(i)
+    if (code === 0x1b) {
+      const next = raw.charCodeAt(i + 1)
+      if (next === 0x5b) {
+        i += 2
+        while (i < raw.length && (raw.charCodeAt(i) < 0x40 || raw.charCodeAt(i) > 0x7e)) i += 1
+        continue
+      }
+      if (next === 0x5d) {
+        i += 2
+        while (i < raw.length) {
+          const c = raw.charCodeAt(i)
+          if (c === 0x07) break
+          if (c === 0x1b && raw.charCodeAt(i + 1) === 0x5c) { i += 1; break }
+          i += 1
+        }
+        continue
+      }
+      if (next >= 0x40 && next <= 0x7e) i += 1
+      continue
+    }
+    if (code === 0x0a || code === 0x0d || code === 0x09) {
+      out += raw[i]
+      continue
+    }
+    if (code < 0x20 || code === 0x7f) continue
+    out += raw[i]
+  }
+  return out
+}
+
 function firstLine(text) {
-  const line = String(text ?? '').split(/\r?\n/).map(s => s.trim()).find(Boolean) ?? ''
+  const line = cleanCliText(text).split(/\r?\n|\r/).map(s => s.trim()).find(Boolean) ?? ''
   return line.length > MAX_STDERR_LINE ? `${line.slice(0, MAX_STDERR_LINE)}…` : line
+}
+
+function firstErrorLine(...candidates) {
+  for (const candidate of candidates) {
+    if (candidate === undefined || candidate === null) continue
+    const line = firstLine(candidate)
+    if (line !== '') return line
+  }
+  return ''
 }
 
 function lastMeaningfulSshError(text) {

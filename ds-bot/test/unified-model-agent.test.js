@@ -106,8 +106,8 @@ runInNewContext(bundle.outputFiles[0].text, {
 const {
   botEngineOf, engineOfRef, isEngineSwitch,
   localAgentModelsFor, mergeLocalAgents, filterLocalAgents,
-  LocalAgentMenuList, EngineSwitchConfirm,
-  ModelMenu, engineSwitchPatch,
+  LocalAgentMenuList, EngineSwitchConfirm, AGENT_CARDS_CSS,
+  ModelMenu, MODEL_CSS, engineSwitchPatch,
 } = mod.exports
 
 const renderTree = (tree) => {
@@ -389,4 +389,63 @@ test('LocalAgentMenuList keeps hook order stable across loading, empty, auto-exp
     query: '',
   })
   view.unmount()
+})
+
+test('EngineSwitchConfirm keeps origin/dev default card layout and scopes integrated compact layout to the right drawer', () => {
+  const roster = {
+    rooms: [],
+    models: [
+      { ref: 'local-antigravity/gemini-4-neon', id: 'gemini-4-neon', provider: 'local-antigravity', providerName: 'Antigravity', name: 'Gemini 4 Neon' },
+    ],
+  }
+  // Default (global Settings modal & Details Overview): preserves origin/dev 22px logo beside .bt-runmode-heading.
+  const defaultTree = renderTree(EngineSwitchConfirm({
+    bot: { id: 'b1', name: '安卓APP负责人', model: 'keepai/muse' },
+    roster,
+    target: 'local-antigravity/gemini-4-neon',
+    agent: { route: 'local-antigravity', name: 'Antigravity' },
+    onConfirm: () => {},
+    onCancel: () => {},
+  }))
+  const defaultHead = nodes(defaultTree, n => n.props.className === 'bt-runmode-head')[0]
+  assert.equal(defaultHead.children.some(c => typeof c?.props?.className === 'string' && c.props.className.includes('bt-runmode-logo')), true, 'default EngineSwitchConfirm keeps logo beside heading')
+  assert.equal(nodes(defaultHead, n => n.props.className === 'bt-runmode-heading').length, 1, 'default EngineSwitchConfirm keeps .bt-runmode-heading wrapper')
+
+  // Drawer compact mode: places 16px logo inside target row so narrow headings span full card width.
+  const drawerTree = renderTree(EngineSwitchConfirm({
+    bot: { id: 'b1', name: '安卓APP负责人', model: 'keepai/muse' },
+    roster,
+    target: 'local-antigravity/gemini-4-neon',
+    agent: { route: 'local-antigravity', name: 'Antigravity' },
+    compact: true,
+    onConfirm: () => {},
+    onCancel: () => {},
+  }))
+  const drawerHead = nodes(drawerTree, n => n.props.className === 'bt-runmode-head')[0]
+  const drawerTitle = nodes(drawerHead, n => n.props.className === 'bt-runmode-title')[0]
+  const drawerTarget = nodes(drawerHead, n => n.props.className === 'bt-runmode-target')[0]
+  assert.ok(drawerTitle, 'compact mode renders full-width title directly under head')
+  assert.ok(drawerTarget, 'compact mode renders target line under title')
+  assert.equal(drawerHead.children.some(c => typeof c?.props?.className === 'string' && c.props.className.includes('bt-runmode-logo')), false, 'compact mode logo is not a sibling of the title')
+  assert.equal(nodes(drawerTarget, n => typeof n.props.className === 'string' && n.props.className.includes('bt-runmode-logo')).length, 1, 'compact local target renders 16px logo inside target row')
+  assert.match(JSON.stringify(drawerTarget), /Antigravity · Gemini 4 Neon/)
+
+  // Built-in target omits the CLI logo cleanly in compact mode too.
+  const builtInTree = renderTree(EngineSwitchConfirm({
+    bot: { id: 'b2', name: 'Coder', model: 'local-antigravity/gemini-4-neon', engine: 'local-antigravity' },
+    roster: { rooms: [], models: [{ ref: 'ds/chat', provider: 'ds', providerName: 'DeepSeek', name: 'DeepSeek Chat' }] },
+    target: 'ds/chat',
+    compact: true,
+    onConfirm: () => {},
+    onCancel: () => {},
+  }))
+  assert.equal(nodes(builtInTree, n => typeof n.props.className === 'string' && n.props.className.includes('bt-runmode-logo')).length, 0)
+
+  // Base .bt-runmode / .bt-runmode-confirm and MODEL_CSS stay identical to origin/dev for global Settings & Overview.
+  assert.match(AGENT_CARDS_CSS, /\.bt-runmode\{display:flex;flex-direction:column;gap:12px;padding:0 12px 12px\}/)
+  assert.match(AGENT_CARDS_CSS, /\.bt-runmode-confirm\{display:flex;flex-direction:column;align-items:stretch;gap:8px;padding:12px;border:1px solid var\(--bt-line\);border-radius:12px;background:var\(--bt-hover\)\}/)
+  assert.match(MODEL_CSS, /\.bt-model-confirm\{padding-top:8px\}/)
+  // Drawer-scoped integrated band CSS applies strictly under .bt-runmode-drawer.
+  assert.match(AGENT_CARDS_CSS, /\.bt-runmode\.bt-runmode-drawer\{gap:0;padding:0\}/)
+  assert.match(AGENT_CARDS_CSS, /\.bt-runmode-drawer>\.bt-runmode-confirm\{gap:10px;padding:14px 16px 16px;border:0;border-radius:0;/)
 })

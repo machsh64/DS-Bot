@@ -1,4 +1,5 @@
-const METHODS = new Set(['chatgpt:status', 'chatgpt:sign-in', 'chatgpt:cancel', 'chatgpt:sign-out', 'chatgpt:models', 'chatgpt:route'])
+export const CHATGPT_METHODS = new Set(['chatgpt:status', 'chatgpt:sign-in', 'chatgpt:cancel', 'chatgpt:sign-out', 'chatgpt:models', 'chatgpt:route'])
+const METHODS = CHATGPT_METHODS
 
 export function createChatGPTBridge({ signIn, relay, getSignIn, getRelay, openExternal }) {
   let signingIn

@@ -137,7 +137,7 @@ export function NotificationWatcher({ useSessions, useSessionStatus, useRoster, 
       roster, statuses, completions, work, recencyRank,
     })
     const labels = trayLabels()
-    const labelsSig = `${labels.recentBots}\0${labels.working}\0${labels.waiting}\0${labels.unread}\0${labels.open}\0${labels.settings}\0${labels.quit}\0${labels.stopAll}`
+    const labelsSig = `${labels.recentBots}\0${labels.working}\0${labels.waiting}\0${labels.unread}\0${labels.open}\0${labels.reloadTeam}\0${labels.settings}\0${labels.quit}\0${labels.stopAll}`
     const iconKeys = selected.map(entry => trayIconKey(entry.look, { dark: systemDark }))
     const send = (icons) => {
       const sigParts = [labelsSig]

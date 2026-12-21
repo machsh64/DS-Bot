@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import { defineTool } from '@deepseek-ai/dsh-tools'
-import { checkShownView } from 'deep-view/core'
+import { checkShownView } from '../deep-view/core.js'
 import { cleanText, DS_BOT_REPO, ISSUES_URL } from './diagnostics.js'
 import { output } from './tools.js'
 

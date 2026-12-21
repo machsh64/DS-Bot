@@ -1,6 +1,228 @@
 // Generated from src/shared/release-notes.json and ../CHANGELOG.md by `npm run build` (scripts/build-client.mjs). Do not edit by hand.
 export const RELEASE_NOTES = [
   {
+    "version": "0.4.15",
+    "date": "2026-12-20",
+    "notes": {
+      "zh": {
+        "items": [
+          "飞书聊天现在支持直接发送文件附件",
+          "手机端支持新建 Bot 对话，安卓支持局域网直连配对",
+          "修复长文和大图加载时聊天界面跳动、出现空白间距的问题",
+          "修复偶发图片上传卡住、冷启动发送超时与会话打开空白问题",
+          "修复侧栏切换偶发错位，优化桌面端文字选中、拖拽与防误触体验",
+          "内置浏览器代理连接更稳定，微信网络报错提示更清晰完整",
+          "优化记忆去重与资料整理，减少团队记录中的无效干扰信息",
+          "预编译桌面端内置 Python 运行环境并加固文件完整性校验",
+          "Bot 详情菜单新增开始页入口，支持主 Bot 清理空白侧栏分组"
+        ],
+        "intro": "飞书支持发文件，多项卡顿、滚动跳动与连接稳定性修复。"
+      },
+      "en": {
+        "items": [
+          "Send file attachments directly in Feishu chats",
+          "Start a new chat with a Bot on mobile and pair Android over LAN",
+          "Fixed transcript scroll jumps and blank gaps on long Markdown and big images",
+          "Fixed stalled image uploads, cold send stalls, and blank session openings",
+          "Fixed sidebar layout offset glitches and tightened desktop selection and drag feel",
+          "Improved built-in browser proxy stability and preserved clear WeChat network errors",
+          "Improved memory deduplication and cleanup to reduce noisy team records",
+          "Precompiled the bundled Python runtime on desktop for faster, safer startup",
+          "Added a Start page entry in Bot details and empty sidebar section cleanup"
+        ],
+        "intro": "Feishu file sending, smoother scrolling, mobile new chats, and key stability fixes."
+      }
+    }
+  },
+  {
+    "version": "0.4.14",
+    "date": "2026-12-19",
+    "notes": {
+      "zh": {
+        "items": [
+          "内置浏览器成为默认 Bot 浏览器，支持侧栏多标签预览文件与网页",
+          "升级创建 Bot 表单，支持直接填写工作区、标签与说明并将引擎和模型放一起",
+          "手机端新增实时灵动岛、@ 提及与 / 指令选择，优化切换模型与群权限",
+          "大幅优化超长历史群聊加载、唤醒与发送速度，修复启动卡顿和内存暴涨",
+          "损坏会话支持页面引导一键恢复，修复电脑操控步骤与关闭思考开关问题",
+          "修复定时检查脚本报错、偶发发送卡死、切聊丢消息与长会话漏回复问题",
+          "修复插件退出死锁、内置连接器启用、网络连接稳定性与 Windows 自动更新"
+        ],
+        "intro": "内置浏览器、创建体验与手机灵动岛升级，多项卡顿与稳定性修复。"
+      },
+      "en": {
+        "items": [
+          "Made the built-in browser the default Bot Browser with tabbed sidebar file previews",
+          "Upgraded Create Bot with workspace, label, and instructions fields alongside the model picker",
+          "Added mobile Dynamic Island, @ mentions, / command pickers, and smoother model switching",
+          "Sped up long group chat loading, wakeup, and sending, fixing startup stalls and memory spikes",
+          "Added guided recovery for corrupt sessions, clearer Computer Use steps, and reasoning toggle fixes",
+          "Fixed scheduled check script failures, stuck sends, lost messages on chat switch, and missed replies",
+          "Fixed plugin unload deadlocks, connector sign-in layout, network stability, and Windows auto-updates"
+        ],
+        "intro": "Upgraded Bot Browser, Bot creation, and mobile Dynamic Island, plus major stability fixes."
+      }
+    }
+  },
+  {
+    "version": "0.4.13",
+    "date": "2026-12-15",
+    "notes": {
+      "zh": {
+        "items": [
+          "设置页搜索支持直达具体设置项，跳转后自动高亮定位",
+          "在飞书等聊天工具中发送表格时排版更清晰完整",
+          "修复任务投递中断后长期显示运行中无法结束的问题",
+          "修复跨 Bot 投递地址失效时误发到主私聊窗口的问题",
+          "修复重启后历史会话找不到原工作文件夹的问题",
+          "优化云端登录状态刷新，减少偶发登录报错"
+        ],
+        "intro": "设置搜索更精准，修复表格展示、任务卡住与历史目录问题。"
+      },
+      "en": {
+        "items": [
+          "Settings search now jumps directly to individual options with a highlight",
+          "Tables sent to Feishu and other IM channels now render cleanly",
+          "Fixed delegated tasks staying stuck in a running state after a failed delivery",
+          "Fixed cross-Bot messages falling back to the main DM when a target address is stale",
+          "Fixed older chats losing track of their original working folder after a restart",
+          "Improved cloud sign-in token refresh to reduce transient login errors"
+        ],
+        "intro": "Smarter Settings search, clearer IM tables, and stability fixes."
+      }
+    }
+  },
+  {
+    "version": "0.4.12",
+    "date": "2026-12-12",
+    "notes": {
+      "zh": {
+        "items": [
+          "修复从 0.4.9 及更早版本升级后群聊历史消息重复重放的问题",
+          "清理升级残留的重复记录，恢复群聊搜索与记忆整理正常读取",
+          "修复崩溃恢复时偶发丢失群聊图片与文件附件的问题"
+        ],
+        "intro": "紧急修复升级后群聊历史消息重复刷屏与恢复丢图的问题。",
+        "sponsor": {
+          "title": "ModelGo 已内置",
+          "body": "一个 API Key 畅用主流顶尖模型，首充最高赠 $25。",
+          "provider": "modelgo",
+          "url": "https://modelgo.ai/?utm_source=dsbot&utm_medium=sponsorship&utm_content=release_notes&campaign_id=dsbot&ad_group_id=release_notes"
+        }
+      },
+      "en": {
+        "items": [
+          "Fixed old group chat messages replaying after upgrading from v0.4.9 or earlier",
+          "Cleaned up duplicate upgrade records so group search and memory stay clean",
+          "Preserved images and file attachments during group chat crash recovery"
+        ],
+        "intro": "Hotfix stopping old group chat messages from replaying after upgrading and preserving recovery media.",
+        "sponsor": {
+          "title": "ModelGo built in",
+          "body": "One API key for leading models. Up to $25 bonus on first top-up.",
+          "provider": "modelgo",
+          "url": "https://modelgo.ai/?utm_source=dsbot&utm_medium=sponsorship&utm_content=release_notes&campaign_id=dsbot&ad_group_id=release_notes"
+        }
+      }
+    }
+  },
+  {
+    "version": "0.4.11",
+    "date": "2026-12-11",
+    "notes": {
+      "zh": {
+        "items": [
+          "新增 ModelGo、Step 等多家模型提供商，支持使用 SpaceXSI 订阅模型",
+          "优化了插话，本地 Agent 也能立即生效",
+          "聊天里的本地预览链接，点一下就能在右侧内置浏览器直接打开",
+          "Alpha 测试版支持直接在线升级到正式版",
+          "设置里新增自动技能与规则建议开关，不想用时可以随时关闭",
+          "自动记忆和学习更精准克制，减少无用打扰",
+          "修复长对话滚动闪烁、发图缩略图加载、插话耗时显示及偶现 [PASS] 气泡的问题"
+        ],
+        "intro": "优化插话响应、本地预览与聊天体验，支持更多模型提供商。",
+        "sponsor": {
+          "title": "ModelGo 已内置",
+          "body": "一个 API Key 畅用主流顶尖模型，首充最高赠 $25。",
+          "provider": "modelgo",
+          "url": "https://modelgo.ai/?utm_source=dsbot&utm_medium=sponsorship&utm_content=release_notes&campaign_id=dsbot&ad_group_id=release_notes"
+        }
+      },
+      "en": {
+        "items": [
+          "Added ModelGo, Step, and other model providers, plus SpaceXSI subscription models",
+          "Improved mid-turn follow-ups so local Agents respond right away too",
+          "Click local preview links in chat to open them directly in the right-side browser",
+          "Alpha builds can now update directly to the matching stable release",
+          "Added a Settings toggle to turn automatic skill and rule suggestions on or off",
+          "Automatic memory and learning are now more accurate and less noisy",
+          "Fixed long-chat scroll flicker, missing sent image thumbnails, elapsed-time resets, and stray [PASS] bubbles"
+        ],
+        "intro": "More model providers, faster mid-turn follow-ups, built-in local previews, and chat fixes.",
+        "sponsor": {
+          "title": "ModelGo built in",
+          "body": "One API key for leading models. Up to $25 bonus on first top-up.",
+          "provider": "modelgo",
+          "url": "https://modelgo.ai/?utm_source=dsbot&utm_medium=sponsorship&utm_content=release_notes&campaign_id=dsbot&ad_group_id=release_notes"
+        }
+      }
+    }
+  },
+  {
+    "version": "0.4.10",
+    "date": "2026-12-11",
+    "notes": {
+      "zh": {
+        "items": [
+          "新增 ModelGo、Step 等多家模型提供商，支持使用 SpaceXSI 订阅模型",
+          "新增 X 连接器，登录 SpaceXSI 账号即可拉取 X 数据",
+          "模型设置支持拉取模型列表与测试连接",
+          "本地工具支持多账号，额度用完可自动切换",
+          "新增代码模式，Bot 可通过写代码一次完成多步任务",
+          "定时任务支持按计划跑脚本，有结果再通知 Bot",
+          "右侧内置浏览器可直接预览本地网页，支持点选页面元素",
+          "桌面端支持在右侧边栏安装第三方插件",
+          "手机端支持发送文档和直接保存聊天图片",
+          "置顶聊天支持拖拽排序",
+          "交互卡片全新升级，审批与操作确认更统一",
+          "发消息立即清空输入框，发送失败可一键重发",
+          "修复偶发吞消息、切换引擎误显「例行任务开始」等多项问题"
+        ],
+        "intro": "新增代码模式、多家模型提供商和本地网页预览，多项体验升级。",
+        "sponsor": {
+          "title": "ModelGo 已内置",
+          "body": "一个 API Key 畅用主流顶尖模型，首充最高赠 $25。",
+          "provider": "modelgo",
+          "url": "https://modelgo.ai/?utm_source=dsbot&utm_medium=sponsorship&utm_content=release_notes&campaign_id=dsbot&ad_group_id=release_notes"
+        }
+      },
+      "en": {
+        "items": [
+          "Added ModelGo, Step, and other model providers, plus SpaceXSI subscription models",
+          "Added the X connector — sign in with your SpaceXSI account to fetch X data",
+          "Fetch model lists and test connections right in Model settings",
+          "Manage multiple accounts for local CLI tools with automatic quota failover",
+          "Added Code Mode so Bots can write and run code for multi-step tasks",
+          "Added scheduled check scripts that only wake a Bot when something changes",
+          "Preview localhost pages and pick page elements right inside the sidebar browser",
+          "Install third-party sidebar plugins in the desktop app",
+          "Send documents and save chat images directly on mobile",
+          "Drag to reorder pinned chats",
+          "Upgraded interactive cards for cleaner, more consistent approvals and confirmations",
+          "Instant input clear on send with one-tap retry if sending fails",
+          "Fixed occasional dropped messages, spurious routine notices on engine switches, and more"
+        ],
+        "intro": "Code Mode, new model providers, built-in web previews, and everyday polish.",
+        "sponsor": {
+          "title": "ModelGo built in",
+          "body": "One API key for leading models. Up to $25 bonus on first top-up.",
+          "provider": "modelgo",
+          "url": "https://modelgo.ai/?utm_source=dsbot&utm_medium=sponsorship&utm_content=release_notes&campaign_id=dsbot&ad_group_id=release_notes"
+        }
+      }
+    }
+  },
+  {
     "version": "0.4.9",
     "date": "2026-12-09",
     "notes": {

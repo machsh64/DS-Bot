@@ -1,4 +1,4 @@
-import { Fragment, createElement as h, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { Fragment, createElement as h, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { createRoot } from 'react-dom/client'
 import { noteClientError } from '../../../ds-bot/src/client/diagnostics.js'
 import { ensureLocale, installLocale } from '../../../ds-bot/src/client/i18n.js'
@@ -8,11 +8,12 @@ import { createLocale, registerBuiltinPresetLocales, setAppLocaleService } from 
 import { App } from './app.js'
 import { openSessionFollow } from './api.js'
 import { startInitialStatePrefetch } from './boot-prefetch.js'
-import { registerEngineSettingsPlugin } from './engine-settings-bridge.js'
 import { ChatErrorBoundary } from './error-boundary.js'
 import { registerMathStyleLoader } from './math-render.js'
 import { paintMode } from './mode.js'
-import { pluginRuntime } from './plugin-runtime.js'
+import { pluginRuntime, setExternalServicePreparer } from './plugin-runtime.js'
+import { loadEngineSettingsBridgeChunk } from './settings-entry-lazy.js'
+import { installShortInputSpellcheck } from './desktop-native.js'
 import { slots } from './slots.js'
 import { createTeam } from './team.js'
 import './app.css'
@@ -57,7 +58,8 @@ const guessedLocaleLoad = ensureLocale(guessedLang).catch((err) => {
 })
 
 pluginRuntime.provide('slots', slots)
-pluginRuntime.provide('react', Object.freeze({ createElement: h, Fragment, useState, useEffect, useMemo, useCallback, useRef }))
+pluginRuntime.provide('locale', appLocale)
+pluginRuntime.provide('react', Object.freeze({ createElement: h, Fragment, useState, useEffect, useLayoutEffect, useMemo, useCallback, useRef, useSyncExternalStore }))
 pluginRuntime.use({
   id: 'ds-bot.builtin-tool-views',
   name: 'Built-in tool views',
@@ -76,11 +78,20 @@ pluginRuntime.use({
     return { apply: () => mod.registerClassicPlanView(slots) }
   },
 })
-registerEngineSettingsPlugin(pluginRuntime, { pages: ['settings'] })
+pluginRuntime.use({
+  id: 'ds-bot.engine-settings',
+  name: 'Engine settings',
+  pages: ['settings'],
+  load: async ({ attempt = 0 } = {}) => {
+    const mod = await loadEngineSettingsBridgeChunk(attempt)
+    return { apply: ctx => mod.applyEngineSettingsPlugin(ctx) }
+  },
+})
 globalThis.dsBotPlugins = pluginRuntime
 document.documentElement.lang = guessedLang
 // Mark desktop runtime so shared DS Bot views skip DSH plugin-only document.body style writes.
 document.documentElement.dataset.dsbDesktop = ''
+installShortInputSpellcheck(document)
 // macOS puts the window buttons at the band's left end, over the sidebar (app.css).
 if (/mac/iu.test(navigator.userAgentData?.platform ?? navigator.platform)) document.documentElement.dataset.mac = ''
 
@@ -90,6 +101,19 @@ paintMode(readAppearance(readSavedPrefs()?.appearance).mode)
 const root = createRoot(document.getElementById('root'))
 const INITIAL_SYSTEM_LANG_WAIT_MS = 150
 const INITIAL_LOCALE_WAIT_MS = 800
+const onPluginsChange = ({ action } = {}) => import('./ui-plugin-loader.js')
+  .then(async (mod) => {
+    const meta = action === 'pluginsRetry'
+      ? await mod.reloadExternalUiPlugins?.(pluginRuntime)
+      : await mod.syncExternalUiPlugins?.(pluginRuntime)
+    if (typeof meta?.error === 'string' && meta.error.trim() !== '') {
+      noteClientError('ui-plugin-loader', new Error(meta.error))
+    }
+  })
+  .catch((err) => {
+    console.error('ds-bot: failed to sync external UI plugins', err)
+    noteClientError('ui-plugin-loader', err)
+  })
 const initialSystemLanguage = refreshSystemTag
   ? (() => {
     let timer = null
@@ -117,7 +141,7 @@ void initialSystemLanguage.then(async () => {
   ]).finally(() => { if (localeTimer !== null) clearTimeout(localeTimer) })
   // Start the team store immediately before first render (without blocking FCP) so
   // already-prefetched state and session streams connect without waiting for post-paint useEffect.
-  const team = createTeam()
+  const team = createTeam({ onPluginsChange })
   let prestartedStop = team.start()
   const safetyTimer = setTimeout(() => {
     if (prestartedStop) {
@@ -140,6 +164,21 @@ void initialSystemLanguage.then(async () => {
   noteClientError('boot-setup', err)
   return null
 }).then((initialTeam) => {
+  initialTeam ??= { team: createTeam({ onPluginsChange }) }
+  const targetTeam = initialTeam.team
+  let dshServicesReady = null
+  setExternalServicePreparer(pluginRuntime, () => {
+    dshServicesReady ??= import('./dsh-session-services.js').then(({ createDshSessionServices }) => {
+      const { uiSession, sessions, workspaces } = targetTeam.attachDshSessionServices(createDshSessionServices)
+      pluginRuntime.provide('uiSession', uiSession)
+      pluginRuntime.provide('sessions', sessions)
+      pluginRuntime.provide('workspaces', workspaces)
+    }).catch((err) => {
+      dshServicesReady = null
+      throw err
+    })
+    return dshServicesReady
+  })
   document.documentElement.lang = appLocale.getLocale().active
   root.render(h(ChatErrorBoundary, { name: 'app', variant: 'pane' }, h(App, { initialTeam })))
   // Defer post-paint helpers past first render so their chunks stay out of eager JS.

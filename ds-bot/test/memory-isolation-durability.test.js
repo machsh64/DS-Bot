@@ -89,7 +89,9 @@ function start({ home = mkdtempSync(join(tmpdir(), 'ds-bot-mem-dur-')), replies 
     route = options
     return register(options)
   }
-  const rt = createRuntime(ctx, { home, memoryReview: true, memoryReviewDelayMs: 0, ...config })
+  // Disable the default 15s startup catch-up unless a test opts in via config, so
+  // multi-runtime tests on slower runners never suffer background catch-up storms.
+  const rt = createRuntime(ctx, { home, memoryReview: true, memoryReviewDelayMs: 0, memoryReviewCatchupDelayMs: 600_000, ...config })
   const call = async (endpoint, payload) => {
     const response = await route.fetch(new Request('http://localhost/api/bot', { method: 'POST', body: JSON.stringify({ endpoint, payload }) }))
     return response.json()
@@ -97,9 +99,12 @@ function start({ home = mkdtempSync(join(tmpdir(), 'ds-bot-mem-dur-')), replies 
   const tool = (name, args, sessionId) => rt.teamTools.find(d => d.name === name).execute(args, { agent: { id: sessionId } })
   const section = sessionId => ctx.sections.get('bot-memory').text({ agent: { id: sessionId } })
   const read = (...path) => readFileSync(join(home, 'memory', ...path), 'utf8')
+  let disposed = false
   const stop = async ({ keep = false } = {}) => {
+    if (disposed) return
+    disposed = true
     await ctx.dispose()
-    if (!keep) rmSync(home, { recursive: true, force: true, maxRetries: 5 })
+    if (!keep) rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
   }
   return { ctx, home, rt, call, tool, section, read, requests, warnings, stop }
 }
@@ -546,6 +551,7 @@ test('P1-5 + G-10: group review fails closed on ledger errors, retries malformed
   rLedger.ctx.emit('agent/status', { agent: { id: 'g3' }, status: 'idle' })
   await reviewed(rLedger.call)
   assert.equal(existsSync(join(rLedger.home, 'memory', 'reviewed.json')), false, 'ledger read error must NOT advance reviewed.json')
+  await rLedger.stop()
 
   // 2. Malformed JSON reply keeps cursor and recovers on backoff retry, while persistently broken output caps at retryMax!
   const rMalformed = start({
@@ -562,11 +568,13 @@ test('P1-5 + G-10: group review fails closed on ledger errors, retries malformed
   assert.equal(rMalformed.requests.length, 1)
   assert.deepEqual(JSON.parse(rMalformed.read('reviewed.json')), { 'chat:b2': 9 })
   // Wait for automatic retry timer (25ms) to fire and succeed.
-  for (let i = 0; i < 60 && rMalformed.requests.length < 2; i += 1) await settle(15)
+  const retryPollLimit = process.platform === 'win32' ? 300 : 120
+  for (let i = 0; i < retryPollLimit && rMalformed.requests.length < 2; i += 1) await settle(15)
   await reviewed(rMalformed.call)
   assert.equal(rMalformed.requests.length, 2)
   assert.match(rMalformed.read('bots', 'b2', 'MEMORY.md'), /Recovered after malformed JSON retry/)
   assert.deepEqual(JSON.parse(rMalformed.read('reviewed.json')), { 'chat:b2': 11 })
+  await rMalformed.stop()
 
   // Persistently malformed replies stop retrying at memoryReviewRetryMax (no infinite spin).
   const rBroken = start({
@@ -576,9 +584,12 @@ test('P1-5 + G-10: group review fails closed on ledger errors, retries malformed
   t.after(() => rBroken.stop())
   await rBroken.call('state', {})
   rBroken.ctx.emit('agent/status', { agent: { id: 'b2' }, status: 'idle' })
+  for (let i = 0; i < retryPollLimit && rBroken.requests.length < 2; i += 1) await settle(15)
+  await reviewed(rBroken.call)
   await settle(120)
   await reviewed(rBroken.call)
   assert.equal(rBroken.requests.length, 2, 'malformed retries must stop at memoryReviewRetryMax')
+  await rBroken.stop()
 
   // 3. G-10: Multi-member group review waits until ALL active group members are idle before running ONCE.
   const rGroup = start({
@@ -598,6 +609,7 @@ test('P1-5 + G-10: group review fails closed on ledger errors, retries malformed
   await reviewed(rGroup.call)
   assert.equal(rGroup.requests.length, 1)
   assert.match(rGroup.read('groups', 'r1', 'MEMORY.md'), /Whole-round group fact/)
+  await rGroup.stop()
 
   // 4. Group debounce waits past GROUP_WAIT_MAX while rt.roomActive(roomId) stays true (never drops the review).
   let activeRound = true
@@ -620,6 +632,7 @@ test('P1-5 + G-10: group review fails closed on ledger errors, retries malformed
   assert.ok(activeChecks > 24, `expected polling past GROUP_WAIT_MAX (>20), saw ${activeChecks}`)
   assert.equal(rLongRound.requests.length, 1, 'group review must still run once after roomActive clears past GROUP_WAIT_MAX')
   assert.match(rLongRound.read('groups', 'r1', 'MEMORY.md'), /Long finalizing round fact/)
+  await rLongRound.stop()
 
   // 5. applyReview uses exact-identity matching so exact-text-equals-ID (`cafe`) never deletes the
   //    wrong entry and whole-word ID collisions (`2026`) never silently drop edits/removals.
@@ -649,6 +662,7 @@ test('P1-5 + G-10: group review fails closed on ledger errors, retries malformed
   await reviewed(rExact.call)
   const afterExact = parseMemory(rExact.read('bots', 'b2', 'MEMORY.md')).entries.map(e => e.text)
   assert.deepEqual(afterExact, ['cafe', 'Ship daily summaries', 'Launch target is 2026'], 'exact-identity targetMatch must delete entry 1 (not literal "cafe") and edit id:2026 cleanly')
+  await rExact.stop()
 
   // 6. applyReview targets entries with bracket suffixes via exact identity and overflowed caps at exactly 4 passes.
   let pass = 0
@@ -675,12 +689,13 @@ test('P1-5 + G-10: group review fails closed on ledger errors, retries malformed
   await reviewed(rPasses.call)
   assert.match(rPasses.read('bots', 'b2', 'MEMORY.md'), /Redis pool \[timeout: 60\]/)
   assert.equal(rPasses.requests.length, 4, 'overflowed passes must stop at REVIEW_PASSES_MAX = 4, not 5')
+  await rPasses.stop()
 
   // 7. Startup catch-up reviews unreviewed lines after restart, AND skips already-reviewed Bots
   //    with 0 page() calls (respecting DSH session.seq === lastSeq + 1).
   const rCatchup = start({
     replies: () => JSON.stringify({ changes: [{ op: 'add', text: 'Caught up on startup' }] }),
-    config: { memoryReviewCatchupDelayMs: 20 },
+    config: { memoryReviewCatchupDelayMs: 20, memoryReviewCatchupSpacingMs: 0, memoryReviewCatchupProbePauseMs: 0 },
   })
   let stoppedCatchup = false
   t.after(() => (stoppedCatchup ? undefined : rCatchup.stop()))
@@ -697,7 +712,7 @@ test('P1-5 + G-10: group review fails closed on ledger errors, retries malformed
   const rCaughtUp = start({
     home: rCatchup.home,
     replies: () => JSON.stringify({ changes: [] }),
-    config: { memoryReviewCatchupDelayMs: 20 },
+    config: { memoryReviewCatchupDelayMs: 20, memoryReviewCatchupSpacingMs: 0, memoryReviewCatchupProbePauseMs: 0 },
   })
   t.after(() => rCaughtUp.stop())
   const origPage = rCaughtUp.ctx.sessionController.page

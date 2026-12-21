@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
+  assembleTeamActions,
   clearFailedSends,
   createBrowserController,
   createDraftFiles,
@@ -19,6 +20,7 @@ import {
   persistPrefs,
   pruneRemovedChatDrafts,
   seenKeyOf,
+  SETTINGS_PANEL_IDS,
   startComputerBridge,
   teamActions,
 } from '../src/client/team-core/index.js'
@@ -485,6 +487,82 @@ test('team-core browser and computer controllers manage tabs, retains, cursor ab
   assert.deepEqual(stops, [['bot-a', false]])
   stopComputer()
   assert.equal(cursorAborted, true)
+})
+
+test('team-core assembleTeamActions orchestrates openChanges, steerQueued, openSession, and host hooks uniformly', async () => {
+  const storage = makeStorage()
+  const store = createTeamStore({ storage })
+  store.roster.set(indexRoster({
+    revision: 1,
+    bots: [{ id: 'bot-a', sessionId: 'bot-a-p2', parts: ['bot-a', 'bot-a-p2'] }],
+    rooms: [],
+    agents: [{ id: 'agent-1', sessions: ['cs-1'] }],
+  }))
+  const openedTeam = []
+  const openedAgent = []
+  const openedChanges = []
+  let closedPanelCount = 0
+  let fallbackSteerCalls = 0
+  const nav = createNavigationActions({
+    call: async () => ({}),
+    after: p => p,
+    pull: async () => false,
+    store,
+    onRetry: () => {},
+    onRecovered: () => {},
+    onLand: () => {},
+  })
+  const updateCtrl = createUpdateController({ call: async () => ({}), update: store.update, getAppUpdates: () => null, getOwnAppUpdates: () => null })
+  const browserCtrl = createBrowserController({ call: async () => ({}), store, bridge: null })
+  const actions = assembleTeamActions({
+    call: async (endpoint, body) => {
+      if (endpoint === 'changes-check') return body.seq === 5
+      if (endpoint === 'bot-steer-queue') return body.ids.includes('q-fallback') ? { fallback: true } : { ok: true }
+      return {}
+    },
+    after: p => p,
+    store,
+    foldWrites: sectionFoldWrites(),
+    panelFolded: () => false,
+    nav,
+    updateCtrl,
+    browserCtrl,
+    host: {
+      afterClosePanel: () => { closedPanelCount += 1 },
+      openChanges: changes => openedChanges.push(changes),
+      isAgentSession: id => id === 'cs-1',
+      openTeamSession: args => openedTeam.push(args),
+      openAgentSession: sid => openedAgent.push(sid),
+      steerQueued: async (sid, { tryBotBatch }) => {
+        const res = await tryBotBatch(sid === 'bot-a-p2' ? ['q-fallback'] : ['q-1'])
+        if (res === 'fallback') fallbackSteerCalls += 1
+      },
+    },
+  })
+
+  // openSession routes agent sessions to openAgentSession and bots to openTeamSession with partFor resolution.
+  actions.openSession('cs-1')
+  assert.deepEqual(openedAgent, ['cs-1'])
+  actions.openSession('bot-a')
+  assert.equal(openedTeam.length, 1)
+  assert.equal(openedTeam[0].target, 'bot-a-p2')
+
+  // openChanges checks availability via host and notices when unavailable.
+  await actions.openChanges({ sessionId: 'bot-a-p2', seq: 5, turn: 1 })
+  assert.equal(openedChanges.length, 1)
+  await actions.openChanges({ sessionId: 'bot-a-p2', seq: 99, turn: 1 })
+  assert.equal(openedChanges.length, 1)
+  assert.ok(store.ui.getSnapshot().toast?.text)
+
+  // steerQueued delegates bot batch and falls back when host signals fallback: true.
+  await actions.steerQueued('bot-a-p2')
+  assert.equal(fallbackSteerCalls, 1)
+
+  // closePanel triggers host cleanup hook; defaults for holdSettingsLook & SETTINGS_PANEL_IDS work.
+  actions.closePanel()
+  assert.equal(closedPanelCount, 1)
+  assert.equal(typeof actions.holdSettingsLook(), 'function')
+  assert.equal(SETTINGS_PANEL_IDS.has('models'), true)
 })
 
 test('team-core pull preserves question drafts for rescue when session recovery replaces a surviving Bot part', async () => {
@@ -962,6 +1040,52 @@ test('team-core navigation landOn always returns a Promise even on early exit', 
   await fastLand
 })
 
+test('team-core assembleTeamActions rejects extra keys colliding with shared actions and forwards openSession message', () => {
+  const storage = makeStorage()
+  const store = createTeamStore({ storage })
+  store.roster.set(indexRoster({
+    revision: 1,
+    bots: [{ id: 'bot-a', sessionId: 'bot-a', parts: ['bot-a'] }],
+    rooms: [],
+  }))
+  const call = async () => ({})
+  const after = p => p
+  const nav = createNavigationActions({
+    call,
+    after,
+    pull: async () => false,
+    store,
+    onRetry: () => {},
+    onRecovered: () => {},
+    onLand: () => {},
+  })
+  const updateCtrl = createUpdateController({ call, update: store.update, getAppUpdates: () => null, getOwnAppUpdates: () => null })
+  const browserCtrl = createBrowserController({ call, store, bridge: null })
+  const baseArgs = { call, after, store, foldWrites: sectionFoldWrites(), panelFolded: () => false, nav, updateCtrl, browserCtrl }
+
+  assert.throws(
+    () => assembleTeamActions({ ...baseArgs, extra: { openSettings: () => {} } }),
+    /openSettings/,
+    'assembleTeamActions must throw when extra collides with a shared action key',
+  )
+  assert.throws(
+    () => assembleTeamActions({ ...baseArgs, extra: { toggleDetails: () => {} } }),
+    /toggleDetails/,
+    'assembleTeamActions must throw when extra collides with an assembled shared action key',
+  )
+
+  let seenMessage = null
+  const actions = assembleTeamActions({
+    ...baseArgs,
+    host: { openTeamSession: ({ message }) => { seenMessage = message } },
+    extra: { hostOnlyHelper: () => 'ok' },
+  })
+  assert.equal(actions.hostOnlyHelper(), 'ok')
+  const jump = { seq: 5, text: 'hello' }
+  actions.openSession('bot-a', jump)
+  assert.deepEqual(seenMessage, jump)
+})
+
 test('team-core actions stageImage and stageFile forward optional AbortSignal to call', async () => {
   const storage = makeStorage()
   const store = createTeamStore({ storage })
@@ -1026,9 +1150,41 @@ test('team-core sends include a request ID and retry an unconfirmed Web send wit
   })
   assert.equal(await actions.send('bot-a', 'hello'), true)
   assert.ok(calls[0].requestId)
-  assert.deepEqual(calls[1], { ...calls[0], requestId: 'host-id' })
+  assert.equal(calls[0].fresh, true)
+  const { fresh: _firstFresh, ...firstWithoutFresh } = calls[0]
+  assert.deepEqual(calls[1], { ...firstWithoutFresh, requestId: 'host-id' })
+  assert.equal(calls[1].fresh, undefined)
   assert.equal(await actions.send('bot-a', 'hello'), true)
   assert.notEqual(calls[2].requestId, calls[0].requestId)
+  assert.equal(calls[2].fresh, true)
   assert.equal(await actions.send('bot-a', 'hello', { requestId: 'explicit-id' }), true)
   assert.equal(calls[3].requestId, 'explicit-id')
+  assert.equal(calls[3].fresh, undefined)
+})
+
+test('team-core send resolves on host confirmation without waiting on a slow background pull', async () => {
+  let pullCalls = 0
+  let resolvePull
+  let failSend = false
+  const actions = teamActions({
+    call: async (endpoint) => {
+      assert.equal(endpoint, 'send')
+      if (failSend) throw new Error('offline')
+      return true
+    },
+    after: (p) => p.then(async (value) => {
+      pullCalls += 1
+      await new Promise((resolve) => { resolvePull = resolve })
+      return value
+    }),
+    partFor: id => id,
+  })
+  const result = await actions.send('bot-a', 'hello')
+  assert.equal(result, true)
+  assert.equal(pullCalls, 1)
+  resolvePull()
+
+  failSend = true
+  await assert.rejects(() => actions.send('bot-a', 'hello'), /offline/)
+  assert.equal(pullCalls, 1)
 })

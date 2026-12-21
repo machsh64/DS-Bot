@@ -16,6 +16,7 @@ const OUTPUT = join(PLUGIN, 'link.js')
 export async function bundleLink() {
   const result = await build({
     absWorkingDir: join(PLUGIN, '..', 'link'),
+    preserveSymlinks: true,
     entryPoints: ['src/node.ts'],
     bundle: true,
     format: 'esm',

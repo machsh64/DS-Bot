@@ -2,7 +2,7 @@ import { createElement as h, Fragment, useEffect, useRef, useState } from 'react
 import { createPortal } from 'react-dom'
 import { CheckIcon, ChevronLeftIcon, ChevronRightIcon, FolderIcon, PencilIcon, PlusIcon } from './icons.js'
 import { Caret, useAnchoredMenu } from './model-menu.js'
-import { Switch } from './ui/controls.js'
+import { MiddleEllipsis, Switch } from './ui/controls.js'
 import { t } from './i18n.js'
 
 export const MAX_EXTRA_DIRS = 8
@@ -124,6 +124,7 @@ export function FolderMenu({
   onCommit,
   wide = false,
   disabled = false,
+  portalRef,
 }) {
   const committedSel = normalizeSelection(value, extraDirs)
   const allowMultiple = multiple && !team && typeof onCommit === 'function'
@@ -365,7 +366,8 @@ export function FolderMenu({
     const isMulti = multiRef.current
     activeRef.current = false
     close()
-    void run(Promise.resolve(actions.folderPick()).then((path) => {
+    const invoke = typeof run === 'function' ? run : task => Promise.resolve(task).catch(() => {})
+    void invoke(Promise.resolve(actions.folderPick()).then((path) => {
       if (allowMultiple && isMulti) {
         const next = path ? applyFolderOp(base, { type: 'addMany', paths: [path], teamPath: tp }) : base
         if (path) rememberEntries([path])
@@ -447,7 +449,7 @@ export function FolderMenu({
     },
     h('span', { className: 'bt-folder-copy' },
       h('span', { className: 'bt-menu-label' }, fallback),
-      !group && info?.team ? h('span', { className: 'bt-folder-path' }, info.team) : null),
+      !group && info?.team ? h('span', { className: 'bt-folder-path' }, h(MiddleEllipsis, { text: info.team, kind: 'path', title: null })) : null),
     h(Tick, { on: defaultChecked })),
     folders.length > 0 ? h('div', { className: 'bt-model-group', role: 'presentation' }, t('Folders')) : null,
     folders.map((folder) => {
@@ -463,11 +465,11 @@ export function FolderMenu({
           title: blockedByLimit ? t('Up to {count} extra folders.', { count: maxExtra }) : folder.path,
           onClick: () => toggleMulti(folder.path),
         },
-        h('span', { className: 'bt-folder-copy' }, h('span', { className: 'bt-menu-label' }, folder.title), h('span', { className: 'bt-folder-path' }, folder.path)),
+        h('span', { className: 'bt-folder-copy' }, h('span', { className: 'bt-menu-label' }, folder.title), h('span', { className: 'bt-folder-path' }, h(MiddleEllipsis, { text: folder.path, kind: 'path', title: null }))),
         h(Tick, { on: isPicked }))
       }
       return h('button', { key: folder.path, type: 'button', role: 'menuitemradio', 'aria-checked': folder.path === menuSel.workDir, title: folder.path, onClick: () => commitSingle(folder.path) },
-        h('span', { className: 'bt-folder-copy' }, h('span', { className: 'bt-menu-label' }, folder.title), h('span', { className: 'bt-folder-path' }, folder.path)),
+        h('span', { className: 'bt-folder-copy' }, h('span', { className: 'bt-menu-label' }, folder.title), h('span', { className: 'bt-folder-path' }, h(MiddleEllipsis, { text: folder.path, kind: 'path', title: null }))),
         h(Tick, { on: folder.path === menuSel.workDir }))
     }),
     hasTopItems ? h('div', { className: 'bt-menu-sep', role: 'separator' }) : null,
@@ -548,7 +550,7 @@ export function FolderMenu({
             title: crumb.path,
             onClick: () => browse(crumb.path),
           }, crumb.name))))
-      : h('div', { className: 'bt-folder-path bt-folder-here' }, listing.path),
+      : h('div', { className: 'bt-folder-path bt-folder-here' }, h(MiddleEllipsis, { text: listing.path, kind: 'path' })),
     creatingFolder ? h('div', { className: 'bt-folder-mkdir' },
       h('input', {
         className: 'bt-folder-input bt-folder-mkdir-input',
@@ -643,7 +645,7 @@ export function FolderMenu({
     h(Caret)),
     shownPlace ? createPortal(h('div', { ref: menu, className: `bt-menu bt-model-menu bt-folder-menu${shownPlace.bottom !== undefined ? ' bt-menu-up' : ''}`, role: 'menu', 'aria-label': team ? t('Team workspace') : t('Working folder'), style: shownPlace, 'data-leaving': leaving || undefined },
       shownView,
-      problem ? h('div', { className: 'bt-folder-error', role: 'alert' }, problem) : null), document.body) : null)
+      problem ? h('div', { className: 'bt-folder-error', role: 'alert' }, problem) : null), portalRef?.current ?? document.body) : null)
 }
 
 // Unified working-folder picker for a Bot or group: a single fixed-height control that
@@ -660,6 +662,7 @@ export function WorkingFolders({
   run,
   onChange,
   disabled = false,
+  portalRef,
 }) {
   const serverSel = normalizeSelection(workDir, extraDirs)
   const serverKey = selectionKey(serverSel)
@@ -739,6 +742,7 @@ export function WorkingFolders({
         actions,
         run,
         disabled,
+        portalRef,
         onCommit: commit,
       }
     : {
@@ -749,6 +753,7 @@ export function WorkingFolders({
         actions,
         run,
         disabled,
+        portalRef,
         onPick: path => onChangeRef.current({ workDir: path }),
       }
 

@@ -3576,3 +3576,100 @@ test('connector-set offFor on mail persists in mailView, preserves multiple bots
   assert.deepEqual(rt.connectorOffFor('m1'), [])
   assert.deepEqual(rt.connectorOffFor('m2'), ['mail_'])
 })
+
+test('list_connectors inspects peer Bot connector availability and enforces private Bot boundaries', async (t) => {
+  const home = teamHome({
+    bots: {
+      ...TEAM.bots,
+      m2: { id: 'm2', sessionId: 'm2', name: 'Reviewer', role: 'Reviewer', instructions: '', createdAt: 2 },
+      m3: { id: 'm3', sessionId: 'm3', name: 'LocalCodex', role: 'Coder', model: 'local-codex-cli/gpt-5', instructions: '', createdAt: 3 },
+      p1: { id: 'p1', sessionId: 'p1', name: 'Diary', role: 'Notes', private: true, instructions: '', createdAt: 4 },
+    },
+  })
+  const ctx = fakeContext()
+  const rt = createRuntime(ctx, { home, github: false, mail: { connect: async () => fakeSession() } })
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true }) })
+  await rt.load()
+  await rt.connectorEndpoint('mail-account-add', { address: addressAt('163.com'), password: 'APP-PASSWORD' })
+  await rt.connectorEndpoint('connector-set', { id: 'mail', offFor: ['m2', 'p1'] })
+  rt.state.connectors.custom_secret = {
+    custom: { name: 'SecretMCP', url: 'https://user:rawpass@mcp.example.test/hook?token=rawtok' },
+    offFor: ['m1'],
+  }
+
+  const listConnectors = rt.teamTools.find(d => d.name === 'list_connectors')
+
+  // Team listing shows non-private offFor Bots, local-agent limitations, hides private Bot, and never leaks custom connector URLs.
+  const fromM1 = String(await listConnectors.execute({}, { agent: { id: 'm1' } }))
+  assert.match(fromM1, /Mailbox \(mail\)[^\n]*— connected; turned off for Reviewer(?:\n|$)/)
+  assert.match(fromM1, /Notion \(notion\)[^\n]*unavailable on local-agent Bots \(LocalCodex\)/)
+  assert.match(fromM1, /SecretMCP \(custom_secret\) — custom HTTP MCP server — (?:not connected|connecting); turned off for you; unavailable on local-agent Bots \(LocalCodex\)/)
+  assert.doesNotMatch(fromM1, /Diary|rawpass|rawtok|mcp\.example\.test/)
+
+  // Per-Bot inspection shows turned-off status for Reviewer and local-agent availability for LocalCodex.
+  const forReviewer = String(await listConnectors.execute({ bot: 'Reviewer' }, { agent: { id: 'm1' } }))
+  assert.match(forReviewer, /^Connectors for Reviewer:/)
+  assert.match(forReviewer, /Mailbox \(mail\)[^\n]*— connected; turned off for Reviewer/)
+  assert.doesNotMatch(forReviewer, /rawpass|rawtok|mcp\.example\.test/)
+
+  const forLocal = String(await listConnectors.execute({ bot: 'LocalCodex' }, { agent: { id: 'm1' } }))
+  assert.match(forLocal, /^Connectors for LocalCodex:/)
+  assert.match(forLocal, /Mailbox \(mail\)[^\n]*— connected; enabled for LocalCodex/)
+  assert.match(forLocal, /Notion \(notion\)[^\n]*; unavailable on local-agent Bots/)
+
+  const forSelf = String(await listConnectors.execute({ bot: 'Chief' }, { agent: { id: 'm1' } }))
+  assert.match(forSelf, /^Connectors for Chief \(you\):/)
+  assert.match(forSelf, /Mailbox \(mail\)[^\n]*— connected; enabled for you/)
+
+  // Private Bot cannot be inspected by others, but can inspect itself.
+  assert.equal(
+    await listConnectors.execute({ bot: 'Diary' }, { agent: { id: 'm1' } }),
+    'Diary is a private Bot; other Bots cannot inspect its connectors.',
+  )
+  const selfDiary = String(await listConnectors.execute({ bot: 'Diary' }, { agent: { id: 'p1' } }))
+  assert.match(selfDiary, /^Connectors for Diary \(you\):/)
+  assert.match(selfDiary, /Mailbox \(mail\)[^\n]*— connected; turned off for you/)
+
+  // Unknown Bot returns a clear message.
+  assert.match(String(await listConnectors.execute({ bot: 'Nobody' }, { agent: { id: 'm1' } })), /No Bot named Nobody\. Team:/)
+})
+
+test('public#1217: allowlisted remote MCP (Figma) refuses DCR sign-in and directs users and Bots to the local server', async (t) => {
+  const home = teamHome()
+  const ctx = fakeContext()
+  const rt = createRuntime(ctx, { home, github: false })
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true }) })
+  await rt.load()
+
+  const view = rt.connectorsView()
+  const figma = view.connectors.find(c => c.id === 'figma')
+  assert.equal(figma.state, 'off')
+  assert.equal(figma.auth?.allowlist?.localUrl, 'http://127.0.0.1:3845/mcp')
+
+  await assert.rejects(
+    rt.connectorEndpoint('connector-connect', { id: 'figma' }),
+    /Figma remote MCP only allows approved clients.*127\.0\.0\.1:3845\/mcp/,
+  )
+  assert.equal(rt.connectorsInternals.statuses.get('figma'), undefined, 'allowlist guard fails before starting OAuth or needs-client')
+  assert.equal(rt.connectorsInternals.pendings.get('figma'), undefined)
+
+  const listConnectors = rt.teamTools.find(d => d.name === 'list_connectors')
+  const listed = String(await listConnectors.execute({}, { agent: { id: 'm1' } }))
+  assert.match(listed, /Figma \(figma\)[^\n]*remote unavailable \(allowlist; use local MCP http:\/\/127\.0\.0\.1:3845\/mcp via Custom\)/)
+
+  const requestConnector = rt.teamTools.find(d => d.name === 'request_connector')
+  const asked = String(await requestConnector.execute({ id: 'figma', purpose: 'inspect mockups' }, { agent: { id: 'm1' } }))
+  assert.match(asked, /Figma remote MCP only allows approved clients.*127\.0\.0\.1:3845\/mcp/)
+  assert.deepEqual(rt.state.connectorRequests?.m1 ?? [], [], 'no dead-end connector request card is created')
+
+  // Legacy stored Figma token that expired into needs-sign-in must also be blocked from
+  // request_connector / list_connectors re-auth loops instead of emitting an unusable card.
+  await rt.secretEndpoint('secret-set', { name: 'CONNECTOR_FIGMA_TOKEN', value: 'stale-figma-token', scope: [] })
+  await rt.loadSecrets()
+  rt.connectorsInternals.statuses.set('figma', { state: 'needs-sign-in', owner: 'refresh' })
+  const listedExpired = String(await listConnectors.execute({}, { agent: { id: 'm1' } }))
+  assert.match(listedExpired, /Figma \(figma\)[^\n]*remote unavailable \(allowlist; use local MCP http:\/\/127\.0\.0\.1:3845\/mcp via Custom\)/)
+  const askedExpired = String(await requestConnector.execute({ id: 'figma', purpose: 'inspect mockups' }, { agent: { id: 'm1' } }))
+  assert.match(askedExpired, /Figma remote MCP only allows approved clients.*127\.0\.0\.1:3845\/mcp/)
+  assert.deepEqual(rt.state.connectorRequests?.m1 ?? [], [], 'legacy needs-sign-in Figma must not emit a dead-end connector request card')
+})

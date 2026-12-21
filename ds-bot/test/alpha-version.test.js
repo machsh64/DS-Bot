@@ -6,6 +6,7 @@ import { describe, it } from 'node:test'
 import {
   computeNextAlphaVersion,
   findLatestAlphaTag,
+  formatAlphaReleaseNotes,
   formatAlphaSourceMarker,
   parseAlphaSourceSha,
   parseAlphaVersion,
@@ -106,5 +107,77 @@ describe('scripts/alpha-version.mjs', () => {
     assert.equal(appLock.version, '0.4.7-alpha.2')
     assert.equal(appLock.packages['node_modules/ds-bot'].version, '0.4.7-alpha.2')
     assert.equal(appLock.packages['../ds-bot'].version, '0.4.7-alpha.2')
+  })
+
+  it('formats Alpha GitHub release notes with human-readable highlights ahead of collapsible commits', () => {
+    const devSha = '6eb1a663756055d35907a20a5884814006fdf025'
+    const releaseNotes = [
+      {
+        version: '0.4.10',
+        date: '2026-12-11',
+        notes: {
+          zh: { intro: '卡片与灵动岛全面统一。', items: ['新增代码模式', '新增实时预览'] },
+          en: { intro: 'Unified cards and Dynamic Island.', items: ['Added Code Mode', 'Added Live Preview'] },
+        },
+      },
+      {
+        version: '0.4.10-alpha.5',
+        date: '2026-12-11',
+        notes: {
+          zh: { items: ['alpha.5 专属亮点'] },
+          en: { items: ['Alpha 5 specific highlight'] },
+        },
+      },
+    ]
+
+    // Base fallback: 0.4.10-alpha.4 picks up 0.4.10 highlights and puts commits inside <details>.
+    const body = formatAlphaReleaseNotes({
+      version: '0.4.10-alpha.4',
+      devSha,
+      shortSha: '6eb1a663',
+      mainTag: 'v0.4.9',
+      prevAlphaTag: 'v0.4.10-alpha.3',
+      buildAndroid: true,
+      recentCommits: ['- `abc123456` fix: sample commit'],
+      releaseNotes,
+    })
+    assert.equal(parseAlphaSourceSha(body), devSha)
+    assert.match(body, /### 更新亮点 \/ Highlights \(v0\.4\.10\)/u)
+    assert.match(body, /- 新增代码模式/u)
+    assert.match(body, /- Added Live Preview/u)
+    assert.match(body, /<details>/u)
+    assert.ok(body.indexOf('- 新增代码模式') < body.indexOf('<details>'), 'highlights must appear before collapsible build details')
+    assert.match(body, /`abc123456` fix: sample commit/u)
+
+    // Exact prerelease match wins over base release.
+    const exactBody = formatAlphaReleaseNotes({
+      version: '0.4.10-alpha.5',
+      devSha,
+      shortSha: '6eb1a663',
+      mainTag: 'v0.4.9',
+      prevAlphaTag: 'v0.4.10-alpha.4',
+      buildAndroid: false,
+      recentCommits: [],
+      releaseNotes,
+    })
+    assert.match(exactBody, /### 更新亮点 \/ Highlights \(v0\.4\.10-alpha\.5\)/u)
+    assert.match(exactBody, /- alpha\.5 专属亮点/u)
+    assert.doesNotMatch(exactBody, /- 新增代码模式/u)
+
+    // When no matching release-notes entry exists, falls back cleanly to commit-list format.
+    const fallbackBody = formatAlphaReleaseNotes({
+      version: '0.4.11-alpha.1',
+      devSha,
+      shortSha: '6eb1a663',
+      mainTag: 'v0.4.10',
+      prevAlphaTag: '',
+      buildAndroid: false,
+      recentCommits: ['- `def987654` feat: next cycle'],
+      releaseNotes,
+    })
+    assert.equal(parseAlphaSourceSha(fallbackBody), devSha)
+    assert.doesNotMatch(fallbackBody, /更新亮点/u)
+    assert.match(fallbackBody, /### Changes since v0\.4\.10/u)
+    assert.match(fallbackBody, /`def987654` feat: next cycle/u)
   })
 })

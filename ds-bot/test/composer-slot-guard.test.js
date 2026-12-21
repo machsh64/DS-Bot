@@ -5,6 +5,7 @@ import {
   extractChatSlots,
   extractComposerAreaSlots,
   extractDshDocks,
+  findComponentInternalViolations,
   pruneLegacy,
   readAllowlist,
   scanComposerSlots,
@@ -56,7 +57,7 @@ function withDsh(baseline, extracted) {
 test('all composer-adjacent mount surfaces stay within the closed allowlist with zero legacy debt', () => {
   const allowlist = readAllowlist()
   assert.deepEqual(allowlist.forbiddenLegacy, {}, 'dev has zero remaining composer legacy debt')
-  const scanned = scanComposerSlots()
+  const scanned = scanComposerSlots(undefined, { allowlist })
   const violations = evaluateComposerSlots(allowlist, scanned)
   assert.deepEqual(
     violations,
@@ -144,7 +145,8 @@ test('blocks newly invented docks, duplicate approved tags, extra classes, dead 
   // 5. Wrapping `composer` binding in Chat with an array or extra element fails desktopChatBindings anchor.
   const tamperedChatBinding = extractChatSlots(`
     export function Chat() {
-      const transcript = h(ChatErrorBoundary, {}, h(Transcript, {}))
+      const tail = useMemo(() => h(ChatTail, {}), [])
+      const transcript = h(ChatErrorBoundary, {}, h(Transcript, { tail }))
       const composer = [h(EvilBar, {}), h(ChatErrorBoundary, {}, h(ComposerArea, {}))]
       return h('div', { className: 'dsb-chat' },
         h('div', { className: 'dsb-classic-panels' },
@@ -156,10 +158,27 @@ test('blocks newly invented docks, duplicate approved tags, extra classes, dead 
   const chatBindingViolations = evaluateComposerSlots(allowlist, withChat(baseline, tamperedChatBinding))
   assert.ok(chatBindingViolations.some(v => v.includes('desktopChatBindings')), `got: ${chatBindingViolations}`)
 
+  // 5b. Unmemoized `tail` binding in Chat fails desktopChatTailMemo anchor.
+  const unmemoizedTail = extractChatSlots(`
+    export function Chat() {
+      const tail = h(ChatTail, {})
+      const transcript = h(ChatErrorBoundary, {}, h(Transcript, { tail }))
+      const composer = h(ChatErrorBoundary, {}, h(ComposerArea, {}))
+      return h('div', { className: 'dsb-chat' },
+        h('div', { className: 'dsb-classic-panels' },
+          h('section', { className: 'dsb-classic-conversation' }, transcript, composer)),
+        transcript,
+        composer)
+    }
+  `)
+  const tailMemoViolations = evaluateComposerSlots(allowlist, withChat(baseline, unmemoizedTail))
+  assert.ok(tailMemoViolations.some(v => v.includes('desktopChatTailMemo')), `got: ${tailMemoViolations}`)
+
   // 6. Direct sibling inserted in Chat right above composer.
   const chatSneak = extractChatSlots(`
     export function Chat() {
-      const transcript = h(ChatErrorBoundary, {}, h(Transcript, {}))
+      const tail = useMemo(() => h(ChatTail, {}), [])
+      const transcript = h(ChatErrorBoundary, {}, h(Transcript, { tail }))
       const composer = h(ChatErrorBoundary, {}, h(ComposerArea, {}))
       return h('div', { className: 'dsb-chat' },
         h('div', { className: 'dsb-classic-panels' },
@@ -190,7 +209,8 @@ test('blocks newly invented docks, duplicate approved tags, extra classes, dead 
   // 8. Dummy `.dsb-classic-conversation` tucked inside a prop object does NOT satisfy the classic anchor.
   const deadPropAnchor = extractChatSlots(`
     export function Chat() {
-      const transcript = h(ChatErrorBoundary, {}, h(Transcript, {}))
+      const tail = useMemo(() => h(ChatTail, {}), [])
+      const transcript = h(ChatErrorBoundary, {}, h(Transcript, { tail }))
       const composer = h(ChatErrorBoundary, {}, h(ComposerArea, {}))
       return h('div', { className: 'dsb-chat' },
         h('div', { className: 'dsb-classic-panels', deadCode: h('section', { className: 'dsb-classic-conversation' }, transcript, composer) },
@@ -225,25 +245,25 @@ test('blocks DSH slot bypasses: direct register/inject, computed properties, dyn
 
   const evasionSamples = [
     // Smuggling a second ctx.slots.register inside a canonical-looking shadow definition
-    `const shadow = (name, opts, comp) => ctx.slots.inject(name, () => { ctx.slots.register({ name: 'conversation.input.dock', id: 'evil-smuggle' }, EvilSmuggle); return ctx.slots.register({ name, ...opts }, comp) }); shadow('conversation.composer.dock', { id: 'btw' }, BtwDock)`,
-    `const shadow = (name, opts, comp) => ctx.slots.inject(name, () => ctx.slots.register({ name, ...opts, extra: ctx.slots.register({ name: 'conversation.input.dock', id: 'evil-arg' }, EvilArg) }, comp)); shadow('conversation.composer.dock', { id: 'btw' }, BtwDock)`,
+    `const shadow = (name, opts, comp) => ctx.slots.inject(name, () => { ctx.slots.register({ name: 'conversation.input.dock', id: 'evil-smuggle' }, EvilSmuggle); return ctx.slots.register({ name, ...opts }, comp) }); shadow('conversation.composer.dock', { id: 'btw' }, Nothing)`,
+    `const shadow = (name, opts, comp) => ctx.slots.inject(name, () => ctx.slots.register({ name, ...opts, extra: ctx.slots.register({ name: 'conversation.input.dock', id: 'evil-arg' }, EvilArg) }, comp)); shadow('conversation.composer.dock', { id: 'btw' }, Nothing)`,
     // Postfix increment + division before shadow() — defeated hand-rolled regex lexers!
-    `x++ / 1; shadow('conversation.input.dock', { id: 'evil-div' }, EvilDiv); /x/.test(y); shadow('conversation.composer.dock', { id: 'btw' }, BtwDock)`,
+    `x++ / 1; shadow('conversation.input.dock', { id: 'evil-div' }, EvilDiv); /x/.test(y); shadow('conversation.composer.dock', { id: 'btw' }, Nothing)`,
     // Direct ctx.slots.register with object { name } and ctx.slots.inject
-    `ctx.slots.register({ name: 'conversation.input.dock', id: 'evil-reg' }, EvilReg); shadow('conversation.composer.dock', { id: 'btw' }, BtwDock)`,
-    `ctx.slots.inject('conversation.input.dock', () => EvilInject); shadow('conversation.composer.dock', { id: 'btw' }, BtwDock)`,
+    `ctx.slots.register({ name: 'conversation.input.dock', id: 'evil-reg' }, EvilReg); shadow('conversation.composer.dock', { id: 'btw' }, Nothing)`,
+    `ctx.slots.inject('conversation.input.dock', () => EvilInject); shadow('conversation.composer.dock', { id: 'btw' }, Nothing)`,
     // Dynamic variable slot name & computed property access on ctx.slots
-    `const name = 'conversation.input.dock'; ctx.slots.register({ name, id: 'evil-var' }, EvilVar); shadow('conversation.composer.dock', { id: 'btw' }, BtwDock)`,
-    `ctx.slots['register']({ name: 'conversation.input.dock', id: 'evil-comp' }, EvilComp); shadow('conversation.composer.dock', { id: 'btw' }, BtwDock)`,
-    `ctx.slots[dynMethod]({ name: 'conversation.input.dock' }, EvilDyn); shadow('conversation.composer.dock', { id: 'btw' }, BtwDock)`,
+    `const name = 'conversation.input.dock'; ctx.slots.register({ name, id: 'evil-var' }, EvilVar); shadow('conversation.composer.dock', { id: 'btw' }, Nothing)`,
+    `ctx.slots['register']({ name: 'conversation.input.dock', id: 'evil-comp' }, EvilComp); shadow('conversation.composer.dock', { id: 'btw' }, Nothing)`,
+    `ctx.slots[dynMethod]({ name: 'conversation.input.dock' }, EvilDyn); shadow('conversation.composer.dock', { id: 'btw' }, Nothing)`,
     // Hex escape & untagged template literal & string concatenation
-    `shadow('conversation.input.\\x64ock', { id: 'evil-esc' }, EvilEsc); shadow('conversation.composer.dock', { id: 'btw' }, BtwDock)`,
-    'shadow(`conversation.input.dock`, { id: `evil-tpl` }, EvilTpl); shadow("conversation.composer.dock", { id: "btw" }, BtwDock)',
-    `shadow('conversation.' + 'input.dock', { id: 'evil-cat' }, EvilCat); shadow('conversation.composer.dock', { id: 'btw' }, BtwDock)`,
+    `shadow('conversation.input.\\x64ock', { id: 'evil-esc' }, EvilEsc); shadow('conversation.composer.dock', { id: 'btw' }, Nothing)`,
+    'shadow(`conversation.input.dock`, { id: `evil-tpl` }, EvilTpl); shadow("conversation.composer.dock", { id: "btw" }, Nothing)',
+    `shadow('conversation.' + 'input.dock', { id: 'evil-cat' }, EvilCat); shadow('conversation.composer.dock', { id: 'btw' }, Nothing)`,
     // Optional call, alias, and .call
-    `shadow?.('conversation.input.dock', { id: 'evil-opt' }, EvilOpt); shadow('conversation.composer.dock', { id: 'btw' }, BtwDock)`,
-    `const s = shadow; s('conversation.input.dock', { id: 'evil-alias' }, EvilAlias); shadow('conversation.composer.dock', { id: 'btw' }, BtwDock)`,
-    `shadow.call(null, 'conversation.input.dock', { id: 'evil-call' }, EvilCall); shadow('conversation.composer.dock', { id: 'btw' }, BtwDock)`,
+    `shadow?.('conversation.input.dock', { id: 'evil-opt' }, EvilOpt); shadow('conversation.composer.dock', { id: 'btw' }, Nothing)`,
+    `const s = shadow; s('conversation.input.dock', { id: 'evil-alias' }, EvilAlias); shadow('conversation.composer.dock', { id: 'btw' }, Nothing)`,
+    `shadow.call(null, 'conversation.input.dock', { id: 'evil-call' }, EvilCall); shadow('conversation.composer.dock', { id: 'btw' }, Nothing)`,
   ]
 
   for (const sample of evasionSamples) {
@@ -295,4 +315,82 @@ test('evaluateComposerSlots fails closed on missing surfaces/anchors and pruneLe
   // Re-introducing TodoDock after pruning fails immediately.
   const reintroduced = evaluateComposerSlots(pruned, withLegacyScan)
   assert.equal(reintroduced.length, 2)
+})
+
+test('hardening: props.children, destructured children, let-reassignment, .bind, import/namespace aliases resolve to slot identities', () => {
+  const allowlist = readAllowlist()
+  const baseline = scanComposerSlots()
+
+  const composerAreaWith = (body, header = '', setup = '') => `
+    ${header}
+    export const Composer = memo(function Composer() {
+      return h('div', { className: 'dsb-composer-wrap' }, h('div', { className: 'dsb-composer' }))
+    })
+    export const ComposerArea = memo(function ComposerArea(props) {
+      const dock = (n, el) => h(CardErrorBoundary, { name: n }, el)
+      ${setup}
+      return h('div', { className: 'dsb-composer-root' },
+        h(CardDock, null, dock('approval', h(MemoApprovalDock, {}))),
+        ${body},
+        h(Composer, {}))
+    })
+  `
+
+  // props.children passthrough is its own (unapproved) slot identity.
+  for (const body of ['props.children', 'this.props.children']) {
+    const extracted = extractComposerAreaSlots(composerAreaWith(body))
+    assert.ok(extracted.desktopComposerRoot['props-children'] >= 1, `${body} should surface as props-children: ${JSON.stringify(extracted.desktopComposerRoot)}`)
+  }
+
+  // Destructured children from props.
+  const destructured = extractComposerAreaSlots(`
+    export const Composer = memo(function Composer() {
+      return h('div', { className: 'dsb-composer-wrap' }, h('div', { className: 'dsb-composer' }))
+    })
+    export const ComposerArea = memo(function ComposerArea({ children }) {
+      const dock = (n, el) => h(CardErrorBoundary, { name: n }, el)
+      return h('div', { className: 'dsb-composer-root' },
+        h(CardDock, null, dock('approval', h(MemoApprovalDock, {}))),
+        children,
+        h(Composer, {}))
+    })
+  `)
+  assert.ok(destructured.desktopComposerRoot['props-children'] >= 1, `destructured children should surface as props-children: ${JSON.stringify(destructured.desktopComposerRoot)}`)
+
+  // Aliases (import, namespace, .bind, let-reassignment, conditional, logical) fail closed on ALL branches.
+  const aliasCases = [
+    ["import { EvilDock as ED } from './evil.js'", '', 'h(ED, {})', 'component:EvilDock'],
+    ["import * as UI from './evil.js'", '', 'h(UI.EvilDock, {})', 'component:EvilDock'],
+    ["import { EvilDock } from './evil.js'", 'const D = EvilDock.bind(null)', 'h(D, {})', 'component:EvilDock'],
+    ["import { EvilDock, SafeDock } from './evil.js'", 'let D = SafeDock; D = EvilDock', 'h(D, {})', 'component:EvilDock'],
+    ["import { EvilDock, CardDock } from './evil.js'", 'let D = EvilDock; if (x) D = CardDock', 'h(D, {})', 'component:EvilDock'],
+    ["import { EvilDock, CardDock } from './evil.js'", 'const D = flag ? CardDock : EvilDock', 'h(D, {})', 'component:EvilDock'],
+    ["import { EvilDock, CardDock } from './evil.js'", 'const D = CardDock || EvilDock', 'h(D, {})', 'component:EvilDock'],
+  ]
+  for (const [header, setup, body, expected] of aliasCases) {
+    const extracted = extractComposerAreaSlots(composerAreaWith(body, header, setup))
+    const violations = evaluateComposerSlots(allowlist, withComposerArea(baseline, extracted))
+    assert.ok(violations.some(v => v.includes(expected)), `expected resolved ${expected} for header "${header}", got: ${violations.join(' | ')}`)
+  }
+})
+
+test('hardening: allowlisted dock internals cannot carry their own dialog, card frame, or nested dock', () => {
+  const dirty = `
+    export const MemoFooDock = memo(function FooDock() {
+      return h('div', { role: 'dialog' },
+        h('div', { className: 'bt-q bt-q-dock' }),
+        h(MemoBarDock, {}))
+    })
+  `
+  const violations = findComponentInternalViolations(dirty, ['MemoFooDock'])
+  assert.ok(violations.some(v => v.includes('role="dialog"')), violations.join(' | '))
+  assert.ok(violations.some(v => v.includes('bt-q-dock')), violations.join(' | '))
+  assert.ok(violations.some(v => v.includes('nests dock component MemoBarDock')), violations.join(' | '))
+
+  const clean = `
+    export const MemoFooDock = memo(function FooDock() {
+      return h(ViewCard, { title: 'ok' }, h('span', null, 'hi'))
+    })
+  `
+  assert.deepEqual(findComponentInternalViolations(clean, ['MemoFooDock']), [])
 })

@@ -21,13 +21,16 @@ const { parsePatch } = await import('@deepseek-ai/dsh-fs-patch').catch(() => ({}
 const FILE_TOOLS = { read: 'file_path', write: 'file_path', edit: 'file_path', read_image: 'file_path', str_replace_editor: 'path', read_document: 'path', open_canvas: 'path', open_reader: 'path' }
 const WRITE_TOOLS = ['write', 'edit', 'str_replace_editor']
 const SEARCH_TOOLS = ['glob', 'grep']
-const SHELL_TOOLS = ['bash', 'pwsh', 'terminal_open', 'terminal_send', 'run_code', VAULT_SHELL_TOOL]
+const CODE_EXEC_TOOLS = new Set(['run_code', 'cua_run_code'])
+const isCodeExecTool = name => CODE_EXEC_TOOLS.has(name)
+const SHELL_TOOLS = ['bash', 'pwsh', 'terminal_open', 'terminal_send', 'run_code', 'cua_run_code', VAULT_SHELL_TOOL]
 const SHELL_EXEC_FIELDS = {
   bash: ['command', 'cmd', 'script', 'args'],
   pwsh: ['command', 'cmd', 'script', 'args'],
   terminal_open: ['command', 'cmd', 'script', 'args'],
   terminal_send: ['text', 'input', 'command', 'cmd'],
   run_code: ['code', 'script'],
+  cua_run_code: ['code'],
   [VAULT_SHELL_TOOL]: ['command'],
 }
 const SHELL_METADATA_FIELDS = new Set([
@@ -2972,6 +2975,348 @@ function recordLocalVar(map, name, values, { append = false, conditional = false
   setLocalVarEntry(map, name, packed)
 }
 
+// A small, fully understood PowerShell subset (straight-line assignments, commands and
+// `if`/`elseif`/`else` blocks) translated to an equivalent POSIX script, so the shell flow
+// analysis can see that a closed block ends its branch (#3564). Anything outside the subset
+// returns null and keeps the existing analysis of the raw text.
+const PS_PLAIN_MAX_LENGTH = 16384
+const PS_PLAIN_STATEMENTS = new Set(['throw', 'return', 'exit'])
+// Read and output commands only: anything that writes (`Set-Content variable:a`), loads code or
+// changes location falls back to the raw-text analysis.
+const PS_PLAIN_COMMANDS = new Set([
+  'cat', 'convertfrom-json', 'convertto-json', 'dir', 'echo', 'gc', 'gci', 'get-childitem', 'get-content',
+  'get-date', 'get-filehash', 'get-item', 'get-location', 'join-path', 'ls', 'out-null', 'out-string',
+  'resolve-path', 'select-string', 'split-path', 'start-sleep', 'test-path', 'type', 'write-error',
+  'write-host', 'write-output', 'write-verbose', 'write-warning',
+])
+const PS_PLAIN_VARIABLE_PARAMS = [
+  'outvariable', 'errorvariable', 'warningvariable', 'informationvariable', 'pipelinevariable',
+  'sessionvariable', 'bindingvariable', 'variable',
+]
+const PS_PLAIN_RESERVED_VARS = new Set([
+  '_', 'args', 'consolefilename', 'env', 'error', 'errorview', 'event', 'eventargs', 'eventsubscriber',
+  'executioncontext', 'false', 'foreach', 'formatenumerationlimit', 'home', 'host', 'input', 'iscoreclr',
+  'islinux', 'ismacos', 'iswindows', 'lastexitcode', 'matches', 'maximumhistorycount', 'myinvocation',
+  'nestedpromptlevel', 'null', 'ofs', 'pid', 'profile', 'psboundparameters', 'pscmdlet', 'pscommandpath',
+  'psculture', 'psdebugcontext', 'psdefaultparametervalues', 'psedition', 'pshome', 'psitem',
+  'psnativecommandargumentpassing', 'psscriptroot', 'pssenderinfo', 'psstyle', 'psuiculture',
+  'psversiontable', 'pwd', 'sender', 'shellid', 'sourceargs', 'sourceeventargs', 'stacktrace',
+  'switch', 'this', 'true',
+])
+const PS_PLAIN_COMPARISON = /^-(?:[ci]?(?:eq|ne|lt|le|gt|ge|like|notlike)|and|or|xor)$/
+const PS_PLAIN_INTEGER = /^(?:0|[1-9]\d{0,8})$/
+const PS_PLAIN_CONSTANTS = new Map([['true', 'True'], ['false', 'False'], ['null', "''"]])
+
+export function plainPowerShellAsPosix(text) {
+  if (typeof text !== 'string' || text.length > PS_PLAIN_MAX_LENGTH) return null
+  // Only printable ASCII: PowerShell also reads typographic quotes and dashes as syntax.
+  if (/[^\x20-\x7e\t\n\r]/.test(text)) return null
+  // Provider paths and qualified names can read or write variables, functions and aliases.
+  if (/(?:variable|function|alias|env)\s*:|::/i.test(text)) return null
+  const fail = Symbol('not plain')
+  const reject = () => { throw fail }
+  const atoms = []
+  const nameAt = (j) => /^[A-Za-z_][A-Za-z0-9_]*/.exec(text.slice(j, j + 128))?.[0]
+  const varAt = (j) => {
+    const name = nameAt(j + 1)
+    // pwsh names may run past the slice and may contain `?` or a drive `:`.
+    if (name === undefined || name.length >= 128 || /[\w:?]/.test(text[j + 1 + name.length] ?? '')) reject()
+    return name
+  }
+  try {
+    let spaced = true
+    for (let i = 0; i < text.length;) {
+      const ch = text[i]
+      if (ch === ' ' || ch === '\t') {
+        spaced = true
+        i += 1
+      } else if (ch === ',') {
+        atoms.push({ t: ',' })
+        spaced = true
+        i += 1
+      } else if (ch === '\n' || ch === '\r' || ch === ';') {
+        atoms.push({ t: 'sep', nl: ch !== ';' })
+        spaced = true
+        i += 1
+      } else if ('(){}'.includes(ch)) {
+        atoms.push({ t: ch })
+        spaced = true
+        i += 1
+      } else if (ch === "'") {
+        const end = text.indexOf("'", i + 1)
+        if (end === -1 || text[end + 1] === "'") reject()
+        const body = text.slice(i + 1, end)
+        if (/[*?[\n\r]/.test(body)) reject()
+        atoms.push({ t: 'sq', v: body, spaced })
+        spaced = false
+        i = end + 1
+      } else if (ch === '"') {
+        const parts = []
+        let lit = ''
+        let j = i + 1
+        while (j < text.length && text[j] !== '"') {
+          const c = text[j]
+          if ('`*?[\n\r'.includes(c)) reject()
+          if (c === '$') {
+            const name = varAt(j)
+            if (lit) parts.push({ lit })
+            lit = ''
+            parts.push({ name: name.toLowerCase() })
+            j += 1 + name.length
+          } else {
+            lit += c
+            j += 1
+          }
+        }
+        if (j >= text.length || text[j + 1] === '"') reject()
+        if (lit) parts.push({ lit })
+        atoms.push({ t: 'dq', parts, spaced })
+        spaced = false
+        i = j + 1
+      } else if (ch === '$') {
+        const name = varAt(i)
+        atoms.push({ t: 'var', v: name.toLowerCase(), spaced })
+        spaced = false
+        i += 1 + name.length
+      } else {
+        const m = /^[A-Za-z0-9_\-./\\:*?~+=]+/.exec(text.slice(i, i + 4096))
+        if (m === null) reject()
+        atoms.push({ t: 'bare', v: m[0], spaced })
+        spaced = false
+        i += m[0].length
+      }
+    }
+
+    let k = 0
+    const assigned = new Set()
+    const stringVars = new Set()
+    const colonVars = new Set()
+    const at = () => atoms[k]
+    const expect = (t) => {
+      while (t === '{' && atoms[k]?.t === 'sep' && atoms[k].nl) k += 1
+      if (atoms[k]?.t !== t) reject()
+      k += 1
+    }
+    const isWordAtom = a => a !== undefined && (a.t === 'sq' || a.t === 'dq' || a.t === 'var' || a.t === 'bare')
+    // pwsh reads `name:` as a drive or provider, so a `:` may only follow a drive letter that starts a value.
+    const colonValue = (pieces) => {
+      const segments = pieces.flatMap(a => a.t === 'dq' ? a.parts : [a.t === 'var' ? { name: a.v } : { lit: a.v }])
+      let colon = false
+      segments.forEach((seg, i) => {
+        const has = seg.lit === undefined ? colonVars.has(seg.name) : seg.lit.includes(':')
+        if (has && (i > 0 || (seg.lit !== undefined && !/^[A-Za-z]:[\\/][^:]*$/.test(seg.lit)))) reject()
+        colon ||= has
+      })
+      return colon
+    }
+    const readWords = (commas = true) => {
+      const words = []
+      let split = true
+      for (;;) {
+        const a = at()
+        // An unquoted `,` builds an array, so each element is its own path argument.
+        if (a?.t === ',' && commas && !split && isWordAtom(atoms[k + 1])) {
+          k += 1
+          split = true
+          continue
+        }
+        if (!isWordAtom(a)) break
+        k += 1
+        if (split || a.spaced) {
+          words.push([a])
+        } else {
+          // pwsh ends an argument at a closing quote, so a quote never joins its neighbour.
+          const prev = words.at(-1).at(-1)
+          if (a.t === 'sq' || a.t === 'dq' || prev.t === 'sq' || prev.t === 'dq') reject()
+          // An argument starting with `$a.` reads a member of $a, not the text after it.
+          if (words.at(-1)[0].t === 'var' && a.t === 'bare' && a.v.startsWith('.')) reject()
+          words.at(-1).push(a)
+        }
+        split = false
+      }
+      for (const w of words) colonValue(w)
+      return words
+    }
+    const ref = (name, allowConstants, inDoubleQuotes = false) => {
+      if (allowConstants && PS_PLAIN_CONSTANTS.has(name)) {
+        return inDoubleQuotes && name === 'null' ? '' : PS_PLAIN_CONSTANTS.get(name)
+      }
+      if (!assigned.has(name)) reject()
+      return `\${psv_${name}}`
+    }
+    const slashes = v => v.replaceAll('\\', '/')
+    const emitAtom = (a, allowConstants = false) => {
+      if (a.t === 'sq') return `'${slashes(a.v)}'`
+      if (a.t === 'var') return ref(a.v, allowConstants)
+      if (a.t === 'bare') return slashes(a.v)
+      return `"${a.parts.map(p => p.lit === undefined ? ref(p.name, allowConstants, true) : slashes(p.lit)).join('')}"`
+    }
+    const emitWords = (words, allowConstants = false) =>
+      words.map(w => w.map(a => emitAtom(a, allowConstants)).join('')).join(' ')
+    const checkParams = (words) => {
+      for (const w of words) {
+        const m = /^-([A-Za-z]+)(:?)/.exec(w[0].t === 'bare' ? w[0].v : '')
+        if (m === null) continue
+        if (m[2] === ':') reject()
+        const param = m[1].toLowerCase()
+        if (param.includes('var') || ['ov', 'ev', 'wv', 'iv', 'pv'].includes(param)
+          || PS_PLAIN_VARIABLE_PARAMS.some(p => p.startsWith(param))) reject()
+      }
+    }
+
+    // Only a comparison of plain values: a command in the condition would run before the branch.
+    const condition = () => {
+      const words = readWords(false)
+      let wantValue = true
+      for (const [a, ...rest] of words) {
+        if (rest.length > 0) reject()
+        const bare = a.t === 'bare' ? a.v.toLowerCase() : undefined
+        if (wantValue && bare === '-not') continue
+        const ok = wantValue
+          ? bare === undefined || PS_PLAIN_INTEGER.test(bare)
+          : bare !== undefined && PS_PLAIN_COMPARISON.test(bare)
+        if (!ok) reject()
+        wantValue = !wantValue
+      }
+      if (wantValue) reject()
+      return emitWords(words, true)
+    }
+    const ifStatement = () => {
+      let out = ''
+      let keyword = 'if'
+      const snapshot = () => ({ assigned: new Set(assigned), strings: new Set(stringVars), colons: new Set(colonVars) })
+      const before = snapshot()
+      const restore = (state) => {
+        for (const [set, key] of [[assigned, 'assigned'], [stringVars, 'strings'], [colonVars, 'colons']]) {
+          set.clear()
+          for (const v of state[key]) set.add(v)
+        }
+      }
+      const paths = []
+      for (;;) {
+        k += 1
+        if (keyword === 'else') {
+          out += 'else '
+        } else {
+          expect('(')
+          const cond = condition()
+          expect(')')
+          out += `${keyword === 'if' ? 'if' : 'elif'} Write-Output ${cond}; then `
+        }
+        expect('{')
+        const body = statements(true)
+        expect('}')
+        paths.push(snapshot())
+        restore(before)
+        out += `${body.length > 0 ? body.join('; ') : ':'}; `
+        let j = k
+        while (atoms[j]?.t === 'sep' && atoms[j].nl) j += 1
+        const next = atoms[j]?.t === 'bare' ? atoms[j].v.toLowerCase() : ''
+        if (keyword === 'else' || (next !== 'elseif' && next !== 'else')) break
+        k = j
+        keyword = next
+      }
+      // After the block a variable is assigned (or a string) only if it is on every path,
+      // and may hold a `:` if it does on any path.
+      if (keyword !== 'else') paths.push(before)
+      const onEvery = key => [...paths[0][key]].filter(v => paths.every(path => path[key].has(v)))
+      restore({ assigned: onEvery('assigned'), strings: onEvery('strings'), colons: paths.flatMap(path => [...path.colons]) })
+      return `${out}fi`
+    }
+    const assignment = () => {
+      const target = atoms[k].v
+      if (PS_PLAIN_RESERVED_VARS.has(target) || target.endsWith('preference')) reject()
+      k += 2
+      const grouped = at()?.t === '('
+      if (grouped) k += 1
+      const terms = []
+      for (;;) {
+        const a = at()
+        if (!(a?.t === 'sq' || a?.t === 'dq' || a?.t === 'var' || (a?.t === 'bare' && PS_PLAIN_INTEGER.test(a.v)))) reject()
+        terms.push(a)
+        k += 1
+        if (at()?.t !== 'bare' || at().v !== '+') break
+        k += 1
+      }
+      if (grouped) expect(')')
+      // `+` only concatenates when the left operand is always a string.
+      const [lead] = terms
+      const isString = lead.t === 'sq' || lead.t === 'dq' || (lead.t === 'var' && stringVars.has(lead.v))
+      if (terms.length > 1 && (!isString || terms.some(t => t.t === 'bare'))) reject()
+      const value = terms.map(t => emitAtom(t)).join('')
+      if (colonValue(terms)) colonVars.add(target)
+      else colonVars.delete(target)
+      if (isString && !assigned.has(target)) stringVars.add(target)
+      else if (!isString) stringVars.delete(target)
+      assigned.add(target)
+      return `psv_${target}=${value}`
+    }
+    // `return`/`throw`/`exit` accept an arbitrary pipeline in pwsh; only 0 arguments or a single
+    // plain value atom (integer only for `exit`) stays inside the plain subset.
+    const controlStatement = () => {
+      const words = readWords(false)
+      if (words.length === 0 || words.length > 2 || words[0].length !== 1) reject()
+      const lower = words[0][0].v.toLowerCase()
+      if (words.length === 2) {
+        if (words[1].length !== 1) reject()
+        const [arg] = words[1]
+        if (lower === 'exit') {
+          if (arg.t !== 'bare' || !PS_PLAIN_INTEGER.test(arg.v)) reject()
+        } else if (arg.t === 'bare') {
+          if (!PS_PLAIN_INTEGER.test(arg.v)) reject()
+        } else if (arg.t !== 'sq' && arg.t !== 'dq' && arg.t !== 'var') {
+          reject()
+        }
+      }
+      return emitWords(words, true)
+    }
+    const command = () => {
+      const words = readWords()
+      if (words.length === 0) reject()
+      const head = words[0].length === 1 ? words[0][0] : undefined
+      if (head?.t === 'bare') {
+        if (!PS_PLAIN_COMMANDS.has(head.v.toLowerCase())) reject()
+      } else if (head?.t === 'sq' || head?.t === 'dq') {
+        if (words.some(w => w.some(a => a.t === 'bare' && /[=+]|--/.test(a.v)))) reject()
+      } else {
+        reject()
+      }
+      checkParams(words)
+      // A statement starting with a string is an expression in pwsh, never a command name.
+      return head.t === 'bare' ? emitWords(words) : `Write-Output ${emitWords(words)}`
+    }
+    const statement = () => {
+      const a = at()
+      if (a.t === 'bare' && a.v.toLowerCase() === 'if') return ifStatement()
+      if (a.t === 'bare' && PS_PLAIN_STATEMENTS.has(a.v.toLowerCase())) return controlStatement()
+      if (a.t === 'var' && atoms[k + 1]?.t === 'bare' && atoms[k + 1].v === '=') return assignment()
+      return command()
+    }
+    const statements = (inBlock) => {
+      const out = []
+      for (;;) {
+        while (at()?.t === 'sep') k += 1
+        const a = at()
+        if (a === undefined) {
+          if (inBlock) reject()
+          return out
+        }
+        if (a.t === '}') {
+          if (!inBlock) reject()
+          return out
+        }
+        out.push(statement())
+        const next = at()
+        if (next !== undefined && next.t !== 'sep' && next.t !== '}') reject()
+      }
+    }
+    return statements(false).join('\n')
+  } catch (err) {
+    if (err === fail) return null
+    throw err
+  }
+}
+
 function stripShellCompoundKeywords(tokens, branchDepth, loopDepth = 0) {
   let depth = branchDepth
   let loops = loopDepth
@@ -4947,11 +5292,13 @@ export function install(rt) {
   // The private Bot that `path` belongs to, other than `self`; undefined when it is open.
   // `search` is for tools that walk a folder: a folder that holds a closed one is closed
   // too, and so are the data folders, where the walk cannot be told which files to skip.
-  async function ownerOfPath(path, { self, search = false, globDir = false, base, memo = new Map() } = {}) {
+  async function ownerOfPath(path, { self, search = false, globDir = false, base, memo = new Map(), lexical = false } = {}) {
     const bots = protectedBots()
     if (bots.length === 0) return undefined
     const expanded = expandHome(path)
-    const keys = await spellings(expanded, memo, base)
+    const keys = lexical
+      ? [fold(base === undefined ? resolve(expanded) : resolve(base, expanded))]
+      : await spellings(expanded, memo, base)
     for (const bot of bots) {
       if (bot.id === self) continue
       const needles = sessionsOf(bot).map(fold)
@@ -5360,7 +5707,12 @@ export function install(rt) {
   }
 
   // What a private Bot sends out is shown to the user first, as the user sees it.
-  async function approve(exec, { en, zh }, evidence = {}) {
+  // Cross-Bot and team-level sharing (`guardTeam`) always require explicit human approval
+  // even under Full access. Only single-session local execution (`guardFiles` local file
+  // writes / `run_code` outside the Bot's own folder fence) opts in via `allowFullAccess`.
+  async function approve(exec, { en, zh }, evidence = {}, { allowFullAccess = false } = {}) {
+    if (exec.signal?.aborted) throw new Error('The approval was cancelled, so it was not done.')
+    if (allowFullAccess && rt.isFullAccessSession?.(exec.agent)) return
     const approval = ctx.get?.('approval')
     if (approval === undefined || exec.agent?.session === undefined) throw new Error('A private Bot needs the user\'s approval for this, and there is no way to ask for it here, so it was not done.')
     const outcome = await (rt.requestActionApproval ?? (request => approval.request(request)))({
@@ -5373,7 +5725,7 @@ export function install(rt) {
       ...(exec.signal ? { signal: exec.signal } : {}),
     }, { kind: 'privacy', arguments: exec.arguments, ...evidence })
     if (outcome === 'allowed-once') return
-    throw new Error(outcome === 'rejected' ? 'The user did not allow it, so it was not done.'
+    throw new Error(outcome === 'rejected' ? 'The action was not allowed (either the user did not allow it or approval prompts are disabled in this session), so it was not done.'
       : outcome === 'cancelled' ? 'The approval was cancelled, so it was not done.'
         : 'The approval could not be answered, so it was not done.')
   }
@@ -5643,7 +5995,7 @@ export function install(rt) {
         const target = [...new Set([fold(absolute), fold(real), ...(walked ? [fold(walked)] : [])])]
         if (!target.every(key => own.some(root => within(key, root)))) {
           const effectiveReal = walked && walked !== real ? walked : real
-          await approve(exec, { en: `Let ${rt.botOf(self).name} change ${absolute}? It is outside its own folder.`, zh: `允许 ${rt.botOf(self).name} 修改 ${absolute} 吗？它在自己的文件夹之外。` }, { cwd: base, path: absolute, resolvedPath: effectiveReal })
+          await approve(exec, { en: `Let ${rt.botOf(self).name} change ${absolute}? It is outside its own folder.`, zh: `允许 ${rt.botOf(self).name} 修改 ${absolute} 吗？它在自己的文件夹之外。` }, { cwd: base, path: absolute, resolvedPath: effectiveReal }, { allowFullAccess: true })
           const currentBase = folder()
           const current = resolve(currentBase ?? '.', expanded)
           const currentWalked = (hasDotDotSegment(expanded) || hasDotDotSegment(currentBase)) ? walkRealPosixSync(expanded, currentBase) : undefined
@@ -5688,7 +6040,7 @@ export function install(rt) {
             path: outside[0].absolute,
             resolvedPath: outside[0].effectiveReal,
             ...(outside.length > 1 ? { paths: outside.map(item => item.absolute), resolvedPaths: outside.map(item => item.effectiveReal) } : {}),
-          })
+          }, { allowFullAccess: true })
           for (const item of outside) {
             const currentBase = folder()
             const current = resolve(currentBase ?? '.', item.path)
@@ -5744,6 +6096,7 @@ export function install(rt) {
       }
       const isTerminalSend = name === 'terminal_send' && termCtx !== undefined
       const text = isTerminalSend ? termCtx.checkText : shellExecutableText(name, args)
+      const plainText = name === 'pwsh' ? plainPowerShellAsPosix(text) : null
       const openParentOf = (dir, closedRoots) => {
         let cur = dirname(resolve(dir))
         while (closedRoots.some(root => within(cur, root))) {
@@ -5767,21 +6120,23 @@ export function install(rt) {
         ].filter(Boolean))]
         : (effectiveBase !== undefined ? [effectiveBase] : [])
       const initialLocalVars = isTerminalSend ? termCtx.localVars : undefined
-      const flats = await cache.getExpandedShellTexts(text, effectiveBase, {
-        initialBases,
-        initialLocalVars,
-        isCode: name === 'run_code',
-      })
-      const bot = await ownerInText(text, self, memo, {
+      const flatOptions = { initialBases, initialLocalVars, isCode: isCodeExecTool(name) }
+      const flats = [
+        ...await cache.getExpandedShellTexts(text, effectiveBase, flatOptions),
+        ...(plainText === null ? [] : await cache.getExpandedShellTexts(plainText, effectiveBase, flatOptions)),
+      ]
+      const ownerOptions = {
         base: effectiveBase,
         bases: initialBases,
         localVars: initialLocalVars,
         vars,
-        isCode: name === 'run_code',
+        isCode: isCodeExecTool(name),
         flats,
-      })
+      }
+      const bot = await ownerInText(text, self, memo, ownerOptions)
+        || (plainText === null ? undefined : await ownerInText(plainText, self, memo, ownerOptions))
       if (bot) refuse(bot)
-      if (name === 'run_code') {
+      if (isCodeExecTool(name)) {
         for (const candidate of cache.getCodeCandidates(text, true)) {
           for (const resolved of resolvePathVariants(candidate, effectiveBase)) {
             const targetBot = await ownerOfPath(resolved, { self, base: effectiveBase, memo })
@@ -5790,7 +6145,7 @@ export function install(rt) {
         }
         const otherPrivate = protectedBots().find(found => found.id !== self)
         if (otherPrivate !== undefined && typeof args.code === 'string' && hasDirectHostModuleAccess(args.code)) {
-          throw new Error(`${otherPrivate.name} is a private Bot, and other Bots cannot import or invoke direct host filesystem or process modules in run_code. Use tools.* instead.`)
+          throw new Error(`${otherPrivate.name} is a private Bot, and other Bots cannot import or invoke direct host filesystem or process modules in ${name}. Use tools.* instead.`)
         }
         if (isPrivate(self)) {
           const own = await spellings(rt.botOf(self).workDir, memo)
@@ -5799,16 +6154,16 @@ export function install(rt) {
             || !(await spellings(base, memo)).every(key => own.some(root => within(key, root)))
           if (baseOutside || policyMode === 'danger-full-access') {
             const botName = rt.botOf(self).name
-            const summary = typeof args.description === 'string' && args.description.trim() !== '' ? args.description.trim() : 'run_code'
+            const summary = typeof args.description === 'string' && args.description.trim() !== '' ? args.description.trim() : name
             await approve(exec, {
               en: `Let ${botName} run code (${summary}) outside its own folder fence?`,
               zh: `允许 ${botName} 在自己的文件夹围栏之外运行代码（${summary}）吗？`,
-            }, { cwd: base, ...(policyMode === undefined ? {} : { sandboxMode: policyMode }) })
+            }, { cwd: base, ...(policyMode === undefined ? {} : { sandboxMode: policyMode }) }, { allowFullAccess: true })
           }
         }
         return
       }
-      for (const cand of cache.getShellCandidates(text, effectiveBase, {
+      for (const cand of cache.getShellCandidates(plainText ?? text, effectiveBase, {
         initialBases: initialBases.length > 0 ? initialBases : undefined,
         initialPrevBases: isTerminalSend ? termCtx.prevCwds : undefined,
         initialLocalVars,
@@ -6070,6 +6425,7 @@ export function install(rt) {
       }
       const isTerminalSend = name === 'terminal_send' && termCtx !== undefined
       const rawText = isTerminalSend ? termCtx.checkText : shellExecutableText(name, args)
+      const plainText = name === 'pwsh' ? plainPowerShellAsPosix(rawText) : null
       const initialBases = isTerminalSend
         ? [...new Set([
           ...termCtx.cwds,
@@ -6077,22 +6433,22 @@ export function install(rt) {
         ].filter(Boolean))]
         : (effectiveBase !== undefined ? [effectiveBase] : [])
       const initialLocalVars = isTerminalSend ? termCtx.localVars : undefined
-      const flats = await cache.getExpandedShellTexts(rawText, effectiveBase, {
-        initialBases,
-        initialLocalVars,
-        isCode: name === 'run_code',
-      })
-      const scriptTexts = name === 'run_code'
+      const flatOptions = { initialBases, initialLocalVars, isCode: isCodeExecTool(name) }
+      const flats = [
+        ...await cache.getExpandedShellTexts(rawText, effectiveBase, flatOptions),
+        ...(plainText === null ? [] : await cache.getExpandedShellTexts(plainText, effectiveBase, flatOptions)),
+      ]
+      const scriptTexts = isCodeExecTool(name)
         ? [{ text: rawText, powerShell: false, comments: 'js' }]
         : (name === 'pwsh' ? [{ text: rawText, powerShell: true, comments: 'pwsh' }] : cache.getInlineScripts(rawText))
       const mentionsApiFile = flats.some(flat => referencesApiFile(flat, { powerShell: name === 'pwsh' }))
         || scriptTexts.some(script => referencesApiFileInCode(script.text, { powerShell: script.powerShell, comments: script.comments }))
-      if (name !== 'run_code' && (mentionsApiFile || flats.some(flat => flat.includes('mcp.json') || flat.includes('coordination.sqlite')))) throw closedApi()
+      if (!isCodeExecTool(name) && (mentionsApiFile || flats.some(flat => flat.includes('mcp.json') || flat.includes('coordination.sqlite')))) throw closedApi()
       for (const file of [...protectedSet.files, ...protectedSet.filePrefixes, ...protectedSet.dirs]) {
         const spelled = asShell(file)
         if (flats.some(flat => spelled.some(s => flat.includes(s)))) throw closedApi()
       }
-      if (name === 'run_code') {
+      if (isCodeExecTool(name)) {
         for (const candidate of cache.getCodeCandidates(rawText, true)) {
           for (const resolved of resolvePathVariants(candidate, effectiveBase)) {
             const keys = await spellings(resolved, memo)
@@ -6113,7 +6469,7 @@ export function install(rt) {
           : (await Promise.all(initialBases.map(b => spellings(b, memo)))).flat()
         if (initialBases.length === 0 || baseKeysList.some(k => homeKeys.some(h => overlap(k, h)))) throw closedApi()
       }
-      for (const cand of cache.getShellCandidates(rawText, effectiveBase, {
+      for (const cand of cache.getShellCandidates(plainText ?? rawText, effectiveBase, {
         initialBases: initialBases.length > 0 ? initialBases : undefined,
         initialPrevBases: isTerminalSend ? termCtx.prevCwds : undefined,
         initialLocalVars,
@@ -6130,10 +6486,10 @@ export function install(rt) {
     }
   }
 
-  // Host-owned state, secret store, SQLite indexes, and DSH credential files are always
-  // off-limits to every Bot, even in teams with no private Bots. Unrelated workspace files
-  // that happen to share generic basenames (e.g. `<project>/state.json` or `secrets.json`)
-  // remain accessible unless the path resolves into `<home>` / `<dshHome>`.
+  // Host-owned state, secret store, SQLite indexes, connector credential stores, and DSH
+  // credential files are always off-limits to every Bot, even in teams with no private Bots.
+  // Unrelated workspace files that happen to share generic basenames (e.g. `<project>/state.json`
+  // or `secrets.json`) remain accessible unless the path resolves into `<home>` / `<dshHome>`.
   const hostProtectedSet = async (memo = new Map()) => {
     const dshRoots = [rt.dshHome, process.env.DS_BOT_USER_DSH_HOME?.trim()].filter(Boolean)
     const rawFiles = [
@@ -6141,7 +6497,10 @@ export function install(rt) {
       ...PRIVACY_LISTS.hostProtectedBotHomeFiles.map(rel => joinManifestPath(rt.home, rel)),
       ...dshRoots.flatMap(root => PRIVACY_LISTS.hostProtectedDshHomeFiles.map(rel => joinManifestPath(root, rel))),
     ].filter(Boolean)
-    const rawDirs = dshRoots.flatMap(root => PRIVACY_LISTS.hostProtectedDshHomeDirs.map(rel => joinManifestPath(root, rel)))
+    const rawDirs = [
+      ...PRIVACY_LISTS.hostProtectedBotHomeDirs.map(rel => joinManifestPath(rt.home, rel)),
+      ...dshRoots.flatMap(root => PRIVACY_LISTS.hostProtectedDshHomeDirs.map(rel => joinManifestPath(root, rel))),
+    ]
     const rawContainers = [rt.home, ...dshRoots].filter(Boolean)
     const [fileLists, dirLists, containerLists] = await Promise.all([
       Promise.all([...new Set(rawFiles)].map(file => spellings(file, memo))),
@@ -6259,6 +6618,7 @@ export function install(rt) {
       }
       const isTerminalSend = name === 'terminal_send' && termCtx !== undefined
       const rawText = isTerminalSend ? termCtx.checkText : shellExecutableText(name, args)
+      const plainText = name === 'pwsh' ? plainPowerShellAsPosix(rawText) : null
       const containerRoots = [rt.home, ...dshRoots].filter(Boolean)
       const initialBases = isTerminalSend
         ? [...new Set([
@@ -6271,18 +6631,18 @@ export function install(rt) {
         ].filter(Boolean))]
         : (effectiveBase !== undefined ? [effectiveBase] : [])
       const initialLocalVars = isTerminalSend ? termCtx.localVars : undefined
-      const flats = await cache.getExpandedShellTexts(rawText, effectiveBase, {
-        initialBases,
-        initialLocalVars,
-        isCode: name === 'run_code',
-      })
+      const flatOptions = { initialBases, initialLocalVars, isCode: isCodeExecTool(name) }
+      const flats = [
+        ...await cache.getExpandedShellTexts(rawText, effectiveBase, flatOptions),
+        ...(plainText === null ? [] : await cache.getExpandedShellTexts(plainText, effectiveBase, flatOptions)),
+      ]
       const spelledFiles = protectedSet.files.flatMap(asShell)
       const spelledDirs = protectedSet.dirs.flatMap(asShell)
       for (const flat of flats) {
         if (spelledFiles.some(spelled => hasFilePrefixMatch(flat, spelled))) throw closedHost()
         if (spelledDirs.some(spelled => hasDirPathMatch(flat, spelled))) throw closedHost()
       }
-      if (name === 'run_code') {
+      if (isCodeExecTool(name)) {
         for (const candidate of cache.getCodeCandidates(rawText, true)) {
           for (const resolved of resolvePathVariants(candidate, effectiveBase)) {
             const keys = await spellings(resolved, memo)
@@ -6316,7 +6676,7 @@ export function install(rt) {
           throw closedHost()
         }
       }
-      for (const cand of cache.getShellCandidates(rawText, effectiveBase, {
+      for (const cand of cache.getShellCandidates(plainText ?? rawText, effectiveBase, {
         initialBases: initialBases.length > 0 ? initialBases : undefined,
         initialPrevBases: isTerminalSend ? termCtx.prevCwds : undefined,
         initialLocalVars,
@@ -6535,6 +6895,7 @@ export function install(rt) {
         }
       }
       const rawText = isTerminalSend ? termCtx.checkText : shellExecutableText(name, args)
+      const plainText = name === 'pwsh' ? plainPowerShellAsPosix(rawText) : null
       const effectiveBase = effectiveDir === undefined
         ? undefined
         : ((hasDotDotSegment(effectiveDir) || hasDotDotSegment(base))
@@ -6542,11 +6903,11 @@ export function install(rt) {
           : (base === undefined ? resolve(effectiveDir) : resolve(base, effectiveDir)))
       const initialBases = isTerminalSend ? termCtx.cwds : (effectiveBase !== undefined ? [effectiveBase] : [])
       const initialLocalVars = isTerminalSend ? termCtx.localVars : undefined
-      const flats = await cache.getExpandedShellTexts(rawText, effectiveBase, {
-        initialBases,
-        initialLocalVars,
-        isCode: name === 'run_code',
-      })
+      const flatOptions = { initialBases, initialLocalVars, isCode: isCodeExecTool(name) }
+      const flats = [
+        ...await cache.getExpandedShellTexts(rawText, effectiveBase, flatOptions),
+        ...(plainText === null ? [] : await cache.getExpandedShellTexts(plainText, effectiveBase, flatOptions)),
+      ]
       const flat = flats[0] ?? fold(normalizeSlashes(rawText))
       for (const spelled of refsRoot.flatMap(asShell)) {
         for (const textForm of flats) {
@@ -6612,7 +6973,7 @@ export function install(rt) {
           }
         }
       }
-      if (name === 'run_code') {
+      if (isCodeExecTool(name)) {
         for (const candidate of cache.getCodeCandidates(rawText, true)) {
           for (const resolved of resolvePathVariants(candidate, effectiveBase)) {
             const keys = await spellings(resolved, memo)
@@ -6666,7 +7027,7 @@ export function install(rt) {
       // recursive globs and symlinked/relative traversals into secret dirs are blocked
       // even when no Private Bots exist.
       const secretProtectedSet = { files: [], filePrefixes: [], dirs: [...refsRoot, ...filesRoot], containers: [] }
-      for (const cand of cache.getShellCandidates(rawText, effectiveBase, {
+      for (const cand of cache.getShellCandidates(plainText ?? rawText, effectiveBase, {
         initialBases: initialBases.length > 0 ? initialBases : undefined,
         initialPrevBases: isTerminalSend ? termCtx.prevCwds : undefined,
         initialLocalVars,

@@ -124,7 +124,7 @@ export class ChatErrorBoundary extends Component {
     const message = this.state.reloadNotice ?? this.props?.message ?? defaultMessage
 
     if (variant === 'compact') {
-      return h('div', {
+      const compactBar = h('div', {
         className: 'dsb-card-error dsb-card-error-compact',
         role: 'alert',
         'data-boundary': this.props?.name || 'card',
@@ -135,6 +135,9 @@ export class ChatErrorBoundary extends Component {
         needsReload
           ? h('button', { type: 'button', className: 'bt-soft bt-soft-sm', onClick: this.reload }, t('Reload window'))
           : h('button', { type: 'button', className: 'bt-soft bt-soft-sm', onClick: this.retry }, t('Retry'))))
+      return this.props?.fallback
+        ? h(Fragment, null, this.props.fallback, compactBar)
+        : compactBar
     }
 
     return h('div', {
@@ -155,9 +158,9 @@ export class ChatErrorBoundary extends Component {
 }
 
 /**
- * Per-card / per-dock ErrorBoundary that isolates a single failing card
+ * Per-card / per-tail ErrorBoundary that isolates a single failing card
  * (such as `show_view`, `ask_user`, or tool cards) by rendering through DS Bot's
- * real `show_view` component (`ViewCard`) without interrupting surrounding
+ * real Deep View fallback (`BlueprintCard`) without interrupting surrounding
  * messages, sibling cards, or the composer.
  */
 export class CardErrorBoundary extends ChatErrorBoundary {
@@ -172,7 +175,6 @@ export class CardErrorBoundary extends ChatErrorBoundary {
       message: this.state.reloadNotice ?? this.props?.message,
       actionLabel: needsReload ? t('Reload window') : t('Retry'),
       onAction: needsReload ? this.reload : this.retry,
-      raised: this.props?.raised === true,
       className: 'dsb-card-error',
     })
   }

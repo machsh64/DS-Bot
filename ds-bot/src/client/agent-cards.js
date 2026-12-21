@@ -53,7 +53,10 @@ export function useLocalAgents(wanted) {
 // from a `--version` line so it sits cleanly beside the agent's name.
 export const shortVersion = (version) => {
   if (!version) return ''
-  return String(version)
+  // eslint-disable-next-line no-control-regex
+  const clean = String(version).replace(/\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '').trim()
+  if (/^(?:error|warn(?:ing)?):/iu.test(clean) || !/\d/.test(clean)) return ''
+  return clean
     .replace(/\s*\([^)]*\)\s*$/u, '')
     .replace(/^[a-z][\w-]*\s+(?=v?\d)/iu, '')
     .trim()
@@ -271,7 +274,7 @@ export function LocalAgentMenuList({ agents, known, scanning, refresh, rosterMod
 }
 
 export const RunModeSwitch = ({ mode, setMode }) => h(Segmented, { label: t('Engine'), value: mode },
-  h('button', { type: 'button', 'aria-pressed': mode === 'model', onClick: () => setMode('model') }, t('Built-in engine')),
+  h('button', { type: 'button', 'aria-pressed': mode === 'model', onClick: () => setMode('model') }, t('Model API')),
   h('button', { type: 'button', 'aria-pressed': mode === 'local', onClick: () => setMode('local') }, t('Local agent')))
 
 export const ReadingModels = () => h('span', { className: 'bt-loading' },
@@ -288,7 +291,7 @@ function describeTarget(target, roster, agent) {
 
 // Inline confirmation shown whenever a model pick moves the Bot across engines
 // (built-in model <-> local CLI, or CLI A <-> CLI B).
-export function EngineSwitchConfirm({ bot, roster, target, agent, busy = false, onConfirm, onCancel }) {
+export function EngineSwitchConfirm({ bot, roster, target, agent, busy = false, compact = false, onConfirm, onCancel }) {
   if (!target) return null
   const local = isLocalRoute(target)
   const info = describeTarget(target, roster, agent)
@@ -297,11 +300,17 @@ export function EngineSwitchConfirm({ bot, roster, target, agent, busy = false, 
     className: 'bt-runmode-confirm', role: 'group',
     'aria-label': t('Change what {name} runs on?', { name: bot.name }),
   },
-  h('div', { className: 'bt-runmode-head' },
-    local ? h(AgentLogo, { route: routeOf(target), name: info.provider, size: 22, className: 'bt-runmode-logo' }) : null,
-    h('div', { className: 'bt-runmode-heading' },
-      h('div', { className: 'bt-runmode-title' }, t('Change what {name} runs on?', { name: bot.name })),
-      summary ? h('div', { className: 'bt-runmode-target' }, summary) : null)),
+  compact
+    ? h('div', { className: 'bt-runmode-head' },
+        h('div', { className: 'bt-runmode-title' }, t('Change what {name} runs on?', { name: bot.name })),
+        summary ? h('div', { className: 'bt-runmode-target' },
+          local ? h(AgentLogo, { route: routeOf(target), name: info.provider, size: 16, className: 'bt-runmode-logo' }) : null,
+          h('span', { className: 'bt-runmode-target-text' }, summary)) : null)
+    : h('div', { className: 'bt-runmode-head' },
+        local ? h(AgentLogo, { route: routeOf(target), name: info.provider, size: 22, className: 'bt-runmode-logo' }) : null,
+        h('div', { className: 'bt-runmode-heading' },
+          h('div', { className: 'bt-runmode-title' }, t('Change what {name} runs on?', { name: bot.name })),
+          summary ? h('div', { className: 'bt-runmode-target' }, summary) : null)),
   h('ul', { className: 'bt-runmode-notes' }, runModeNotes({ bot, roster, target, agent }).map(note => h('li', { key: note }, note))),
   h('div', { className: 'bt-runmode-actions' },
     h('button', { type: 'button', className: 'bt-send bt-runmode-go', disabled: busy, onClick: onConfirm }, busy ? t('Switching…') : t('Change and start a new part')),
@@ -349,5 +358,14 @@ export const AGENT_CARDS_CSS = `
 .bt-runmode-notes{display:flex;flex-direction:column;gap:4px;margin:0;padding:0 0 0 16px;font-size:12px;line-height:17px;color:var(--bt-ink-2)}
 .bt-runmode-actions{display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding-top:2px}
 .bt-runmode-go{height:28px;min-width:0;padding:0 12px;font-size:12px;font-weight:500}
+.bt-runmode.bt-runmode-drawer{gap:0;padding:0}
+.bt-runmode-drawer>.bt-runmode-confirm{gap:10px;padding:14px 16px 16px;border:0;border-radius:0;background:color-mix(in srgb,var(--bt-hover) 55%,transparent)}
+.bt-runmode-drawer .bt-runmode-head{flex-direction:column;align-items:stretch;gap:5px}
+.bt-runmode-drawer .bt-runmode-logo{width:16px;height:16px;border-radius:4px;font-size:8px}
+.bt-runmode-drawer .bt-runmode-title{line-height:19px;text-wrap:pretty}
+.bt-runmode-drawer .bt-runmode-target{display:flex;align-items:center;gap:6px;font-weight:500;overflow:visible;white-space:normal}
+.bt-runmode-drawer .bt-runmode-target-text{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.bt-runmode-drawer .bt-runmode-notes{gap:5px;padding-left:14px;line-height:18px;text-wrap:pretty}
+.bt-runmode-drawer .bt-runmode-notes li::marker{color:var(--bt-ink-3)}
 @media (prefers-reduced-motion:reduce){.bt-loading-spin{animation-duration:2s}}
 `

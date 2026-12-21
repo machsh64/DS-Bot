@@ -4,10 +4,12 @@ Machine-oriented engineering reference for extending **DS Bot** across all suppo
 
 - **Bundled runtime skill:** [`ds-bot/src/host/skills/ds-bot-plugin-dev/SKILL.md`](../ds-bot/src/host/skills/ds-bot-plugin-dev/SKILL.md) with progressive-disclosure references:
   - [`capabilities-and-mcp.md`](../ds-bot/src/host/skills/ds-bot-plugin-dev/references/capabilities-and-mcp.md)
+  - [`side-apps-and-ui-plugins.md`](../ds-bot/src/host/skills/ds-bot-plugin-dev/references/side-apps-and-ui-plugins.md)
   - [`dsh-plugins-and-connectors.md`](../ds-bot/src/host/skills/ds-bot-plugin-dev/references/dsh-plugins-and-connectors.md)
   - [`local-agents-and-core.md`](../ds-bot/src/host/skills/ds-bot-plugin-dev/references/local-agents-and-core.md)
 - **Operations & recovery counterpart:** [Self-Maintenance & Operations Reference](self-maintenance.md) (`ds-bot-maintenance`).
-- **Human-oriented plugin docs:** [`ds-bot/README.md`](../ds-bot/README.md).
+- **Human-oriented developer guide (Side Apps & plugins):** [Plugin Developer Guide](plugin-guide.md) · [插件开发指南（中文）](plugin-guide.zh.md).
+- **Human-oriented core module docs:** [`ds-bot/README.md`](../ds-bot/README.md).
 - **Official DeepSeek Harness docs:** [Documentation Root](https://deepseek-harness.github.io/deepseek-harness/), [LLM Markdown Index (`llms.txt`)](https://deepseek-harness.github.io/deepseek-harness/llms.txt), and [Source Repository](https://github.com/deepseek-ai/deepseek-harness).
 
 ---
@@ -36,7 +38,7 @@ Implemented in [`capabilities.js`](../ds-bot/src/host/capabilities.js), [`tools.
 
 | Tool | Parameters (`*` = required) | Caller Rules & Side Effects |
 | :--- | :--- | :--- |
-| `list_capabilities` | `{}` | Lists `state.capabilities.items`, `kind`, pack `items` / `stdio` approval state, runtime status (`ready`, `connecting`, `needs-approval`, `error`), and attachment to caller |
+| `list_capabilities` | `bot` (`string`, optional Bot name), `name` (`string`, optional capability name) | Lists `state.capabilities.items`, `kind`, pack `items` / `stdio` approval state, runtime status (`ready`, `connecting`, `needs-approval`, `error`), and attachments across visible Bots; `bot` inspects one visible Bot's capabilities and session skills; `name` inspects details (including skill instructions) |
 | `save_capability` | `name*` (`string`), `kind*` (`'mcp' \| 'skill' \| 'pack'`), `description` (`string`), `transport` (`'stdio' \| 'streamable-http'`), `command` (`string`), `args` (`string[]`), `env` (`object`), `url` (`string`), `headers` (`object`), `content` (`string`), `items` (`string[]`) | Creates or updates shared capability; takes effect on attached Bots' next turn; existing entry cannot change `kind`; `description` max `2000` chars |
 | `attach_capability` | `name*` (`string`), `bot` (`string`, optional target Bot name) | Attaches capability to caller, or to `bot` (Main Bot only); notifies if any member is an unapproved `stdio` MCP |
 | `detach_capability` | `name*` (`string`), `bot` (`string`, optional target Bot name) | Detaches capability from caller or `bot` (Main Bot only); takes effect on target Bot's next turn |
@@ -58,7 +60,7 @@ Implemented in [`capabilities.js`](../ds-bot/src/host/capabilities.js), [`tools.
 | `'needs-approval'` | `mcp` (`stdio`) has `approved !== true` | Dormant; not mounted until user allows in **Settings > Capabilities** |
 | `'connecting'` | Approved MCP has no active mount and no recorded error | Reconciling asynchronously (or stalled past `ENSURE_TIMEOUT_MS = 15000`) |
 | `'ready'` | Approved capability has matching active mount (or `'skill'`) | Mounted in Bot's `agent.ctx`; tools/instructions exposed next turn |
-| `'error'` | Startup failure (`failOnStartupError: true`) or missing pack member | Error text surfaced in `list_capabilities` and **Settings > Capabilities** |
+| `'error'` | Startup failure (`failOnStartupError: true`) or missing pack member | Error text surfaced in the owning Bot's own `list_capabilities` view and **Settings > Capabilities**; other Bots only see the `error` state |
 
 ### 2.3 Secret Injection & Redaction (`secrets.js`)
 
@@ -144,7 +146,7 @@ Implemented in [`connectors/index.js`](../ds-bot/src/host/connectors/index.js), 
 | **Upstream `401` handling** | Gateway refreshes OAuth token once and replays request | `invalid_grant` transitions state to `'needs-sign-in'` and returns JSON-RPC `-32001` |
 | **`readOnly: true` gate** | Gateway caches `annotations.readOnlyHint === true` from `tools/list`; strips write tools from listings | Direct `tools/call` (including JSON-RPC batches) on non-readonly tools fails with `-32600` |
 | **Per-Bot `offFor` mask** | `tools.restrict` hides `mcp__<id>__*` (or `mail_*`), reapplied on `tools/change` (`reapplyToolMasks`) | Excluded Bots neither see nor execute masked connector tools |
-- **Bot tools & management endpoints:** Bots call `list_connectors` (`{}`) and `request_connector` (`{ id, purpose }`; own chat only, concludes turn). Settings control operates over `POST /api/bot`: `connector-connect`, `connector-disconnect`, `connector-retry`, `connector-cancel`, `connector-sign-in-code`, `connector-client`, `connector-set` (`readOnly`, `offFor`), `connector-add`, `connector-remove`, `connector-request-cancel`, `connector-import-scan`, and `connector-import`.
+- **Bot tools & management endpoints:** Bots call `list_connectors` (`{ bot? }`) and `request_connector` (`{ id, purpose }`; own chat only, concludes turn). Settings control operates over `POST /api/bot`: `connector-connect`, `connector-disconnect`, `connector-retry`, `connector-cancel`, `connector-sign-in-code`, `connector-client`, `connector-set` (`readOnly`, `offFor`), `connector-add`, `connector-remove`, `connector-request-cancel`, `connector-import-scan`, and `connector-import`.
 - **IDE MCP import:** `connector-import-scan` / `connector-import` parse Claude Desktop (`claude_desktop_config.json` `mcpServers`), Cursor (`~/.cursor/mcp.json` `mcpServers`), and VS Code User (`mcp.json` `servers`), saving literal env/header values as `$DSH_SECRET_CONNECTOR_<ID>_*`.
 
 ---
@@ -247,14 +249,14 @@ ctx.inject?.({ skills: null }, (sub) => {
 | :--- | :--- | :--- |
 | **DSH Desktop / Web** | `dsh plugin --profile <profile> add <pkg-or-dir>` | `npx ds-bot doctor` |
 | **Desktop App (`app/src/profile.mjs`)** | Profile `PROFILE = 'ds-bot'`; `claimBundles(dir)` writes core `BUNDLES` (`@deepseek-ai/dsh-base`, `dsbot-engine`, `@deepseek-ai/dsh-experimental-voice-input-bundle`, `ds-bot`) first and keeps user-installed bundles afterward across restarts | `npx ds-bot doctor` |
-| **Windows source (`start.ps1`)** | Hashes package files via `.source-launcher.sha256` and refreshes links via `app/` `install-links` | `npx ds-bot doctor` |
+| **Source checkout (`start.cmd` / `start.command` / `start.sh` / `start.ps1` → `scripts/start.mjs`)** | Hashes package files via `node_modules/.source-launcher.json` and syncs the `app/` `install-links` copies of `ds-bot` and `dsbot-engine` | `npx ds-bot doctor` |
 | **Docker** | `/data/profiles/web` is seeded from `/opt/dsh-template` on first boot only; install extras inside the container with `dsh plugin --profile web add ...` | `npx ds-bot doctor` (`--fix`) |
 
 ### 4.5 Desktop App UI & Theme Plugins (`<DSH_HOME>/ui-plugins/` & `dsBot.ui`)
 
-In the standalone Desktop App (`dsbot-engine` + `app/ui/`), DSH Web frontend bundles (`@deepseek-ai/dsh-web-app`, `dsh.client`) are not mounted:
+In the standalone Desktop App (`dsbot-engine` + `app/ui/`), the official DSH Web shell (`@deepseek-ai/dsh-web-app`) is not mounted. Third-party packages that declare standard DSH Web `dsh.client` metadata (`"dsh": { "client": { "platform": "web" } }` and `exports["./client"]`) are lazy-loaded through [`app/ui/src/dsh-client-bridge.js`](../app/ui/src/dsh-client-bridge.js), which maps `--dsw-*` tokens onto `--bt-*`. Authoring details are in [Plugin Developer Guide §2.2](plugin-guide.md#22-three-discovery--distribution-paths).
 
-- **Host-side DSH plugins and custom `cordis.patch.yml` entries** still run in the engine and appear under **Settings → Plugins → Engine plugins** (bundles under **Installed plugins**, standalone patch entries under **Custom profile plugins**). Bundles that only ship `dsh.client` UI are explicitly labeled **DSH Web UI only**; bundles skipped due to a DSH version mismatch show their incompatibility details and a confirmation-gated **Allow for this version** exemption control.
+- **Host-side DSH plugins and custom `cordis.patch.yml` entries** still run in the engine and appear under **Settings → Plugins → Engine plugins** (bundles under **Installed plugins**, standalone patch entries under **Custom profile plugins**). A bundle whose client surface is DSH Web but whose `dsh.client` entry did not actually load is labeled **DSH Web UI only** (host tools still run; that UI is not loaded). A loaded `dsh.client` or `dsBot.ui` bundle is labeled **Desktop UI**. Bundles skipped due to a DSH version mismatch show their incompatibility details and a confirmation-gated **Allow for this version** exemption control.
 - **Desktop themes and UI plugins** load from two authenticated, root-confined sources served by `dsbot-engine` at `/api/ui-plugins/manifest` and `/api/ui-plugins/files/<id>/<path>`:
   1. **Drop-in folder:** `<DSH_HOME>/ui-plugins/<name>/manifest.json` (or `package.json`), opened via **Settings → Plugins → Engine plugins → Window plugins → Open folder** and hot-reloaded via **Reload**.
   2. **Enabled profile bundle:** add `"dsBot": { "ui": "./ui/index.js" }` or `"dsBot": { "ui": { "entry": "./ui/index.js", "theme": "./theme.json", "pages": ["chat"] } }` to the bundle's `package.json`.
@@ -275,7 +277,7 @@ In the standalone Desktop App (`dsbot-engine` + `app/ui/`), DSH Web frontend bun
 ```
 
 - **ESM UI plugin (`entry: "./index.js"`):** exports `apply(ctx)` (or `default(ctx)`). `ctx` provides `ctx.slot(spec, Component)` (compatible slots: `tool.call.toolview`, `conversation.chat.node`, `sidebar.right.pane.tab`, `settings.section`, `settings.general.item`, `shell.overlay`), `ctx.theme(id, themeDef)`, `ctx.shape(id, shapeDef)`, `ctx.style(cssText)` (CSSOM-sanitized and auto-disposed), `ctx.get('react')`, `ctx.get('slots')`, and `ctx.effect(fn)`.
-- **Migrating DSH Web skins:** DSH Web theme plugins targeting `--dsw-*` tokens or `@deepseek-ai/dsh-client-ui-theme` do not mount in Desktop. Move color/background/font/CSS customizations into **Settings → Appearance** (supports custom themes, VS Code theme import, and `--bt-*` CSS) or package them as a `<DSH_HOME>/ui-plugins/<name>/` theme plugin above. Users who depend on full DSH Web frontend plugins can also run `ds-bot` inside DSH Desktop / DSH Web.
+- **Migrating DSH Web skins:** Official theme packages such as `@deepseek-ai/dsh-client-ui-theme` are not mounted as Desktop themes. `--dsw-*` tokens are bridged onto `--bt-*` only for a loaded third-party `dsh.client` plugin (see §2.2 of the Plugin Developer Guide). Color, background, font, and extra CSS that are not that client entry still belong in **Settings → Appearance** (custom themes, VS Code theme import, and `--bt-*` CSS) or in a `<DSH_HOME>/ui-plugins/<name>/` theme plugin above. Plugins that need the full DSH Web frontend, rather than this compatibility bridge, can run `ds-bot` inside DSH Desktop / DSH Web.
 
 ---
 
@@ -303,6 +305,7 @@ Implemented in [`local-agents/index.js`](../ds-bot/src/host/local-agents/index.j
   `privacy` MUST precede tool hooks (`tools`) so closed calls never surface cards; `usage` MUST follow every `llm/stream` rewriter (`tools`, `secrets`) so metering sees final outbound payloads. Exact hook/listener order (`ctx.calls`) is locked by [`test/install.test.js`](../ds-bot/test/install.test.js).
 - **Bot-scoped tools:** push new team tools to `rt.teamTools` so [`tools.js`](../ds-bot/src/host/tools.js) (`shareBotTools`) scopes them strictly to Bot sessions.
 - **Host API (`channel.js`):** Register actions in [`channel.js`](../ds-bot/src/host/channel.js) under `POST /api/bot` (`{ endpoint, payload }` returning `{ ok: true, value }` or `{ ok: false, error: { code, message, details } }`). Read-safe endpoints MUST appear in `READS` to stay available on read-only hosts.
+- **MCP call log (`mcp-calls.js`):** `mcp-calls` (read-only, computer-only) returns the metadata of the MCP tool calls the team's Bots made — server, tool, duration, sizes, failure class — from an in-memory buffer; see [the design note](plans/2026-12-18-mcp-call-log.md).
 - **SSE feed (`feed.js`):** Emit state snapshots and live events through [`feed.js`](../ds-bot/src/host/feed.js) (`GET /api/bot/feed`: `hello`, `revision`, `live`, `message`, `stream`, `room`, `notice`; `KEEPALIVE_MS = 20000`, `LIVE_DELAY_MS = 150`, `MAX_QUEUED = 512`).
 - **IM platform adapters:** Add UI fields + `secret` flags in [`src/shared/im-platforms.js`](../ds-bot/src/shared/im-platforms.js) and register `{ id, check(fields, env), connect(fields, env, handlers) }` in [`src/host/im/platforms/index.js`](../ds-bot/src/host/im/platforms/index.js) (`im/index.js` connects only while holding `state.lock`).
 - **Client UI (`ds-bot/src/client/`):**

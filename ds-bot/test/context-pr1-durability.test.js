@@ -36,6 +36,7 @@ async function bootRealDshBot(t, {
   withPruner = true,
   withPersistence = false,
   withReasoning = true,
+  effortsList,
   alwaysRetry = false,
   rooms = {},
   prunerConfig,
@@ -78,7 +79,7 @@ async function bootRealDshBot(t, {
         defaultMaxTokens,
         ...(withReasoning ? { reasoning: {
           defaultEffort: 'high',
-          efforts: [{ id: 'off', name: 'Off' }, { id: 'high', name: 'High' }],
+          efforts: effortsList ?? [{ id: 'off', name: 'Off' }, { id: 'high', name: 'High' }],
         } } : {}),
       }
     }
@@ -459,6 +460,222 @@ for (const scoped of ['round', 'pinned activity']) {
   })
 }
 
+test('real DSH effortReplay finishEffortReplay preserves failure when inbox.remove emits agent/inbox/discarded', { timeout: 8_000 }, async (t) => {
+  const { root, rt, agent, agents } = await bootRealDshBot(t, {
+    withReasoning: false,
+    rooms: { room: { id: 'room', name: 'Team', members: ['m1'], sessions: { m1: 'member' }, log: [], seen: {}, seq: 0 } },
+    onTurn: async () => ({ text: 'unexpected reply' }),
+  })
+  const route = { provider: 'mock', model: 'm' }
+  const { agent: member } = await agents.create({ sessionId: 'member', agentOptions: route, meta: { cwd: agent.session.header.cwd } })
+  const exchangeId = 'effort-finish-discard-failure'
+  const resolved = []
+  const failed = []
+  const settledUnadmitted = []
+  const finishedLate = []
+  const discardObservations = []
+  rt.roomWaiters.set(exchangeId, {
+    sessionId: member.id,
+    touch() {},
+    say() {},
+    resolve: value => resolved.push(value),
+    fail: value => failed.push(value),
+  })
+  const origSettle = rt.settleUnadmittedRoomCall
+  const origFinish = rt.finishLateRoomExchange
+  rt.settleUnadmittedRoomCall = (...args) => {
+    settledUnadmitted.push(args)
+    return origSettle?.(...args)
+  }
+  rt.finishLateRoomExchange = (...args) => {
+    finishedLate.push(args)
+    return origFinish?.(...args)
+  }
+  root.on('agent/inbox/discarded', ({ agent: a, message }) => {
+    if (a?.id === member.id) {
+      discardObservations.push({ id: message?.id, guarded: rt.isEffortReplayDiscard(message?.id) })
+    }
+  })
+  // Simulate redrive failing while the restored input is still in inbox so finishEffortReplay
+  // itself calls agent.inbox.remove(message.id) with `failure` and triggers synchronous discard.
+  rt.redriveInbox = () => { throw new Error('redrive failed') }
+  t.after(() => {
+    rt.settleUnadmittedRoomCall = origSettle
+    rt.finishLateRoomExchange = origFinish
+  })
+
+  member.model.select({ ...route, reasoningEffort: 'high' })
+  const message = createUserMessage({
+    content: [{ type: 'text', text: 'preserve replay failure' }],
+    source: { kind: SOURCE_KIND, form: 'relay', role: 'room', roomId: 'room', exchangeId, work: 'rw-finish-fail', idempotencyKey: 'key-finish-fail' },
+  })
+  member.followup(message)
+
+  assert.equal(await waitFor(() => failed.length > 0 || resolved.length > 0), true, 'waiter must settle')
+  await member.whenIdle()
+  assert.deepEqual(resolved, [], 'bot-tasks must not swallow the replay failure into resolve(null)')
+  assert.equal(failed.length, 1, 'waiter must fail exactly once')
+  assert.equal(failed[0]?.code, 'UNSUPPORTED_REASONING_EFFORT')
+  assert.deepEqual(settledUnadmitted, [], 'bot-tasks must not double-settle through settleUnadmittedRoomCall')
+  assert.deepEqual(finishedLate, [], 'bot-tasks must not call finishLateRoomExchange for waiter-owned replay')
+  assert.deepEqual(discardObservations, [{ id: message.id, guarded: true }], 'agent.inbox.remove must emit agent/inbox/discarded under isEffortReplayDiscard')
+  assert.equal(rt.isEffortReplayDiscard(message.id), false, 'discard guard must clean up after finishEffortReplay')
+  assert.deepEqual(member.inbox.nextTurn, [])
+})
+
+test('real DSH effortReplay cancelEffortReplay holds flush barrier across synchronous agent/inbox/discarded', { timeout: 8_000 }, async (t) => {
+  const { root, rt, agent, agents } = await bootRealDshBot(t, {
+    withReasoning: false,
+    withPersistence: true,
+    rooms: { room: { id: 'room', name: 'Team', members: ['m1'], sessions: { m1: 'member' }, log: [], seen: {}, seq: 0 } },
+    onTurn: async () => ({ text: 'unexpected reply' }),
+  })
+  const route = { provider: 'mock', model: 'm' }
+  const { agent: member } = await agents.create({ sessionId: 'member', agentOptions: route, meta: { cwd: agent.session.header.cwd } })
+  const exchangeId = 'effort-cancel-flush-barrier'
+  const terminals = []
+  const settledUnadmitted = []
+  rt.roomWaiters.set(exchangeId, {
+    sessionId: member.id,
+    touch() {},
+    say() {},
+    resolve: value => terminals.push({ kind: 'resolve', value }),
+    fail: value => terminals.push({ kind: 'fail', value }),
+  })
+  const origSettle = rt.settleUnadmittedRoomCall
+  rt.settleUnadmittedRoomCall = (...args) => {
+    settledUnadmitted.push(args)
+    return origSettle?.(...args)
+  }
+  const saving = Promise.withResolvers()
+  const releaseSave = Promise.withResolvers()
+  const save = rt.save
+  let pausedSave = false
+  rt.save = async (...args) => {
+    if (!pausedSave && rt.state.sessionModelSelections?.member?.requested?.model === route.model) {
+      pausedSave = true
+      saving.resolve()
+      await releaseSave.promise
+    }
+    return save(...args)
+  }
+  const flushStarted = Promise.withResolvers()
+  const allowFlush = Promise.withResolvers()
+  let gateFlush = false
+  const origFlush = root.sessions.flush.bind(root.sessions)
+  root.sessions.flush = async (session, ...args) => {
+    if (gateFlush && session === member.session) {
+      gateFlush = false
+      flushStarted.resolve()
+      await allowFlush.promise
+    }
+    return origFlush(session, ...args)
+  }
+  t.after(() => {
+    releaseSave.resolve()
+    allowFlush.resolve()
+    rt.settleUnadmittedRoomCall = origSettle
+  })
+
+  member.model.select({ ...route, reasoningEffort: 'high' })
+  const message = createUserMessage({
+    content: [{ type: 'text', text: 'hold flush barrier on cancel' }],
+    source: { kind: SOURCE_KIND, form: 'relay', role: 'room', roomId: 'room', exchangeId, work: 'rw-cancel-barrier', idempotencyKey: 'key-cancel-barrier' },
+  })
+  member.followup(message)
+
+  await saving.promise
+  await member.whenIdle()
+  assert.deepEqual(member.inbox.nextTurn.map(item => item.id), [message.id])
+
+  gateFlush = true
+  const completion = rt.cancelEffortReplay(member.id, { exchangeId })
+  assert.ok(completion && typeof completion.then === 'function', 'cancelEffortReplay must await flush before settling')
+  await flushStarted.promise
+  assert.deepEqual(terminals, [], 'bot-tasks must not breach the sessions.flush barrier during synchronous inbox discard')
+  assert.equal(rt.roomWaiters.has(exchangeId), true, 'roomWaiter must remain registered until flush completes')
+
+  allowFlush.resolve()
+  assert.equal(await completion, true)
+  releaseSave.resolve()
+  await member.whenIdle()
+
+  assert.deepEqual(terminals, [{ kind: 'resolve', value: null }], 'waiter must settle exactly once after flush')
+  assert.deepEqual(settledUnadmitted, [], 'bot-tasks must not double-settle cancelled replay')
+  assert.equal(rt.isEffortReplayDiscard(message.id), false)
+})
+
+test('real DSH external member.cancel during effortReplay settles live room_call once without double-settlement', { timeout: 8_000 }, async (t) => {
+  const { rt, agent, agents } = await bootRealDshBot(t, {
+    withReasoning: false,
+    rooms: { room: { id: 'room', name: 'Team', members: ['m1'], sessions: { m1: 'member' }, log: [], seen: {}, seq: 0 } },
+    onTurn: async () => ({ text: 'unexpected reply' }),
+  })
+  const route = { provider: 'mock', model: 'm' }
+  const { agent: member } = await agents.create({ sessionId: 'member', agentOptions: route, meta: { cwd: agent.session.header.cwd } })
+  const exchangeId = 'effort-external-cancel-once'
+  const terminals = []
+  const settledUnadmitted = []
+  const finishedLate = []
+  rt.roomWaiters.set(exchangeId, {
+    sessionId: member.id,
+    touch() {},
+    say() {},
+    resolve: value => terminals.push(value),
+    fail: value => terminals.push(value),
+  })
+  const origSettle = rt.settleUnadmittedRoomCall
+  const origFinish = rt.finishLateRoomExchange
+  rt.settleUnadmittedRoomCall = (...args) => {
+    settledUnadmitted.push(args)
+    return origSettle?.(...args)
+  }
+  rt.finishLateRoomExchange = (...args) => {
+    finishedLate.push(args)
+    return origFinish?.(...args)
+  }
+  const saving = Promise.withResolvers()
+  const releaseSave = Promise.withResolvers()
+  const save = rt.save
+  let pausedSave = false
+  rt.save = async (...args) => {
+    if (!pausedSave && rt.state.sessionModelSelections?.member?.requested?.model === route.model) {
+      pausedSave = true
+      saving.resolve()
+      await releaseSave.promise
+    }
+    return save(...args)
+  }
+  t.after(() => {
+    releaseSave.resolve()
+    rt.settleUnadmittedRoomCall = origSettle
+    rt.finishLateRoomExchange = origFinish
+  })
+
+  member.model.select({ ...route, reasoningEffort: 'high' })
+  const message = createUserMessage({
+    content: [{ type: 'text', text: 'cancel externally during replay' }],
+    source: { kind: SOURCE_KIND, form: 'relay', role: 'room', roomId: 'room', exchangeId, work: 'rw-ext-cancel', idempotencyKey: 'key-ext-cancel' },
+  })
+  member.followup(message)
+
+  await saving.promise
+  await member.whenIdle()
+  assert.deepEqual(member.inbox.nextTurn.map(item => item.id), [message.id])
+
+  member.cancel({ kind: 'user' })
+  assert.equal(rt.isEffortReplayDiscard(message.id), true, 'external cancel must hold discard guard for the synchronous event dispatch')
+  await Promise.resolve()
+  assert.equal(rt.isEffortReplayDiscard(message.id), false, 'external cancel discard guard must clear in a microtask')
+
+  releaseSave.resolve()
+  await member.whenIdle()
+
+  assert.deepEqual(terminals, [null], 'live roomWaiter must settle exactly once')
+  assert.deepEqual(settledUnadmitted, [], 'bot-tasks must not fall through to settleUnadmittedRoomCall after models settles the waiter')
+  assert.deepEqual(finishedLate, [], 'bot-tasks must not call finishLateRoomExchange after models settles the waiter')
+})
+
 // -----------------------------------------------------------------------------
 // B1: Cache-safe pruning order — skip pruning before steward when it cannot drop
 //     below check line so writeNote runs on the unmutated KV prefix cache.
@@ -496,19 +713,22 @@ test('B1: idle checkContext skips pruning when savings cannot drop below check l
 //     tool outputs already brings the session below hard line.
 // -----------------------------------------------------------------------------
 test('B2: mid-turn pruning prunes older oversized tool results first and leaves current turn tool output intact', async (t) => {
-  const oldHugeOutput = 'OLD_BUILD_LOG_CHUNK '.repeat(5_000) // ~100,000 chars (~25k tokens)
+  // ~98,000 chars (~24.5k tokens). With the show_view schema in the tool header the
+  // next pre-step stays under the check line (36.8k). A larger result crosses the
+  // hard line (43.7k) before this turn ends, so the second turn never gets to prune.
+  const oldHugeOutput = 'OLD_BUILD_LOG_CHUNK '.repeat(4_900)
   const freshOutput = `FRESH_HEAD ${'FRESH_MIDDLE_KEEP '.repeat(600)} FRESH_TAIL` // ~10,800 chars (>8192)
   const { rt, agent, calls, runTurn } = await bootRealDshBot(t, {
-    contextWindow: 50_000,
+    contextWindow: 60_000,
     defaultMaxTokens: 4_000,
-    checkRatio: 0.8, // usable=46k, check=36.8k, hard=43.7k
+    checkRatio: 0.8, // usable=56k, check=44.8k, hard=53.2k
     withPruner: true,
     toolExecute: async ({ path }) => (path === 'old.log' ? oldHugeOutput : freshOutput),
     onTurn: (step) => {
       if (step === 1) return { toolCall: { id: 'tc-old', name: 'inspect_file', args: { path: 'old.log' } }, usage: { inputTokens: 2_000, outputTokens: 100 } }
-      if (step === 2) return { text: 'Checked old.log', usage: { inputTokens: 28_000, outputTokens: 100 } } // below check=36.8k
-      if (step === 3) return { toolCall: { id: 'tc-fresh', name: 'inspect_file', args: { path: 'fresh.log' } }, usage: { inputTokens: 44_500, outputTokens: 100 } }
-      return { text: 'USED_FRESH_LOG_INTACT', usage: { inputTokens: 20_000, outputTokens: 100 } }
+      if (step === 2) return { text: 'Checked old.log', usage: { inputTokens: 38_000, outputTokens: 100 } } // below check=44.8k
+      if (step === 3) return { toolCall: { id: 'tc-fresh', name: 'inspect_file', args: { path: 'fresh.log' } }, usage: { inputTokens: 54_000, outputTokens: 100 } }
+      return { text: 'USED_FRESH_LOG_INTACT', usage: { inputTokens: 25_000, outputTokens: 100 } }
     },
   })
 
@@ -946,16 +1166,23 @@ test('B2-steer: mid-turn pruning uses turn/start so a mid-turn steer does not ex
     defaultMaxTokens: 4_000,
     checkRatio: 0.7, // usable=46k, check=32.2k, hard=43.7k
     withPruner: true,
-    toolExecute: async ({ path }) => (path === 'old.log' ? oldHugeOutput : path === 't2-first.log' ? turn2FirstOutput : turn2SecondOutput),
+    toolExecute: async ({ path }) => {
+      if (path === 't2-first.log') {
+        // Steer while this call is in flight so maybeCut leaves the turn open
+        // (`entry.calls` still holds it). The next step of the same turn claims
+        // the user message; that is the case protectedPruneCutoff must not treat
+        // as a new turn boundary. A steer after the call has ended would cut the
+        // in-flight model, which is the restored between-step idle behavior.
+        agent.steer(createUserMessage({ content: [{ type: 'text', text: 'also check t2-second.log' }], source: { kind: 'user' } }))
+        return turn2FirstOutput
+      }
+      return path === 'old.log' ? oldHugeOutput : turn2SecondOutput
+    },
     onTurn: (step) => {
       if (step === 1) return { toolCall: { id: 'tc-t1', name: 'inspect_file', args: { path: 'old.log' } }, usage: { inputTokens: 2_000, outputTokens: 100 } }
       if (step === 2) return { text: 'Done turn 1', usage: { inputTokens: 20_000, outputTokens: 100 } }
       if (step === 3) return { toolCall: { id: 'tc-t2-a', name: 'inspect_file', args: { path: 't2-first.log' } }, usage: { inputTokens: 24_000, outputTokens: 100 } }
-      if (step === 4) {
-        // User steers mid-turn right before step 4 calls another tool!
-        agent.steer(createUserMessage({ content: [{ type: 'text', text: 'also check t2-second.log' }], source: { kind: 'user' } }))
-        return { toolCall: { id: 'tc-t2-b', name: 'inspect_file', args: { path: 't2-second.log' } }, usage: { inputTokens: 44_500, outputTokens: 100 } }
-      }
+      if (step === 4) return { toolCall: { id: 'tc-t2-b', name: 'inspect_file', args: { path: 't2-second.log' } }, usage: { inputTokens: 44_500, outputTokens: 100 } }
       return { text: 'BOTH_TURN2_LOGS_INTACT', usage: { inputTokens: 20_000, outputTokens: 100 } }
     },
   })
@@ -964,8 +1191,15 @@ test('B2-steer: mid-turn pruning uses turn/start so a mid-turn steer does not ex
   await runTurn('Inspect t2-first.log')
   assert.equal(rt.chatOf('m1'), 'm1')
   assert.equal(calls.filter(c => c.kind === 'steward').length, 0)
+  assert.equal(
+    agent.session.snapshotEvents().some(ev => ev.type === 'turn/end' && ev.data?.reason?.kind === 'aborted'),
+    false,
+    'steer during an in-flight tool must stay in the same turn',
+  )
 
   const lastTurnMsgs = calls.filter(c => c.kind === 'turn').at(-1)?.messages ?? []
+  const lastUsers = lastTurnMsgs.filter(m => m.role === 'user').map(m => (m.content ?? []).map(b => b.text ?? '').join(''))
+  assert.equal(lastUsers.some(text => text.includes('also check t2-second.log')), true, 'mid-turn steer must be claimed into the same turn')
   const toolTexts = lastTurnMsgs.filter(m => m.role === 'tool').map(m => (m.content ?? []).map(b => b.text ?? '').join(''))
   const oldTxt = toolTexts.find(s => s.includes('TURN1_OLD_LOG')) ?? ''
   const firstTxt = toolTexts.find(s => s.includes('T2_FIRST_HEAD')) ?? ''
@@ -2921,4 +3155,502 @@ test('held recovery migrates group relay schedules when an earlier room-only rel
   await host.rt.heldBack()
   assert.deepEqual(moved, [['relay-1', 'relay-2']], 'group relay schedules must migrate from missing relay-1 to relay-2')
   assert.equal(host.state().switching['relay-1'], undefined, 'switching record clears after group schedule migration succeeds')
+})
+
+test('#4057: a wire-level 400 rejection of the explicit off thinking level is repaired the same way', { timeout: process.platform === 'win32' ? 30_000 : 8_000 }, async (t) => {
+  // claude-opus-5-5-style endpoint: `off` passes the adapter's level validation (the
+  // model declares it), but the server rejects the wire form as a plain 400
+  // INVALID_REQUEST. Without recovery every later turn fails the same way; the session
+  // must drop the explicit effort and step up to a positive level — an input already
+  // admitted is never replayed, only unadmitted input is redriven (#4057).
+  const failure = { code: 'INVALID_REQUEST', status: 400, message: 'claude-opus-5-5 requires adaptive thinking; omit thinking or use thinking.type=adaptive and output_config.effort' }
+  const efforts = []
+  const { root, agent, calls } = await bootRealDshBot(t, {
+    withReasoning: true,
+    withPersistence: true,
+    onTurn: async (_step, req) => {
+      efforts.push(req.reasoningEffort)
+      return req.reasoningEffort === 'off' ? { error: failure } : { text: 'recovered without off' }
+    },
+  })
+  const route = { provider: 'mock', model: 'm' }
+  agent.model.select({ ...route, reasoningEffort: 'off' })
+  const message = createUserMessage({ content: [{ type: 'text', text: 'original input' }], source: { kind: 'user' } })
+  agent.followup(message)
+  await agent.whenIdle()
+  assert.equal(await waitFor(() => calls.some(call => call.kind === 'turn')), true, 'the failing attempt reaches the adapter')
+  await agent.whenIdle()
+  // The input was already admitted into the conversation when the wire refused it, so
+  // it is never silently duplicated; what heals is the selection itself.
+  assert.deepEqual(efforts, ['off'], 'the failing off effort is never asked twice')
+  const events = agent.session.snapshotEvents()
+  const ends = events.filter(event => event.type === 'turn/end').map(event => event.data.reason)
+  assert.deepEqual(ends.map(reason => reason.kind), ['error'])
+  assert.equal(ends[0].error.code, failure.code)
+  assert.equal(events.filter(event => event.type === 'user/message' && event.data.id === message.id).length, 1)
+  assert.equal(events.filter(event => event.type === 'model/selection' && event.data.reasoningEffort === undefined).length, 1)
+  // An unset effort is omission-on-the-wire again — byte-for-byte the refused request —
+  // so the recovery must not stop at the clear: it steps up to the first positive level
+  // the model declares before anything reruns input.
+  assert.equal(await waitFor(() => agent.model.current()?.reasoningEffort === 'high'), true, 'the refused off level steps up to a declared positive level')
+  assert.deepEqual(agent.model.current(), { ...route, reasoningEffort: 'high' })
+  // The session no longer holds the dead level durably, so the next turn it runs on
+  // answers at a positive level instead of repeating the same 400.
+  await root.sessions.flush(agent.session)
+  const disk = await root.sessionPersistence.open(agent.id, 'read')
+  try {
+    const { events: recorded } = await disk.read()
+    assert.deepEqual(recorded.findLast(event => event.type === 'model/selection').data, { ...route, reasoningEffort: 'high' })
+  } finally {
+    await disk.close()
+  }
+
+  // A plain 400 on a positive effort is the user's own problem (endpoint shape, not the
+  // level): it must NOT silently clear the effort the user picked.
+  const failures2 = []
+  const { root: root2, agent: agent2 } = await bootRealDshBot(t, {
+    withReasoning: true,
+    onTurn: async (_step, req) => {
+      failures2.push(req.reasoningEffort)
+      return req.reasoningEffort === 'high' ? { error: failure } : { text: 'would clear' }
+    },
+  })
+  agent2.model.select({ ...route, reasoningEffort: 'high' })
+  agent2.followup(createUserMessage({ content: [{ type: 'text', text: 'positive effort input' }], source: { kind: 'user' } }))
+  await agent2.whenIdle()
+  await new Promise(resolve => setTimeout(resolve, 200))
+  assert.deepEqual(failures2, ['high'], 'no silent retry on a positive effort rejection')
+  assert.deepEqual(agent2.model.current(), { ...route, reasoningEffort: 'high' })
+  await root2.fiber.dispose()
+
+  // Nor does an unrelated 400 in off mode: rejections that name no thinking or
+  // reasoning parameter never heal by dropping the level, so the selection must stay.
+  for (const unrelated of [
+    { code: 'INVALID_REQUEST', status: 400, message: '400 {"error":{"message":"invalid request body","type":"invalid_request_error"}}' },
+    { code: 'INVALID_REQUEST', status: 400, message: "'url' field must be a base64 encoded image for effort analysis" },
+    // Even when a content-moderation text happens to name the reasoning parameter,
+    // moderation exclusions win over the keyword match: dropping the effort heals nothing there.
+    { code: 'INVALID_REQUEST', status: 400, message: '400 input rejected by the content policy: reasoning output blocked by the safety system' },
+    { code: 'INVALID_REQUEST', status: 400, message: 'max_tokens value is too large for this model' },
+  ]) {
+    const asked = []
+    const { root: root3, agent: agent3 } = await bootRealDshBot(t, {
+      withReasoning: true,
+      onTurn: async (_step, req) => {
+        asked.push(req.reasoningEffort)
+        return { error: unrelated }
+      },
+    })
+    agent3.model.select({ ...route, reasoningEffort: 'off' })
+    agent3.followup(createUserMessage({ content: [{ type: 'text', text: 'unrelated bad input' }], source: { kind: 'user' } }))
+    await agent3.whenIdle()
+    await new Promise(resolve => setTimeout(resolve, 200))
+    assert.deepEqual(agent3.model.current(), { ...route, reasoningEffort: 'off' }, `an unrelated 400 must not clear off: ${unrelated.message.slice(0, 40)}`)
+    assert.deepEqual(asked, ['off'], 'no silent retry after an unrelated rejection')
+    await root3.fiber.dispose()
+  }
+})
+
+// -----------------------------------------------------------------------------
+// #4057: the steward asks once at 'off' (cheapest) and, when the wire rejects exactly
+// that level with a shape error, retries once at a positive level — but a rejection
+// of an ask that was never 'off' is not worth a byte-for-byte identical retry.
+// -----------------------------------------------------------------------------
+test('#4057: the steward retries only when its rejected ask actually carried off', async (t) => {
+  const big = 'Steward test context block. '.repeat(1_500)
+  const shape400 = { code: 'INVALID_REQUEST', status: 400, message: 'claude-opus-5-5 requires adaptive thinking; omit thinking or use thinking.type=adaptive and output_config.effort' }
+
+  // Positive: the first ask carries 'off', the gateway rejects that level, and the
+  // retry must land on a positive level and still answer — not default blind.
+  const { rt, calls, runTurn } = await bootRealDshBot(t, {
+    contextWindow: 50_000,
+    defaultMaxTokens: 4_000,
+    checkRatio: 0.4,
+    withPruner: false,
+    onSteward: async (record) => {
+      if (record.reasoningEffort === 'off') return { error: shape400 }
+      return { text: JSON.stringify({ action: 'compact', reason: 'continue' }) }
+    },
+    onCheckpoint: async () => ({ text: '- Done: compacted after steward retry' }),
+    onTurn: (step) => {
+      if (step === 1) return { toolCall: { id: 'tc-s1', name: 'inspect_file', args: { path: 'a.js' } }, usage: { inputTokens: 44_500, outputTokens: 100 } }
+      return { text: 'TURN_DONE', usage: { inputTokens: 8_000, outputTokens: 100 } }
+    },
+  })
+  await runTurn(`Continue work: ${big}`)
+  await rt.ctx.get('agents').get('m1').whenIdle()
+  const steward = calls.filter(c => c.kind === 'steward')
+  assert.deepEqual(steward.map(c => c.reasoningEffort), ['off', 'high'], 'the rejected off-level ask is retried exactly once at the first positive level')
+  assert.ok(calls.some(c => c.kind === 'checkpoint'), 'the recovered steward answer compacts in place')
+
+  // Negative: a model that offers no off level already asked at a positive level —
+  // the identical retry would fail byte-for-byte, so the steward must fail once and
+  // default the decision instead of asking twice.
+  const asked2 = []
+  const { rt: rt2, calls: calls2, runTurn: runTurn2 } = await bootRealDshBot(t, {
+    contextWindow: 50_000,
+    defaultMaxTokens: 4_000,
+    checkRatio: 0.4,
+    withPruner: false,
+    effortsList: [{ id: 'low', name: 'Low' }, { id: 'high', name: 'High' }],
+    onSteward: async (record) => {
+      asked2.push(record.reasoningEffort)
+      return { error: shape400 }
+    },
+    onCheckpoint: async () => ({ text: '- Done: compacted on steward failure' }),
+    onTurn: (step) => {
+      if (step === 1) return { toolCall: { id: 'tc-s2', name: 'inspect_file', args: { path: 'a.js' } }, usage: { inputTokens: 44_500, outputTokens: 100 } }
+      return { text: 'TURN_DONE', usage: { inputTokens: 8_000, outputTokens: 100 } }
+    },
+  })
+  await runTurn2(`Continue work: ${big}`)
+  await rt2.ctx.get('agents').get('m1').whenIdle()
+  assert.deepEqual(asked2, ['low'], 'a positive-effort rejection is never retried with the identical ask')
+  assert.equal(calls2.filter(c => c.kind === 'steward').length, 1)
+  assert.ok(calls2.some(c => c.kind === 'checkpoint'), 'the blind fallback still compacts in place')
+})
+
+// -----------------------------------------------------------------------------
+// #4057: a checkpoint chain whose first notePlan-asked 'off' is rejected mid-chain
+// (after the full-prefix ask already degraded to tool-free) still recovers once at a
+// positive level instead of dying on the same 400.
+// -----------------------------------------------------------------------------
+test('#4057: a degraded checkpoint chain recovers when its first off ask is rejected', async (t) => {
+  const big = 'Checkpoint chain context block. '.repeat(1_500)
+  const shape400 = { code: 'INVALID_REQUEST', status: 400, message: 'claude-opus-5-5 requires adaptive thinking; omit thinking or use thinking.type=adaptive and output_config.effort' }
+  const checkpointEfforts = []
+  const { rt, runTurn } = await bootRealDshBot(t, {
+    contextWindow: 50_000,
+    defaultMaxTokens: 4_000,
+    checkRatio: 0.4,
+    withPruner: false,
+    onSteward: async () => ({ text: JSON.stringify({ action: 'compact', reason: 'continue' }) }),
+    onCheckpoint: async (record) => {
+      checkpointEfforts.push(record.reasoningEffort)
+      // Call 1 keeps the session prefix verbatim (effort 'high' from the agent config)
+      // and yields nothing usable, forcing the tool-free retry — the chain's first
+      // notePlan-asked 'off'. That rejection must step down past 'off' once (#4057).
+      if (record.reasoningEffort === 'high') return { text: '' }
+      if (record.reasoningEffort === 'off') return { error: shape400 }
+      return { text: '- Done: recovered at a positive level' }
+    },
+    onTurn: (step) => {
+      if (step === 1) return { toolCall: { id: 'tc-c1', name: 'inspect_file', args: { path: 'a.js' } }, usage: { inputTokens: 44_500, outputTokens: 100 } }
+      return { text: 'TURN_DONE', usage: { inputTokens: 8_000, outputTokens: 100 } }
+    },
+  })
+  await runTurn(`Continue work: ${big}`)
+  await rt.ctx.get('agents').get('m1').whenIdle()
+  assert.deepEqual(checkpointEfforts, ['high', 'off', 'high'], 'the rejected off ask steps up to a positive level exactly once')
+})
+
+// -----------------------------------------------------------------------------
+// #4057 review: the wire-proven off refusal is durable per route — the desired-effort
+// resolution every fresh part and the startup sync go through must not hand `off`
+// back to the route that just refused it, until the user picks a level by hand again.
+// -----------------------------------------------------------------------------
+test('#4057 review: a proven off refusal suppresses the level durably until the user picks again', { timeout: 8_000 }, async (t) => {
+  const failure = { code: 'INVALID_REQUEST', status: 400, message: 'claude-opus-5-5 requires adaptive thinking; omit thinking or use thinking.type=adaptive and output_config.effort' }
+  const { rt, agent } = await bootRealDshBot(t, {
+    withReasoning: true,
+    onTurn: async (_step, req) => (req.reasoningEffort === 'off' ? { error: failure } : { text: 'recovered' }),
+  })
+  const route = { provider: 'mock', model: 'm' }
+  agent.model.select({ ...route, reasoningEffort: 'off' })
+  agent.followup(createUserMessage({ content: [{ type: 'text', text: 'input' }], source: { kind: 'user' } }))
+  await agent.whenIdle()
+  assert.equal(await waitFor(() => agent.model.current()?.reasoningEffort === 'high'), true, 'the recovery steps up')
+
+  // The durable record exists and names the adaptive evidence the refusal carried.
+  const record = rt.state.effortRefusals?.['mock/m']
+  assert.ok(record !== undefined, 'the route-level refusal is recorded durably')
+  assert.equal(record.adaptive, true)
+  assert.equal(typeof record.at, 'number')
+
+  // A Bot whose settings still say `off` never gets it handed back: desiredEffort —
+  // the resolver applyModel and every fresh part go through — substitutes the first
+  // positive level the model declares instead of writing the proven-dead one again.
+  const bot = { workDir: '/tmp', effort: 'off' }
+  assert.equal(await rt.desiredEffort(bot, 'mock/m'), 'high', 'the refused off level is suppressed in favor of the positive step-up')
+  // A level that was never refused is handed through untouched.
+  assert.equal(await rt.desiredEffort({ ...bot, effort: 'high' }, 'mock/m'), 'high')
+  // And an explicit user pick of any level retires the record: the level — even off
+  // itself — earns one fresh attempt, after which a genuine refusal re-records.
+  rt.noteUserEffortEdit('mock/m')
+  assert.equal(rt.state.effortRefusals?.['mock/m'], undefined, 'the user pick retires the durable record')
+  assert.equal(await rt.desiredEffort(bot, 'mock/m'), 'off', 'off is honored again after the user re-picks it')
+})
+
+// -----------------------------------------------------------------------------
+// #4057 review: the async step-up must not overwrite a selection the user made while
+// the recovery waited — including re-picking a level byte-identical to the cleared
+// default, which no equality check can see. The per-session write generation is the
+// only witness.
+// -----------------------------------------------------------------------------
+test('#4057 review: a user selection during the recovery wait suppresses the step-up', { timeout: 12_000 }, async (t) => {
+  const failure = { code: 'INVALID_REQUEST', status: 400, message: 'claude-opus-5-5 requires adaptive thinking; omit thinking or use thinking.type=adaptive and output_config.effort' }
+  const route = { provider: 'mock', model: 'm' }
+
+  // 1. User re-picks the byte-identical default `{ ...route }` (`reasoningEffort: undefined`)
+  //    through `selectSessionModel` while recovery awaits compatWrite. Without generation
+  //    tracking, `sameSelection(live, route)` is true and the recovery would overwrite it
+  //    with 'low'; with generation tracking, it stays `{ ...route }` (#4057 review P2).
+  {
+    const { root, rt, agent } = await bootRealDshBot(t, {
+      withReasoning: true,
+      effortsList: [{ id: 'off', name: 'Off' }, { id: 'low', name: 'Low' }, { id: 'high', name: 'High' }],
+      onTurn: async (_step, req) => (req.reasoningEffort === 'off' ? { error: failure } : { text: 'recovered' }),
+    })
+    let release
+    const gate = new Promise(resolve => { release = resolve })
+    rt.enableAdaptiveCompat = async () => { await gate; return true }
+    agent.model.select({ ...route, reasoningEffort: 'off' })
+    agent.followup(createUserMessage({ content: [{ type: 'text', text: 'input' }], source: { kind: 'user' } }))
+    await agent.whenIdle()
+    assert.equal(await waitFor(() => agent.model.current()?.reasoningEffort === undefined), true, 'the refusal is cleared first')
+    const originalListModels = root.llm.listModels
+    root.llm.listModels = async provider => (provider === 'mock' ? [{ provider: 'mock', id: 'm', name: 'm', inputModalities: ['text'] }] : originalListModels(provider))
+    try {
+      await rt.selectSessionModel('m1', { ...route })
+    } finally {
+      root.llm.listModels = originalListModels
+    }
+    release()
+    await new Promise(resolve => setTimeout(resolve, 400))
+    assert.deepEqual(agent.model.current(), { ...route }, 'byte-identical default re-pick owns the Session; the recovery must not step over it')
+    await root.fiber.dispose()
+  }
+
+  // 2. DSH picker directly calls `agent.model.select(...)` (emitting `session/event`
+  //    `model/selection` without going through `rt.selectSessionModel`) and lands back
+  //    on the byte-identical default `{ ...route }`: generation still advances.
+  {
+    const { root, rt, agent } = await bootRealDshBot(t, {
+      withReasoning: true,
+      effortsList: [{ id: 'off', name: 'Off' }, { id: 'low', name: 'Low' }, { id: 'high', name: 'High' }],
+      onTurn: async (_step, req) => (req.reasoningEffort === 'off' ? { error: failure } : { text: 'recovered' }),
+    })
+    let release
+    const gate = new Promise(resolve => { release = resolve })
+    rt.enableAdaptiveCompat = async () => { await gate; return true }
+    agent.model.select({ ...route, reasoningEffort: 'off' })
+    agent.followup(createUserMessage({ content: [{ type: 'text', text: 'input' }], source: { kind: 'user' } }))
+    await agent.whenIdle()
+    assert.equal(await waitFor(() => agent.model.current()?.reasoningEffort === undefined), true)
+    agent.model.select({ ...route, reasoningEffort: 'high' })
+    agent.model.select({ ...route })
+    release()
+    await new Promise(resolve => setTimeout(resolve, 400))
+    assert.deepEqual(agent.model.current(), { ...route }, 'direct DSH model/selection landing on byte-identical default suppresses step-up')
+    await root.fiber.dispose()
+  }
+
+  // 3. `selectOnAgent` in-flight awaiting `sessions.flush()` when `compatWrite` resolves:
+  //    generation must already have advanced before `selectOnAgent` / `sessions.flush()`.
+  {
+    const { root, rt, agent } = await bootRealDshBot(t, {
+      withReasoning: true,
+      effortsList: [{ id: 'off', name: 'Off' }, { id: 'low', name: 'Low' }, { id: 'high', name: 'High' }],
+      onTurn: async (_step, req) => (req.reasoningEffort === 'off' ? { error: failure } : { text: 'recovered' }),
+    })
+    let releaseCompat
+    const compatGate = new Promise(resolve => { releaseCompat = resolve })
+    rt.enableAdaptiveCompat = async () => { await compatGate; return true }
+    agent.model.select({ ...route, reasoningEffort: 'off' })
+    agent.followup(createUserMessage({ content: [{ type: 'text', text: 'input' }], source: { kind: 'user' } }))
+    await agent.whenIdle()
+    assert.equal(await waitFor(() => agent.model.current()?.reasoningEffort === undefined), true)
+
+    let flushEntered
+    const flushEnteredPromise = new Promise(resolve => { flushEntered = resolve })
+    let releaseFlush
+    const flushGate = new Promise(resolve => { releaseFlush = resolve })
+    const originalFlush = root.sessions.flush.bind(root.sessions)
+    let holdNextFlush = true
+    root.sessions.flush = async (session) => {
+      if (holdNextFlush) {
+        holdNextFlush = false
+        flushEntered()
+        await flushGate
+      }
+      return originalFlush(session)
+    }
+    const originalListModels = root.llm.listModels
+    root.llm.listModels = async provider => (provider === 'mock' ? [{ provider: 'mock', id: 'm', name: 'm', inputModalities: ['text'] }] : originalListModels(provider))
+    try {
+      const pendingSelect = rt.selectSessionModel('m1', { ...route })
+      await flushEnteredPromise
+      // Compat write resolves WHILE `selectOnAgent` is still parked inside `sessions.flush()`.
+      releaseCompat()
+      await new Promise(resolve => setTimeout(resolve, 250))
+      releaseFlush()
+      await pendingSelect
+    } finally {
+      root.llm.listModels = originalListModels
+      root.sessions.flush = originalFlush
+    }
+    await new Promise(resolve => setTimeout(resolve, 250))
+    assert.deepEqual(agent.model.current(), { ...route }, 'in-flight selectOnAgent awaiting sessions.flush() must not be overwritten by recovery step-up')
+    await root.fiber.dispose()
+  }
+
+  // 4. Undisturbed, the same recovery does step up.
+  {
+    const { rt: rt2, agent: agent2 } = await bootRealDshBot(t, {
+      withReasoning: true,
+      effortsList: [{ id: 'off', name: 'Off' }, { id: 'low', name: 'Low' }, { id: 'high', name: 'High' }],
+      onTurn: async (_step, req) => (req.reasoningEffort === 'off' ? { error: failure } : { text: 'recovered' }),
+    })
+    let release2
+    rt2.enableAdaptiveCompat = async () => { await new Promise(resolve => { release2 = resolve }); return true }
+    agent2.model.select({ ...route, reasoningEffort: 'off' })
+    agent2.followup(createUserMessage({ content: [{ type: 'text', text: 'input' }], source: { kind: 'user' } }))
+    await agent2.whenIdle()
+    assert.equal(await waitFor(() => agent2.model.current()?.reasoningEffort === undefined), true)
+    release2()
+    assert.equal(await waitFor(() => agent2.model.current()?.reasoningEffort === 'low'), true, 'undisturbed, the recovery steps up to the first positive level')
+    await rt2.ctx.fiber.dispose()
+  }
+})
+
+test('#4057 review P1-4: failed compatWrite never writes durable effortRefusals so desiredEffort cannot bypass compatReady', { timeout: 8_000 }, async (t) => {
+  const failure = { code: 'INVALID_REQUEST', status: 400, message: 'claude-opus-5-5 requires adaptive thinking; omit thinking or use thinking.type=adaptive and output_config.effort' }
+  const route = { provider: 'mock', model: 'm' }
+
+  for (const mode of ['returns-false', 'throws']) {
+    const { root, rt, agent } = await bootRealDshBot(t, {
+      withReasoning: true,
+      effortsList: [{ id: 'off', name: 'Off' }, { id: 'low', name: 'Low' }, { id: 'high', name: 'High' }],
+      onTurn: async (_step, req) => (req.reasoningEffort === 'off' ? { error: failure } : { text: 'recovered' }),
+    })
+    rt.enableAdaptiveCompat = mode === 'returns-false'
+      ? async () => false
+      : async () => { throw new Error('settings conflict') }
+    agent.model.select({ ...route, reasoningEffort: 'off' })
+    agent.followup(createUserMessage({ content: [{ type: 'text', text: 'input' }], source: { kind: 'user' } }))
+    await agent.whenIdle()
+    await new Promise(resolve => setTimeout(resolve, 300))
+
+    assert.deepEqual(agent.model.current(), route, `${mode}: failed compatWrite keeps cleared selection`)
+    assert.equal(rt.state.effortRefusals?.['mock/m'], undefined, `${mode}: failed compatWrite must never persist effortRefusals`)
+    assert.equal(
+      await rt.desiredEffort({ workDir: '/tmp', effort: 'off' }, 'mock/m'),
+      'off',
+      `${mode}: desiredEffort must not bypass compatReady after compatWrite failure`,
+    )
+    await root.fiber.dispose()
+  }
+})
+
+test('#4057 review P1-3: summaryThrough splits offRetried from sizeRetried, and askSteward preserves structured fields & honors offRefusalOf', { timeout: 12_000 }, async (t) => {
+  const big = 'Checkpoint off-then-size context block. '.repeat(1_500)
+  const off400 = { code: 'INVALID_REQUEST', status: 400, message: 'claude-opus-5-5 requires adaptive thinking; omit thinking or use thinking.type=adaptive and output_config.effort' }
+  const size413 = { code: 'REQUEST_TOO_LARGE', status: 413, message: 'request entity too large' }
+
+  // 1. summaryThrough: call 1 carries 'off' -> fails with offRejection -> offRetried retries at 'high' ->
+  //    fails with 413 sizeFailure -> sizeRetried MUST STILL fire (compacted/shorter at 'high') and succeed!
+  {
+    const checkpointEfforts = []
+    let checkpointCall = 0
+    const { root, rt, agent, runTurn } = await bootRealDshBot(t, {
+      contextWindow: 50_000,
+      defaultMaxTokens: 4_000,
+      checkRatio: 0.4,
+      withPruner: false,
+      onSteward: async () => ({ text: JSON.stringify({ action: 'compact', reason: 'continue' }) }),
+      onCheckpoint: async (record) => {
+        checkpointCall += 1
+        checkpointEfforts.push(record.reasoningEffort)
+        if (checkpointCall === 1) return { error: off400 }
+        if (checkpointCall === 2) return { error: size413 }
+        return { text: '- Done: compacted after off then size retry' }
+      },
+      onTurn: (step) => {
+        if (step === 1) return { toolCall: { id: 'tc-os1', name: 'inspect_file', args: { path: 'a.js' } }, usage: { inputTokens: 44_500, outputTokens: 100 } }
+        return { text: 'TURN_DONE', usage: { inputTokens: 8_000, outputTokens: 100 } }
+      },
+    })
+    agent.model.select({ provider: 'mock', model: 'm', reasoningEffort: 'off' })
+    await runTurn(`Continue work: ${big}`)
+    await rt.ctx.get('agents').get('m1').whenIdle()
+    assert.deepEqual(checkpointEfforts, ['off', 'high', 'high'], 'first-round offRejection must not consume sizeFailure retry budget in summaryThrough')
+    await root.fiber.dispose()
+  }
+
+  // 2. askSteward preserves structured param="thinking" (even with generic message) -> retries at 'high'
+  {
+    const stewardEfforts = []
+    const { root, rt, calls, runTurn } = await bootRealDshBot(t, {
+      contextWindow: 50_000,
+      defaultMaxTokens: 4_000,
+      checkRatio: 0.4,
+      withPruner: false,
+      onSteward: async (record) => {
+        stewardEfforts.push(record.reasoningEffort)
+        if (record.reasoningEffort === 'off') {
+          return { error: { code: 'INVALID_REQUEST', status: 400, param: 'thinking', message: 'unsupported parameter value' } }
+        }
+        return { text: JSON.stringify({ action: 'compact', reason: 'continue' }) }
+      },
+      onCheckpoint: async () => ({ text: '- Done: compacted after structured param steward retry' }),
+      onTurn: (step) => {
+        if (step === 1) return { toolCall: { id: 'tc-sp1', name: 'inspect_file', args: { path: 'a.js' } }, usage: { inputTokens: 44_500, outputTokens: 100 } }
+        return { text: 'TURN_DONE', usage: { inputTokens: 8_000, outputTokens: 100 } }
+      },
+    })
+    await runTurn(`Continue work: ${big}`)
+    await rt.ctx.get('agents').get('m1').whenIdle()
+    assert.deepEqual(stewardEfforts, ['off', 'high'], 'askSteward must preserve structured param so off refusal retries at positive level')
+    assert.ok(calls.some(c => c.kind === 'checkpoint'))
+    await root.fiber.dispose()
+  }
+
+  // 3. askSteward preserves structured pointer="/messages/0/content/0" exclusion -> must NOT retry
+  {
+    const stewardEfforts = []
+    const { root, rt, runTurn } = await bootRealDshBot(t, {
+      contextWindow: 50_000,
+      defaultMaxTokens: 4_000,
+      checkRatio: 0.4,
+      withPruner: false,
+      onSteward: async (record) => {
+        stewardEfforts.push(record.reasoningEffort)
+        return { error: { code: 'INVALID_REQUEST', status: 400, pointer: '/messages/0/content/0', message: 'invalid thinking block' } }
+      },
+      onCheckpoint: async () => ({ text: '- Done: fallback' }),
+      onTurn: (step) => {
+        if (step === 1) return { toolCall: { id: 'tc-sp2', name: 'inspect_file', args: { path: 'a.js' } }, usage: { inputTokens: 44_500, outputTokens: 100 } }
+        return { text: 'TURN_DONE', usage: { inputTokens: 8_000, outputTokens: 100 } }
+      },
+    })
+    await runTurn(`Continue work: ${big}`)
+    await rt.ctx.get('agents').get('m1').whenIdle()
+    assert.deepEqual(stewardEfforts, ['off'], 'askSteward must preserve pointer exclusion and avoid false off retry')
+    await root.fiber.dispose()
+  }
+
+  // 4. notePlan reads rt.offRefusalOf: when mock/m already has a recorded refusal, askSteward skips doomed 'off' hop directly
+  {
+    const stewardEfforts = []
+    const { root, rt, runTurn } = await bootRealDshBot(t, {
+      contextWindow: 50_000,
+      defaultMaxTokens: 4_000,
+      checkRatio: 0.4,
+      withPruner: false,
+      onSteward: async (record) => {
+        stewardEfforts.push(record.reasoningEffort)
+        return { text: JSON.stringify({ action: 'compact', reason: 'continue' }) }
+      },
+      onCheckpoint: async () => ({ text: '- Done: skipped doomed off' }),
+      onTurn: (step) => {
+        if (step === 1) return { toolCall: { id: 'tc-sp3', name: 'inspect_file', args: { path: 'a.js' } }, usage: { inputTokens: 44_500, outputTokens: 100 } }
+        return { text: 'TURN_DONE', usage: { inputTokens: 8_000, outputTokens: 100 } }
+      },
+    })
+    rt.state.effortRefusals = { 'mock/m': { at: Date.now(), adaptive: true, fingerprint: null } }
+    await runTurn(`Continue work: ${big}`)
+    await rt.ctx.get('agents').get('m1').whenIdle()
+    assert.deepEqual(stewardEfforts, ['high'], 'known off-refusing route must skip doomed off first hop in askSteward via notePlan')
+    await root.fiber.dispose()
+  }
 })

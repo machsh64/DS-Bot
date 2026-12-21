@@ -289,3 +289,35 @@ test('useTranscriptView observes [data-bt-scroll] with ResizeObserver and recomp
   assert.equal(env.getLastState().bottom, 188, 'down-pill bottom must rise with growing composer')
   cleanup?.()
 })
+
+test('installDshAdapter stamps and clears data-bt-column on DSH column/scrollBody inside conversation scroll', async () => {
+  const env = loadAdapterEnv(`<!doctype html><body>
+    <div id="outer" class="abc_column"></div>
+    <div id="scroll" data-conversation-scroll>
+      <div id="col" class="abc_column"></div>
+    </div>
+  </body>`)
+  const { document } = env.dom.window
+  const stop = env.exports.installDshAdapter(document)
+  try {
+    const outer = document.getElementById('outer')
+    const scroll = document.getElementById('scroll')
+    const col = document.getElementById('col')
+    assert.equal(outer.hasAttribute('data-bt-column'), false, 'columns outside conversation scroll are ignored')
+    assert.equal(col.hasAttribute('data-bt-column'), true, 'initial _column inside scroll gets data-bt-column')
+
+    col.className = 'plain'
+    await flushMicrotasks()
+    assert.equal(col.hasAttribute('data-bt-column'), false, 'clearing _column removes data-bt-column')
+
+    col.className = 'xyz_scrollBody'
+    await flushMicrotasks()
+    assert.equal(col.hasAttribute('data-bt-column'), true, '_scrollBody inside scroll gets data-bt-column')
+
+    scroll.removeAttribute('data-conversation-scroll')
+    await flushMicrotasks()
+    assert.equal(col.hasAttribute('data-bt-column'), false, 'removing data-conversation-scroll clears data-bt-column')
+  } finally {
+    stop()
+  }
+})

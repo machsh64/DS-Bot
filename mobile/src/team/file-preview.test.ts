@@ -1,7 +1,20 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { strToU8, zipSync } from 'fflate'
-import { PreviewError, previewFormat, readFilePreview, type FileRef } from './file-preview.ts'
+import { PreviewError, attachmentOpenMode, previewFormat, readFilePreview, type FileRef } from './file-preview.ts'
+
+test('binary attachment cards save instead of entering the text reader', () => {
+  for (const name of ['Report.pdf', 'Budget.xlsx', 'Legacy.doc', 'Upload.bin']) {
+    const file = { name, attachmentId: 'attachment' }
+    assert.equal(attachmentOpenMode(file, false), 'save')
+    assert.equal(attachmentOpenMode(file, true), 'save')
+  }
+  const word = { name: 'Report.docx', attachmentId: 'attachment' }
+  assert.equal(attachmentOpenMode(word, false), 'save')
+  assert.equal(attachmentOpenMode(word, true), 'preview')
+  assert.equal(attachmentOpenMode({ name: 'Notes.md', attachmentId: 'attachment' }, false), 'text')
+  assert.equal(attachmentOpenMode({ name: 'Notes.md', seq: 1 }, false), 'save')
+})
 
 function preview(file: FileRef, data: string | Uint8Array, requests: object[] = []) {
   const bytes = typeof data === 'string' ? strToU8(data) : data
@@ -104,6 +117,8 @@ test('plain text stays literal and unsupported formats remain share-only', async
     { kind: 'text', content: '<script>plain text</script>' })
   assert.deepEqual(requests[0], { sessionId: 'current-part', attachmentId: 'file-id', offset: 0 })
   assert.equal(previewFormat('Legacy.doc'), undefined)
+  assert.equal(previewFormat('Report.pdf'), undefined)
+  assert.equal(previewFormat('Budget.xlsx'), undefined)
   assert.equal(previewFormat('md'), undefined)
 })
 

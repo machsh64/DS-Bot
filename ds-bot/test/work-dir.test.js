@@ -216,7 +216,8 @@ const approvalServices = (outcome, { policy = 'on-request', mode = 'workspace-wr
     },
   }
 }
-const notAllowed = path => `Working in ${path} was not allowed, so nothing changed. The user can make this change in the settings.`
+const FOLDER_SETTINGS_HINT = 'The user can allow it in Settings → Team → Bots → the Bot → Working folder → Browse folders…, or for the whole team in Settings → General → Team workspace.'
+const notAllowed = path => `Working in ${path} was not allowed, so nothing changed. ${FOLDER_SETTINGS_HINT}`
 
 test('DSH_HOME is read as DSH reads it', () => {
   const dsh = join(homedir(), '.dsh')
@@ -252,12 +253,16 @@ test('a working folder is a full path to a folder outside the DeepSeek Harness d
 })
 
 test('a new Bot with a folder starts its Session there; others start in the team workspace', async (t) => {
-  const { call, created, project, state, stop } = await start()
+  const { call, created, project, root, state, stop } = await start()
   t.after(stop)
-  const made = (await call('create-bot', { name: 'Builder', workDir: project })).value
+  const extra = join(root, 'shared')
+  mkdirSync(extra, { recursive: true })
+  const made = (await call('create-bot', { name: 'Builder', workDir: project, extraDirs: [extra] })).value
   assert.equal(made.workDir, project)
+  assert.deepEqual(made.extraDirs, [extra])
   assert.deepEqual(created.at(-1), { cwd: project })
   assert.equal(state().bots[made.id].workDir, project)
+  assert.deepEqual(state().bots[made.id].extraDirs, [extra])
   await call('create-bot', { name: 'Plain' })
   assert.deepEqual(created.at(-1), { workspaceId: 'w1' })
   // A copy works in the same folder.
@@ -335,6 +340,20 @@ test('a folder outside the team workspace needs the user\'s approval', async (t)
   assert.equal(await third.tool('create_bot', { name: 'Builder', role: 'Build', instructions: 'Build', work_dir: third.project }, 'a'), `Created Builder, working in ${third.project}. It is greeting the user now.`)
   assert.deepEqual(third.created, [{ cwd: third.project }])
   assert.match(await third.tool('list_bots', {}, 'a'), new RegExp(`- Builder \\(Build, works in ${escapeRegExp(third.project)}\\)`))
+})
+
+// #1384: "The user can make this change in the settings" left users hunting for the entry
+// that allows a folder, so the refusal now names it.
+test('a refused folder names the settings entry that allows it (#1384)', async (t) => {
+  const { services } = approvalServices('rejected')
+  const { tool, created, state, project, stop } = await start({ services })
+  t.after(stop)
+  const refused = await tool('create_bot', { name: 'Builder', role: 'Build', instructions: 'Build', work_dir: project }, 'a')
+  assert.match(refused, /Settings → Team → Bots → the Bot → Working folder → Browse folders…/)
+  assert.match(refused, /Settings → General → Team workspace/)
+  assert.match(refused, new RegExp(`^Could not create the Bot: Working in ${escapeRegExp(project)} was not allowed, so nothing changed\\.`))
+  assert.deepEqual(created, [], 'the Bot is still not created')
+  assert.equal(Object.values(state().bots).some(bot => bot.name === 'Builder'), false, 'the refusal still refuses')
 })
 
 test('a group\'s folder holds for every member there; only the user or a Main Bot sets it', async (t) => {
@@ -958,7 +977,7 @@ test('a folder outside the workspace asks for approval, or throws when nobody ca
   const first = await start()
   t.after(first.stop)
   assert.equal(await first.tool('update_bot', { work_dir: first.project }, 'b'),
-    `Could not update the Bot: Working in ${first.project} needs the user's approval, and there is no way to ask for it here, so nothing changed. The user can make this change in the settings.`)
+    `Could not update the Bot: Working in ${first.project} needs the user's approval, and there is no way to ask for it here, so nothing changed. ${FOLDER_SETTINGS_HINT}`)
   assert.equal(first.state().bots.b.workDir, undefined)
 
   const approval = fakeApproval()
@@ -1814,17 +1833,19 @@ test('group background tasks keep the group extra-folder scope', async (t) => {
   await call('update-room', { id: 'r1', extraDirs: [shared] })
 
   const sessionId = 'group-task-b'
-  const ownTask = () => {
-    rt.chatOwners.set(sessionId, 'b')
-    rt.taskOwners.set(sessionId, { botId: 'b', taskId: 'task-1', roomId: 'r1' })
-  }
-  ownTask()
+  // Persist the active task in state.json instead of mutating in-memory owner
+  // maps directly, so background indexSessions() runs from update-room or
+  // rt.load() cannot wipe the task ownership mid-check on slower Windows I/O.
+  rt.state.bots.b.tasks = [{ id: 'task-1', sessionId, roomId: 'r1', status: 'running' }]
+  await rt.save()
   assert.deepEqual(rt.extraDirsOfSession(sessionId), [project, shared])
 
   await call('update-room', { id: 'r1', workDir: away })
-  ownTask()
-  assert.deepEqual(rt.extraDirsOfSession(sessionId), [shared])
-  assert.equal(await writeCall(env, sessionId, { args: { file_path: join(shared, 'x.md'), content: 'x' } }), 'allowed-once')
+  const currentTaskSid = () => rt.botOf('b')?.tasks?.find(task => task.id === 'task-1')?.sessionId ?? sessionId
+  await until(() => !rt.state.switching?.[currentTaskSid()], 10_000, 'task session switch to settle')
+  const activeSid = currentTaskSid()
+  assert.deepEqual(rt.extraDirsOfSession(activeSid), [shared])
+  assert.equal(await writeCall(env, activeSid, { args: { file_path: join(shared, 'x.md'), content: 'x' } }), 'allowed-once')
 })
 
 test('a Bot sets its extra folders with the user\'s approval, and its prompt lists them', async (t) => {

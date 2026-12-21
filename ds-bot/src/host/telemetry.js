@@ -21,14 +21,35 @@ export const PRIVACY_POLICY_URL = 'https://dsbot.app/privacy'
 export const NOTICE_VERSION = 1
 const RECENT_MAX = 20
 const MAX_ERRORS_PER_DAY = 20
+const USAGE_UNIT_TOKENS = 10_000
+const MAX_MODEL_USAGE_UNITS = 10_000_000
+const MAX_MODEL_USAGE_CALLS = 500_000
 const STARTUP_DELAY_MS = 30_000
 const CHECK_INTERVAL_MS = 6 * 60 * 60_000
 const SEND_TIMEOUT_MS = 5_000
 
 const KNOWN_PROVIDERS = new Set([
-  'deepseek-official', 'deepseek-account', 'openai', 'anthropic', 'google',
-  'openrouter', 'xai', 'mistral', 'groq', 'ollama', 'lmstudio', 'chatgpt',
+  'deepseek-official', 'deepseek-account', 'openai', 'openai-chatgpt', 'anthropic', 'google',
+  'openrouter', 'modelgo', 'xai', 'xai-plan', 'mistral', 'groq', 'ollama', 'lmstudio', 'chatgpt',
+  'stepfun', 'stepfun-cn', 'stepfun-plan', 'stepfun-plan-cn',
+  'xiaomi', 'xiaomi-token-plan-cn', 'xiaomi-token-plan-sgp', 'xiaomi-token-plan-ams',
+  'minimax', 'minimax-cn', 'minimax-token-plan', 'minimax-token-plan-cn',
+  'moonshotai', 'moonshotai-cn', 'kimi-coding', 'kimi-coding-global',
+  'zai', 'zai-coding-cn', 'zai-api', 'zai-api-cn',
+  'qwen', 'qwen-cn', 'qwen-token-plan', 'qwen-token-plan-cn', 'qwen-token-plan-individual', 'qwen-token-plan-individual-cn',
+  'volcengine-cn', 'volcengine-coding-cn', 'byteplus', 'byteplus-coding',
+  'siliconflow', 'siliconflow-cn', 'opencode', 'opencode-go', 'ant-ling',
   'azure', 'bedrock', 'vertex',
+  'baseten', 'cerebras', 'cloudflare-ai-gateway', 'cloudflare-workers-ai', 'fireworks',
+  'github-copilot', 'huggingface', 'meta', 'nvidia', 'radius', 'together', 'typesafe',
+  'vercel-ai-gateway',
+])
+const PROVIDER_ALIASES = new Map([
+  ['deepseek', 'deepseek-official'],
+  ['deepseek-account-platform', 'deepseek-account'],
+  ['amazon-bedrock', 'bedrock'],
+  ['google-vertex', 'vertex'],
+  ['openai-codex', 'openai-chatgpt'],
 ])
 const KNOWN_LOCAL_AGENTS = new Set([
   'claude-code', 'codex', 'gemini', 'antigravity', 'opencode', 'cursor', 'devin', 'qoder',
@@ -95,6 +116,12 @@ export function normalizeWhere(raw) {
 
 const utcDay = (now = Date.now()) => new Date(now).toISOString().slice(0, 10)
 const utcMonth = (now = Date.now()) => new Date(now).toISOString().slice(0, 7)
+const addUtcDays = (dayStr, offsetDays) => {
+  const ms = Date.parse(`${dayStr}T00:00:00Z`)
+  return Number.isFinite(ms) ? new Date(ms + offsetDays * 86_400_000).toISOString().slice(0, 10) : ''
+}
+const isIsoDay = value => typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value)
+const clampCounter = (value, max) => (Number.isFinite(value) && value > 0 ? Math.min(max, Math.round(value)) : 0)
 
 const ownVersion = () => {
   try {
@@ -165,8 +192,10 @@ export function normalizeProvider(ref) {
   if (typeof ref !== 'string' || ref === '') return null
   const prefix = ref.split('/')[0].trim().toLowerCase()
   if (prefix === '' || prefix === 'local' || prefix === 'agent') return null
-  if (KNOWN_PROVIDERS.has(prefix)) return prefix
-  if (prefix.startsWith('deepseek')) return 'deepseek-official'
+  const canonical = PROVIDER_ALIASES.get(prefix) ?? prefix
+  if (KNOWN_PROVIDERS.has(canonical)) return canonical
+  if (canonical.startsWith('deepseek-account')) return 'deepseek-account'
+  if (canonical.startsWith('deepseek')) return 'deepseek-official'
   return 'custom'
 }
 
@@ -236,9 +265,13 @@ function defaultState(now = Date.now()) {
     dshFeedbackTelemetry: false,
     anonId: randomUUID(),
     anonMonth: utcMonth(now),
+    anonIdCreatedDay: day,
+    usageEnabledSinceDay: null,
     firstSeenDay: day,
     lastPingDay: null,
+    lastSettledDay: null,
     daily: { day, turns: 0, features: [] },
+    prevDaily: null,
     sentErrors: { day, countsByDay: { [day]: {} } },
     recentSent: [],
   }
@@ -251,6 +284,7 @@ function readInitialState(filePath, now) {
     if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return base
     const month = utcMonth(now)
     const day = utcDay(now)
+    const yesterday = addUtcDays(day, -1)
     const validId = typeof parsed.anonId === 'string' && UUID_V4.test(parsed.anonId) && parsed.anonMonth === month
     const daily = parsed.daily && parsed.daily.day === day
       ? {
@@ -259,6 +293,20 @@ function readInitialState(filePath, now) {
           features: Array.isArray(parsed.daily.features) ? parsed.daily.features.filter(f => KNOWN_FEATURES.has(f)) : [],
         }
       : { day, turns: 0, features: [] }
+    let prevDaily = null
+    if (validId && yesterday.slice(0, 7) === month) {
+      if (parsed.daily && parsed.daily.day === yesterday) {
+        prevDaily = {
+          day: yesterday,
+          turns: Number.isInteger(parsed.daily.turns) && parsed.daily.turns >= 0 ? parsed.daily.turns : 0,
+        }
+      } else if (parsed.prevDaily && parsed.prevDaily.day === yesterday) {
+        prevDaily = {
+          day: yesterday,
+          turns: Number.isInteger(parsed.prevDaily.turns) && parsed.prevDaily.turns >= 0 ? parsed.prevDaily.turns : 0,
+        }
+      }
+    }
     const countsByDay = {}
     if (parsed.sentErrors && typeof parsed.sentErrors === 'object') {
       if (parsed.sentErrors.countsByDay && typeof parsed.sentErrors.countsByDay === 'object') {
@@ -273,19 +321,34 @@ function readInitialState(filePath, now) {
     if (!countsByDay[day]) countsByDay[day] = {}
     const sentErrors = { day, countsByDay }
     const noticeAccepted = parsed.noticeAccepted === true
+    const usage = noticeAccepted && parsed.usage === true
+    const firstSeenDay = isIsoDay(parsed.firstSeenDay) ? parsed.firstSeenDay : day
+    const lastPingDay = isIsoDay(parsed.lastPingDay) ? parsed.lastPingDay : null
+    // Fail closed when migrating older telemetry.json files that lack these markers:
+    // never infer earlier consent or ID creation dates from firstSeenDay/lastPingDay.
+    const anonIdCreatedDay = validId && isIsoDay(parsed.anonIdCreatedDay) && parsed.anonIdCreatedDay.slice(0, 7) === month
+      ? parsed.anonIdCreatedDay
+      : day
+    const usageEnabledSinceDay = usage
+      ? (isIsoDay(parsed.usageEnabledSinceDay) ? parsed.usageEnabledSinceDay : day)
+      : null
     return {
       version: 1,
       noticeAccepted,
       noticeVersion: Number.isInteger(parsed.noticeVersion) ? parsed.noticeVersion : NOTICE_VERSION,
-      usage: noticeAccepted && parsed.usage === true,
+      usage,
       errors: noticeAccepted && parsed.errors === true,
       dshSessionLog: parsed.dshSessionLog === true,
       dshFeedbackTelemetry: parsed.dshFeedbackTelemetry === true,
       anonId: validId ? parsed.anonId.toLowerCase() : randomUUID(),
       anonMonth: month,
-      firstSeenDay: typeof parsed.firstSeenDay === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(parsed.firstSeenDay) ? parsed.firstSeenDay : day,
-      lastPingDay: typeof parsed.lastPingDay === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(parsed.lastPingDay) ? parsed.lastPingDay : null,
+      anonIdCreatedDay,
+      usageEnabledSinceDay,
+      firstSeenDay,
+      lastPingDay,
+      lastSettledDay: isIsoDay(parsed.lastSettledDay) ? parsed.lastSettledDay : null,
       daily,
+      prevDaily: usage ? prevDaily : null,
       sentErrors,
       recentSent: Array.isArray(parsed.recentSent) ? parsed.recentSent.slice(-RECENT_MAX) : [],
     }
@@ -328,14 +391,27 @@ export function install(rt) {
   const rotateIfNeeded = (now = nowFn()) => {
     const month = utcMonth(now)
     const day = utcDay(now)
+    const yesterday = addUtcDays(day, -1)
     let changed = false
+    let rotatedId = false
     if (data.anonMonth !== month || !UUID_V4.test(data.anonId)) {
       data.anonId = randomUUID()
       data.anonMonth = month
+      data.anonIdCreatedDay = day
+      data.prevDaily = null
+      rotatedId = true
       changed = true
     }
     if (data.daily.day !== day) {
+      if (!rotatedId && data.usage && data.daily.day === yesterday && yesterday.slice(0, 7) === month) {
+        data.prevDaily = { day: data.daily.day, turns: data.daily.turns }
+      } else {
+        data.prevDaily = null
+      }
       data.daily = { day, turns: 0, features: [] }
+      changed = true
+    } else if (data.prevDaily && (data.prevDaily.day !== yesterday || yesterday.slice(0, 7) !== month)) {
+      data.prevDaily = null
       changed = true
     }
     if (data.sentErrors.day !== day) {
@@ -581,8 +657,104 @@ export function install(rt) {
     return false
   }
 
+  const isPrivateOwner = (owner) => {
+    if (typeof owner !== 'string' || owner === '' || owner === 'other') return false
+    if (owner.startsWith('agent:')) return false
+    if (owner.startsWith('room:')) {
+      const roomId = owner.slice('room:'.length)
+      if (rt.isPrivate?.(roomId) === true) return true
+      for (const [key, room] of Object.entries(rt.state?.rooms ?? {})) {
+        if ((key === roomId || room?.id === roomId) && isPrivateRoom(key, room)) return true
+      }
+      return false
+    }
+    return isPrivateBotRef(owner)
+  }
+
+  const classifyUsageProvider = (rawProvider) => {
+    if (typeof rawProvider !== 'string') return 'custom'
+    const trimmed = rawProvider.trim()
+    if (trimmed === '') return 'custom'
+    if (rt.isLocalAgentRoute?.(trimmed) === true
+      || rt.localAgentBadge?.(`${trimmed}/x`) !== undefined
+      || /^(?:local-agent-|local\/|agent\/)/i.test(trimmed)) {
+      return 'local-agent'
+    }
+    return normalizeProvider(trimmed) ?? 'custom'
+  }
+
+  const buildPrevDayPayload = async (day, snap) => {
+    const yesterday = addUtcDays(day, -1)
+    // Privacy guards (strict fail-closed):
+    // 1. Same UTC month only (never link a rotated monthly anon_id back to the prior month).
+    // 2. Strictly after usage telemetry was enabled (never include pre-consent hours on the enable day).
+    // 3. Strictly after anonId was created/reset (never emit model_usage for a reset day under the new ID).
+    // 4. Settle each previous UTC day at most once.
+    if (!yesterday || yesterday.slice(0, 7) !== day.slice(0, 7)) return undefined
+    if (!isIsoDay(snap.usageEnabledSinceDay) || snap.usageEnabledSinceDay >= yesterday) return undefined
+    if (!isIsoDay(snap.anonIdCreatedDay) || snap.anonIdCreatedDay >= yesterday) return undefined
+    if (snap.lastSettledDay === yesterday) return undefined
+
+    const prevTurns = snap.prevDaily?.day === yesterday ? snap.prevDaily.turns : 0
+    let rows = []
+    if (typeof rt.usageDayRows === 'function') {
+      try {
+        const rawRows = await rt.usageDayRows(yesterday)
+        if (Array.isArray(rawRows)) rows = rawRows
+      } catch {
+        rows = []
+      }
+    }
+
+    const byProvider = new Map()
+    for (const row of rows) {
+      if (!row || typeof row !== 'object') continue
+      if (isPrivateOwner(row.owner) || isPrivateSession(row.session, { failClosed: true })) continue
+      const provider = classifyUsageProvider(row.provider)
+      const acc = byProvider.get(provider) ?? { input: 0, cacheRead: 0, cacheWrite: 0, output: 0, calls: 0 }
+      acc.input += Number.isFinite(row.input) && row.input > 0 ? row.input : 0
+      acc.cacheRead += Number.isFinite(row.cacheRead) && row.cacheRead > 0 ? row.cacheRead : 0
+      acc.cacheWrite += Number.isFinite(row.cacheWrite) && row.cacheWrite > 0 ? row.cacheWrite : 0
+      acc.output += Number.isFinite(row.output) && row.output > 0 ? row.output : 0
+      acc.calls += Number.isFinite(row.calls) && row.calls > 0 ? row.calls : 0
+      byProvider.set(provider, acc)
+    }
+
+    const modelUsage = []
+    for (const [provider, totals] of byProvider.entries()) {
+      const entry = {
+        provider,
+        in_10k: clampCounter(totals.input / USAGE_UNIT_TOKENS, MAX_MODEL_USAGE_UNITS),
+        cr_10k: clampCounter(totals.cacheRead / USAGE_UNIT_TOKENS, MAX_MODEL_USAGE_UNITS),
+        cw_10k: clampCounter(totals.cacheWrite / USAGE_UNIT_TOKENS, MAX_MODEL_USAGE_UNITS),
+        out_10k: clampCounter(totals.output / USAGE_UNIT_TOKENS, MAX_MODEL_USAGE_UNITS),
+        calls: clampCounter(totals.calls, MAX_MODEL_USAGE_CALLS),
+      }
+      if (entry.in_10k + entry.cr_10k + entry.cw_10k + entry.out_10k + entry.calls > 0) {
+        modelUsage.push(entry)
+      }
+    }
+    modelUsage.sort((a, b) => a.provider.localeCompare(b.provider))
+
+    if (prevTurns === 0 && modelUsage.length === 0 && snap.lastPingDay !== yesterday) return undefined
+    return {
+      day: yesterday,
+      turns_bucket: turnsBucket(prevTurns),
+      model_usage: modelUsage,
+    }
+  }
+
   const buildDailyPayload = async (now = nowFn()) => {
     rotateIfNeeded(now)
+    const snap = {
+      anonId: data.anonId,
+      anonMonth: data.anonMonth,
+      anonIdCreatedDay: data.anonIdCreatedDay,
+      usageEnabledSinceDay: data.usageEnabledSinceDay,
+      lastPingDay: data.lastPingDay,
+      lastSettledDay: data.lastSettledDay,
+      prevDaily: data.prevDaily ? { ...data.prevDaily } : null,
+    }
     const state = rt.state ?? { bots: {}, rooms: {}, prefs: {} }
     const publicBots = Object.values(state.bots ?? {}).filter(bot => bot?.private !== true)
     const rooms = Object.values(state.rooms ?? {})
@@ -638,11 +810,12 @@ export function install(rt) {
     const layout = state.prefs?.layout === 'flat' ? 'flat' : 'bubble'
     const rawArch = arch()
     const day = utcDay(now)
+    const prevDay = await buildPrevDayPayload(day, snap)
 
     return {
       schema_v: 1,
       type: 'daily',
-      anon_id: data.anonId,
+      anon_id: snap.anonId,
       day,
       app_version: ownVersion(),
       dsh_version: dshVersion() ?? 'unknown',
@@ -661,6 +834,7 @@ export function install(rt) {
       local_agents_used: [...localAgents].sort(),
       features_active: [...features].filter(f => KNOWN_FEATURES.has(f)).sort(),
       im_platforms: [...imPlatforms].sort(),
+      ...(prevDay ? { prev_day: prevDay } : {}),
     }
   }
 
@@ -759,17 +933,27 @@ export function install(rt) {
     const day = utcDay(now)
     if (data.lastPingDay === day) return false
     const epoch = usageEpoch
+    const snapAnonId = data.anonId
+    const snapAnonMonth = data.anonMonth
+    const snapAnonIdCreatedDay = data.anonIdCreatedDay
+    const identityIntact = () => data.anonId === snapAnonId
+      && data.anonMonth === snapAnonMonth
+      && data.anonIdCreatedDay === snapAnonIdCreatedDay
     pingInFlight = true
     try {
       const payload = await buildDailyPayload(now)
-      if (usageEpoch !== epoch || hasPendingRevocation('daily') || stopped || isDisabled() || rt.readOnly?.() !== undefined || !isNoticeCurrent() || !data.usage) return false
+      if (usageEpoch !== epoch || !identityIntact() || hasPendingRevocation('daily') || stopped || isDisabled() || rt.readOnly?.() !== undefined || !isNoticeCurrent() || !data.usage) return false
       const ok = await sendPayload(payload)
-      if (ok && usageEpoch === epoch && !stopped && !isDisabled() && isNoticeCurrent() && data.usage) {
+      if (ok && usageEpoch === epoch && identityIntact() && !stopped && !isDisabled() && isNoticeCurrent() && data.usage) {
         // Network success is confirmed before any accounting changes, then the visible
         // payload and the day's fingerprint move together in one in-memory commit.
         data.recentSent.push({ sentAt: new Date(nowFn()).toISOString(), payload })
         if (data.recentSent.length > RECENT_MAX) data.recentSent = data.recentSent.slice(-RECENT_MAX)
         data.lastPingDay = day
+        if (payload.prev_day?.day) {
+          data.lastSettledDay = payload.prev_day.day
+          if (data.prevDaily?.day === payload.prev_day.day) data.prevDaily = null
+        }
         await persist()
       }
       return ok && data.lastPingDay === day
@@ -968,6 +1152,14 @@ export function install(rt) {
       }
       if (typeof patch.usage === 'boolean' && fresh('usage')) data.usage = patch.usage
       if (typeof patch.errors === 'boolean' && fresh('errors')) data.errors = patch.errors
+      if (isNoticeCurrent() && data.usage) {
+        if (!wasCurrent || !wasUsage || !isIsoDay(data.usageEnabledSinceDay)) {
+          data.usageEnabledSinceDay = utcDay(nowFn())
+        }
+      } else {
+        data.usageEnabledSinceDay = null
+        data.prevDaily = null
+      }
       if (sessionLogOps.length > 0 && fresh('dshSessionLog')) data.dshSessionLog = nextDshSessionLog
       if (typeof patch.dshFeedbackTelemetry === 'boolean' && fresh('dshFeedbackTelemetry')) {
         data.dshFeedbackTelemetry = patch.dshFeedbackTelemetry
@@ -987,8 +1179,14 @@ export function install(rt) {
   }
 
   const resetId = async () => {
+    const now = nowFn()
+    const day = utcDay(now)
+    cancelInFlight('daily')
     data.anonId = randomUUID()
-    data.anonMonth = utcMonth(nowFn())
+    data.anonMonth = utcMonth(now)
+    data.anonIdCreatedDay = day
+    data.lastSettledDay = day
+    data.prevDaily = null
     await persist()
     return status()
   }

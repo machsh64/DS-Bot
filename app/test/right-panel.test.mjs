@@ -6,7 +6,20 @@ import { build } from 'esbuild'
 
 const stubs = {
   'cells.js': 'export const workPhrase = () => ""\n',
-  'api.js': 'export const call = (...args) => globalThis.__testCall(...args)\n',
+  'api.js': `export const call = (...args) => globalThis.__testCall(...args)
+export const callKeepalive = (endpoint, payload) => {
+  try {
+    if (typeof fetch !== 'function') return
+    void fetch('api/bot', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ endpoint, payload: payload ?? null }),
+      keepalive: true,
+    })?.catch?.(() => {})
+  } catch {}
+}
+`,
   'primitives.js': `
     export const MarkdownText = ({ text, onOpenFile, onRevealFolder }) => ({ type: 'markdown', props: { text, onOpenFile, onRevealFolder, children: [text] } })
     export const writeClipboard = async (value) => { globalThis.__copied.push(value); return true }
@@ -63,6 +76,7 @@ const stubs = {
 
 const entryCode = `
   export { parseDelimitedTable, computeCodeWindow, FilePreview, HtmlPreviewFrame, HtmlPreviewNotice, resolveRelativePreviewPath, convertImageBlobToPng } from './ui/src/file-preview.js'
+  export { parseJsonlTable, tryParseJsonPreview } from './ui/src/file-preview-renderers.js'
   export { parseFileTarget } from './ui/src/file-references.js'
   export { createLocalLineEditor, createTerminalKeyHandler, estimateTerminalDimensions, parseAnsiSpans, readXtermTheme, WorkspaceTerminal } from './ui/src/workspace-terminal.js'
   export { ChangesReview } from './ui/src/changes-review.js'
@@ -239,6 +253,8 @@ const {
   HtmlPreviewNotice,
   resolveRelativePreviewPath,
   convertImageBlobToPng,
+  parseJsonlTable,
+  tryParseJsonPreview,
   parseFileTarget,
   createLocalLineEditor,
   createTerminalKeyHandler,
@@ -5152,5 +5168,820 @@ test('FilePreview More popover keeps HTML Open in browser alongside openApps, bl
     assert.match(lastSelector, /button\[role="switch"\]/)
   } finally {
     sandbox.document.activeElement = prevActive
+  }
+})
+
+test('RIGHT_PANE_TAB_SLOT respects optional teamOnly filter and passes visible/active to mounted plugins', () => {
+  const seenProps = []
+  const entries = [
+    {
+      id: 'global-tool',
+      meta: { label: 'Global Tool' },
+      component: (props) => {
+        seenProps.push({ id: 'global-tool', visible: props.visible, active: props.active, sessionId: props.sessionId })
+        return { type: 'div', props: { children: ['global'] } }
+      },
+    },
+    {
+      id: 'team-tool',
+      meta: { label: 'Team Tool', teamOnly: true },
+      component: (props) => {
+        seenProps.push({ id: 'team-tool', visible: props.visible, active: props.active, sessionId: props.sessionId })
+        return { type: 'div', props: { children: ['team'] } }
+      },
+    },
+  ]
+  const teamItems = buildWorkspacePluginMenuItems(entries, () => {}, { hasSubjectDetails: true })
+  assert.deepEqual(teamItems.map(item => item.key), ['plugin:global-tool', 'plugin:team-tool'])
+  const classicItems = buildWorkspacePluginMenuItems(entries, () => {}, { hasSubjectDetails: false })
+  assert.deepEqual(classicItems.map(item => item.key), ['plugin:global-tool'])
+  assert.deepEqual(
+    Array.from(buildWorkspaceTabs({ tabs: ['plugin:global-tool', 'plugin:team-tool'], tab: 'plugin:team-tool' }, entries, { hasSubjectDetails: true }), tab => tab.id),
+    ['plugin:global-tool', 'plugin:team-tool'],
+  )
+  assert.deepEqual(
+    Array.from(buildWorkspaceTabs({ tabs: ['plugin:global-tool', 'plugin:team-tool'], tab: 'plugin:team-tool' }, entries, { hasSubjectDetails: false }), tab => tab.id),
+    ['plugin:global-tool'],
+  )
+
+  const registry = createSlotRegistry()
+  const disposers = entries.map(entry => registry.register({
+    name: RIGHT_PANE_TAB_SLOT,
+    id: entry.id,
+    meta: entry.meta,
+  }, entry.component))
+  const team = {
+    actions: { openFile() {}, revealFolder() {}, reportError() {} },
+    chat: { on: () => () => {} },
+    useRoster: sel => sel({ byId: { b1: { id: 'b1' } }, roomsById: {} }),
+  }
+  const view = mount(WorkspacePaneBody)
+  try {
+    const activeTree = view.render({
+      sessionId: 'b1',
+      panel: { tabs: ['plugin:team-tool'], tab: 'plugin:team-tool' },
+      team,
+      registry,
+      visible: true,
+    })
+    assert.ok(all(activeTree, n => n.props?.['data-plugin-tab'] === 'plugin:team-tool' && n.props?.hidden === false).length === 1)
+    const hiddenTree = view.render({
+      sessionId: 'b1',
+      panel: { tabs: ['plugin:team-tool', 'files'], tab: 'files' },
+      team,
+      registry,
+      visible: true,
+    })
+    assert.ok(all(hiddenTree, n => n.props?.['data-plugin-tab'] === 'plugin:team-tool' && n.props?.hidden === true).length === 1)
+    assert.deepEqual(seenProps.at(0), { id: 'team-tool', visible: true, active: true, sessionId: 'b1' })
+    assert.deepEqual(seenProps.at(-1), { id: 'team-tool', visible: false, active: false, sessionId: 'b1' })
+    const classicTree = view.render({
+      sessionId: 'b1',
+      panel: { tabs: ['plugin:team-tool', 'plugin:global-tool'], tab: 'plugin:team-tool' },
+      team,
+      registry,
+      visible: true,
+      hasSubjectDetails: false,
+    })
+    assert.equal(all(classicTree, n => n.props?.['data-plugin-tab'] === 'plugin:team-tool').length, 0)
+    assert.equal(all(classicTree, n => n.props?.['data-plugin-tab'] === 'plugin:global-tool' && n.props?.hidden === false).length, 1)
+  } finally {
+    view.unmount()
+    for (const dispose of disposers) dispose()
+  }
+})
+
+test('FilePreview renders rich multi-format views (document, presentation, notebook, email, archive drill-down, font, JSON tree, JSONL table)', async () => {
+  // 1. DocumentPreview (.docx / .epub / .rtf) + RTF Preview/Source toggle
+  const docView = mount(FilePreview, {
+    file: {
+      kind: 'document',
+      format: 'rtf',
+      previewMode: 'native',
+      name: 'memo.rtf',
+      path: 'docs/memo.rtf',
+      size: 512,
+      title: 'Quarterly Memo',
+      author: 'Ada',
+      text: '{\\rtf1 Hello}',
+      blocks: [
+        { type: 'heading', level: 1, runs: [{ text: 'Overview' }] },
+        { type: 'paragraph', runs: [{ text: 'Important ', bold: true }, { text: 'link', href: 'https://example.com' }] },
+        { type: 'list-item', ordered: true, level: 0, runs: [{ text: 'Step 1' }] },
+        { type: 'table', rows: [[{ text: 'Key' }, { text: 'Val' }], [{ text: 'A' }, { text: '1' }]] },
+        { type: 'image', src: 'data:image/png;base64,AAAA', alt: 'Chart' },
+      ],
+      notes: [{ id: '1', text: 'Footnote one' }],
+      comments: [{ id: 'c1', author: 'Bob', text: 'Nice' }],
+    },
+  })
+  try {
+    let tree = docView.render()
+    const docText = textOf(tree)
+    assert.match(docText, /Quarterly Memo/)
+    assert.match(docText, /Overview/)
+    assert.match(docText, /Footnote one/)
+    assert.match(docText, /Bob:/)
+    assert.ok(all(tree, n => n.type === 'a' && n.props?.href === 'https://example.com').length === 1)
+    assert.ok(all(tree, n => n.type === 'img' && n.props?.src === 'data:image/png;base64,AAAA').length === 1)
+    const srcBtn = all(tree, n => n.type === 'button' && textOf(n) === 'Source')[0]
+    assert.ok(srcBtn, 'RTF document with source text exposes Preview/Source toggle')
+    srcBtn.props.onClick()
+    tree = docView.render()
+    assert.match(textOf(tree), /\\rtf1 Hello/)
+  } finally {
+    docView.unmount()
+  }
+
+  // 2. PresentationPreview (.pptx / .odp) slide navigation + hidden badge + notes
+  const presView = mount(FilePreview, {
+    file: {
+      kind: 'presentation',
+      format: 'pptx',
+      name: 'deck.pptx',
+      path: 'deck.pptx',
+      size: 2048,
+      totalSlides: 2,
+      slides: [
+        { index: 1, title: 'Intro', items: [{ type: 'text', runs: [{ text: 'Bullet A' }] }], notes: 'Speak slowly' },
+        { index: 2, title: 'Appendix', hidden: true, items: [{ type: 'text', runs: [{ text: 'Backup' }] }] },
+      ],
+    },
+  })
+  try {
+    let tree = presView.render()
+    assert.match(textOf(tree), /Slide 1 of 2/)
+    assert.match(textOf(tree), /Speak slowly/)
+    assert.match(textOf(tree), /Hidden/)
+    const nextBtn = all(tree, n => n.type === 'button' && n.props?.['aria-label'] === 'Next slide')[0]
+    assert.ok(nextBtn)
+    nextBtn.props.onClick()
+    tree = presView.render()
+    assert.match(textOf(tree), /Slide 2 of 2/)
+  } finally {
+    presView.unmount()
+  }
+
+  // 3. NotebookPreview (.ipynb) + Source toggle
+  const nbView = mount(FilePreview, {
+    file: {
+      kind: 'notebook',
+      name: 'demo.ipynb',
+      path: 'demo.ipynb',
+      size: 1024,
+      language: 'python',
+      kernelName: 'Python 3',
+      totalCells: 2,
+      text: '{"cells":[]}',
+      cells: [
+        { type: 'markdown', source: '# Report' },
+        {
+          type: 'code',
+          executionCount: 3,
+          source: 'print(1)',
+          outputs: [
+            { type: 'stream', name: 'stdout', text: '1\n' },
+            { type: 'image', src: 'data:image/png;base64,BBBB' },
+            { type: 'error', ename: 'ValueError', evalue: 'bad', traceback: 'ValueError: bad' },
+          ],
+        },
+      ],
+    },
+  })
+  try {
+    let tree = nbView.render()
+    const nbText = textOf(tree)
+    assert.match(nbText, /Python 3/)
+    assert.match(nbText, /\[3\]/)
+    assert.match(nbText, /ValueError: bad/)
+    assert.ok(all(tree, n => n.type === 'img' && n.props?.src === 'data:image/png;base64,BBBB').length === 1)
+    const srcBtn = all(tree, n => n.type === 'button' && textOf(n) === 'Source')[0]
+    assert.ok(srcBtn)
+    srcBtn.props.onClick()
+    tree = nbView.render()
+    assert.match(textOf(tree), /"cells":\[\]/)
+  } finally {
+    nbView.unmount()
+  }
+
+  // 4. EmailPreview (.eml): falls back to plain text when DOMParser is absent, and renders strict sandbox="" iframe when DOMParser is available
+  const emlProps = {
+    file: {
+      kind: 'email',
+      name: 'notice.eml',
+      path: 'notice.eml',
+      size: 900,
+      subject: 'Hello Team',
+      from: 'alice@example.com',
+      to: 'bob@example.com',
+      date: '2026-12-14T09:00:00.000Z',
+      html: '<p>HTML body</p><script>alert(1)</script>',
+      bodyText: 'Plain body',
+      text: 'Subject: Hello Team',
+      attachments: [{ name: 'report.pdf', mime: 'application/pdf', size: 4096 }],
+    },
+  }
+  const emlPlainView = mount(FilePreview, emlProps)
+  try {
+    const tree = emlPlainView.render()
+    assert.match(textOf(tree), /Hello Team/)
+    assert.match(textOf(tree), /alice@example\.com/)
+    assert.match(textOf(tree), /report\.pdf/)
+    assert.match(textOf(tree), /Plain body/)
+  } finally {
+    emlPlainView.unmount()
+  }
+  const origDomParser = sandbox.DOMParser
+  sandbox.DOMParser = class FakeDOMParser {
+    parseFromString() {
+      const el = {
+        tagName: 'HTML',
+        attributes: [],
+        children: [],
+        firstChild: null,
+        insertBefore() {},
+        appendChild() {},
+        querySelectorAll: () => [],
+        querySelector: () => null,
+        getAttribute: () => null,
+        removeAttribute() {},
+        setAttribute() {},
+        outerHTML: '<html><head></head><body><p>HTML body</p></body></html>',
+      }
+      return { documentElement: el, head: el, body: el, createElement: () => ({ ...el }), querySelectorAll: () => [] }
+    }
+  }
+  const emlHtmlView = mount(FilePreview, emlProps)
+  try {
+    const tree = emlHtmlView.render()
+    const iframe = all(tree, n => n.type === 'iframe')[0]
+    assert.ok(iframe, 'HTML email renders inside an iframe when DOMParser is available')
+    assert.equal(iframe.props.sandbox, '', 'email HTML iframe must use empty strict sandbox')
+  } finally {
+    emlHtmlView.unmount()
+    sandbox.DOMParser = origDomParser
+  }
+
+  // 5. ArchivePreview with filter, inner entry click -> embedded preview, and Back to archive
+  const archiveReads = []
+  const archiveEntries = Array.from({ length: 10 }, (_, idx) => ({
+    path: idx === 0 ? 'src/main.js' : `docs/file-${idx}.txt`,
+    kind: 'file',
+    size: 120 + idx,
+    previewable: true,
+  }))
+  const arcView = mount(FilePreview, {
+    file: {
+      kind: 'archive',
+      format: 'ZIP',
+      name: 'release.zip',
+      path: 'release.zip',
+      size: 2048,
+      fileCount: 10,
+      totalUncompressedSize: 1250,
+      entries: archiveEntries,
+    },
+    onReadArchiveEntry: async (entryPath) => {
+      archiveReads.push(entryPath)
+      return { kind: 'code', language: 'javascript', name: 'main.js', path: entryPath, size: 120, text: 'console.log("inside zip")' }
+    },
+  })
+  try {
+    let tree = arcView.render()
+    const filterInput = all(tree, n => n.type === 'input' && n.props?.type === 'search')[0]
+    assert.ok(filterInput, 'archive with >8 entries renders filter input')
+    filterInput.props.onChange({ target: { value: 'main.js' } })
+    tree = arcView.render()
+    const rows = all(tree, n => n.props?.role === 'listitem')
+    assert.equal(rows.length, 1)
+    await rows[0].props.onClick()
+    await new Promise(resolve => setImmediate(resolve))
+    tree = arcView.render()
+    assert.deepEqual(plain(archiveReads), ['src/main.js'])
+    assert.match(textOf(tree), /Back to archive/)
+    assert.match(textOf(tree), /inside zip/)
+    const backBtn = all(tree, n => n.type === 'button' && textOf(n).includes('Back to archive'))[0]
+    backBtn.props.onClick()
+    tree = arcView.render()
+    assert.equal(all(tree, n => n.props?.role === 'listitem').length, 1, 'returning from inner preview preserves archive filter')
+    all(tree, n => n.type === 'input' && n.props?.type === 'search')[0].props.onChange({ target: { value: '' } })
+    tree = arcView.render()
+    assert.equal(all(tree, n => n.props?.role === 'listitem').length, 10)
+  } finally {
+    arcView.unmount()
+  }
+
+  // 6. FontPreview graceful fallback when FontFace API is unavailable and ready specimen when available
+  const origFontFace = sandbox.FontFace
+  const origFonts = sandbox.document.fonts
+  const addedFaces = []
+  sandbox.FontFace = class FakeFontFace {
+    constructor(family, src) { this.family = family; this.src = src }
+    async load() { return this }
+  }
+  sandbox.document.fonts = {
+    add(f) { addedFaces.push(f) },
+    delete() {},
+  }
+  const fontView = mount(FilePreview, {
+    file: { kind: 'font', name: 'Inter.woff2', path: 'fonts/Inter.woff2', size: 1024, mime: 'font/woff2', base64: 'd09GMg==' },
+  })
+  try {
+    fontView.render()
+    await Promise.resolve()
+    await Promise.resolve()
+    const tree = fontView.render()
+    assert.equal(addedFaces.length, 1)
+    assert.match(textOf(tree), /ABCDEFGHIJKLMNOPQRSTUVWXYZ/)
+    assert.ok(all(tree, n => n.type === 'input' && n.props?.type === 'text').length === 1)
+  } finally {
+    fontView.unmount()
+    sandbox.FontFace = origFontFace
+    sandbox.document.fonts = origFonts
+  }
+
+  // 7. JSON Tree + JSONL Table structured previews + Source toggle
+  assert.ok(tryParseJsonPreview('{"a":{"b":1}}'))
+  assert.equal(tryParseJsonPreview('not-json'), null)
+  const jsonlParsed = parseJsonlTable('{"id":1,"name":"Ada"}\n{"id":2,"name":"Grace"}')
+  assert.deepEqual(plain(jsonlParsed.headers), ['id', 'name'])
+  assert.equal(jsonlParsed.rows.length, 2)
+
+  const jsonView = mount(FilePreview, {
+    file: { kind: 'code', language: 'json', ext: '.json', name: 'pkg.json', path: 'pkg.json', size: 40, text: '{"name":"ds-bot","nested":{"ok":true}}' },
+  })
+  try {
+    let tree = jsonView.render()
+    assert.match(textOf(tree), /Expand all/)
+    assert.match(textOf(tree), /Collapse all/)
+    const srcBtn = all(tree, n => n.type === 'button' && textOf(n) === 'Source')[0]
+    srcBtn.props.onClick()
+    tree = jsonView.render()
+    assert.equal(all(tree, n => n.type === 'button' && textOf(n) === 'Expand all').length, 0)
+  } finally {
+    jsonView.unmount()
+  }
+
+  const jsonlView = mount(FilePreview, {
+    file: { kind: 'code', language: 'json', ext: '.jsonl', name: 'events.jsonl', path: 'events.jsonl', size: 60, text: '{"ev":"start","ms":12}\n{"ev":"done","ms":44}' },
+  })
+  try {
+    const tree = jsonlView.render()
+    const headers = all(tree, n => n.type === 'th').map(textOf)
+    assert.ok(headers.includes('ev') && headers.includes('ms'))
+  } finally {
+    jsonlView.unmount()
+  }
+})
+
+test('FilePreview renders BinaryInspectorPreview hex dump, streamed mediaUrl PDF/image, encoding & decompressedFrom banners, and downloadUrl in More menu', async () => {
+  // 1. BinaryInspectorPreview with detectedType + hexPreview preserves Open in app & Show in folder
+  let opened = 0
+  let revealed = 0
+  const binView = mount(FilePreview, {
+    file: {
+      kind: 'binary',
+      name: 'mod.wasm',
+      path: 'mod.wasm',
+      size: 4096,
+      detectedType: 'WebAssembly binary',
+      downloadUrl: 'api/bot/workspace-media?token=dl1&download=1',
+      hexPreview: {
+        shownBytes: 16,
+        rows: [{ offset: '00000000', hex: '00 61 73 6d 01 00 00 00  01 02 03 04 05 06 07 08', ascii: '.asm............' }],
+      },
+    },
+    onOpenInDefaultApp: () => { opened += 1 },
+    onRevealInFolder: () => { revealed += 1 },
+  })
+  try {
+    let tree = binView.render()
+    assert.match(textOf(tree), /WebAssembly binary/)
+    assert.match(textOf(tree), /00000000/)
+    assert.match(textOf(tree), /\.asm/)
+    const openBtn = all(tree, n => n.type === 'button' && textOf(n).includes('Open in app'))[0]
+    const revealBtn = all(tree, n => n.type === 'button' && textOf(n).includes('Show in folder'))[0]
+    openBtn.props.onClick()
+    revealBtn.props.onClick()
+    assert.equal(opened, 1)
+    assert.equal(revealed, 1)
+    // Verify More menu exposes streaming downloadUrl anchor
+    tree = openPreviewMore(binView, tree)
+    const dlLink = all(tree, n => n.type === 'a' && n.props?.href === 'api/bot/workspace-media?token=dl1&download=1')[0]
+    assert.ok(dlLink, 'More menu must use streaming downloadUrl when present')
+  } finally {
+    binView.unmount()
+  }
+
+  // 2. Streamed large PDF (mediaUrl without base64) fetches into a same-origin blob: URL and revokes on unmount
+  const origFetch = sandbox.fetch
+  const beforeCreated = createdUrls.length
+  const beforeRevoked = revokedUrls.length
+  sandbox.fetch = async (url) => ({
+    ok: true,
+    blob: async () => new Blob(['%PDF-1.7'], { type: 'application/pdf' }),
+    url,
+  })
+  const pdfView = mount(FilePreview, {
+    file: { kind: 'pdf', name: 'huge.pdf', path: 'huge.pdf', size: 25 * 1024 * 1024, mime: 'application/pdf', mediaUrl: 'api/bot/workspace-media?token=pdf1' },
+  })
+  try {
+    pdfView.render()
+    await new Promise(resolve => setImmediate(resolve))
+    const tree = pdfView.render()
+    const iframe = all(tree, n => n.type === 'iframe')[0]
+    assert.ok(iframe, 'streamed PDF renders inside iframe once fetched to blob URL')
+    assert.ok(iframe.props.src.startsWith('blob:test/'), 'streamed PDF iframe must use blob: URL for Electron frame guard')
+    assert.equal(createdUrls.length, beforeCreated + 1)
+  } finally {
+    pdfView.unmount()
+    sandbox.fetch = origFetch
+  }
+  assert.equal(revokedUrls.length, beforeRevoked + 1, 'streamed PDF blob URL must be revoked on unmount')
+
+  // 3. Streamed large image (mediaUrl without base64) renders img with mediaUrl
+  const imgView = mount(FilePreview, {
+    file: { kind: 'image', name: 'pano.png', path: 'pano.png', size: 22 * 1024 * 1024, mime: 'image/png', mediaUrl: 'api/bot/workspace-media?token=img1' },
+  })
+  try {
+    const tree = imgView.render()
+    const img = all(tree, n => n.type === 'img')[0]
+    assert.ok(img)
+    assert.equal(img.props.src, 'api/bot/workspace-media?token=img1')
+  } finally {
+    imgView.unmount()
+  }
+
+  // 4. Encoding badge & decompressedFrom banner render on decoded/decompressed files; truncated with hasMore:false hides Load more button
+  const encView = mount(FilePreview, {
+    file: { kind: 'text', name: 'notes.log.gz', path: 'notes.log.gz', size: 128, text: 'hello', encoding: 'gb18030', decompressedFrom: '.gz', truncated: true, hasMore: false },
+    onLoadMore: () => { throw new Error('must not trigger Load more when hasMore is false') },
+  })
+  try {
+    const tree = encView.render()
+    const txt = textOf(tree)
+    assert.match(txt, /GB18030/)
+    assert.match(txt, /Decompressed from GZ/)
+    assert.match(txt, /File truncated for preview/)
+    assert.equal(all(tree, n => n.type === 'button' && textOf(n).includes('Load more')).length, 0, 'truncated file with hasMore:false must not show Load more')
+  } finally {
+    encView.unmount()
+  }
+
+  // 5. JsonTreePreview surfaces 2000-node cap notice via pure useMemo and avoids path collision between "a.b" and { a: { b: ... } }
+  const bigJson = {}
+  for (let i = 0; i < 2050; i += 1) bigJson[`k${i}`] = i
+  const bigJsonView = mount(FilePreview, {
+    file: { kind: 'code', language: 'json', ext: '.json', name: 'big.json', path: 'big.json', size: 30_000, text: JSON.stringify(bigJson) },
+  })
+  try {
+    const tree = bigJsonView.render()
+    assert.match(textOf(tree), /Showing first 2000 nodes/, 'JsonTreePreview must report node cap accurately')
+  } finally {
+    bigJsonView.unmount()
+  }
+
+  const collisionJson = { 'a.b': { flat: 1 }, a: { b: { nested: 2 } } }
+  const colView = mount(FilePreview, {
+    file: { kind: 'code', language: 'json', ext: '.json', name: 'col.json', path: 'col.json', size: 64, text: JSON.stringify(collisionJson) },
+  })
+  try {
+    let tree = colView.render()
+    // Expand all first so both "a.b" and "a" -> "b" are open
+    all(tree, n => n.type === 'button' && textOf(n) === 'Expand all')[0].props.onClick()
+    tree = colView.render()
+    assert.match(textOf(tree), /flat/)
+    assert.match(textOf(tree), /nested/)
+    // Collapse only the flat key "a.b"
+    const abBtn = all(tree, n => n.type === 'button' && n.props?.className === 'dsb-pv-json-toggle' && textOf(n).trim().startsWith('a.b:'))[0]
+    assert.ok(abBtn)
+    abBtn.props.onClick()
+    tree = colView.render()
+    assert.doesNotMatch(textOf(tree), /flat/)
+    assert.match(textOf(tree), /nested/, 'collapsing key "a.b" must not collapse nested a -> b')
+  } finally {
+    colView.unmount()
+  }
+
+  // 6. Round 2 hardening: NotebookCodeCell caps rendered lines before DOM creation, and streamed PDF does not re-fetch on fresh onReload callback
+  const bigNbView = mount(FilePreview, {
+    file: {
+      kind: 'notebook',
+      name: 'many-lines.ipynb',
+      path: 'many-lines.ipynb',
+      size: 2000,
+      language: 'python',
+      totalCells: 1,
+      cells: [{ type: 'code', executionCount: 1, source: Array.from({ length: 1000 }, (_, i) => `x = ${i}`).join('\n') }],
+    },
+  })
+  try {
+    const tree = bigNbView.render()
+    const lineDivs = all(tree, n => n.type === 'div' && n.props?.className === 'dsb-pv-nb-code-line')
+    assert.equal(lineDivs.length, 400, 'NotebookCodeCell must cap rendered line divs at MAX_NOTEBOOK_CELL_LINES')
+    assert.match(textOf(tree), /Showing first 400 of 1000/)
+  } finally {
+    bigNbView.unmount()
+  }
+
+  let fetchCalls = 0
+  const savedFetch = sandbox.fetch
+  sandbox.fetch = async () => {
+    fetchCalls += 1
+    return { ok: true, blob: async () => new Blob(['%PDF-1.7'], { type: 'application/pdf' }) }
+  }
+  const stablePdfFile = { kind: 'pdf', name: 'stable.pdf', path: 'stable.pdf', size: 25 * 1024 * 1024, mime: 'application/pdf', mediaUrl: 'api/bot/workspace-media?token=stable-pdf' }
+  const stablePdfView = mount(FilePreview, { file: stablePdfFile, onReload: () => {} })
+  try {
+    stablePdfView.render()
+    await new Promise(resolve => setImmediate(resolve))
+    stablePdfView.render({ file: stablePdfFile, onReload: () => {} })
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(fetchCalls, 1, 'parent re-render with a fresh onReload callback must not re-fetch streamed PDF')
+  } finally {
+    stablePdfView.unmount()
+    sandbox.fetch = savedFetch
+  }
+})
+
+test('Outside-workspace file preview shows Outside workspace badge, skips watch/Open-in-App, supports reveal & relative links, and renders failed path on protected-data refusal', async () => {
+  // 1. resolveRelativePreviewPath preserves POSIX, Windows, and ~/ roots, and confines outside ../ traversal.
+  assert.equal(resolveRelativePreviewPath('./sibling.md', '/var/demo/notes'), '/var/demo/notes/sibling.md')
+  assert.equal(resolveRelativePreviewPath('../other.md', '/var/demo/notes'), '/var/demo/other.md')
+  assert.equal(resolveRelativePreviewPath('../../../../etc/hosts', '/tmp'), '/etc/hosts')
+  assert.equal(resolveRelativePreviewPath('./a.md', '/'), '/a.md')
+  assert.equal(resolveRelativePreviewPath('../other.md', 'C:/work/demo/notes'), 'C:/work/demo/other.md')
+  assert.equal(resolveRelativePreviewPath('../../../other.md', 'C:/notes'), 'C:/other.md')
+  assert.equal(resolveRelativePreviewPath('~/docs/a.md', '/var/demo/notes'), '~/docs/a.md')
+  assert.equal(resolveRelativePreviewPath('./sibling.md', '/var/demo/notes', { confineToBase: true }), '/var/demo/notes/sibling.md')
+  assert.equal(resolveRelativePreviewPath('../secret.txt', '/var/demo/notes', { confineToBase: true }), '../secret.txt')
+  assert.equal(resolveRelativePreviewPath('sub/../../secret.txt', '/var/demo/notes', { confineToBase: true }), '../secret.txt')
+  assert.equal(resolveRelativePreviewPath('~/docs/a.md', '/var/demo/notes', { confineToBase: true }), '~/docs/a.md')
+
+  const calls = []
+  sandbox.__testCall = async (endpoint, body) => {
+    calls.push({ endpoint, body })
+    if (endpoint === 'workspace-read' && body.path === '/outside/notes/guide.md') {
+      return {
+        kind: 'markdown',
+        name: 'guide.md',
+        path: '/outside/notes/guide.md',
+        root: null,
+        outsideWorkspace: true,
+        size: 42,
+        text: '# Outside Guide\nRead [sibling](./sibling.md)\n',
+      }
+    }
+    if (endpoint === 'workspace-read' && body.path === '/outside/notes/sibling.md') {
+      return {
+        kind: 'markdown',
+        name: 'sibling.md',
+        path: '/outside/notes/sibling.md',
+        root: null,
+        outsideWorkspace: true,
+        size: 16,
+        text: '# Sibling Note\n',
+      }
+    }
+    if (endpoint === 'workspace-read' && body.path === '../escape.txt') {
+      throw Object.assign(new Error('Path is outside the active workspace'), { code: 'bot/refused' })
+    }
+    if (endpoint === 'workspace-read' && body.path === '~/home-note.md') {
+      return {
+        kind: 'markdown',
+        name: 'home-note.md',
+        path: '/var/demo/home-note.md',
+        root: null,
+        outsideWorkspace: true,
+        size: 14,
+        text: '# Home Note\n',
+      }
+    }
+    if (endpoint === 'workspace-read' && body.path === '/var/demo/.dsh/bot/secrets.json') {
+      throw Object.assign(new Error('Path is inside protected data'), { code: 'bot/refused' })
+    }
+    if (endpoint === 'workspace-read' && body.path === '/outside/folder') {
+      return {
+        kind: 'dir',
+        name: 'folder',
+        path: '/outside/folder',
+        root: null,
+        outsideWorkspace: true,
+      }
+    }
+    if (endpoint === 'workspace-open') return { ok: true, action: body.action, path: body.path, outsideWorkspace: true }
+    return {}
+  }
+
+  const team = createTeam()
+  team.actions.openSession('b1')
+  team.actions.openFile({ path: '/outside/notes/guide.md', sessionId: 'b1' })
+
+  const uiProbe = mount(() => ({ type: 'probe', props: team.hooks.useUi(s => s.rightPanel) }), {})
+  const body = mount(WorkspacePaneBody, { sessionId: 'b1', panel: uiProbe.render().props, team, visible: true })
+  try {
+    body.render()
+    await tick()
+    let tree = body.render({ sessionId: 'b1', panel: uiProbe.render().props, team, visible: true })
+
+    // Outside workspace badge + full path are visible, and zero workspace-watch RPCs were sent.
+    const outsideBadge = all(tree, n => typeof n.props?.className === 'string' && n.props.className.includes('dsb-pv-badge-outside'))[0]
+    assert.ok(outsideBadge, 'outside-workspace preview must render the Outside workspace badge')
+    assert.equal(textOf(outsideBadge), 'Outside workspace')
+    const pathEl = all(tree, n => typeof n.props?.className === 'string' && n.props.className.includes('dsb-pv-path'))[0]
+    assert.equal(pathEl?.props?.title, '/outside/notes/guide.md')
+    assert.equal(calls.some(c => c.endpoint === 'workspace-watch'), false, 'outside-workspace preview must not call workspace-watch')
+
+    // Show in folder is available and dispatches workspace-open(reveal) without root/expectedRoot.
+    const revealBtn = all(tree, n => n.type === 'button' && n.props?.['aria-label'] === 'Show in folder')[0]
+    assert.ok(revealBtn, 'Show in folder must remain enabled for outside-workspace previews')
+    revealBtn.props.onClick()
+    await tick()
+    const revealCall = calls.find(c => c.endpoint === 'workspace-open')
+    assert.ok(revealCall)
+    assert.equal(revealCall.body.action, 'reveal')
+    assert.equal(revealCall.body.path, '/outside/notes/guide.md')
+    assert.equal(revealCall.body.root, undefined)
+    assert.equal(revealCall.body.expectedRoot, undefined)
+
+    // Auto-refresh and Open in app are absent from the More menu, while Download stays available.
+    tree = openPreviewMore(body, tree)
+    assert.equal(all(tree, n => n.type === 'button' && n.props?.['aria-label'] === 'Auto-refresh').length, 0)
+    assert.equal(all(tree, n => n.type === 'button' && /Open in app/.test(textOf(n))).length, 0)
+    assert.equal(all(tree, n => n.type === 'button' && /Download/.test(textOf(n))).length, 1)
+
+    // workspace-changed events on the Bot's workspace never flag an outside-workspace preview as Updated.
+    team.chat.emit('workspace-changed', { root: '/repo', overflow: true, paths: [] })
+    tree = body.render({ sessionId: 'b1', panel: uiProbe.render().props, team, visible: true })
+    assert.equal(all(tree, n => n.type === 'button' && /Updated · Reload/.test(textOf(n))).length, 0)
+
+    // Relative Markdown link inside an outside-workspace file resolves within baseDir, keeps ~/ verbatim,
+    // and keeps escaping ../ traversal relative so Host enforces its relative-traversal refusal.
+    const mdNode = all(tree, n => typeof n.props?.onOpenFile === 'function' && n.props?.text?.includes('./sibling.md'))[0]
+    assert.ok(mdNode, 'MarkdownText must receive onOpenFile handler')
+    mdNode.props.onOpenFile('../escape.txt')
+    body.render({ sessionId: 'b1', panel: uiProbe.render().props, team, visible: true })
+    await tick()
+    assert.equal(calls.some(c => c.endpoint === 'workspace-read' && c.body.path === '../escape.txt'), true, 'escaping ../ link in outside markdown must stay relative instead of turning into an unrooted absolute path')
+    mdNode.props.onOpenFile('~/home-note.md')
+    body.render({ sessionId: 'b1', panel: uiProbe.render().props, team, visible: true })
+    await tick()
+    assert.equal(calls.some(c => c.endpoint === 'workspace-read' && c.body.path === '~/home-note.md'), true, '~/ link in markdown must be passed verbatim to Host')
+    mdNode.props.onOpenFile('./sibling.md')
+    body.render({ sessionId: 'b1', panel: uiProbe.render().props, team, visible: true })
+    await tick()
+    tree = body.render({ sessionId: 'b1', panel: uiProbe.render().props, team, visible: true })
+    assert.equal(calls.some(c => c.endpoint === 'workspace-read' && c.body.path === '/outside/notes/sibling.md' && c.body.root === undefined), true)
+    assert.match(textOf(tree), /Sibling Note/)
+
+    // Protected-data refusal shows the error + requested path without Retry / Reveal / Open actions.
+    team.actions.openFile({ path: '/var/demo/.dsh/bot/secrets.json', sessionId: 'b1' })
+    body.render({ sessionId: 'b1', panel: uiProbe.render().props, team, visible: true })
+    await tick()
+    tree = body.render({ sessionId: 'b1', panel: uiProbe.render().props, team, visible: true })
+    assert.match(textOf(tree), /Path is inside protected data/)
+    const errPathEl = all(tree, n => typeof n.props?.className === 'string' && n.props.className.includes('dsb-rp-error-path')).at(-1)
+    assert.equal(errPathEl?.props?.title, '/var/demo/.dsh/bot/secrets.json')
+    assert.equal(all(tree, n => n.type === 'button' && textOf(n) === 'Retry').length, 0)
+    assert.equal(all(tree, n => n.type === 'button' && /Show in folder/.test(textOf(n))).length, 0)
+    assert.equal(all(tree, n => n.type === 'button' && /Open in app/.test(textOf(n))).length, 0)
+
+    // Opening an outside-workspace folder path without trailing slash closes the preview tab and
+    // reveals it in the OS file manager via workspace-open(action: 'reveal') rather than Files tree.
+    const opensBeforeDir = calls.filter(c => c.endpoint === 'workspace-open').length
+    team.actions.openFile({ path: '/outside/folder', sessionId: 'b1' })
+    body.render({ sessionId: 'b1', panel: uiProbe.render().props, team, visible: true })
+    await tick()
+    const afterDirOpens = calls.filter(c => c.endpoint === 'workspace-open')
+    assert.equal(afterDirOpens.length, opensBeforeDir + 1)
+    assert.equal(afterDirOpens.at(-1).body.action, 'reveal')
+    assert.equal(afterDirOpens.at(-1).body.path, '/outside/folder')
+    assert.equal(afterDirOpens.at(-1).body.root, undefined)
+    assert.equal(uiProbe.render().props.tabs.some(tab => tab.path === '/outside/folder'), false)
+  } finally {
+    body.unmount()
+    uiProbe.unmount()
+  }
+})
+
+test('Open absolute file preview re-evaluates outsideWorkspace badge, watch registration, and Open-in-App bidirectionally when extraDirs change', async () => {
+  let extraDirs = []
+  const calls = []
+  let watchSeq = 0
+  const prevDesktopApi = sandbox.window.dsBotDesktop
+  sandbox.window.dsBotDesktop = { openInApp: async () => ({ ok: true }) }
+  sandbox.__testCall = async (endpoint, body) => {
+    calls.push({ endpoint, body })
+    if (endpoint === 'workspace-read' && body.path === '/extra-proj/guide.md') {
+      const inside = extraDirs.includes('/extra-proj')
+      return inside
+        ? {
+          kind: 'markdown',
+          name: 'guide.md',
+          path: 'guide.md',
+          root: '/extra-proj',
+          size: 24,
+          text: '# Extra Guide\n',
+        }
+        : {
+          kind: 'markdown',
+          name: 'guide.md',
+          path: '/extra-proj/guide.md',
+          root: null,
+          outsideWorkspace: true,
+          size: 24,
+          text: '# Extra Guide\n',
+        }
+    }
+    if (endpoint === 'workspace-watch') {
+      watchSeq += 1
+      return { watchId: `w-${watchSeq}`, root: body.root || '/extra-proj' }
+    }
+    if (endpoint === 'workspace-unwatch') return { ok: true, removed: true }
+    return {}
+  }
+
+  const baseTeam = createTeam()
+  const makeRoster = () => ({
+    byId: { b1: { id: 'b1', name: 'Chief', sessionId: 'b1', workDir: '/repo', extraDirs: [...extraDirs] } },
+    roomsById: {},
+    bots: [{ id: 'b1', name: 'Chief', sessionId: 'b1', workDir: '/repo', extraDirs: [...extraDirs] }],
+    rooms: [],
+  })
+  const team = {
+    ...baseTeam,
+    useRoster: (selector = s => s) => selector(makeRoster()),
+  }
+  baseTeam.actions.openSession('b1')
+  baseTeam.actions.openFile({ path: '/extra-proj/guide.md', sessionId: 'b1' })
+
+  const uiProbe = mount(() => ({ type: 'probe', props: baseTeam.hooks.useUi(s => s.rightPanel) }), {})
+  const body = mount(WorkspacePaneBody, { sessionId: 'b1', panel: uiProbe.render().props, team, visible: true })
+  try {
+    // 1. Initially outside workspace: badge shown, no watch registered, Open in app hidden.
+    body.render()
+    await tick()
+    let tree = body.render({ sessionId: 'b1', panel: uiProbe.render().props, team, visible: true })
+    assert.equal(all(tree, n => typeof n.props?.className === 'string' && n.props.className.includes('dsb-pv-badge-outside')).length, 1)
+    assert.equal(calls.filter(c => c.endpoint === 'workspace-watch').length, 0)
+    tree = openPreviewMore(body, tree)
+    assert.equal(all(tree, n => n.type === 'button' && /Open in app/.test(textOf(n))).length, 0)
+
+    // 2. Add `/extra-proj` to extraDirs -> folderScopeKey changes -> silently re-reads -> badge hides, watch registers, Open in app appears.
+    extraDirs = ['/extra-proj']
+    body.render({ sessionId: 'b1', panel: uiProbe.render().props, team, visible: true })
+    await tick()
+    tree = body.render({ sessionId: 'b1', panel: uiProbe.render().props, team, visible: true })
+    await tick()
+    tree = body.render({ sessionId: 'b1', panel: uiProbe.render().props, team, visible: true })
+    assert.equal(all(tree, n => typeof n.props?.className === 'string' && n.props.className.includes('dsb-pv-badge-outside')).length, 0, 'badge must clear when folder enters extraDirs')
+    assert.equal(calls.filter(c => c.endpoint === 'workspace-watch').length, 1, 'watch must register once file enters workspace')
+    tree = openPreviewMore(body, tree)
+    assert.equal(all(tree, n => n.type === 'button' && /Open in app/.test(textOf(n))).length, 1, 'Open in app must appear once file enters workspace')
+
+    // 3. Remove `/extra-proj` from extraDirs -> folderScopeKey changes again -> silently re-reads -> badge returns, watch unwatches, Open in app hides.
+    extraDirs = []
+    body.render({ sessionId: 'b1', panel: uiProbe.render().props, team, visible: true })
+    await tick()
+    tree = body.render({ sessionId: 'b1', panel: uiProbe.render().props, team, visible: true })
+    await tick()
+    tree = body.render({ sessionId: 'b1', panel: uiProbe.render().props, team, visible: true })
+    assert.equal(all(tree, n => typeof n.props?.className === 'string' && n.props.className.includes('dsb-pv-badge-outside')).length, 1, 'badge must return when folder leaves extraDirs')
+    assert.ok(calls.some(c => c.endpoint === 'workspace-unwatch' && c.body.watchId === 'w-1'), 'watch must be torn down when file leaves workspace')
+    tree = openPreviewMore(body, tree)
+    assert.equal(all(tree, n => n.type === 'button' && /Open in app/.test(textOf(n))).length, 0, 'Open in app must hide when file leaves workspace')
+
+    // 4. Rooted preview tab whose explicit `root` is removed from extraDirs shows permission refusal without Retry / Show in folder / Open in app.
+    extraDirs = ['/extra-proj']
+    const prevTestCall = sandbox.__testCall
+    sandbox.__testCall = async (endpoint, body) => {
+      if (endpoint === 'workspace-read' && body.root === '/extra-proj') {
+        calls.push({ endpoint, body })
+        if (!extraDirs.includes('/extra-proj')) {
+          throw Object.assign(new Error('Workspace folder is not allowed for this session'), { code: 'bot/refused' })
+        }
+        return { kind: 'markdown', name: 'rooted.md', path: 'rooted.md', root: '/extra-proj', size: 12, text: '# Rooted\n' }
+      }
+      return prevTestCall(endpoint, body)
+    }
+    baseTeam.actions.openFile({ path: 'rooted.md', root: '/extra-proj', sessionId: 'b1' })
+    body.render({ sessionId: 'b1', panel: uiProbe.render().props, team, visible: true })
+    await tick()
+    tree = body.render({ sessionId: 'b1', panel: uiProbe.render().props, team, visible: true })
+    assert.match(textOf(tree), /Rooted/)
+
+    extraDirs = []
+    body.render({ sessionId: 'b1', panel: uiProbe.render().props, team, visible: true })
+    await tick()
+    tree = body.render({ sessionId: 'b1', panel: uiProbe.render().props, team, visible: true })
+    assert.match(textOf(tree), /Workspace folder is not allowed for this session/)
+    assert.equal(all(tree, n => n.type === 'button' && textOf(n) === 'Retry').length, 0, 'revoked explicit root refusal must hide Retry')
+    assert.equal(all(tree, n => n.type === 'button' && /Show in folder/.test(textOf(n))).length, 0, 'revoked explicit root refusal must hide Show in folder')
+    assert.equal(all(tree, n => n.type === 'button' && /Open in app/.test(textOf(n))).length, 0, 'revoked explicit root refusal must hide Open in app')
+  } finally {
+    body.unmount()
+    uiProbe.unmount()
+    if (prevDesktopApi === undefined) delete sandbox.window.dsBotDesktop
+    else sandbox.window.dsBotDesktop = prevDesktopApi
   }
 })

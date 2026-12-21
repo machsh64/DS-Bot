@@ -16,18 +16,22 @@ function resolvePluginTabs(pluginEntries) {
       label: typeof entry.meta?.label === 'function' ? entry.meta.label() : (entry.meta?.label ?? entry.id),
       icon: entry.meta?.icon ?? FileIcon,
       component: entry.component,
+      entry,
+      teamOnly: entry.meta?.teamOnly === true,
       closable: true,
     }))
 }
 
-export function buildWorkspacePluginMenuItems(pluginEntries = [], onOpen = null) {
+export function buildWorkspacePluginMenuItems(pluginEntries = [], onOpen = null, { hasSubjectDetails = true } = {}) {
   const plugins = resolvePluginTabs(pluginEntries)
-  return plugins.map(plugin => ({
-    key: plugin.id,
-    icon: plugin.icon,
-    label: plugin.label,
-    onPick: () => { onOpen?.(plugin.id) },
-  }))
+  return plugins
+    .filter(plugin => !plugin.teamOnly || hasSubjectDetails)
+    .map(plugin => ({
+      key: plugin.id,
+      icon: plugin.icon,
+      label: plugin.label,
+      onPick: () => { onOpen?.(plugin.id) },
+    }))
 }
 
 function isPreviewTabId(id) {
@@ -83,8 +87,8 @@ function previewDisambiguatedLabel(filePath) {
   return parts.slice(-2).join('/')
 }
 
-export function buildWorkspaceTabs(panel, pluginEntries = []) {
-  const plugins = resolvePluginTabs(pluginEntries)
+export function buildWorkspaceTabs(panel, pluginEntries = [], { hasSubjectDetails = true } = {}) {
+  const plugins = resolvePluginTabs(pluginEntries).filter(plugin => !plugin.teamOnly || hasSubjectDetails)
   const pluginById = new Map(plugins.map(tab => [tab.id, tab]))
   const previewEntries = resolveOpenPreviews(panel)
   const previewById = new Map(previewEntries.map(entry => [entry.id, entry]))

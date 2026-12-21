@@ -3,6 +3,7 @@
 // caching rejected dynamic imports.
 import { Suspense, createElement as h } from 'react'
 import { t } from '../../../ds-bot/src/client/i18n.js'
+import { PAGE_LOADING } from '../../../ds-bot/src/client/motion.js'
 import { installStyles } from '../../../ds-bot/src/client/style-install.js'
 import { createChunkLoader, createRetryableLazy } from './retryable-lazy.js'
 import { SlotErrorBoundary } from './slots.js'
@@ -24,7 +25,7 @@ function lazyPage(load, exportName, { chunkPattern, styles = [], boundary = true
   }, mod => mod[exportName])
 
   function LazySettingsPage(props) {
-    const fallback = boundary ? h('div', { className: 'dsb-engine-loading', role: 'status' }, t('Loading…')) : null
+    const fallback = boundary ? h('div', { className: 'dsb-engine-loading', role: 'status', [PAGE_LOADING]: '' }, t('Loading…')) : null
     const content = h(Suspense, { fallback }, h(Lazy, props))
     if (!boundary) return content
     return h(SlotErrorBoundary, {

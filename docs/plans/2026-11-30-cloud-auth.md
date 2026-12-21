@@ -28,7 +28,7 @@ DS Bot 的本地使用保持零登录，团队、聊天和记忆留在用户自�
   - `mobile`：仅 `dsbot://auth/callback`（及显式配置白名单）；
   - `web`：仅白名单 `ALLOWED_WEB_ORIGINS` 下的同源回调。
 - 令牌机制：
-  - **Access Token**：Ed25519（`EdDSA`）非对称签名 JWT，默认 15 分钟有效，`aud = "dsbot-cloud"`，通过 `GET /.well-known/jwks.json` 暴露公钥，支持平滑密钥轮换。
+  - **Access Token**：Ed25519（`EdDSA`）非对称签名 JWT，默认 1 小时有效，`aud = "dsbot-cloud"`，通过 `GET /.well-known/jwks.json` 暴露公钥，支持平滑密钥轮换。
   - **Refresh Token**：随机高熵令牌，数据库只存 SHA-256 哈希，默认 30 天有效；每次刷新强制轮换，若检测到已轮换的旧令牌被重放，立即吊销该令牌家族（`family_id`）。
 - 未配置对应 `CLIENT_ID` / `CLIENT_SECRET` 的提供方自动从 `/v1/providers` 隐藏。
 
@@ -47,7 +47,8 @@ DS Bot 的本地使用保持零登录，团队、聊天和记忆留在用户自�
 
 - 新增宿主模块 `ds-bot/src/host/cloud-auth.js`：
   - Refresh Token 加密存储在 DS Bot 本地密钥库（`CLOUD_AUTH_REFRESH_TOKEN`，`scope: []`，任何 Bot 均不可读取），`cloud-auth.json` 只存非敏感用户档案与 issuer 元数据（权限 `0600`），Access Token 仅驻留内存并在到期前 60 秒单飞刷新。
-  - 发起登录时在 `127.0.0.1:0` 临时启动一次性回调服务，返回授权 URL 交由系统浏览器打开；收到回调后换取令牌、保存并通知 `phone.js` 立刻重连 Relay。
+  - 本地桌面端发起登录时在 `127.0.0.1:0` 临时启动一次性回调服务，返回授权 URL 交由系统浏览器打开；收到回调后换取令牌、保存并通知 `phone.js` 立刻重连 Relay，并提供折叠的手动粘贴回调链接兜底（`cloud-auth-complete`）以兼容 SSH 端口转发等场景。
+  - 当浏览器通过非回环地址访问（如 NAS / 局域网 / 反代域名）或运行在 Docker 容器（`DS_BOT_CLOUD_AUTH_MODE=device`）时，自动改走云端托管回调的远程设备授权流（`POST /v1/device/start` + `GET/POST /v1/device/verify` 核对码确认页 + `POST /v1/token` `urn:ietf:params:oauth:grant-type:device_code` + PKCE `S256` 轮询），不回调 `127.0.0.1`；若目标认证服务尚未启用该端点则自动降级并默认展开手动回调链接粘贴入口。
   - `cloud-auth-*` 全部归入 `COMPUTER_ONLY_PREFIXES`，远端手机和浏览器不能读取或修改电脑本机的云账号状态。
 - 界面入口：
   - **Settings → Account**：始终可见，展示 DS Bot 云账号卡片（支持 Google / GitHub / 知乎 登录、查看已登录账号信息与提供方、退出登录）；若引擎同时提供 DeepSeek 账号分区，保留在其下方。

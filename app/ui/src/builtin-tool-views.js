@@ -387,7 +387,7 @@ function ReadToolView({ block, cwd, phase, useDisclosure, openFile, sessionId })
       className: 'dsb-tool-fold',
       'aria-expanded': showAll,
       onClick: () => setShowAll(value => !value),
-    }, showAll ? t('Show less') : t('Show all ({count} lines)', { count: meta.lines.length })) : null)
+    }, showAll ? t('Show less') : t('Show all {count} lines', { count: meta.lines.length })) : null)
     : rawResult !== '' ? h(CodeSection, { label: isError ? t('Error') : t('Result'), text: rawResult, error: isError }) : null)
 }
 
@@ -456,6 +456,7 @@ function ReadImageToolView({ block, cwd, phase, useDisclosure, openFile, loadIma
       key: item.attachment.attachmentId ?? index,
       attachment: item.attachment,
       loadImage,
+      sessionId,
       alt: displayPath || item.attachment.name || t('Image'),
       showMeta: false,
     }))) : null,
@@ -646,7 +647,7 @@ function DiffFileView({ diff, computed, cwd, openFile, sessionId }) {
               type: 'button',
               className: 'dsb-tool-fold',
               onClick: () => setHunkLimits(prev => ({ ...prev, [blk.id]: total })),
-            }, t('Show all ({count} lines)', { count: total }))),
+            }, t('Show all {count} lines', { count: total }))),
         ]
       })) : null)
 }
@@ -871,7 +872,7 @@ function SearchToolView({ toolName, block, cwd, phase, useDisclosure, openFile, 
       className: 'dsb-tool-fold',
       'aria-expanded': showAll,
       onClick: () => setShowAll(value => !value),
-    }, showAll ? t('Show less') : t('Show all ({count} lines)', { count: flatMatches.length })) : null) : null,
+    }, showAll ? t('Show less') : t('Show all {count} lines', { count: flatMatches.length })) : null) : null,
   meta?.shape === 'paths' && meta.paths.length > 0 ? h('div', { className: 'dsb-search-list' },
     (showAll || !clipped ? meta.paths : meta.paths.slice(0, SEARCH_FOLD_ITEMS)).map((filePath, index) => (canOpen
       ? h('button', {
@@ -887,7 +888,7 @@ function SearchToolView({ toolName, block, cwd, phase, useDisclosure, openFile, 
       className: 'dsb-tool-fold',
       'aria-expanded': showAll,
       onClick: () => setShowAll(value => !value),
-    }, showAll ? t('Show less') : t('Show all ({count} lines)', { count: meta.paths.length })) : null) : null,
+    }, showAll ? t('Show less') : t('Show all {count} lines', { count: meta.paths.length })) : null) : null,
   rawResult !== '' ? h(CodeSection, { label: isError ? t('Error') : t('Result'), text: rawResult, error: isError }) : null)
 }
 
@@ -1156,6 +1157,35 @@ const WorkingDirectoryToolView = makeSimpleToolView({
   summaryOf: (block, cwd) => shortPath(readArgText(block, 'cd', 'path', 'cwd', 'directory'), cwd),
 })
 
+const EnterWorktreeToolView = makeSimpleToolView({
+  icon: FolderIcon,
+  label: 'Enter worktree',
+  summaryOf: block => compact(readArgText(block, 'name', 'branch', 'from') || argSummary(block?.args)),
+})
+
+function worktreeResultPath(block) {
+  const meta = block?.meta
+  if (meta && typeof meta === 'object') {
+    if (typeof meta.path === 'string' && meta.path !== '') return meta.path
+    if (typeof meta.repositoryRoot === 'string' && meta.repositoryRoot !== '') return meta.repositoryRoot
+  }
+  const raw = formatResult(block).trim()
+  if (raw.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(raw)
+      if (typeof parsed?.path === 'string' && parsed.path !== '') return parsed.path
+      if (typeof parsed?.repositoryRoot === 'string' && parsed.repositoryRoot !== '') return parsed.repositoryRoot
+    } catch { /* ignore non-JSON output */ }
+  }
+  return ''
+}
+
+const ExitWorktreeToolView = makeSimpleToolView({
+  icon: FolderIcon,
+  label: 'Exit worktree',
+  summaryOf: (block, cwd) => shortPath(worktreeResultPath(block) || readArgText(block, 'path', 'repositoryRoot'), cwd),
+})
+
 const BUILTIN_VIEWS = [
   ['bash', ShellToolView],
   ['pwsh', ShellToolView],
@@ -1177,9 +1207,12 @@ const BUILTIN_VIEWS = [
   ['run_code', RunCodeToolView],
   ['skill', SkillToolView],
   ['working_directory', WorkingDirectoryToolView],
+  ['enter_worktree', EnterWorktreeToolView],
+  ['exit_worktree', ExitWorktreeToolView],
   ...OFFICE_TOOL_NAMES.map(name => [name, OfficeToolView]),
   ...BROWSER_TOOL_NAMES.map(name => [name, BrowserToolView]),
   ['cua', ComputerToolView],
+  ['cua_run_code', ComputerToolView],
   ['computer_handoff', ComputerToolView],
   ...JOB_TOOL_NAMES.map(name => [name, JobToolView]),
   ...SUBAGENT_TOOL_NAMES.map(name => [name, SubagentToolView]),

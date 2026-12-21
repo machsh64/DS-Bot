@@ -35,6 +35,25 @@ export const scrubHostEnv = (env) => Object.fromEntries(
   Object.entries(env).filter(([key]) => !/^GIT_CONFIG_(?:COUNT|PARAMETERS|(?:KEY|VALUE)_\d+)$/iu.test(key)),
 )
 
+const hasEnvKey = (env, name, platform = process.platform) => {
+  if (platform === 'win32') {
+    const upper = name.toUpperCase()
+    return Object.keys(env).some((key) => key.toUpperCase() === upper && env[key] !== undefined)
+  }
+  return env[name] !== undefined
+}
+
+// Default PYTHONDONTWRITEBYTECODE=1 for the Host and its tool subprocesses so runtime Python
+// imports never write .pyc files into a sealed macOS .app bundle (#2352), while letting an
+// explicit caller override (including "0" or "") win.
+export const hostChildEnv = (env, platform = process.platform) => {
+  const childEnv = { ...scrubHostEnv(env), ELECTRON_RUN_AS_NODE: '1' }
+  if (!hasEnvKey(childEnv, 'PYTHONDONTWRITEBYTECODE', platform)) {
+    childEnv.PYTHONDONTWRITEBYTECODE = '1'
+  }
+  return childEnv
+}
+
 // The engine's own report of a failure is on the Host's stderr; the error box
 // gets its tail with the message so the real cause reaches the user.
 export const withLogTail = (message, stderr) => {
@@ -169,7 +188,7 @@ export class HostProcess {
       this.#rejectReady = reject
       const { env } = this.#options
       const baseEnv = scrubHostEnv(env)
-      const childEnv = { ...baseEnv, ELECTRON_RUN_AS_NODE: '1' }
+      const childEnv = hostChildEnv(baseEnv, this.#platform)
       if (this.#platform === 'darwin' && isSparseMacPath(baseEnv.PATH)) {
         void this.#probeAndSpawn(baseEnv, childEnv, resolve, reject).catch(reject)
         return

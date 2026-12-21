@@ -127,9 +127,9 @@ test('FilePreview never opens local HTML via same-origin text/html blob URL', ()
   assert.doesNotMatch(src, /new Blob\(\[file\.text\],\s*\{\s*type:\s*['"]text\/html/i)
 })
 
-test('lazy-client wrappers forward ImageContextMenu menu/src and ApprovalDock subagentSessionId', () => {
+test('lazy-client wrappers forward ImageContextMenu menu/src and ApprovalTail subagentSessionId', () => {
   const imgLazy = readFileSync(fileURLToPath(new URL('../ui/src/lazy-client/image-lightbox-lazy.js', import.meta.url)), 'utf8')
   assert.match(imgLazy, /if \(!props\?\.menu \|\| !props\?\.src\) return null/)
-  const appLazy = readFileSync(fileURLToPath(new URL('../ui/src/lazy-client/approval-dock-lazy.js', import.meta.url)), 'utf8')
+  const appLazy = readFileSync(fileURLToPath(new URL('../ui/src/lazy-client/approval-tail-lazy.js', import.meta.url)), 'utf8')
   assert.match(appLazy, /subagentSessionId/)
 })

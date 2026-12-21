@@ -1,12 +1,14 @@
 // Local loopback HTTP/CONNECT proxy bridge in the Electron main process.
 //
-// Both the main process (`createFetch()`) and the DSH Host child process (`hostEnv()`) route
-// outbound HTTP(S) traffic through this bridge so every request honors:
+// The main process (`createFetch()`), Electron's own net requests of the updater
+// (`sessionProxy()`) and the DSH Host child process (`applyHostEnv()`) route outbound HTTP(S)
+// traffic through this bridge so every request honors:
 // 1) DS Bot's proxy setting (`system` / `custom` / `direct`) with live hot-switching,
 // 2) macOS/Windows/Linux OS system proxy, PAC scripts, HTTP/HTTPS proxies, and SOCKS4/SOCKS5
 //    (including remote DNS resolution via SOCKS5 ATYP 0x03),
 // 3) explicit launch environment variables or `$DSH_HOME/.env` when in `system` mode.
 import { randomBytes, timingSafeEqual } from 'node:crypto'
+import { lookup as defaultDnsLookup } from 'node:dns/promises'
 import http from 'node:http'
 import https from 'node:https'
 import net, { isIP } from 'node:net'
@@ -24,9 +26,164 @@ import {
 } from './proxy-prefs.mjs'
 
 const CONNECT_TIMEOUT_MS = 15_000
+const DEFAULT_HEADERS_TIMEOUT_MS = 0
 const EXPECT_CONTINUE_TIMEOUT_MS = 500
 const MAX_UPSTREAM_HEADER_BYTES = 16 * 1024
 const LOOPBACK_NO_PROXY = 'localhost,127.0.0.1,::1,[::1],0.0.0.0'
+
+function isMetadataHost(hostname) {
+  const host = String(hostname ?? '').toLowerCase().replace(/^\[|\]$/g, '').replace(/%.*$/, '').replace(/\.$/u, '')
+  const mapped = host.match(/^(?:(?:0+:){5}|::)ffff:(?:(\d+)\.(\d+)\.(\d+)\.(\d+)|([0-9a-f]{1,4}):([0-9a-f]{1,4}))$/)
+  const ipv4Host = mapped && mapped[1] !== undefined ? `${mapped[1]}.${mapped[2]}.${mapped[3]}.${mapped[4]}`
+    : mapped ? [parseInt(mapped[5], 16) >> 8, parseInt(mapped[5], 16) & 0xff, parseInt(mapped[6], 16) >> 8, parseInt(mapped[6], 16) & 0xff].join('.')
+    : host
+  return /^169\.254\.\d+\.\d+$/.test(ipv4Host)
+    || ipv4Host === '168.63.129.16'
+    || ipv4Host === '100.100.100.200'
+    || /^fe[89ab][0-9a-f]:/.test(host)
+    || host === 'fd00:ec2::254'
+    || host === 'metadata.google.internal'
+}
+
+function metadataBlockedError() {
+  return Object.assign(new Error('Metadata target refused'), { code: 'METADATA_BLOCKED', status: 403 })
+}
+
+async function resolvePinnedDirectAddresses(host, dnsLookup) {
+  const lookupHost = String(host ?? '').trim().replace(/^\[|\]$/g, '')
+  const bare = lookupHost.toLowerCase().replace(/\.$/u, '')
+  if (!bare || isMetadataHost(bare)) throw metadataBlockedError()
+  const family = isIP(bare)
+  if (family !== 0) return [{ address: bare, family }]
+  // Pass `lookupHost` with any trailing dot intact so absolute FQDNs skip OS DNS search domains.
+  const records = await dnsLookup(lookupHost, { all: true, verbatim: true })
+  const valid = Array.isArray(records) ? records.filter(r => typeof r?.address === 'string') : []
+  if (valid.length === 0) throw Object.assign(new Error(`DNS lookup returned no records for ${bare}`), { code: 'ENOTFOUND' })
+  if (valid.some(r => isMetadataHost(r.address))) throw metadataBlockedError()
+  const seen = new Set()
+  const out = []
+  for (const r of valid) {
+    if (seen.has(r.address)) continue
+    seen.add(r.address)
+    out.push({ address: r.address, family: r.family || isIP(r.address) || 4 })
+  }
+  return out
+}
+
+async function connectDirectPinned(targetHost, targetPort, timeoutMs, dnsLookup, dial = net.connect) {
+  const deadline = Date.now() + timeoutMs
+  let dnsTimer
+  const addresses = await Promise.race([
+    resolvePinnedDirectAddresses(targetHost, dnsLookup),
+    new Promise((_, reject) => {
+      dnsTimer = setTimeout(() => reject(new Error('Connection timed out')), timeoutMs)
+      dnsTimer.unref?.()
+    }),
+  ]).finally(() => {
+    if (dnsTimer !== undefined) clearTimeout(dnsTimer)
+  })
+  const remainingMs = deadline - Date.now()
+  if (remainingMs <= 0) throw new Error('Connection timed out')
+  if (addresses.length === 1 && dial === net.connect) {
+    return connectSocket({ host: addresses[0].address, port: targetPort, family: addresses[0].family }, remainingMs)
+  }
+  // Staggered Happy Eyeballs across ALL verified non-metadata addresses (both dual-stack
+  // IPv6+IPv4 and multi-A/AAAA records) under the remaining unified `timeoutMs` deadline.
+  const staggerMs = Math.min(250, Math.max(20, Math.floor(remainingMs / 4)))
+  return new Promise((resolve, reject) => {
+    let settled = false
+    let nextIndex = 0
+    let lastError = null
+    let staggerTimer = null
+    const pending = new Set()
+
+    const clearStagger = () => {
+      if (staggerTimer !== null) {
+        clearTimeout(staggerTimer)
+        staggerTimer = null
+      }
+    }
+    const destroyPending = (keep = null) => {
+      for (const sock of pending) {
+        if (sock !== keep) {
+          sock.on('error', () => {})
+          sock.destroy()
+        }
+      }
+      pending.clear()
+    }
+    const overallTimer = setTimeout(() => {
+      if (settled) return
+      settled = true
+      clearStagger()
+      destroyPending()
+      reject(new Error('Connection timed out'))
+    }, remainingMs)
+    overallTimer.unref?.()
+
+    const finishReject = (error) => {
+      if (settled) return
+      settled = true
+      clearTimeout(overallTimer)
+      clearStagger()
+      destroyPending()
+      reject(error ?? new Error('Connection failed'))
+    }
+
+    const scheduleNext = () => {
+      clearStagger()
+      if (settled || nextIndex >= addresses.length) return
+      staggerTimer = setTimeout(() => {
+        staggerTimer = null
+        startNext()
+      }, staggerMs)
+      staggerTimer.unref?.()
+    }
+
+    const startNext = () => {
+      if (settled || nextIndex >= addresses.length) {
+        if (!settled && pending.size === 0) finishReject(lastError)
+        return
+      }
+      const addr = addresses[nextIndex++]
+      const socket = dial({ host: addr.address, port: targetPort, family: addr.family })
+      pending.add(socket)
+      const onError = (error) => {
+        pending.delete(socket)
+        socket.off('connect', onConnect)
+        socket.destroy()
+        if (settled) return
+        lastError = error
+        if (nextIndex < addresses.length && pending.size === 0) {
+          clearStagger()
+          startNext()
+        } else if (pending.size === 0 && nextIndex >= addresses.length) {
+          finishReject(lastError)
+        }
+      }
+      const onConnect = () => {
+        pending.delete(socket)
+        socket.off('error', onError)
+        if (settled) {
+          socket.destroy()
+          return
+        }
+        settled = true
+        clearTimeout(overallTimer)
+        clearStagger()
+        destroyPending(socket)
+        attachPreHandoffGuard(socket)
+        socket.setNoDelay?.(true)
+        resolve(socket)
+      }
+      socket.once('error', onError)
+      socket.once('connect', onConnect)
+      if (nextIndex < addresses.length) scheduleNext()
+    }
+
+    startNext()
+  })
+}
 
 const HOP_BY_HOP_HEADERS = new Set([
   'connection',
@@ -345,9 +502,9 @@ async function dialSocks4(candidate, targetHost, targetPort, timeoutMs) {
   }
 }
 
-async function dialCandidate(candidate, targetHost, targetPort, timeoutMs) {
+async function dialCandidate(candidate, targetHost, targetPort, timeoutMs, dnsLookup, dial = net.connect) {
   if (candidate.type === 'direct') {
-    const socket = await connectSocket({ host: targetHost, port: targetPort }, timeoutMs)
+    const socket = await connectDirectPinned(targetHost, targetPort, timeoutMs, dnsLookup, dial)
     return { socket }
   }
   if (candidate.type === 'http' || candidate.type === 'https') {
@@ -362,12 +519,13 @@ async function dialCandidate(candidate, targetHost, targetPort, timeoutMs) {
   throw new Error(`Unsupported proxy candidate type: ${String(candidate.type)}`)
 }
 
-async function dialWithFallback(candidates, targetHost, targetPort, timeoutMs) {
+async function dialWithFallback(candidates, targetHost, targetPort, timeoutMs, dnsLookup, dial = net.connect) {
   let lastError
   for (const candidate of candidates) {
     try {
-      return await dialCandidate(candidate, targetHost, targetPort, timeoutMs)
+      return await dialCandidate(candidate, targetHost, targetPort, timeoutMs, dnsLookup, dial)
     } catch (error) {
+      if (error?.code === 'METADATA_BLOCKED') throw error
       lastError = error
     }
   }
@@ -503,6 +661,7 @@ const ALLOWED_BAD_GATEWAY_CODES = new Set([
 function safeBadGatewayReason(error) {
   const msg = error instanceof Error ? error.message : ''
   if (msg === 'Connection timed out'
+    || msg === 'TLS handshake timed out'
     || msg === 'Upstream request timed out'
     || msg === 'Proxy handshake timed out'
     || msg === 'Proxy connection closed during handshake'
@@ -531,6 +690,7 @@ function safeBadGatewayReason(error) {
  *   resolveSystemProxy?: (url: string) => Promise<string>,
  *   getEnvProxy?: () => { http: any, https: any, noProxy: string },
  *   timeoutMs?: number,
+ *   headersTimeoutMs?: number,
  *   allowLoopbackTargets?: boolean,
  *   log?: { warn?: Function, error?: Function },
  * }} options
@@ -539,10 +699,18 @@ export async function createProxyBridge({
   getPrefs,
   resolveSystemProxy = async () => 'DIRECT',
   getEnvProxy = () => readEnvProxyConfig(process.env),
+  dnsLookup = defaultDnsLookup,
+  dialDirect = net.connect,
   timeoutMs = CONNECT_TIMEOUT_MS,
+  headersTimeoutMs = DEFAULT_HEADERS_TIMEOUT_MS,
   allowLoopbackTargets = false,
   log = console,
+  badGatewayLogWindowMs = 60_000,
+  now = Date.now,
 } = {}) {
+  const effectiveHeadersTimeoutMs = Number.isFinite(headersTimeoutMs) && headersTimeoutMs > 0
+    ? headersTimeoutMs
+    : 0
   const secret = randomBytes(24).toString('hex')
   const expectedAuth = `Basic ${Buffer.from(`dsbot:${secret}`).toString('base64')}`
   const activeSockets = new Set()
@@ -572,7 +740,7 @@ export async function createProxyBridge({
     && isLoopbackHost(candidate.host)
     && Number(candidate.port) === bridgePort
 
-  const SYSTEM_PROXY_TTL_MS = 5_000
+  const SYSTEM_PROXY_TTL_MS = 30_000
   const SYSTEM_PROXY_LOOKUP_TIMEOUT_MS = 10_000
   const MAX_SYSTEM_PROXY_CACHE = 256
   const systemProxyCache = new Map()
@@ -656,11 +824,51 @@ export async function createProxyBridge({
     return resolved
   }
 
+  const MAX_BAD_GATEWAY_LOG_WINDOW_MS = 5 * 60_000
+  const MAX_BAD_GATEWAY_LOG_KEYS = 256
+  const effectiveBadGatewayWindowMs = Number.isFinite(badGatewayLogWindowMs) && badGatewayLogWindowMs > 0
+    ? badGatewayLogWindowMs
+    : 0
+  const maxBadGatewayWindowMs = Math.max(MAX_BAD_GATEWAY_LOG_WINDOW_MS, effectiveBadGatewayWindowMs)
+  const badGatewayLogState = new Map()
+
   const warnBadGateway = (method, host, port, error) => {
     const rawCode = typeof error?.code === 'string' ? error.code : ''
     const code = ALLOWED_BAD_GATEWAY_CODES.has(rawCode) ? rawCode : 'UPSTREAM_ERROR'
     const reason = safeBadGatewayReason(error)
-    log?.warn?.(`DS Bot: proxy bridge 502 for ${method} ${formatHost(host)}:${String(port)} (${code}: ${reason})`)
+    const summary = `${method} ${formatHost(host)}:${String(port)} (${code}: ${reason})`
+    if (effectiveBadGatewayWindowMs === 0) {
+      log?.warn?.(`DS Bot: proxy bridge 502 for ${summary}`)
+      return
+    }
+    const currentTime = now()
+    if (!Number.isFinite(currentTime)) {
+      log?.warn?.(`DS Bot: proxy bridge 502 for ${summary}`)
+      return
+    }
+    const entry = badGatewayLogState.get(summary)
+    const elapsed = entry === undefined ? Infinity : currentTime - entry.lastLoggedAt
+    if (entry !== undefined && elapsed >= 0 && elapsed < entry.windowMs) {
+      entry.suppressed += 1
+      badGatewayLogState.delete(summary)
+      badGatewayLogState.set(summary, entry)
+      return
+    }
+    const suppressed = entry ? entry.suppressed : 0
+    let nextWindowMs = effectiveBadGatewayWindowMs
+    if (entry !== undefined && elapsed >= 0 && elapsed < maxBadGatewayWindowMs * 2) {
+      nextWindowMs = suppressed > 0
+        ? Math.min(entry.windowMs * 2, maxBadGatewayWindowMs)
+        : entry.windowMs
+    }
+    badGatewayLogState.delete(summary)
+    if (badGatewayLogState.size >= MAX_BAD_GATEWAY_LOG_KEYS) {
+      const oldestKey = badGatewayLogState.keys().next().value
+      if (oldestKey !== undefined) badGatewayLogState.delete(oldestKey)
+    }
+    badGatewayLogState.set(summary, { lastLoggedAt: currentTime, windowMs: nextWindowMs, suppressed: 0 })
+    const suffix = suppressed > 0 ? ` (suppressed ${String(suppressed)} similar warnings)` : ''
+    log?.warn?.(`DS Bot: proxy bridge 502 for ${summary}${suffix}`)
   }
 
   const handleHttpRequest = (req, res, { expectContinue = false } = {}) => {
@@ -681,8 +889,13 @@ export async function createProxyBridge({
       res.writeHead(400, { connection: 'close' }).end('Unsupported target protocol')
       return
     }
+    const rawTargetHost = target.hostname.replace(/^\[|\]$/g, '')
     const targetHost = stripBrackets(target.hostname)
     const targetPort = target.port ? Number(target.port) : (target.protocol === 'https:' ? 443 : 80)
+    if (isMetadataHost(targetHost)) {
+      res.writeHead(403, { connection: 'close' }).end('Metadata target refused')
+      return
+    }
     if (isLoopbackHost(targetHost) && (targetPort === bridgePort || !allowLoopbackTargets)) {
       res.writeHead(403, { connection: 'close' }).end('Loopback target refused')
       return
@@ -702,9 +915,11 @@ export async function createProxyBridge({
     let clientNeverSentBody = false
     let continueSent = false
     let continueTimer
+    let tlsHandshakeTimer
     let upstreamCloseTimer
     let upstreamReq
     let upstreamSocket
+    let upstreamTlsSocket
 
     const clientSocket = req.socket
     let clientCloseGuarded = false
@@ -718,6 +933,13 @@ export async function createProxyBridge({
       if (continueTimer) {
         clearTimeout(continueTimer)
         continueTimer = undefined
+      }
+    }
+
+    const clearTlsHandshakeTimer = () => {
+      if (tlsHandshakeTimer) {
+        clearTimeout(tlsHandshakeTimer)
+        tlsHandshakeTimer = undefined
       }
     }
 
@@ -769,11 +991,13 @@ export async function createProxyBridge({
 
     const destroyUpstream = () => {
       clearContinueWait()
+      clearTlsHandshakeTimer()
       clearUpstreamCloseTimer()
       detachClientCloseGuard()
       req.off('readable', onEarlyClientBody)
       if (upstreamReq) req.unpipe(upstreamReq)
       upstreamReq?.destroy()
+      upstreamTlsSocket?.destroy()
       if (upstreamSocket) {
         detachPreHandoffGuard(upstreamSocket)
         upstreamSocket.destroy()
@@ -830,13 +1054,90 @@ export async function createProxyBridge({
         closeUpstream: !hasIncomingRequestBody(req.headers),
       })
       const transport = target.protocol === 'https:' ? https : http
+      const createTargetConnection = (socket, oncreate) => {
+        if (target.protocol !== 'https:') return socket
+        // The deferred handoff below requires the async createConnection callback contract,
+        // which Node always honors (both the no-agent path in ClientRequest and
+        // Agent.createSocket). Never hand back a synchronously rewrapped TLS socket: it would
+        // bypass both the handshake timer and the post-`secureConnect` response-header timeout
+        // below, leaving a stuck peer without any deadline. When the callback contract is
+        // somehow broken, fail closed instead — destroy the pre-dialed socket and throw, which
+        // Node routes onto the upstream request 'error' path (surfacing as a contained 502).
+        if (typeof oncreate !== 'function') {
+          socket.destroy()
+          throw new Error('createConnection callback contract missing; refusing unsafe synchronous TLS handoff')
+        }
+        // Hand the TLS socket to the request only after `secureConnect`, never synchronously
+        // mid-handshake. Since Node 24.24.0 `onSocketNT` probes any freshly assigned socket
+        // with `Agent.hasPendingRead` (a keep-alive corruption guard meant for REUSED pooled
+        // sockets) and tears the request down with ECONNRESET when the kernel buffer is not
+        // empty. A just-spawned TLSSocket starts its handshake immediately, so a fast/loopback
+        // peer's ServerHello is very likely already sitting in the kernel buffer when the
+        // next-tick probe runs — the request is then killed before any byte is written, and
+        // both ends report ECONNRESET (which the bridge surfaces as a 502). Completing the
+        // handshake first — exactly what Node's own HTTPS-over-CONNECT tunnel implementation
+        // does in `establishTunnel` — leaves the kernel buffer drained at handoff time, so the
+        // probe sees a clean socket.
+        const tlsSocket = trackSocket(tls.connect(tlsTargetOptions(socket, targetHost)))
+        upstreamTlsSocket = tlsSocket
+        let timer
+        let handedOff = false
+        const failHandoff = (error) => {
+          if (handedOff) return
+          handedOff = true
+          detachHandshake()
+          tlsSocket.off('error', onHandshakeError)
+          tlsSocket.destroy()
+          oncreate(error)
+        }
+        const detachHandshake = () => {
+          if (timer) {
+            clearTimeout(timer)
+            if (tlsHandshakeTimer === timer) tlsHandshakeTimer = undefined
+            timer = undefined
+          }
+          tlsSocket.off('secureConnect', onHandshakeDone)
+          tlsSocket.off('close', onHandshakeClose)
+        }
+        const onHandshakeError = (error) => {
+          failHandoff(error)
+        }
+        const onHandshakeClose = () => {
+          failHandoff(new Error('TLS socket closed before the handshake completed'))
+        }
+        const onHandshakeDone = () => {
+          if (handedOff) return
+          handedOff = true
+          detachHandshake()
+          tlsSocket.off('error', onHandshakeError)
+          if (upstreamTlsSocket === tlsSocket
+            && effectiveHeadersTimeoutMs > 0 && !responseReceived && !aborted && !closed && upstreamReq && !upstreamReq.destroyed) {
+            upstreamReq.setTimeout(effectiveHeadersTimeoutMs)
+          }
+          // Always complete the handoff: dropping the callback here would leave the request
+          // hung forever. If the bridge already tore this socket down, `close` fired first
+          // and handedOff is already true, so this path only runs for a live socket.
+          oncreate(null, tlsSocket)
+        }
+        timer = setTimeout(() => {
+          if (tlsHandshakeTimer === timer) tlsHandshakeTimer = undefined
+          timer = undefined
+          failHandoff(new Error('TLS handshake timed out'))
+        }, timeoutMs)
+        timer.unref?.()
+        tlsHandshakeTimer = timer
+        tlsSocket.once('secureConnect', onHandshakeDone)
+        tlsSocket.once('close', onHandshakeClose)
+        tlsSocket.once('error', onHandshakeError)
+        return undefined
+      }
 
       let lastError
       for (const candidate of candidates) {
         if (closed || aborted || res.destroyed) return
         try {
           if (candidate.type === 'direct') {
-            const socket = await connectSocket({ host: targetHost, port: targetPort }, timeoutMs)
+            const socket = await connectDirectPinned(rawTargetHost, targetPort, timeoutMs, dnsLookup, dialDirect)
             if (closed || aborted || res.destroyed) { detachPreHandoffGuard(socket); socket.destroy(); return }
             upstreamSocket = trackSocket(socket)
             assertPreHandoffHealthy(socket)
@@ -851,7 +1152,7 @@ export async function createProxyBridge({
               method: req.method,
               path: `${target.pathname}${target.search}`,
               headers,
-              createConnection: () => (target.protocol === 'https:' ? trackSocket(tls.connect(tlsTargetOptions(socket, targetHost))) : socket),
+              createConnection: (_opts, oncreate) => createTargetConnection(socket, oncreate),
             })
             break
           }
@@ -878,7 +1179,7 @@ export async function createProxyBridge({
             })
             break
           }
-          const { socket } = await dialCandidate(candidate, targetHost, targetPort, timeoutMs)
+          const { socket } = await dialCandidate(candidate, targetHost, targetPort, timeoutMs, dnsLookup, dialDirect)
           if (closed || aborted || res.destroyed) { detachPreHandoffGuard(socket); socket.destroy(); return }
           upstreamSocket = trackSocket(socket)
           assertPreHandoffHealthy(socket)
@@ -888,18 +1189,24 @@ export async function createProxyBridge({
             method: req.method,
             path: `${target.pathname}${target.search}`,
             headers,
-            createConnection: () => (target.protocol === 'https:' ? trackSocket(tls.connect(tlsTargetOptions(socket, targetHost))) : socket),
+            createConnection: (_opts, oncreate) => createTargetConnection(socket, oncreate),
           })
           break
         } catch (error) {
           // The socket is pre-dialed before the request adopts it, so a throw after the dial
           // (e.g. request construction) must not leak it; the error handler below would only
           // destroy it once every candidate has failed.
+          clearTlsHandshakeTimer()
+          if (upstreamTlsSocket) {
+            upstreamTlsSocket.destroy()
+            upstreamTlsSocket = undefined
+          }
           if (upstreamSocket) {
             detachPreHandoffGuard(upstreamSocket)
             upstreamSocket.destroy()
             upstreamSocket = undefined
           }
+          if (error?.code === 'METADATA_BLOCKED') throw error
           lastError = error
         }
       }
@@ -909,9 +1216,14 @@ export async function createProxyBridge({
         throw lastError ?? new Error('No proxy candidate succeeded')
       }
 
-      // ClientRequest ignores options.timeout when agent is unset with a custom
-      // createConnection, so arm the socket timeout explicitly (disarmed on response).
-      upstreamReq.setTimeout(timeoutMs)
+      // `timeoutMs` bounds only connect/proxy/TLS handshakes (matching HTTPS CONNECT tunnels).
+      // Leave HTTP response-header waiting to the caller unless `headersTimeoutMs` is explicitly
+      // configured, so slow plain-HTTP LLM gateways (reasoning TTFT > 15s) are not cut off with 502.
+      // ClientRequest ignores options.timeout when agent is unset with a custom createConnection,
+      // so arm the optional timer explicitly (for forwarded `https:`, armed on `secureConnect`).
+      if (effectiveHeadersTimeoutMs > 0 && !upstreamTlsSocket) {
+        upstreamReq.setTimeout(effectiveHeadersTimeoutMs)
+      }
 
       // Keep the single-use socket writable across an early response end when upstream did not
       // ask to close yet; maybeCloseUpstream() closes the socket once both upload and response end.
@@ -1023,6 +1335,7 @@ export async function createProxyBridge({
         sendBadGateway(error)
       })
       upstreamReq.on('timeout', () => {
+        if (responseReceived) return
         clearContinueWait()
         upstreamReq.destroy(new Error('Upstream request timed out'))
         upstreamSocket?.destroy()
@@ -1045,6 +1358,14 @@ export async function createProxyBridge({
       }
     })().catch((error) => {
       destroyUpstream()
+      if (error?.code === 'METADATA_BLOCKED') {
+        if (!responseReceived && !res.headersSent && !res.destroyed) {
+          res.writeHead(403, { connection: 'close' }).end('Metadata target refused')
+        } else if (!responseFinished && !res.destroyed) {
+          res.destroy()
+        }
+        return
+      }
       if (!responseReceived && !res.headersSent && !res.destroyed) sendBadGateway(error)
       else if (!responseFinished && !res.destroyed) res.destroy()
     })
@@ -1069,6 +1390,12 @@ export async function createProxyBridge({
       clientSocket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n')
       return
     }
+    const rawConnectMatch = String(req.url ?? '').trim().match(/^(\[[^\]]+\]|[^:]+):\d+$/)
+    const rawConnectHost = rawConnectMatch ? rawConnectMatch[1].replace(/^\[|\]$/g, '') : authority.host
+    if (isMetadataHost(authority.host)) {
+      clientSocket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n')
+      return
+    }
     if (isLoopbackHost(authority.host) && (authority.port === bridgePort || !allowLoopbackTargets)) {
       clientSocket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n')
       return
@@ -1078,7 +1405,7 @@ export async function createProxyBridge({
       const candidates = await resolveCandidates(targetUrl, authority.host, authority.port, 'https:')
       let upstream
       try {
-        ;({ socket: upstream } = await dialWithFallback(candidates, authority.host, authority.port, timeoutMs))
+        ;({ socket: upstream } = await dialWithFallback(candidates, rawConnectHost, authority.port, timeoutMs, dnsLookup, dialDirect))
       } catch (error) {
         invalidateSystemProxyCache(candidates._systemProxyCacheKey)
         throw error
@@ -1111,6 +1438,12 @@ export async function createProxyBridge({
       clientSocket.pipe(upstream)
       upstream.pipe(clientSocket)
     })().catch((error) => {
+      if (error?.code === 'METADATA_BLOCKED') {
+        if (!clientSocket.destroyed) {
+          clientSocket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n')
+        }
+        return
+      }
       warnBadGateway('CONNECT', authority.host, authority.port, error)
       if (!clientSocket.destroyed) {
         clientSocket.end('HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n')
@@ -1157,25 +1490,76 @@ export async function createProxyBridge({
     return undiciPromise
   }
 
-  const createFetch = () => async (input, init) => {
-    const rawUrl = typeof input === 'string' ? input : input instanceof URL ? input.href : input?.url
-    let useDirect = false
-    if (typeof rawUrl === 'string') {
+  const createFetch = ({ headersTimeoutMs: fetchHeadersTimeoutOption = effectiveHeadersTimeoutMs } = {}) => {
+    const fetchHeadersTimeoutMs = Number.isFinite(fetchHeadersTimeoutOption) && fetchHeadersTimeoutOption > 0
+      ? fetchHeadersTimeoutOption
+      : 0
+    return async (input, init) => {
+      const rawUrl = typeof input === 'string' ? input : input instanceof URL ? input.href : input?.url
+      let useDirect = false
+      if (typeof rawUrl === 'string') {
+        try {
+          const parsed = new URL(rawUrl)
+          if (!allowLoopbackTargets && isLoopbackHost(parsed.hostname)) useDirect = true
+        } catch { /* let fetch report invalid URL */ }
+      }
+      const mod = await ensureUndici()
+      const dispatcher = useDirect ? directDispatcher : proxyDispatcher
+      if (fetchHeadersTimeoutMs <= 0) {
+        return mod.fetch(input, init ? { ...init, dispatcher } : { dispatcher })
+      }
+      const timeoutController = new AbortController()
+      const timer = setTimeout(() => {
+        timeoutController.abort(new Error('Request headers timed out'))
+      }, fetchHeadersTimeoutMs)
+      timer.unref?.()
+      const callerSignal = init?.signal ?? (input && typeof input === 'object' && 'signal' in input ? input.signal : undefined)
+      const signal = callerSignal
+        ? AbortSignal.any([callerSignal, timeoutController.signal])
+        : timeoutController.signal
       try {
-        const parsed = new URL(rawUrl)
-        if (!allowLoopbackTargets && isLoopbackHost(parsed.hostname)) useDirect = true
-      } catch { /* let fetch report invalid URL */ }
+        return await mod.fetch(input, init ? { ...init, dispatcher, signal } : { dispatcher, signal })
+      } finally {
+        clearTimeout(timer)
+      }
     }
-    const mod = await ensureUndici()
-    const dispatcher = useDirect ? directDispatcher : proxyDispatcher
-    return mod.fetch(input, init ? { ...init, dispatcher } : { dispatcher })
   }
+
+  // Electron's own net stack (electron-updater on Windows and in an AppImage) cannot take an
+  // undici dispatcher, so its session reaches the bridge as a fixed proxy instead and answers
+  // the bridge's Basic challenge through the request's `login` event.
+  const sessionProxy = () => (closed
+    ? null
+    : {
+        mode: 'fixed_servers',
+        proxyRules: `http=127.0.0.1:${String(bridgePort)};https=127.0.0.1:${String(bridgePort)}`,
+      })
+  // Guest Bot Browser partitions route through the bridge so direct connections are DNS-pinned
+  // against cloud-metadata rebinding while still honoring DS Bot's live proxy settings (system,
+  // PAC, HTTP/HTTPS, SOCKS4/5). `<-loopback>` prevents Chromium's implicit link-local bypass so
+  // literal 169.254.0.0/16 stays guarded while local previews bypass directly.
+  const guestSessionProxy = () => (closed
+    ? null
+    : {
+        mode: 'fixed_servers',
+        proxyRules: `http=127.0.0.1:${String(bridgePort)};https=127.0.0.1:${String(bridgePort)}`,
+        proxyBypassRules: '<-loopback>;localhost;*.localhost;127.0.0.1;[::1]',
+      })
+  const answerLogin = authInfo => (!closed
+    && authInfo?.isProxy === true
+    && String(authInfo.scheme ?? '').toLowerCase() === 'basic'
+    && authInfo.realm === 'DS Bot'
+    && stripBrackets(authInfo.host) === '127.0.0.1'
+    && Number(authInfo.port) === bridgePort
+    ? { username: 'dsbot', password: secret }
+    : null)
 
   const close = async () => {
     if (closed) return
     closed = true
     for (const socket of activeSockets) socket.destroy()
     activeSockets.clear()
+    badGatewayLogState.clear()
     for (const dispatcher of activeDispatchers) {
       try { await dispatcher.close() } catch { /* ignore close errors */ }
     }
@@ -1184,5 +1568,5 @@ export async function createProxyBridge({
     await new Promise(resolve => server.close(() => resolve()))
   }
 
-  return { port: bridgePort, proxyUrl, applyHostEnv, createFetch, close }
+  return { port: bridgePort, proxyUrl, applyHostEnv, createFetch, sessionProxy, guestSessionProxy, answerLogin, close }
 }

@@ -159,6 +159,12 @@ test('exposes OIDC Discovery and OAuth Authorization Server metadata', async () 
       assert.equal(doc.authorization_response_iss_parameter_supported, true)
       assert.deepEqual(doc.scopes_supported, ['openid', 'profile', 'email'])
     }
+
+    const iconRes = await handleRequest(new Request(`${ISSUER}/dsbot-icon.svg`), env)
+    assert.equal(iconRes.status, 200)
+    assert.ok(iconRes.headers.get('content-type')?.includes('image/svg+xml'))
+    const iconSvg = await iconRes.text()
+    assert.ok(iconSvg.includes('#4D6BFE') && iconSvg.includes('dsb-whale-eyes'))
   } finally {
     env.DB.close()
   }

@@ -1,16 +1,14 @@
 // Desktop-only lazy wrapper for model-menu.js (~36 KB).
 import { createElement as h, Suspense, useEffect, useRef } from 'react'
-import { currentPart } from '../../../../ds-bot/src/client/text.js'
+import { probeModelChoiceState } from '../../../../ds-bot/src/client/request-registry.js'
 import { createChunkLoader, createRetryableLazy } from '../retryable-lazy.js'
-
-const isLocalRoute = route => typeof route === 'string' && route.startsWith('local-')
 
 const loadMod = createChunkLoader(
   () => import('../../../../ds-bot/src/client/model-menu.js'),
-  /\/model-menu(?:-[^/?#]+)?\.js(?:$|[?#])/i,
+  'model-menu',
 )
 
-const LazyModelChoiceDock = createRetryableLazy(loadMod, m => m.ModelChoiceDock)
+const LazyModelChoiceTail = createRetryableLazy(loadMod, m => m.ModelChoiceTail)
 const LazyDeepSeekSignIn = createRetryableLazy(loadMod, m => m.DeepSeekSignIn)
 const LazyModelKeyCard = createRetryableLazy(loadMod, m => m.ModelKeyCard)
 
@@ -20,28 +18,21 @@ export function ModelKeyCard(props) {
   return h(Suspense, { fallback: null }, h(LazyModelKeyCard, props))
 }
 
-export function ModelChoiceDock(props) {
+export function ModelChoiceTail(props) {
   const everMountedRef = useRef(false)
-  const { sessionId, useRoster, actions } = props
+  const { ctx } = props
+  const { sessionId, actions, use } = ctx
   // Primitive return keeps useSyncExternalStore snapshots referentially stable.
-  const mode = useRoster((value) => {
-    const bot = value.byId?.[sessionId]
-    const shown = Boolean(bot) && currentPart(bot) === sessionId && value.ready === true
-    if (!shown) return 0
-    if (isLocalRoute(bot.model)) return 1
-    const models = (Array.isArray(value.models) ? value.models : []).filter(m => m && m.hidden !== true)
-    const lost = bot.model ? (models.length > 0 && !models.some(model => model.ref === bot.model)) : false
-    return (!bot.model || lost) ? 2 : 1
-  })
+  const mode = use.roster(value => probeModelChoiceState(value, sessionId))
   if (mode === 2) everMountedRef.current = true
-  // Only refresh models from the lightweight wrapper while the full ModelChoiceDock is not mounted
-  // (once mounted, ModelChoiceDock itself handles refreshing without double-fetching).
+  // Only refresh models from the lightweight wrapper while the full ModelChoiceTail is not mounted
+  // (once mounted, ModelChoiceTail itself handles refreshing without double-fetching).
   const refreshInWrapper = mode === 1 && !everMountedRef.current
   useEffect(() => {
     if (refreshInWrapper) void actions.refreshModels?.()
   }, [refreshInWrapper, sessionId, actions])
   if (!everMountedRef.current) return null
-  return h(Suspense, { fallback: null }, h(LazyModelChoiceDock, props))
+  return h(Suspense, { fallback: null }, h(LazyModelChoiceTail, props))
 }
 
 export function DeepSeekSignIn(props) {

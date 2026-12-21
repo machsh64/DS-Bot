@@ -28,6 +28,24 @@ CREATE TABLE IF NOT EXISTS daily_pings (
 CREATE INDEX IF NOT EXISTS idx_daily_pings_day ON daily_pings (day);
 CREATE INDEX IF NOT EXISTS idx_daily_pings_version ON daily_pings (app_version, day);
 
+-- Coarse daily model traffic per built-in provider category (settled previous UTC day, 10K-token units).
+-- Excludes private Bots, custom provider names, model names, and exact request timings.
+CREATE TABLE IF NOT EXISTS daily_model_usage (
+  day TEXT NOT NULL,
+  anon_id TEXT NOT NULL,
+  provider TEXT NOT NULL,
+  input_10k INTEGER NOT NULL DEFAULT 0,
+  cache_read_10k INTEGER NOT NULL DEFAULT 0,
+  cache_write_10k INTEGER NOT NULL DEFAULT 0,
+  output_10k INTEGER NOT NULL DEFAULT 0,
+  calls INTEGER NOT NULL DEFAULT 0,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (day, anon_id, provider)
+);
+
+CREATE INDEX IF NOT EXISTS idx_daily_model_usage_day ON daily_model_usage (day);
+CREATE INDEX IF NOT EXISTS idx_daily_model_usage_provider ON daily_model_usage (provider, day);
+
 CREATE TABLE IF NOT EXISTS error_reports (
   day TEXT NOT NULL,
   fingerprint TEXT NOT NULL,

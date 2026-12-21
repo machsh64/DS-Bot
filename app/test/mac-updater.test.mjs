@@ -550,6 +550,463 @@ describe('createMacUpdater (unit)', () => {
     assert.equal(manualUpdates.state().channel, 'stable')
     assert.equal(manualUpdates.state().phase, 'current')
   })
+
+  test('falls back to /releases/latest on both stable and alpha when 100 page-1 entries miss assets, and skips /releases/latest when already up to date on page 1', async () => {
+    const stableUrls = []
+    const prereleases = Array.from({ length: 100 }, (_, i) => ({
+      ...makeRelease(`0.4.9-alpha.${i + 1}`, { arch: 'arm64', baseUrl: 'https://github.com/Fei-Craft/DS-Bot/releases/download' }),
+      prerelease: true,
+    }))
+    const stableRelease = makeRelease('0.4.8', { arch: 'arm64', baseUrl: 'https://github.com/Fei-Craft/DS-Bot/releases/download' })
+    const stableUpdater = createMacUpdater({
+      current: '0.4.7',
+      arch: 'arm64',
+      appPath: '/Applications/DS Bot.app',
+      stagingRoot: '/tmp/unused',
+      logFile: '/tmp/unused.log',
+      channel: 'stable',
+      fetch: async (url) => {
+        stableUrls.push(String(url))
+        const body = String(url).endsWith('/releases/latest') ? stableRelease : prereleases
+        return { ok: true, status: 200, url: String(url), json: async () => body }
+      },
+      log: quietLog(),
+    })
+    stableUpdater.autoDownload = false
+    const stableResult = await stableUpdater.checkForUpdates()
+    assert.equal(stableResult.isUpdateAvailable, true)
+    assert.equal(stableResult.updateInfo.version, '0.4.8')
+    assert.deepEqual(stableUrls, [
+      'https://api.github.com/repos/Fei-Craft/DS-Bot/releases?per_page=100',
+      'https://api.github.com/repos/Fei-Craft/DS-Bot/releases/latest',
+    ])
+
+    const alphaUrls = []
+    const missingMacAssets = Array.from({ length: 100 }, (_, i) => ({
+      tag_name: `v0.4.9-alpha.${i + 1}`,
+      draft: false,
+      prerelease: true,
+      assets: [],
+    }))
+    const alphaUpdater = createMacUpdater({
+      current: '0.4.7',
+      arch: 'arm64',
+      appPath: '/Applications/DS Bot.app',
+      stagingRoot: '/tmp/unused',
+      logFile: '/tmp/unused.log',
+      channel: 'alpha',
+      fetch: async (url) => {
+        alphaUrls.push(String(url))
+        const body = String(url).endsWith('/releases/latest') ? stableRelease : missingMacAssets
+        return { ok: true, status: 200, url: String(url), json: async () => body }
+      },
+      log: quietLog(),
+    })
+    alphaUpdater.autoDownload = false
+    const alphaResult = await alphaUpdater.checkForUpdates()
+    assert.equal(alphaResult.isUpdateAvailable, true)
+    assert.equal(alphaResult.updateInfo.version, '0.4.8')
+    assert.deepEqual(alphaUrls, [
+      'https://api.github.com/repos/Fei-Craft/DS-Bot/releases?per_page=100',
+      'https://api.github.com/repos/Fei-Craft/DS-Bot/releases/latest',
+    ])
+
+    // Already on the current stable present on page 1 -> must NOT spend a second API call on /releases/latest.
+    const upToDateUrls = []
+    const pageWithCurrentStable = [stableRelease, ...missingMacAssets.slice(0, 99)]
+    const upToDateUpdater = createMacUpdater({
+      current: '0.4.8',
+      arch: 'arm64',
+      appPath: '/Applications/DS Bot.app',
+      stagingRoot: '/tmp/unused',
+      logFile: '/tmp/unused.log',
+      channel: 'stable',
+      fetch: async (url) => {
+        upToDateUrls.push(String(url))
+        return { ok: true, status: 200, url: String(url), json: async () => pageWithCurrentStable }
+      },
+      log: quietLog(),
+    })
+    upToDateUpdater.autoDownload = false
+    const upToDateResult = await upToDateUpdater.checkForUpdates()
+    assert.equal(upToDateResult.isUpdateAvailable, false)
+    assert.deepEqual(upToDateUrls, ['https://api.github.com/repos/Fei-Craft/DS-Bot/releases?per_page=100'])
+
+    // Alpha channel: 100 valid prereleases on page 1 (up to 0.4.14-alpha.101) must still consult
+    // /releases/latest when no valid current-or-newer stable appeared on page 1, so off-page 0.4.14 wins.
+    const alphaFullPageUrls = []
+    const page1Alphas = Array.from({ length: 100 }, (_, i) => ({
+      ...makeRelease(`0.4.14-alpha.${101 - i}`, { arch: 'arm64', baseUrl: 'https://github.com/Fei-Craft/DS-Bot/releases/download' }),
+      prerelease: true,
+    }))
+    const offPageStable0414 = makeRelease('0.4.14', { arch: 'arm64', baseUrl: 'https://github.com/Fei-Craft/DS-Bot/releases/download' })
+    const alphaFullPageUpdater = createMacUpdater({
+      current: '0.4.14-alpha.1',
+      arch: 'arm64',
+      appPath: '/Applications/DS Bot.app',
+      stagingRoot: '/tmp/unused',
+      logFile: '/tmp/unused.log',
+      channel: 'alpha',
+      fetch: async (url) => {
+        alphaFullPageUrls.push(String(url))
+        const body = String(url).endsWith('/releases/latest') ? offPageStable0414 : page1Alphas
+        return { ok: true, status: 200, url: String(url), json: async () => body }
+      },
+      log: quietLog(),
+    })
+    alphaFullPageUpdater.autoDownload = false
+    const alphaFullPageResult = await alphaFullPageUpdater.checkForUpdates()
+    assert.equal(alphaFullPageResult.isUpdateAvailable, true)
+    assert.equal(alphaFullPageResult.updateInfo.version, '0.4.14')
+    assert.deepEqual(alphaFullPageUrls, [
+      'https://api.github.com/repos/Fei-Craft/DS-Bot/releases?per_page=100',
+      'https://api.github.com/repos/Fei-Craft/DS-Bot/releases/latest',
+    ])
+  })
+
+  test('rejected non-HTTPS stable entry on a full 100-item page does not block /releases/latest fallback', async () => {
+    const prereleases = Array.from({ length: 99 }, (_, i) => ({
+      ...makeRelease(`0.4.14-alpha.${i + 1}`, { arch: 'arm64', baseUrl: 'https://github.com/Fei-Craft/DS-Bot/releases/download' }),
+      prerelease: true,
+    }))
+    const offPageStable0414 = makeRelease('0.4.14', { arch: 'arm64', baseUrl: 'https://github.com/Fei-Craft/DS-Bot/releases/download' })
+
+    // Stable channel: a rejected non-HTTPS stable entry (0.4.13) on a full 100-item page must NOT
+    // mark sawCurrentOrNewerStable and block the /releases/latest fallback to valid HTTPS 0.4.14.
+    for (const currentVer of ['0.4.12', '0.4.13']) {
+      const insecureUrls = []
+      const badStable0413 = makeRelease('0.4.13', { arch: 'arm64', baseUrl: 'http://insecure.example/download' })
+      const pageWithBadStable = [badStable0413, ...prereleases]
+      const insecureUpdater = createMacUpdater({
+        current: currentVer,
+        arch: 'arm64',
+        appPath: '/Applications/DS Bot.app',
+        stagingRoot: '/tmp/unused',
+        logFile: '/tmp/unused.log',
+        channel: 'stable',
+        fetch: async (url) => {
+          insecureUrls.push(String(url))
+          const body = String(url).endsWith('/releases/latest') ? offPageStable0414 : pageWithBadStable
+          return { ok: true, status: 200, url: String(url), json: async () => body }
+        },
+        log: quietLog(),
+      })
+      insecureUpdater.autoDownload = false
+      const res = await insecureUpdater.checkForUpdates()
+      assert.equal(res.isUpdateAvailable, true, `current=${currentVer}: non-HTTPS stable entry must not block /releases/latest`)
+      assert.equal(res.updateInfo.version, '0.4.14')
+      assert.deepEqual(insecureUrls, [
+        'https://api.github.com/repos/Fei-Craft/DS-Bot/releases?per_page=100',
+        'https://api.github.com/repos/Fei-Craft/DS-Bot/releases/latest',
+      ])
+    }
+  })
+
+  test('setChannel during blocked check aborts old fetch and ignores late empty response without clearing pendingRelease', async (t) => {
+    const root = mkdtempSync(join(tmpdir(), 'ds-bot-mac-check-channel-race-'))
+    t.after(() => rmSync(root, { recursive: true, force: true }))
+    const zipBytes = Buffer.from('alpha-zip-bytes')
+    const zipHash = sha256Hex(zipBytes)
+    const alphaRel = makeRelease('0.4.14-alpha.1', { arch: 'arm64', prerelease: true })
+    const { execFile } = makeFakeExecFile({
+      plist: { CFBundleIdentifier: 'io.github.fei2411.dsbot', CFBundleShortVersionString: '0.4.14-alpha.1', CFBundleExecutable: 'DS Bot' },
+    })
+
+    let resolveFirstFetch
+    let firstSignal = null
+    let feedCalls = 0
+    const downloadedUrls = []
+    const updater = createMacUpdater({
+      current: '0.4.12',
+      arch: 'arm64',
+      channel: 'stable',
+      appPath: '/Applications/DS Bot.app',
+      stagingRoot: join(root, 'staging'),
+      execFile,
+      spawn: () => ({ unref() {} }),
+      log: quietLog(),
+      fetch: async (url, init) => {
+        if (url.includes('api.github.com')) {
+          feedCalls += 1
+          if (feedCalls === 1) {
+            firstSignal = init?.signal ?? null
+            return await new Promise((resolve) => { resolveFirstFetch = resolve })
+          }
+          return makeResponse([alphaRel], { url })
+        }
+        downloadedUrls.push(url)
+        if (url.endsWith('SHA256SUMS.txt')) return makeResponse(`${zipHash}  DS-Bot-0.4.14-alpha.1-mac-arm64.zip\n`, { url })
+        return makeResponse(zipBytes, { url })
+      },
+    })
+    updater.autoDownload = false
+
+    const events = []
+    updater.on('update-available', (info) => { events.push(['available', info.version]) })
+    updater.on('update-not-available', (info) => { events.push(['not-available', info?.version]) })
+    updater.on('error', (err) => { events.push(['error', err.message]) })
+
+    const firstCheck = updater.checkForUpdates()
+    assert.ok(firstSignal, 'checkForUpdates must pass an AbortSignal to fetch')
+    assert.equal(firstSignal.aborted, false)
+
+    updater.setChannel('alpha')
+    assert.equal(firstSignal.aborted, true, 'setChannel must abort the in-flight check request')
+
+    const secondResult = await updater.checkForUpdates()
+    assert.equal(secondResult?.isUpdateAvailable, true)
+    assert.equal(secondResult?.updateInfo?.version, '0.4.14-alpha.1')
+
+    // Old fetch resolves late with an empty release list: must be silently ignored.
+    resolveFirstFetch(makeResponse([], { url: 'https://api.github.com/repos/Fei-Craft/DS-Bot/releases?per_page=100' }))
+    const firstResult = await firstCheck
+    assert.equal(firstResult, null)
+    assert.deepEqual(events, [['available', '0.4.14-alpha.1']])
+
+    // pendingRelease from the alpha check must still be intact for manual download.
+    const paths = await updater.downloadUpdate()
+    assert.equal(paths.length, 1)
+    assert.equal(downloadedUrls.some((url) => url.includes('0.4.14-alpha.1')), true)
+
+    // stop() must also abort an in-flight check cleanly without emitting error.
+    let stopSignal = null
+    let resolveStopFetch
+    const stopEvents = []
+    const stopUpdater = createMacUpdater({
+      current: '0.4.12',
+      arch: 'arm64',
+      channel: 'stable',
+      appPath: '/Applications/DS Bot.app',
+      stagingRoot: join(root, 'staging-stop'),
+      execFile,
+      spawn: () => ({ unref() {} }),
+      log: quietLog(),
+      fetch: async (_url, init) => {
+        stopSignal = init?.signal ?? null
+        return await new Promise((resolve) => { resolveStopFetch = resolve })
+      },
+    })
+    stopUpdater.on('error', (err) => { stopEvents.push(['error', err.message]) })
+    stopUpdater.on('update-not-available', () => { stopEvents.push(['not-available']) })
+    const stopCheck = stopUpdater.checkForUpdates()
+    assert.ok(stopSignal)
+    assert.equal(stopSignal.aborted, false)
+    stopUpdater.stop()
+    assert.equal(stopSignal.aborted, true, 'stop() must abort in-flight check')
+    resolveStopFetch(makeResponse([]))
+    assert.equal(await stopCheck, null)
+    assert.deepEqual(stopEvents, [])
+  })
+
+  test('out-of-order concurrent checkForUpdates calls silently discard stale results and preserve newer pendingRelease', async (t) => {
+    const root = mkdtempSync(join(tmpdir(), 'ds-bot-mac-check-ooo-'))
+    t.after(() => rmSync(root, { recursive: true, force: true }))
+    const zipBytes = Buffer.from('newer-zip-bytes')
+    const zipHash = sha256Hex(zipBytes)
+    const olderRel = makeRelease('0.4.13', { arch: 'arm64' })
+    const newerRel = makeRelease('0.4.14', { arch: 'arm64' })
+    const { execFile } = makeFakeExecFile({
+      plist: { CFBundleIdentifier: 'io.github.fei2411.dsbot', CFBundleShortVersionString: '0.4.14', CFBundleExecutable: 'DS Bot' },
+    })
+
+    let resolveFirstFetch
+    let firstSignal = null
+    let feedCalls = 0
+    const downloadedUrls = []
+    const updater = createMacUpdater({
+      current: '0.4.12',
+      arch: 'arm64',
+      channel: 'stable',
+      appPath: '/Applications/DS Bot.app',
+      stagingRoot: join(root, 'staging'),
+      execFile,
+      spawn: () => ({ unref() {} }),
+      log: quietLog(),
+      fetch: async (url, init) => {
+        if (url.includes('api.github.com')) {
+          feedCalls += 1
+          if (feedCalls === 1) {
+            firstSignal = init?.signal ?? null
+            return await new Promise((resolve) => { resolveFirstFetch = resolve })
+          }
+          return makeResponse([newerRel], { url })
+        }
+        downloadedUrls.push(url)
+        if (url.endsWith('SHA256SUMS.txt')) return makeResponse(`${zipHash}  DS-Bot-0.4.14-mac-arm64.zip\n`, { url })
+        return makeResponse(zipBytes, { url })
+      },
+    })
+    updater.autoDownload = false
+
+    const events = []
+    updater.on('update-available', (info) => { events.push(['available', info.version]) })
+    updater.on('update-not-available', () => { events.push(['not-available']) })
+    updater.on('error', (err) => { events.push(['error', err.message]) })
+
+    const firstCheck = updater.checkForUpdates()
+    assert.ok(firstSignal)
+    assert.equal(firstSignal.aborted, false)
+
+    // Second check starts before the first finishes and resolves first with 0.4.14.
+    const secondCheck = updater.checkForUpdates()
+    assert.equal(firstSignal.aborted, true, 'starting a newer check must abort the previous check')
+    const secondResult = await secondCheck
+    assert.equal(secondResult?.isUpdateAvailable, true)
+    assert.equal(secondResult?.updateInfo?.version, '0.4.14')
+
+    // First check finishes out of order with stale 0.4.13: must be silently dropped.
+    resolveFirstFetch(makeResponse([olderRel], { url: 'https://api.github.com/repos/Fei-Craft/DS-Bot/releases?per_page=100' }))
+    assert.equal(await firstCheck, null)
+    assert.deepEqual(events, [['available', '0.4.14']])
+
+    const paths = await updater.downloadUpdate()
+    assert.equal(paths.length, 1)
+    assert.equal(downloadedUrls.some((url) => url.includes('0.4.14')), true, 'downloadUpdate must use newer pendingRelease 0.4.14')
+    assert.equal(downloadedUrls.some((url) => url.includes('0.4.13')), false)
+  })
+
+  test('switching from stable to alpha with an eligible staged bundle ignores older alpha and preserves staged bundle', async (t) => {
+    const root = mkdtempSync(join(tmpdir(), 'ds-bot-mac-preserve-staged-'))
+    t.after(() => rmSync(root, { recursive: true, force: true }))
+    const stagingRoot = join(root, 'staging')
+    const zipBytes = Buffer.from('stable-0.4.13-zip')
+    const zipHash = sha256Hex(zipBytes)
+    const stableRel = makeRelease('0.4.13', { arch: 'arm64', body: '- Stable polish' })
+    const olderAlphaRel = makeRelease('0.4.13-alpha.5', { arch: 'arm64', prerelease: true, body: '- Older alpha' })
+    const { execFile } = makeFakeExecFile({
+      plist: { CFBundleIdentifier: 'io.github.fei2411.dsbot', CFBundleShortVersionString: '0.4.13', CFBundleExecutable: 'DS Bot' },
+    })
+
+    let feedReleases = [stableRel]
+    let zipFetches = 0
+    const updater = createMacUpdater({
+      current: '0.4.12',
+      arch: 'arm64',
+      channel: 'stable',
+      appPath: '/Applications/DS Bot.app',
+      stagingRoot,
+      execFile,
+      spawn: () => ({ unref() {} }),
+      log: quietLog(),
+      fetch: async (url) => {
+        if (url.includes('api.github.com')) return makeResponse(feedReleases, { url })
+        if (url.endsWith('SHA256SUMS.txt')) return makeResponse(`${zipHash}  DS-Bot-0.4.13-mac-arm64.zip\n`, { url })
+        zipFetches += 1
+        return makeResponse(zipBytes, { url })
+      },
+    })
+
+    const updates = watchUpdates({ updater, current: '0.4.12', channel: 'stable', beforeInstall: async () => {}, log: quietLog() })
+    t.after(updates.stop)
+    const first = await updates.latest()
+    assert.equal(first?.version, '0.4.13')
+    assert.equal(await first.downloaded, true)
+    assert.equal(zipFetches, 1)
+    assert.equal(readdirSync(stagingRoot).length, 1)
+
+    // Switch to alpha while feed only has older 0.4.13-alpha.5: must keep staged 0.4.13 without downloading.
+    assert.equal(updater.getStagedVersion(), '0.4.13')
+    feedReleases = [olderAlphaRel]
+    updates.setChannel('alpha')
+    assert.equal(await updates.latest(), null)
+    assert.equal(zipFetches, 1, 'must not download older alpha over staged 0.4.13')
+    assert.equal(readdirSync(stagingRoot).length, 1, 'staged 0.4.13 bundle must remain on disk')
+    assert.equal(updater.getStagedVersion(), '0.4.13')
+    assert.deepEqual(updates.state(), {
+      phase: 'downloaded',
+      version: '0.4.13',
+      autoInstall: true,
+      notes: '• Stable polish',
+      autoUpdate: true,
+      channel: 'alpha',
+    })
+  })
+
+  test('failed newer alpha upgrade download on macOS preserves staged stable bundle and restores downloaded state', async (t) => {
+    const root = mkdtempSync(join(tmpdir(), 'ds-bot-mac-failed-upgrade-'))
+    t.after(() => rmSync(root, { recursive: true, force: true }))
+    const stagingRoot = join(root, 'staging')
+    const stableZipBytes = Buffer.from('stable-0.4.13-zip')
+    const stableZipHash = sha256Hex(stableZipBytes)
+    const alphaZipHash = sha256Hex(Buffer.from('alpha-0.4.14-zip'))
+    const stableRel = makeRelease('0.4.13', { arch: 'arm64', body: '- Stable polish' })
+    const newerAlphaRel = makeRelease('0.4.14-alpha.1', { arch: 'arm64', prerelease: true, body: '- Broken alpha' })
+    const { execFile } = makeFakeExecFile({
+      plist: { CFBundleIdentifier: 'io.github.fei2411.dsbot', CFBundleShortVersionString: '0.4.13', CFBundleExecutable: 'DS Bot' },
+    })
+
+    let feedReleases = [stableRel]
+    let stableZipFetches = 0
+    let alphaZipFetches = 0
+    const errors = []
+    const spawned = []
+    const log = {
+      info() {},
+      warn() {},
+      error(msg) { errors.push(String(msg)) },
+    }
+    const updater = createMacUpdater({
+      current: '0.4.12',
+      arch: 'arm64',
+      channel: 'stable',
+      appPath: '/Applications/DS Bot.app',
+      stagingRoot,
+      execFile,
+      spawn: (cmd, args) => { spawned.push({ cmd, args }); return { unref() {} } },
+      quit: () => {},
+      log,
+      fetch: async (url) => {
+        if (url.includes('api.github.com')) return makeResponse(feedReleases, { url })
+        if (url.endsWith('SHA256SUMS.txt')) {
+          return makeResponse(
+            `${stableZipHash}  DS-Bot-0.4.13-mac-arm64.zip\n${alphaZipHash}  DS-Bot-0.4.14-alpha.1-mac-arm64.zip\n`,
+            { url },
+          )
+        }
+        if (url.includes('0.4.14-alpha.1')) {
+          alphaZipFetches += 1
+          return makeResponse('upstream outage', { status: 500, url })
+        }
+        stableZipFetches += 1
+        return makeResponse(stableZipBytes, { url })
+      },
+    })
+
+    const updates = watchUpdates({ updater, current: '0.4.12', channel: 'stable', beforeInstall: async () => {}, log })
+    t.after(updates.stop)
+    const first = await updates.latest()
+    assert.equal(first?.version, '0.4.13')
+    assert.equal(await first.downloaded, true)
+    assert.equal(stableZipFetches, 1)
+    const stagedEntries = readdirSync(stagingRoot)
+    assert.equal(stagedEntries.length, 1)
+    assert.equal(updater.getStagedVersion(), '0.4.13')
+
+    // Switch to alpha with a strictly newer 0.4.14-alpha.1 whose zip download fails with HTTP 500.
+    // createMacUpdater must attempt the download, clean up only the failed alpha stage dir, keep
+    // staged 0.4.13 intact on disk, and watchUpdates must restore phase='downloaded' for 0.4.13.
+    feedReleases = [newerAlphaRel, stableRel]
+    updates.setChannel('alpha')
+    const upgrade = await updates.latest()
+    assert.equal(upgrade?.version, '0.4.14-alpha.1', 'setChannel must trigger a real upgrade check for 0.4.14-alpha.1')
+    assert.equal(await upgrade.downloaded, false, '0.4.14-alpha.1 download must actually fail')
+    assert.equal(alphaZipFetches, 1, 'must actually fetch the 0.4.14-alpha.1 zip before failing')
+    assert.ok(errors.some(line => line.includes('HTTP 500')), 'must emit and log the failed upgrade download error')
+    assert.deepEqual(readdirSync(stagingRoot), stagedEntries, 'failed upgrade dir must be removed while staged 0.4.13 stays on disk')
+    assert.equal(updater.getStagedVersion(), '0.4.13', 'failed newer download must leave staged 0.4.13 intact')
+    assert.deepEqual(updates.state(), {
+      phase: 'downloaded',
+      version: '0.4.13',
+      autoInstall: true,
+      notes: '• Stable polish',
+      autoUpdate: true,
+      channel: 'alpha',
+    })
+
+    // Preserved 0.4.13 bundle must still be installable after the failed upgrade attempt.
+    await updates.install()
+    assert.equal(spawned.length, 1)
+  })
 })
 
 describe('createMacUpdater (real macOS bundle contract)', { skip: process.platform !== 'darwin' }, () => {
@@ -792,36 +1249,5 @@ describe('createMacUpdater (real macOS bundle contract)', { skip: process.platfo
     chmodSync(installDir, 0o755)
     assert.deepEqual(readdirSync(installDir), ['DS Bot.app'])
     assert.equal(execFileSync(join(targetApp, 'Contents', 'MacOS', 'DS Bot'), [], { encoding: 'utf8' }).trim(), '0.4.0')
-  })
-
-  test('createMacUpdater falls back to /releases/latest on stable channel when 100 prereleases fill page 1', async () => {
-    const urls = []
-    const prereleases = Array.from({ length: 100 }, (_, i) => ({
-      ...makeRelease(`0.4.9-alpha.${i + 1}`, { arch: 'arm64', baseUrl: 'https://github.com/Fei-Craft/DS-Bot/releases/download' }),
-      prerelease: true,
-    }))
-    const stableRelease = makeRelease('0.4.8', { arch: 'arm64', baseUrl: 'https://github.com/Fei-Craft/DS-Bot/releases/download' })
-    const updater = createMacUpdater({
-      current: '0.4.7',
-      arch: 'arm64',
-      appPath: '/Applications/DS Bot.app',
-      stagingRoot: '/tmp/unused',
-      logFile: '/tmp/unused.log',
-      channel: 'stable',
-      fetch: async (url) => {
-        urls.push(String(url))
-        const body = String(url).endsWith('/releases/latest') ? stableRelease : prereleases
-        return { ok: true, status: 200, url: String(url), json: async () => body }
-      },
-      log: quietLog(),
-    })
-    updater.autoDownload = false
-    const result = await updater.checkForUpdates()
-    assert.equal(result.isUpdateAvailable, true)
-    assert.equal(result.updateInfo.version, '0.4.8')
-    assert.deepEqual(urls, [
-      'https://api.github.com/repos/Fei-Craft/DS-Bot/releases?per_page=100',
-      'https://api.github.com/repos/Fei-Craft/DS-Bot/releases/latest',
-    ])
   })
 })

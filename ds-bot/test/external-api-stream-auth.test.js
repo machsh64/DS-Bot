@@ -11,6 +11,7 @@ import { createMcpHandler } from '../src/host/api/mcp.js'
 import { createApiRoutes } from '../src/host/api/routes.js'
 import { createOpenAiHandler } from '../src/host/api/openai.js'
 import { createRunCoordinator } from '../src/host/api/runs.js'
+import { createSseLeaseManager } from '../src/host/api/sse-leases.js'
 
 // Counts live token-change subscriptions so a test can prove every closed
 // stream unsubscribed exactly once (zero listener leaks, zero double-removes).
@@ -43,8 +44,8 @@ function activeFiresAndIntervals() {
   }
 }
 
-async function openStream(t, transport, { rt, auth, runs, clients, principal, stallEnd = false }) {
-  const routes = createApiRoutes(rt, { auth, runs, sseClients: clients })
+async function openStream(t, transport, { rt, auth, runs, clients, sseLeases, principal, stallEnd = false }) {
+  const routes = createApiRoutes(rt, { auth, runs, sseClients: clients, sseLeases })
   const req = transport === 'openai'
     ? new Readable({ autoDestroy: false, read() { this.push(JSON.stringify({ model: 'dsbot/bot/b1', stream: true, messages: [{ role: 'user', content: 'Go' }] })); this.push(null) } })
     : new EventEmitter()
@@ -74,7 +75,18 @@ async function openStream(t, transport, { rt, auth, runs, clients, principal, st
   })
   t.after(() => { req.emit('close'); routes.dispose() })
   if (transport === 'openai') {
-    const handler = createOpenAiHandler({ auth, runs, sseClients: clients, service: { sendToBot: async () => ({ run: runs.run }) } })
+    const handler = createOpenAiHandler({
+      auth,
+      runs,
+      sseClients: clients,
+      sseLeases,
+      service: {
+        sendToBot: async (_p, _id, _body, { acquireStreamLease } = {}) => {
+          if (typeof acquireStreamLease === 'function') acquireStreamLease()
+          return { run: runs.run }
+        },
+      },
+    })
     await handler.handleOpenAi(req, res, new URL('http://localhost/compat/openai/v1/chat/completions'), principal, {})
   } else {
     await routes.handleV1(req, res, new URL(transport === 'events' ? 'http://localhost/v1/events/stream' : 'http://localhost/v1/runs/run_test/events'), principal, {})
@@ -97,13 +109,13 @@ function streamHarness(t) {
     getRunForPrincipal: () => ({ ok: true, run }),
     subscribeRun: (_id, cb) => { listener = cb; return () => { listener = undefined } },
   }
-  return { home, rt, auth, counter, runs, clients: new Set(), emitRun: entry => listener?.(entry) }
+  return { home, rt, auth, counter, runs, clients: new Set(), sseLeases: createSseLeaseManager(), emitRun: entry => listener?.(entry) }
 }
 
 for (const transport of ['events', 'run', 'openai']) {
   for (const change of ['paused', 'revoked', 'scopes']) {
     test(`${transport} streams close instantly on token ${change} push, faster than any 1 Hz poll`, async t => {
-      const { rt, auth, counter, runs, clients, emitRun } = streamHarness(t)
+      const { rt, auth, counter, runs, clients, sseLeases, emitRun } = streamHarness(t)
       const created = auth.createToken({ name: 'Streaming', scopes: ['read', 'message'], targetScope: 'all_public' })
       const checked = await auth.authenticate({
         headers: { host: 'localhost', authorization: `Bearer ${created.token}` },
@@ -112,7 +124,7 @@ for (const transport of ['events', 'run', 'openai']) {
       assert.equal(checked.ok, true)
       const principal = checked.token
       const baseline = activeFiresAndIntervals()
-      const stream = await openStream(t, transport, { rt, auth, runs, clients, principal })
+      const stream = await openStream(t, transport, { rt, auth, runs, clients, sseLeases, principal })
       assert.equal(stream.res.writableEnded, false)
       assert.equal(clients.size, 1)
       assert.equal(counter.live(), 1, 'one push subscription per stream, no polling')
@@ -132,7 +144,12 @@ for (const transport of ['events', 'run', 'openai']) {
       assert.equal(stream.res.writableEnded, true, 'stream closes instantly on revoke push')
       assert.ok(performance.now() - startedAt < 1_000)
       assert.equal(clients.size, 0)
-      assert.equal(counter.live(), 0, 'revoke cleanup unsubscribed the token listener')
+      // The revocation listener deliberately survives end() until the response
+      // really finishes flushing (a terminal frame buffered behind a pipelined
+      // predecessor must still be retractable); the harness socket flushes
+      // finish/close on a microtask, after which the listener is detached.
+      await new Promise(resolve => setImmediate(resolve))
+      assert.equal(counter.live(), 0, 'revoke teardown unsubscribed the token listener once the response finished')
 
       // After close, no further frames may leak into the dead stream.
       emitRun({ event: 'delta', data: { text: 'MUST_NOT_LEAK' } })
@@ -144,16 +161,19 @@ for (const transport of ['events', 'run', 'openai']) {
   }
 
   test(`${transport} stream close by the client unsubscribes without leaks`, async t => {
-    const { rt, auth, counter, runs, clients } = streamHarness(t)
+    const { rt, auth, counter, runs, clients, sseLeases } = streamHarness(t)
     const created = auth.createToken({ name: 'Streaming', scopes: ['read', 'message'], targetScope: 'all_public' })
     const checked = await auth.authenticate({
       headers: { host: 'localhost', authorization: `Bearer ${created.token}` },
       socket: { remoteAddress: 'local' },
     })
     assert.equal(checked.ok, true)
-    const stream = await openStream(t, transport, { rt, auth, runs, clients, principal: checked.token })
+    const stream = await openStream(t, transport, { rt, auth, runs, clients, sseLeases, principal: checked.token })
     assert.equal(counter.live(), 1)
-    stream.req.emit('close')
+    // A client disconnect closes the response object itself on a real socket;
+    // the request's own close is not a disconnect signal for POST transports
+    // because a consumed body ends the request stream on healthy connections.
+    stream.res.emit('close')
     assert.equal(counter.live(), 0, 'client close unsubscribes the token listener')
     assert.equal(clients.size, 0)
     // A later revoke must not touch the dead stream nor throw on stale listeners.
@@ -164,7 +184,7 @@ for (const transport of ['events', 'run', 'openai']) {
 }
 
 test('streams close themselves when the token expires, without any polling timer', async t => {
-  const { rt, auth, counter, runs, clients } = streamHarness(t)
+  const { rt, auth, counter, runs, clients, sseLeases } = streamHarness(t)
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() })
   const expiresAt = Date.now() + 1_000
   const created = auth.createToken({ name: 'Expiring', scopes: ['read', 'message'], targetScope: 'all_public', expiresAt })
@@ -173,7 +193,7 @@ test('streams close themselves when the token expires, without any polling timer
     socket: { remoteAddress: 'local' },
   })
   assert.equal(checked.ok, true)
-  const stream = await openStream(t, 'events', { rt, auth, runs, clients, principal: checked.token })
+  const stream = await openStream(t, 'events', { rt, auth, runs, clients, sseLeases, principal: checked.token })
   assert.equal(stream.res.writableEnded, false)
   // No 1 Hz auth poll exists: advancing just below expiry keeps the stream open.
   t.mock.timers.tick(999)
@@ -182,6 +202,7 @@ test('streams close themselves when the token expires, without any polling timer
   t.mock.timers.tick(1)
   assert.equal(stream.res.writableEnded, true, 'stream closes at expiry time')
   assert.equal(clients.size, 0)
+  await new Promise(resolve => setImmediate(resolve))
   assert.equal(counter.live(), 0)
   // Further time passing must not error on stale timers or listeners.
   t.mock.timers.tick(10_000)
@@ -189,7 +210,7 @@ test('streams close themselves when the token expires, without any polling timer
 })
 
 test('a token change unrelated to the stream token closes nothing', async t => {
-  const { rt, auth, counter, runs, clients } = streamHarness(t)
+  const { rt, auth, counter, runs, clients, sseLeases } = streamHarness(t)
   const first = auth.createToken({ name: 'First', scopes: ['read', 'message'], targetScope: 'all_public' })
   const second = auth.createToken({ name: 'Second', scopes: ['read', 'message'], targetScope: 'all_public' })
   const checked = await auth.authenticate({
@@ -197,7 +218,7 @@ test('a token change unrelated to the stream token closes nothing', async t => {
     socket: { remoteAddress: 'local' },
   })
   assert.equal(checked.ok, true)
-  const stream = await openStream(t, 'events', { rt, auth, runs, clients, principal: checked.token })
+  const stream = await openStream(t, 'events', { rt, auth, runs, clients, sseLeases, principal: checked.token })
   assert.equal(stream.res.writableEnded, false)
   // The push fires for every token change; the stream survives because its own
   // principal is still current.
@@ -206,11 +227,12 @@ test('a token change unrelated to the stream token closes nothing', async t => {
   assert.equal(counter.live(), 1)
   auth.revokeToken(first.meta.keyId)
   assert.equal(stream.res.writableEnded, true)
+  await new Promise(resolve => setImmediate(resolve))
   assert.equal(counter.live(), 0)
 })
 
 test('expiresAt beyond the 32-bit setTimeout clamp keeps the stream open and still closes at expiry', async t => {
-  const { rt, auth, runs, clients } = streamHarness(t)
+  const { rt, auth, runs, clients, sseLeases } = streamHarness(t)
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() })
   // 40 days out: longer than the 2_147_483_647 ms (~24.8 days) 32-bit setTimeout
   // clamp, so the stream must be re-armed, not closed early nor overflow-fired.
@@ -221,7 +243,7 @@ test('expiresAt beyond the 32-bit setTimeout clamp keeps the stream open and sti
     socket: { remoteAddress: 'local' },
   })
   assert.equal(checked.ok, true)
-  const stream = await openStream(t, 'events', { rt, auth, runs, clients, principal: checked.token })
+  const stream = await openStream(t, 'events', { rt, auth, runs, clients, sseLeases, principal: checked.token })
   assert.equal(stream.res.writableEnded, false)
   // The first clamp-length timer fires and re-arms instead of closing.
   t.mock.timers.tick(2_147_483_647)
@@ -234,18 +256,19 @@ test('expiresAt beyond the 32-bit setTimeout clamp keeps the stream open and sti
 })
 
 test('a late error event on the response after stream close never crashes', async t => {
-  const { rt, auth, counter, runs, clients } = streamHarness(t)
+  const { rt, auth, counter, runs, clients, sseLeases } = streamHarness(t)
   const created = auth.createToken({ name: 'LateError', scopes: ['read', 'message'], targetScope: 'all_public' })
   const checked = await auth.authenticate({
     headers: { host: 'localhost', authorization: `Bearer ${created.token}` },
     socket: { remoteAddress: 'local' },
   })
   assert.equal(checked.ok, true)
-  const stream = await openStream(t, 'events', { rt, auth, runs, clients, principal: checked.token })
+  const stream = await openStream(t, 'events', { rt, auth, runs, clients, sseLeases, principal: checked.token })
   assert.equal(counter.live(), 1)
   auth.revokeToken(created.meta.keyId)
   assert.equal(stream.res.writableEnded, true)
   assert.equal(clients.size, 0)
+  await new Promise(resolve => setImmediate(resolve))
   // EPIPE/ECONNRESET arriving after teardown is routine on half-closed sockets:
   // the absorbed error must neither throw nor resurrect listeners.
   stream.res.emit('error', Object.assign(new Error('write EPIPE'), { code: 'EPIPE' }))
@@ -255,14 +278,14 @@ test('a late error event on the response after stream close never crashes', asyn
 })
 
 test('SSE backpressure beyond the 2 MiB high-water mark tears the stream down', async t => {
-  const { rt, auth, counter, runs, clients } = streamHarness(t)
+  const { rt, auth, counter, runs, clients, sseLeases } = streamHarness(t)
   const created = auth.createToken({ name: 'SlowSocket', scopes: ['read', 'message'], targetScope: 'all_public' })
   const checked = await auth.authenticate({
     headers: { host: 'localhost', authorization: `Bearer ${created.token}` },
     socket: { remoteAddress: 'local' },
   })
   assert.equal(checked.ok, true)
-  const stream = await openStream(t, 'events', { rt, auth, runs, clients, principal: checked.token })
+  const stream = await openStream(t, 'events', { rt, auth, runs, clients, sseLeases, principal: checked.token })
   assert.equal(clients.size, 1)
   // A stalled consumer leaves megabytes of unsent bytes buffered: the next write
   // must close the stream and destroy the socket instead of growing memory.
@@ -274,7 +297,7 @@ test('SSE backpressure beyond the 2 MiB high-water mark tears the stream down', 
 })
 
 test('a revoked stream whose stalled socket never closes is destroyed after the grace window', async t => {
-  const { rt, auth, counter, runs, clients } = streamHarness(t)
+  const { rt, auth, counter, runs, clients, sseLeases } = streamHarness(t)
   t.mock.timers.enable({ apis: ['setTimeout'], now: Date.now() })
   const created = auth.createToken({ name: 'RevokedStall', scopes: ['read', 'message'], targetScope: 'all_public' })
   const checked = await auth.authenticate({
@@ -284,7 +307,7 @@ test('a revoked stream whose stalled socket never closes is destroyed after the 
   assert.equal(checked.ok, true)
   // stallEnd: end() never flushes and the socket never emits 'finish'/'close',
   // exactly what a frozen client connection looks like.
-  const stream = await openStream(t, 'events', { rt, auth, runs, clients, principal: checked.token, stallEnd: true })
+  const stream = await openStream(t, 'events', { rt, auth, runs, clients, sseLeases, principal: checked.token, stallEnd: true })
   assert.equal(clients.size, 1)
   auth.revokeToken(created.meta.keyId)
   assert.equal(stream.res.writableEnded, true, 'end() was attempted synchronously on revoke')
@@ -298,7 +321,7 @@ test('a revoked stream whose stalled socket never closes is destroyed after the 
 })
 
 test('a revoked stream on a healthy socket never triggers the destroy fallback', async t => {
-  const { rt, auth, counter, runs, clients } = streamHarness(t)
+  const { rt, auth, counter, runs, clients, sseLeases } = streamHarness(t)
   t.mock.timers.enable({ apis: ['setTimeout'], now: Date.now() })
   const created = auth.createToken({ name: 'RevokedHealthy', scopes: ['read', 'message'], targetScope: 'all_public' })
   const checked = await auth.authenticate({
@@ -306,7 +329,7 @@ test('a revoked stream on a healthy socket never triggers the destroy fallback',
     socket: { remoteAddress: 'local' },
   })
   assert.equal(checked.ok, true)
-  const stream = await openStream(t, 'events', { rt, auth, runs, clients, principal: checked.token })
+  const stream = await openStream(t, 'events', { rt, auth, runs, clients, sseLeases, principal: checked.token })
   auth.revokeToken(created.meta.keyId)
   assert.equal(stream.res.writableEnded, true)
   // The harness socket flushes end() and emits 'finish'/'close' on a microtask.
@@ -318,7 +341,7 @@ test('a revoked stream on a healthy socket never triggers the destroy fallback',
 })
 
 test('openai streaming transport applies the same backpressure and destroy-grace guards', async t => {
-  const { rt, auth, counter, runs, clients, emitRun } = streamHarness(t)
+  const { rt, auth, counter, runs, clients, sseLeases, emitRun } = streamHarness(t)
   t.mock.timers.enable({ apis: ['setTimeout'], now: Date.now() })
   const created = auth.createToken({ name: 'OpenAiGuards', scopes: ['read', 'message'], targetScope: 'all_public' })
   const checked = await auth.authenticate({
@@ -328,7 +351,7 @@ test('openai streaming transport applies the same backpressure and destroy-grace
   assert.equal(checked.ok, true)
 
   // Backpressure: a delta write into a backed-up socket destroys it.
-  const slow = await openStream(t, 'openai', { rt, auth, runs, clients, principal: checked.token })
+  const slow = await openStream(t, 'openai', { rt, auth, runs, clients, sseLeases, principal: checked.token })
   assert.equal(clients.size, 1)
   slow.res.writableLength = 2 * 1024 * 1024 + 1
   emitRun({ event: 'delta', data: { text: 'backed up' } })
@@ -336,7 +359,7 @@ test('openai streaming transport applies the same backpressure and destroy-grace
   assert.equal(clients.size, 0)
 
   // Revoke on a stalled socket: destroy fallback fires after the grace window.
-  const stalled = await openStream(t, 'openai', { rt, auth, runs, clients, principal: checked.token, stallEnd: true })
+  const stalled = await openStream(t, 'openai', { rt, auth, runs, clients, sseLeases, principal: checked.token, stallEnd: true })
   assert.equal(clients.size, 1)
   auth.revokeToken(created.meta.keyId)
   assert.equal(stalled.res.writableEnded, true)
@@ -379,8 +402,9 @@ function longWaitHarness(t) {
   counter.install()
   const runs = createRunCoordinator(rt, auth)
   runs.attachListeners()
-  const routes = createApiRoutes(rt, { auth, runs, sseClients: new Set() })
-  const openai = createOpenAiHandler({ auth, service: routes.service, runs, sseClients: new Set() })
+  const sseLeases = createSseLeaseManager()
+  const routes = createApiRoutes(rt, { auth, runs, sseClients: new Set(), sseLeases })
+  const openai = createOpenAiHandler({ auth, service: routes.service, runs, sseClients: new Set(), sseLeases })
   const mcp = createMcpHandler({ auth, service: routes.service })
   t.after(async () => {
     runs.dispose()
@@ -489,14 +513,14 @@ test('in-flight waitForRun aborts immediately on token revoke, scope shrink, pri
 })
 
 test('external cross-process edit to api-tokens.json closes idle SSE stream automatically', async t => {
-  const { home, rt, auth, counter, runs, clients } = streamHarness(t)
+  const { home, rt, auth, counter, runs, clients, sseLeases } = streamHarness(t)
   const created = auth.createToken({ name: 'ExternalEdit', scopes: ['read', 'message'], targetScope: 'all_public' })
   const checked = await auth.authenticate({
     headers: { host: 'localhost', authorization: `Bearer ${created.token}` },
     socket: { remoteAddress: 'local' },
   })
   assert.equal(checked.ok, true)
-  const stream = await openStream(t, 'events', { rt, auth, runs, clients, principal: checked.token })
+  const stream = await openStream(t, 'events', { rt, auth, runs, clients, sseLeases, principal: checked.token })
   assert.equal(stream.res.writableEnded, false)
   assert.equal(clients.size, 1)
 
@@ -636,7 +660,7 @@ test('healthy HTTP SSE client receives >2 MiB Last-Event-ID replay without backp
 })
 
 test('stalled SSE client that never drains during replay is destroyed after drain timeout', async t => {
-  const { rt, auth, counter, runs, clients } = streamHarness(t)
+  const { rt, auth, counter, runs, clients, sseLeases } = streamHarness(t)
   t.mock.timers.enable({ apis: ['setTimeout'], now: Date.now() })
   const created = auth.createToken({ name: 'StalledReplay', scopes: ['read', 'message'], targetScope: 'all_public' })
   const checked = await auth.authenticate({
@@ -645,7 +669,7 @@ test('stalled SSE client that never drains during replay is destroyed after drai
   })
   assert.equal(checked.ok, true)
 
-  const routes = createApiRoutes(rt, { auth, runs, sseClients: clients })
+  const routes = createApiRoutes(rt, { auth, runs, sseClients: clients, sseLeases })
   t.after(async () => { await routes.dispose(); await auth.dispose() })
   for (let i = 1; i <= 5; i += 1) {
     rt.apiEmitGlobal('notice.info', { botId: 'b1', text: 'B'.repeat(16 * 1024) })
@@ -719,12 +743,19 @@ test('SSE re-checks Bot/group access and privacy before writing queued replay an
       return () => { runListener = null }
     },
   }
-  const routes = createApiRoutes(rt, { auth, runs, sseClients: clients })
+  const sseLeases = createSseLeaseManager()
+  const routes = createApiRoutes(rt, { auth, runs, sseClients: clients, sseLeases })
   const openai = createOpenAiHandler({
     auth,
     runs,
     sseClients: clients,
-    service: { sendToBot: async () => ({ run: botRun }) },
+    sseLeases,
+    service: {
+      sendToBot: async (_p, _id, _body, { acquireStreamLease } = {}) => {
+        if (typeof acquireStreamLease === 'function') acquireStreamLease()
+        return { run: botRun }
+      },
+    },
   })
   t.after(async () => {
     for (const c of Array.from(clients)) c.close()
@@ -752,7 +783,16 @@ test('SSE re-checks Bot/group access and privacy before writing queued replay an
         out += chunk
         return !paused
       },
-      end() { this.writableEnded = true },
+      end() {
+        this.writableEnded = true
+        // Model the healthy-socket flush the way production sockets do: finish
+        // and close arrive asynchronously after end(), which is also when the
+        // stream's revocation window closes for good.
+        queueMicrotask(() => {
+          this.emit('finish')
+          this.emit('close')
+        })
+      },
       destroy() { this.destroyed = true },
       resumeDrain() {
         paused = false
@@ -845,6 +885,9 @@ test('SSE re-checks Bot/group access and privacy before writing queued replay an
   runListener?.({ id: 'o3', event: 'delta', data: { text: 'OAI_LIVE_PRIVATE_LEAK' } })
   assert.equal(oRes.output().includes('OAI_LIVE_PRIVATE_LEAK'), false)
   assert.equal(clients.size, 0)
+  // Every torn-down stream flushed its finish/close, which is what detaches
+  // the token listener now that revocation survives end() by design.
+  await new Promise(resolve => setImmediate(resolve))
   assert.equal(counter.live(), 0)
 })
 
@@ -886,11 +929,18 @@ test('cross-process api-tokens.json edit between auth and waitForRun/openSse reg
     destroyed: false,
     writeHead() {},
     write(v) { out += v },
-    end() { this.writableEnded = true },
+    end() {
+      this.writableEnded = true
+      queueMicrotask(() => {
+        this.emit('finish')
+        this.emit('close')
+      })
+    },
     destroy() { this.destroyed = true },
   })
   await routes.handleV1(req, res, new URL('http://localhost/v1/events/stream'), p2, {})
   assert.equal(res.writableEnded, true, 'SSE catches external disk scope change immediately on registration')
   assert.equal(out.includes('event: hello'), false, 'no hello frame sent to externally changed token')
+  await new Promise(resolve => setImmediate(resolve))
   assert.equal(counter.live(), 0, 'no listener leak when closing on registration catch-up')
 })

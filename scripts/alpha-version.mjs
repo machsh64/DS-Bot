@@ -121,6 +121,108 @@ export function formatAlphaSourceMarker(sha) {
   return `<!-- alpha-source: ${clean} -->`
 }
 
+function normalizeReleaseLocaleBlock(raw) {
+  if (Array.isArray(raw)) {
+    const items = raw.filter(item => typeof item === 'string' && item.trim() !== '').map(item => item.trim())
+    return items.length > 0 ? { intro: '', items } : null
+  }
+  if (raw !== null && typeof raw === 'object' && Array.isArray(raw.items)) {
+    const items = raw.items.filter(item => typeof item === 'string' && item.trim() !== '').map(item => item.trim())
+    if (items.length === 0) return null
+    const intro = typeof raw.intro === 'string' && raw.intro.trim() !== '' ? raw.intro.trim() : ''
+    return { intro, items }
+  }
+  return null
+}
+
+function findAlphaNotesEntry(version, releaseNotes) {
+  if (!Array.isArray(releaseNotes)) return null
+  const parsed = parseAlphaVersion(version)
+  const clean = parsed ? parsed.version : String(version ?? '').trim().replace(/^v/u, '')
+  if (!clean) return null
+  const exact = releaseNotes.find(entry => String(entry?.version ?? '').trim().replace(/^v/u, '') === clean)
+  if (exact) return exact
+  if (parsed) {
+    return releaseNotes.find(entry => String(entry?.version ?? '').trim().replace(/^v/u, '') === parsed.core) ?? null
+  }
+  return null
+}
+
+/**
+ * Format the Alpha GitHub Pre-release body (below the downloads table).
+ * When `releaseNotes` (e.g. `ds-bot/src/shared/release-notes.json`) contains a matching
+ * exact prerelease entry or base release entry (e.g. `0.4.10` for `0.4.10-alpha.4`),
+ * human-readable bilingual highlights are rendered first so both GitHub visitors and the
+ * desktop pre-update prompt see plain-language notes, with build metadata & commit hashes
+ * tucked inside a collapsible `<details>` section.
+ */
+export function formatAlphaReleaseNotes({
+  version,
+  devSha,
+  shortSha,
+  mainTag,
+  prevAlphaTag = '',
+  buildAndroid = false,
+  recentCommits = [],
+  releaseNotes = [],
+}) {
+  const marker = formatAlphaSourceMarker(devSha)
+  const cleanVersion = String(version ?? '').trim().replace(/^v/u, '')
+  const entry = findAlphaNotesEntry(cleanVersion, releaseNotes)
+  const zh = entry ? normalizeReleaseLocaleBlock(entry.notes?.zh) : null
+  const en = entry ? normalizeReleaseLocaleBlock(entry.notes?.en) : null
+  const hasHighlights = Boolean(zh || en)
+  const baseLabel = prevAlphaTag || mainTag
+  const metaLines = [
+    `- **Version**: \`v${cleanVersion}\``,
+    `- **Source commit**: \`${devSha}\``,
+    `- **Base stable**: \`${mainTag}\`${prevAlphaTag ? ` · **Previous Alpha**: \`${prevAlphaTag}\`` : ''}`,
+    `- **Android APK**: ${buildAndroid ? 'Rebuilt for this Alpha' : 'Unchanged (reusing previous signed APK)'}`,
+  ]
+  const commitLines = recentCommits.length > 0 ? recentCommits : ['- Forced rebuild with no new commits.']
+  const lines = [
+    marker,
+    '',
+    `> **Alpha pre-release** built from \`dev\` @ \`${shortSha}\`. Enable **Alpha** in Settings → About → Update channel to receive automatic Alpha updates; stable users are unaffected.`,
+    '',
+  ]
+
+  if (hasHighlights) {
+    const entryVer = String(entry.version ?? '').trim().replace(/^v/u, '')
+    lines.push(`### 更新亮点 / Highlights (v${entryVer})`)
+    if (zh) {
+      lines.push('')
+      if (zh.intro) lines.push(zh.intro, '')
+      for (const item of zh.items) lines.push(`- ${item}`)
+    }
+    if (en) {
+      lines.push('')
+      if (en.intro) lines.push(en.intro, '')
+      for (const item of en.items) lines.push(`- ${item}`)
+    }
+    lines.push(
+      '',
+      '<details>',
+      `<summary>构建信息与提交记录 / Build details &amp; commits since ${baseLabel} (${recentCommits.length})</summary>`,
+      '',
+      ...metaLines,
+      '',
+      ...commitLines,
+      '',
+      '</details>',
+    )
+  } else {
+    lines.push(
+      ...metaLines,
+      '',
+      `### Changes since ${baseLabel}`,
+      ...commitLines,
+    )
+  }
+
+  return `${lines.join('\n')}\n`
+}
+
 function updateJson(filePath, mutator) {
   const data = JSON.parse(readFileSync(filePath, 'utf8'))
   mutator(data)

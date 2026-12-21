@@ -40,15 +40,23 @@ async function load(source) {
   return { exports: module.exports, render: (fn) => { slots = []; index = 0; return fn() } }
 }
 
+const expandNode = (node) => {
+  if (Array.isArray(node)) return node.map(expandNode)
+  if (!node || typeof node !== 'object') return node
+  if (typeof node.type === 'function') return expandNode(node.type(node.props))
+  return { ...node, props: { ...node.props, children: expandNode(node.props?.children) } }
+}
 const walk = (node, check) => {
-  if (Array.isArray(node)) return node.flatMap(child => walk(child, check))
-  if (!node || typeof node !== 'object') return []
-  return [...(check(node) ? [node] : []), ...walk(node.props?.children, check)]
+  const expanded = expandNode(node)
+  if (Array.isArray(expanded)) return expanded.flatMap(child => walk(child, check))
+  if (!expanded || typeof expanded !== 'object') return []
+  return [...(check(expanded) ? [expanded] : []), ...walk(expanded.props?.children, check)]
 }
 const textOf = (node) => {
-  if (Array.isArray(node)) return node.map(textOf).join('')
-  if (!node || typeof node !== 'object') return String(node ?? '')
-  return textOf(node.props?.children)
+  const expanded = expandNode(node)
+  if (Array.isArray(expanded)) return expanded.map(textOf).join('')
+  if (!expanded || typeof expanded !== 'object') return String(expanded ?? '')
+  return textOf(expanded.props?.children)
 }
 const plain = value => JSON.parse(JSON.stringify(value))
 

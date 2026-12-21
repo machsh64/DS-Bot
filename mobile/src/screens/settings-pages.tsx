@@ -4,7 +4,7 @@ import { Linking, Platform, Pressable, ScrollView, StyleSheet, Switch, Text, Tex
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
 import { confirmDanger, Sheet, SheetHeader, useInSheet } from '../nav/sheet.tsx'
 import * as Clipboard from 'expo-clipboard'
-import { connectorActionOf, connectorRows, type ConnectorPending, type ConnectorRow } from '../team/connectors.ts'
+import { connectorActionOf, connectorRows, isAllowlistBlocked, type ConnectorPending, type ConnectorRow } from '../team/connectors.ts'
 import { capabilityStatusFor, capabilityStatusText, unapprovedCapabilitiesFor } from '../team/capabilities.ts'
 import { useTeam } from '../team/context.tsx'
 import { useAppUpdate } from '../team/app-update-store.ts'
@@ -280,6 +280,7 @@ const TOKEN_URLS: Record<string, string> = { github: 'https://github.com/setting
 
 const connectorStatus = (item: ConnectorRow) => {
   if (item.state === 'connecting') return item.pending ? t('Waiting for sign-in…') : t('Connecting…')
+  if (isAllowlistBlocked(item)) return t('Remote MCP unavailable')
   if (item.state === 'needs-sign-in') return t('Sign in again')
   if (item.state === 'needs-client') return t('This service needs an app client ID')
   if (item.state === 'error') return t('Could not connect: {error}', { error: item.error ?? '' })
@@ -312,7 +313,7 @@ export function Connectors({ navigation, route }: any) {
   useEffect(() => {
     if (focusId === null || focusedRef.current === focusId || focused === undefined) return
     focusedRef.current = focusId
-    if (focused.state === 'off' || focused.state === 'needs-sign-in') {
+    if ((focused.state === 'off' || focused.state === 'needs-sign-in') && !isAllowlistBlocked(focused)) {
       const action = connectorActionOf(focused)
       if (action === 'key-form' || action === 'token-form') {
         setToken('')
@@ -353,6 +354,7 @@ export function Connectors({ navigation, route }: any) {
         <Section label={t('Connectors')}>
           {connectors.map(item => {
             const on = item.state !== 'off' && item.state !== 'needs-client'
+            const allowlistBlocked = isAllowlistBlocked(item)
             const pending = item.pending
             const hasPending = pending?.kind === 'browser' || pending?.kind === 'device'
             const showingForm = form?.id === item.id
@@ -369,7 +371,13 @@ export function Connectors({ navigation, route }: any) {
                     <Text style={[typeScale.small, { color: item.state === 'error' ? p.danger : p.ink3, marginTop: 2 }]}>{connectorStatus(item)}</Text>
                   </View>
                   {hasPending || showingForm ? null
-                    : item.state === 'needs-sign-in' ? (
+                    : allowlistBlocked ? (
+                      item.state === 'needs-sign-in' ? (
+                        <Pressable disabled={disabled} onPress={() => void run(item.id, call('connector-disconnect', { id: item.id }))}>
+                          <Text style={{ color: p.ink2 }}>{disconnectLabel}</Text>
+                        </Pressable>
+                      ) : null
+                    ) : item.state === 'needs-sign-in' ? (
                       <View style={{ flexDirection: 'row', gap: 12, alignItems: 'center' }}>
                         <Pressable disabled={disabled} onPress={() => connect(item)}>
                           <Text style={{ color: p.accent }}>{t('Sign in again')}</Text>
@@ -471,7 +479,7 @@ export function Connectors({ navigation, route }: any) {
                 {item.state === 'needs-client' && !hasPending ? (
                   <View style={{ borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: p.line, paddingHorizontal: 16, paddingVertical: 10, gap: 8 }}>
                     <LabeledInput label={t('Client ID')} style={[typeScale.settingsRow, styles.field, { color: p.ink, borderColor: p.line }]} value={draft.id} onChangeText={v => setDraft({ id: v })} placeholder={t('Client ID')} placeholderTextColor={p.ink3} autoCapitalize="none" autoCorrect={false} />
-                    <LabeledInput label={t('Client secret (optional)')} style={[typeScale.settingsRow, styles.field, { color: p.ink, borderColor: p.line }]} value={draft.secret} onChangeText={v => setDraft({ secret: v })} placeholder={t('Client secret (optional)')} placeholderTextColor={p.ink3} autoCapitalize="none" autoCorrect={false} secureTextEntry />
+                    <LabeledInput label={t('Client secret')} style={[typeScale.settingsRow, styles.field, { color: p.ink, borderColor: p.line }]} value={draft.secret} onChangeText={v => setDraft({ secret: v })} placeholder={t('Optional')} placeholderTextColor={p.ink3} autoCapitalize="none" autoCorrect={false} secureTextEntry />
                     <View style={{ flexDirection: 'row', gap: 14, alignItems: 'center', justifyContent: 'flex-end' }}>
                       <Pressable disabled={disabled} onPress={() => void run(item.id, call('connector-cancel', { id: item.id }))}>
                         <Text style={{ color: p.ink2 }}>{t('Cancel')}</Text>

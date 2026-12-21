@@ -139,6 +139,12 @@ jobs:
           prerelease=false
           if [[ "$version" == *-* ]]; then prerelease=true; fi
 
+          # Stage release helper scripts outside the working tree BEFORE checking out an older
+          # source_ref or release branch so subsequent steps never hit MODULE_NOT_FOUND.
+          release_tools_dir="$RUNNER_TEMP/release-tools"
+          mkdir -p "$release_tools_dir"
+          cp scripts/check-release-milestone.mjs scripts/release-auto-fixes.mjs "$release_tools_dir/"
+
           {
             echo "version=$version"
             echo "tag=$tag"
@@ -146,47 +152,8 @@ jobs:
             echo "base_sha=$base_sha"
             echo "branch=$branch"
             echo "prerelease=$prerelease"
+            echo "release_tools_dir=$release_tools_dir"
           } | tee -a "$GITHUB_OUTPUT"
-
-      - name: Check release Milestone gate
-        id: milestone
-        env:
-          TARGET_TAG: ${{ steps.meta.outputs.tag }}
-          TARGET_BRANCH: ${{ steps.meta.outputs.branch }}
-          BASE_REF: ${{ steps.meta.outputs.base_ref }}
-        run: |
-          set -euo pipefail
-          # Ignore an already-open release PR for this branch so re-running cut-release never deadlocks on itself.
-          existing_pr="$(gh pr list --base main --head "$TARGET_BRANCH" --state open --json number --jq '.[0].number // empty' || true)"
-          args=(--version "$TARGET_TAG" --repo "$GITHUB_REPOSITORY" --base-ref origin/main --head-ref "$BASE_REF" --json)
-          if [ -n "$existing_pr" ]; then
-            args+=(--ignore-pr "$existing_pr")
-          fi
-          if [ "$MODE" = "hotfix" ]; then
-            args+=(--hotfix)
-          elif [ "$MODE" = "daily" ]; then
-            args+=(--daily-train)
-          fi
-          status=0
-          node scripts/check-release-milestone.mjs "${args[@]}" > "$RUNNER_TEMP/milestone-check.json" || status=$?
-          node -e '
-            const fs = require("node:fs");
-            const out = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
-            if (out.message) console.log(out.message);
-            const nums = new Set();
-            for (const item of (out.resolvedPendingMain || [])) {
-              if (Number.isSafeInteger(item?.number) && item.number > 0) nums.add(item.number);
-            }
-            if (process.env.MODE === "daily") {
-              for (const n of (out.gitClosingIssues || [])) {
-                if (Number.isSafeInteger(n) && n > 0) nums.add(n);
-              }
-            }
-            fs.writeFileSync(process.argv[2], [...nums].sort((a, b) => a - b).join(" "));
-          ' "$RUNNER_TEMP/milestone-check.json" "$RUNNER_TEMP/resolved-issues.txt"
-          resolved_issues="$(cat "$RUNNER_TEMP/resolved-issues.txt")"
-          echo "resolved_issues=$resolved_issues" >> "$GITHUB_OUTPUT"
-          exit "$status"
 
       - name: Create release branch and bump versions, README badges, and CHANGELOG
         env:
@@ -290,6 +257,66 @@ jobs:
             }
           '
 
+      - name: Check release Milestone gate
+        id: milestone
+        env:
+          TARGET_TAG: ${{ steps.meta.outputs.tag }}
+          TARGET_BRANCH: ${{ steps.meta.outputs.branch }}
+          RELEASE_TOOLS_DIR: ${{ steps.meta.outputs.release_tools_dir }}
+        run: |
+          set -euo pipefail
+          # Runs only after the release branch HEAD is final (an existing remote release branch is
+          # reused and BASE_REF merged into it), so a revert already pushed onto the release branch
+          # is honored instead of re-verifying the stale BASE_REF and re-adding its Fixes #N.
+          checked_sha="$(git rev-parse HEAD)"
+          # Ignore an already-open release PR for this branch so re-running cut-release never deadlocks on itself.
+          existing_pr="$(gh pr list --base main --head "$TARGET_BRANCH" --state open --json number --jq '.[0].number // empty' || true)"
+          args=(--version "$TARGET_TAG" --repo "$GITHUB_REPOSITORY" --base-ref origin/main --head-ref "$checked_sha" --json)
+          if [ -n "$existing_pr" ]; then
+            args+=(--ignore-pr "$existing_pr")
+          fi
+          if [ "$MODE" = "hotfix" ]; then
+            args+=(--hotfix)
+          elif [ "$MODE" = "daily" ]; then
+            args+=(--daily-train)
+          fi
+          status=0
+          node "$RELEASE_TOOLS_DIR/check-release-milestone.mjs" "${args[@]}" > "$RUNNER_TEMP/milestone-check.json" || status=$?
+          node -e '
+            const fs = require("node:fs");
+            const raw = fs.existsSync(process.argv[1]) ? fs.readFileSync(process.argv[1], "utf8").trim() : "";
+            let out = {};
+            if (raw) {
+              try { out = JSON.parse(raw); } catch { out = {}; }
+            }
+            if (out.message) console.log(out.message);
+            const verified = new Set();
+            for (const n of (out.verifiedClosingIssues || [])) {
+              if (Number.isSafeInteger(n) && n > 0) verified.add(n);
+            }
+            const milestoneNums = new Set();
+            for (const item of (out.resolvedPendingMain || [])) {
+              if (Number.isSafeInteger(item?.number) && item.number > 0 && verified.has(item.number)) {
+                milestoneNums.add(item.number);
+              }
+            }
+            fs.writeFileSync(process.argv[2], [...milestoneNums].sort((a, b) => a - b).join(" "));
+            fs.writeFileSync(process.argv[3], [...verified].sort((a, b) => a - b).join(" "));
+            fs.writeFileSync(process.argv[4], out.skipped ? "true" : "false");
+          ' "$RUNNER_TEMP/milestone-check.json" "$RUNNER_TEMP/milestone-issues.txt" "$RUNNER_TEMP/resolved-issues.txt" "$RUNNER_TEMP/milestone-skipped.txt"
+          milestone_issues="$(cat "$RUNNER_TEMP/milestone-issues.txt")"
+          resolved_issues="$(cat "$RUNNER_TEMP/resolved-issues.txt")"
+          milestone_skipped="$(cat "$RUNNER_TEMP/milestone-skipped.txt")"
+          # Prereleases skip the Milestone gate early; collect verified closing issues via the same
+          # merge-snapshot engine so both release PR blocks always share verified closing evidence.
+          if [ "$status" -eq 0 ] && [ "$MODE" != "hotfix" ] && [ "$milestone_skipped" = "true" ]; then
+            resolved_issues="$(node "$RELEASE_TOOLS_DIR/release-auto-fixes.mjs" --mode collect --base-ref origin/main --head-ref "$checked_sha" --repo "$GITHUB_REPOSITORY")"
+          fi
+          echo "checked_sha=$checked_sha" >> "$GITHUB_OUTPUT"
+          echo "milestone_issues=$milestone_issues" >> "$GITHUB_OUTPUT"
+          echo "resolved_issues=$resolved_issues" >> "$GITHUB_OUTPUT"
+          exit "$status"
+
       - name: Rebuild bundles and release-notes-generated.js
         working-directory: ds-bot
         run: |
@@ -318,11 +345,18 @@ jobs:
           TARGET_TAG: ${{ steps.meta.outputs.tag }}
           TARGET_BRANCH: ${{ steps.meta.outputs.branch }}
           BASE_SHA: ${{ steps.meta.outputs.base_sha }}
+          MILESTONE_ISSUES: ${{ steps.milestone.outputs.milestone_issues }}
           RESOLVED_ISSUES: ${{ steps.milestone.outputs.resolved_issues }}
+          CHECKED_SHA: ${{ steps.milestone.outputs.checked_sha }}
+          RELEASE_TOOLS_DIR: ${{ steps.meta.outputs.release_tools_dir }}
         run: |
           set -euo pipefail
           git config user.name "${GITHUB_ACTOR}"
           git config user.email "${GITHUB_ACTOR}@users.noreply.github.com"
+          if [ -z "$CHECKED_SHA" ]; then
+            echo "::error::Milestone gate did not record the verified release branch HEAD."
+            exit 1
+          fi
 
           if ! git diff --quiet; then
             git add ds-bot/package.json ds-bot/package-lock.json \
@@ -338,12 +372,40 @@ jobs:
             fi
           fi
 
+          # The PR body is generated from evidence verified at CHECKED_SHA; only this workflow's own
+          # release commit may sit on top of it.
+          head_sha="$(git rev-parse HEAD)"
+          if ! git merge-base --is-ancestor "$CHECKED_SHA" "$head_sha"; then
+            echo "::error::Release branch HEAD $head_sha no longer descends from the verified HEAD $CHECKED_SHA."
+            exit 1
+          fi
+          extra_commits="$(git rev-list --count "$CHECKED_SHA..$head_sha")"
+          if [ "$extra_commits" -gt 1 ] || { [ "$extra_commits" -eq 1 ] && [ "$(git log -1 --format=%s "$head_sha")" != "release: $TARGET_TAG" ]; }; then
+            echo "::error::Release branch HEAD $head_sha carries commits beyond the verified HEAD $CHECKED_SHA and the release commit; re-run cut-release."
+            exit 1
+          fi
+
           # Scan the tracked tree as it will be published.
           mkdir -p "$RUNNER_TEMP/tree"
           git archive HEAD | tar -x -C "$RUNNER_TEMP/tree"
           node scripts/scan.mjs "$RUNNER_TEMP/tree"
 
           git push -u origin "$TARGET_BRANCH"
+
+          # Refuse to write a PR body generated for head_sha once the release branch moved on
+          # (e.g. a concurrent push of a revert); PR head updates land asynchronously after push.
+          wait_for_pr_head() {
+            local actual=""
+            for _ in $(seq 1 10); do
+              actual="$(gh pr view "$1" --json headRefOid --jq .headRefOid)"
+              if [ "$actual" = "$head_sha" ]; then
+                return 0
+              fi
+              sleep 3
+            done
+            echo "::error::Release PR #$1 head is $actual, not the verified release HEAD $head_sha; refusing to overwrite its body. Re-run cut-release."
+            return 1
+          }
 
           existing="$(gh pr list --base main --head "$TARGET_BRANCH" --state open --json number --jq '.[0].number // empty')"
           if [ -n "$existing" ]; then
@@ -353,27 +415,33 @@ jobs:
             # stable/daily release PRs without touching maintainer-authored text.
             if [ "$MODE" != "hotfix" ]; then
               gh pr view "$pr_num" --json body --jq .body > "$RUNNER_TEMP/existing-pr-body.md"
-              RESOLVED_ISSUES="$RESOLVED_ISSUES" MODE="$MODE" node -e '
-                const fs = require("node:fs");
-                const nums = (process.env.RESOLVED_ISSUES || "").trim().split(/\s+/).filter(Boolean);
-                const prev = fs.readFileSync(process.argv[1], "utf8");
-                let next = prev;
-                if (process.env.MODE === "daily") {
-                  if (!next.includes("<!-- daily-train -->")) {
-                    next = `${next.trimEnd()}\n\n<!-- daily-train -->\n`;
-                  }
-                } else {
-                  next = next.replace(/\n*<!-- daily-train -->\n*/gu, "\n\n");
-                }
-                const re = /<!-- auto-fixes -->[\s\S]*?<!-- \/auto-fixes -->/u;
-                if (nums.length > 0) {
-                  const block = ["<!-- auto-fixes -->", ...nums.map(n => `Fixes #${n}`), "<!-- /auto-fixes -->"].join("\n");
-                  next = re.test(next) ? next.replace(re, block) : `${next.trimEnd()}\n\n${block}\n`;
-                } else if (re.test(next)) {
-                  next = next.replace(re, "").replace(/\n{3,}/gu, "\n\n").trimEnd() + "\n";
-                }
-                fs.writeFileSync(process.argv[2], next);
-              ' "$RUNNER_TEMP/existing-pr-body.md" "$RUNNER_TEMP/updated-pr-body.md"
+              # Same Markdown block locator as reconcile-pr: marker examples inside code stay
+              # untouched, and a partial block glued to other text aborts instead of guessing.
+              node "$RELEASE_TOOLS_DIR/release-auto-fixes.mjs" \
+                --mode apply-release-markers \
+                --body-file "$RUNNER_TEMP/existing-pr-body.md" \
+                --out-file "$RUNNER_TEMP/milestone-pr-body.md" \
+                --release-mode "$MODE" \
+                --milestone-issues "$MILESTONE_ISSUES"
+              # Fail closed: a reconcile that aborted (e.g. an ambiguous generated block) must stop
+              # here, before gh pr edit or auto-merge could ship a stale `Fixes #N`.
+              reconcile_summary="$(node "$RELEASE_TOOLS_DIR/release-auto-fixes.mjs" \
+                --mode reconcile-body \
+                --body-file "$RUNNER_TEMP/milestone-pr-body.md" \
+                --out-file "$RUNNER_TEMP/updated-pr-body.md" \
+                --issues "$RESOLVED_ISSUES" \
+                --repo "$GITHUB_REPOSITORY" \
+                --fail-on-abort --json)"
+              if [ "$(printf '%s' "$reconcile_summary" | jq -r '.aborted // false')" != "false" ]; then
+                echo "::error::Release PR #$pr_num body reconcile aborted: $(printf '%s' "$reconcile_summary" | jq -r '.reason // "unknown"')"
+                exit 1
+              fi
+              wait_for_pr_head "$pr_num"
+              gh pr view "$pr_num" --json body --jq .body > "$RUNNER_TEMP/latest-pr-body.md"
+              if ! cmp -s "$RUNNER_TEMP/existing-pr-body.md" "$RUNNER_TEMP/latest-pr-body.md"; then
+                echo "::error::Release PR #$pr_num body changed while cut-release rebuilt it; refusing to overwrite that edit. Re-run cut-release."
+                exit 1
+              fi
               gh pr edit "$pr_num" --body-file "$RUNNER_TEMP/updated-pr-body.md"
             fi
           else
@@ -389,26 +457,40 @@ jobs:
                 echo "- Mode: **daily** (daily release train; verified 0 open \`release-blocker\` / target \`P0\` issues)."
                 echo ""
                 echo "<!-- daily-train -->"
-                if [ -n "$RESOLVED_ISSUES" ]; then
+                if [ -n "$MILESTONE_ISSUES" ]; then
                   echo ""
-                  echo "<!-- auto-fixes -->"
-                  for issue_num in $RESOLVED_ISSUES; do
+                  echo "<!-- milestone-fixes -->"
+                  for issue_num in $MILESTONE_ISSUES; do
                     echo "Fixes #$issue_num"
                   done
-                  echo "<!-- /auto-fixes -->"
+                  echo "<!-- /milestone-fixes -->"
                 fi
               else
                 echo "- Mode: **stable** (Milestone \`$TARGET_TAG\` verified at 0 blocking open items)."
-                if [ -n "$RESOLVED_ISSUES" ]; then
+                if [ -n "$MILESTONE_ISSUES" ]; then
                   echo ""
-                  echo "<!-- auto-fixes -->"
-                  for issue_num in $RESOLVED_ISSUES; do
+                  echo "<!-- milestone-fixes -->"
+                  for issue_num in $MILESTONE_ISSUES; do
                     echo "Fixes #$issue_num"
                   done
-                  echo "<!-- /auto-fixes -->"
+                  echo "<!-- /milestone-fixes -->"
                 fi
               fi
             } > "$body_file"
+            if [ "$MODE" != "hotfix" ]; then
+              reconcile_summary="$(node "$RELEASE_TOOLS_DIR/release-auto-fixes.mjs" \
+                --mode reconcile-body \
+                --body-file "$body_file" \
+                --out-file "$RUNNER_TEMP/pr-body-final.md" \
+                --issues "$RESOLVED_ISSUES" \
+                --repo "$GITHUB_REPOSITORY" \
+                --fail-on-abort --json)"
+              if [ "$(printf '%s' "$reconcile_summary" | jq -r '.aborted // false')" != "false" ]; then
+                echo "::error::Release PR body reconcile aborted: $(printf '%s' "$reconcile_summary" | jq -r '.reason // "unknown"')"
+                exit 1
+              fi
+              mv "$RUNNER_TEMP/pr-body-final.md" "$body_file"
+            fi
 
             create_args=(pr create --base main --head "$TARGET_BRANCH" --title "release: $TARGET_TAG" --body-file "$body_file")
             if [ "$MODE" = "hotfix" ]; then
@@ -417,6 +499,11 @@ jobs:
             if [ "$MODE" = "stable" ] && gh api "repos/$GITHUB_REPOSITORY/milestones?state=all&per_page=100" --jq '.[].title' | grep -qx "$TARGET_TAG"; then
               create_args+=(--milestone "$TARGET_TAG")
             fi
+            remote_sha="$(git ls-remote origin "refs/heads/$TARGET_BRANCH" | cut -f1)"
+            if [ "$remote_sha" != "$head_sha" ]; then
+              echo "::error::Remote $TARGET_BRANCH is at ${remote_sha:-<missing>}, not the verified release HEAD $head_sha; refusing to open the release PR with a stale body."
+              exit 1
+            fi
             pr_url="$(gh "${create_args[@]}")"
             pr_num="$(gh pr view "$pr_url" --json number --jq .number)"
           fi
@@ -424,6 +511,7 @@ jobs:
           pr_url="$(gh pr view "$pr_num" --json url --jq .url)"
           echo "number=$pr_num" >> "$GITHUB_OUTPUT"
           echo "url=$pr_url" >> "$GITHUB_OUTPUT"
+          echo "head_sha=$head_sha" >> "$GITHUB_OUTPUT"
           echo "Opened release PR #$pr_num: $pr_url" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Auto-merge, publish GitHub Release (not Latest), and open main->dev merge-back PR
@@ -432,6 +520,7 @@ jobs:
           TARGET_VERSION: ${{ steps.meta.outputs.version }}
           TARGET_TAG: ${{ steps.meta.outputs.tag }}
           PR_NUMBER: ${{ steps.pr.outputs.number }}
+          HEAD_SHA: ${{ steps.pr.outputs.head_sha }}
           IS_PRERELEASE: ${{ steps.meta.outputs.prerelease }}
         run: |
           set -euo pipefail
@@ -452,7 +541,9 @@ jobs:
           fi
 
           gh pr checks "$PR_NUMBER" --watch --interval 20
-          gh pr merge "$PR_NUMBER" --merge
+          # Bind the merge to the release HEAD that passed the Milestone gate and checks; GitHub
+          # refuses it if anything was pushed to the release branch afterwards.
+          gh pr merge "$PR_NUMBER" --merge --match-head-commit "$HEAD_SHA"
 
           # Extract this version's section from CHANGELOG.md (line-based to span blank lines cleanly).
           VERSION="$TARGET_VERSION" MODE="$MODE" node -e '

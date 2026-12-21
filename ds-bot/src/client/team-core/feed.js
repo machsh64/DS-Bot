@@ -2,6 +2,7 @@
 // frontends (desktop app and future own-UI hosts).
 import { mergeActivityTime } from '../../shared/conversation-order.js'
 import { currentPart } from '../text.js'
+import { reconcileFailedSends } from './drafts.js'
 import { appendTurnOutline } from './sessions.js'
 
 const DEFAULT_RECONNECT_NOTICE_MS = 2_000
@@ -138,6 +139,23 @@ export function createFeedController({
       } else if (streamingReply.delete(data.sessionId)) {
         onNoteLive?.(data.sessionId, 'reply', null)
       }
+    }
+    if (event === 'send-confirmed' && typeof data?.requestId === 'string' && data.requestId.trim() !== '') {
+      const reqId = data.requestId.trim()
+      const keys = new Set()
+      if (typeof data.chatId === 'string' && data.chatId !== '') keys.add(data.chatId)
+      if (typeof data.sessionId === 'string' && data.sessionId !== '') {
+        keys.add(data.sessionId)
+        const r = roster.getSnapshot()
+        const owner = r?.byId?.[data.sessionId]?.id ?? r?.roomsById?.[data.sessionId]?.id
+        if (owner) keys.add(owner)
+      }
+      const receipt = [{
+        requestId: reqId,
+        durable: true,
+        ...(data.recovered === true ? { recovered: true } : {}),
+      }]
+      for (const key of keys) reconcileFailedSends(key, receipt)
     }
     chat.emit(event, data)
   }

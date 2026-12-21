@@ -631,7 +631,7 @@ test('Subagent card opens child session in viewer, and background job card strea
     barInst.unmount()
 
     const roBar = h.mount(SubagentReadOnlyBar, { onBack: () => { backed += 1 } })
-    assert.match(h.textOf(roBar.render()), /Viewing subagent session \(read-only\)/)
+    assert.match(h.textOf(roBar.render()), /Viewing read-only subagent session/)
     roBar.unmount()
 
     // 2. Backgrounded shell command shows live BackgroundJobPanel + two-press Stop button.
@@ -967,6 +967,113 @@ test('real recorded DSH 0.2.2-rc.5 session fixture projects and renders read_ima
     h.all(subTree, n => n.type === 'button' && n.props?.className === 'dsb-tool-action')[0].props.onClick()
     assert.equal(openedSub[0]?.sessionId, subCatalog[0].childSessionId)
     subInst.unmount()
+  } finally {
+    dispose()
+  }
+})
+
+test('DSH 0.2.3 forward-compat tool cards: document_*, list_agents capacity, enter_worktree & exit_worktree', () => {
+  const h = createHarness()
+  const {
+    createSlotRegistry,
+    registerBuiltinToolViews,
+    ToolCallCard,
+    parseListAgentsResult,
+  } = h.exports
+  const registry = createSlotRegistry()
+  const dispose = registerBuiltinToolViews(registry)
+  try {
+    // 1. document_render renders with the Office card and Preview action.
+    const opened = []
+    const docInst = h.mount(ToolCallCard, {
+      registry,
+      entry: {
+        kind: 'tool',
+        phase: 'result',
+        block: h.makeBlock('document_render', { input: '/ws/spec.docx', pages: [1] }, {
+          content: [{ type: 'text', text: 'Rendered 1 page.' }],
+        }),
+      },
+      cwd: '/ws',
+      openFile: target => opened.push(target),
+    })
+    const docTree = docInst.render()
+    const docTxt = h.textOf(docTree)
+    assert.match(docTxt, /Render document/)
+    assert.match(docTxt, /spec\.docx/)
+    assert.match(docTxt, /Word/)
+    h.all(docTree, n => n.type === 'button' && n.props?.className === 'dsb-tool-action')[0].props.onClick()
+    assert.equal(opened[0], '/ws/spec.docx')
+    docInst.unmount()
+
+    // 2. list_agents parses DSH 0.2.3 capacity header & structured object without polluting member rows.
+    const textParsed = parseListAgentsResult(
+      'Subagent capacity: running=2, limit=4\nroot [running] — Main\nreviewer/checker [inactive] — Verify diff',
+    )
+    assert.equal(textParsed.capacity?.running, 2)
+    assert.equal(textParsed.capacity?.limit, 4)
+    assert.deepEqual(JSON.parse(JSON.stringify(textParsed.rows)), [
+      { idOrName: 'root', status: 'running', detail: 'Main' },
+      { idOrName: 'reviewer/checker', status: 'inactive', detail: 'Verify diff' },
+    ])
+    const jsonParsed = parseListAgentsResult(JSON.stringify({
+      running: 1,
+      limit: 3,
+      agents: [{ name: 'worker', status: 'running', description: 'Build' }],
+    }))
+    assert.equal(jsonParsed.capacity?.running, 1)
+    assert.equal(jsonParsed.capacity?.limit, 3)
+    assert.deepEqual(JSON.parse(JSON.stringify(jsonParsed.rows)), [{ idOrName: 'worker', status: 'running', detail: 'Build' }])
+
+    const listInst = h.mount(ToolCallCard, {
+      registry,
+      entry: {
+        kind: 'tool',
+        phase: 'result',
+        block: h.makeBlock('list_agents', {}, {
+          content: [{ type: 'text', text: 'Subagent capacity: running=2, limit=4\nroot [running] — Main' }],
+        }),
+      },
+      cwd: '/ws',
+      sessionId: 'sess-1',
+    })
+    const listTxt = h.textOf(listInst.render())
+    assert.match(listTxt, /List agents/)
+    assert.match(listTxt, /2 \/ 4/)
+    listInst.unmount()
+
+    // 3. enter_worktree and exit_worktree render built-in cards.
+    const enterInst = h.mount(ToolCallCard, {
+      registry,
+      entry: {
+        kind: 'tool',
+        phase: 'result',
+        block: h.makeBlock('enter_worktree', { name: 'feat-x' }, {
+          content: [{ type: 'text', text: '{"branch":"feat-x","created":true}' }],
+        }),
+      },
+      cwd: '/ws',
+    })
+    const enterTxt = h.textOf(enterInst.render())
+    assert.match(enterTxt, /Enter worktree/)
+    assert.match(enterTxt, /feat-x/)
+    enterInst.unmount()
+
+    const exitInst = h.mount(ToolCallCard, {
+      registry,
+      entry: {
+        kind: 'tool',
+        phase: 'result',
+        block: h.makeBlock('exit_worktree', {}, {
+          content: [{ type: 'text', text: '{"path":"/ws/.worktrees/feat-x","repositoryRoot":"/ws"}' }],
+        }),
+      },
+      cwd: '/ws',
+    })
+    const exitTxt = h.textOf(exitInst.render())
+    assert.match(exitTxt, /Exit worktree/)
+    assert.match(exitTxt, /\.worktrees\/feat-x/)
+    exitInst.unmount()
   } finally {
     dispose()
   }

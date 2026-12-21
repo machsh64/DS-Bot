@@ -84,4 +84,13 @@ describe('claimBundles', () => {
     claimBundles(dir)
     assert.equal(readFileSync(join(dir, 'package.json'), 'utf8'), before)
   })
+
+  test('keeps DSH 0.2.2 CUA bundle when installed and prunes DSH 0.3.0-retired bundles when absent', () => {
+    write([...BUNDLES, '@deepseek-ai/dsh-cua-bundle', '@deepseek-ai/dsh-personalized-recommendations', 'a-plugin'])
+    claimBundles(dir, { isInstalled: (name) => name === '@deepseek-ai/dsh-cua-bundle' })
+    assert.deepEqual(read().dsh.profile.bundles, [...BUNDLES, '@deepseek-ai/dsh-cua-bundle', 'a-plugin'])
+
+    claimBundles(dir, { isInstalled: () => false })
+    assert.deepEqual(read().dsh.profile.bundles, [...BUNDLES, 'a-plugin'])
+  })
 })

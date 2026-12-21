@@ -8,14 +8,21 @@ import {
   MAX_CONTROL_FRAME_BYTES,
   MAX_RELAY_FRAME_BYTES,
   PROTOCOL_VERSION,
+  RELAY_BINARY_CAPABILITY,
+  RELAY_CAPABILITY,
   SecureMessageCodec,
   createControlFrame,
   createMessage,
+  decodeBinaryRelayFrame,
   decodeControlFrame,
-  decodeMessage,
+  decodeMessageWithBinary,
+  encodeBinaryRelayFrame,
   encodeControlFrame,
   encodeMessage,
+  isBinaryReply,
   utf8ByteLength,
+  uuidBytesToHex,
+  uuidToBytes,
   type ConnectRequestPayload,
   type ControlFrame,
   type ControlFrameByteLimits,
@@ -30,10 +37,11 @@ import {
 import type { HostLinkStatus, HostRequest } from './host.ts'
 import { deviceIdFor, fromBase64Url, toBase64Url } from './keys.ts'
 import { NoiseIkSession, createNoisePrologue } from './noise.ts'
-import { decodeHandshakeHello, encodeHandshakeHello, type HandshakeHello } from './pairing.ts'
+import { BINARY_RPC_FEATURE, decodeHandshakeHello, encodeHandshakeHello, type HandshakeHello } from './pairing.ts'
 import type { DeviceIdentity } from './secure-transport.ts'
 import { waitForRelayCapacity } from './transport.ts'
 import { closeSocketWithHardDeadline } from './socket-close.ts'
+import { createUpgradeRejector, type UpgradeRejector } from './upgrade-reject.ts'
 
 export interface DirectHostLinkOptions {
   /** Interface IP to bind to (e.g. '127.0.0.1' for SSH/Tailscale Serve, or Tailscale IP '100.x.y.z'). */
@@ -55,12 +63,18 @@ export interface DirectHostLinkOptions {
   maxSocketsPerAddress?: number
   handshakeTimeoutMs?: number
   connectTimeoutMs?: number
+  /** Grace period before a rejected upgrade socket is destroyed when the peer never finishes the close handshake (default 1000 ms). */
+  upgradeRejectTimeoutMs?: number
   onStatus?: (status: HostLinkStatus) => void
   onReadyCount?: (count: number) => void
 }
 
 interface DirectTunnel {
   connectionId: string
+  connectionIdBytes?: Uint8Array
+  connectionIdHex?: string
+  binaryRelay: boolean
+  binaryRpc: boolean
   ws: WebSocket
   deviceId: string
   identityKey: string
@@ -83,6 +97,7 @@ interface ClientPeer {
   deviceId?: string
   identityKey?: string
   helloDone: boolean
+  binaryRelay: boolean
   lastPong: number
   acceptedAt: number
   retired: boolean
@@ -98,9 +113,8 @@ interface PhysicalSocket {
   address: string
   openedAt: number
   admissionOverdraft: boolean
+  generation: number
 }
-
-const RELAY_CAPABILITY = 'transport.relay'
 const SERVER_VERSION = 'ds-bot-direct/0.1.0'
 const MAX_CALLS_PER_TUNNEL = 32
 const MAX_EMIT_PENDING = 256
@@ -131,6 +145,7 @@ class DirectError extends Error {
  */
 export class DirectHostLink {
   private readonly options: DirectHostLinkOptions
+  private upgradeRejector: UpgradeRejector
   private server?: Server
   private wss?: WebSocketServer
   private heartbeat?: ReturnType<typeof setInterval>
@@ -140,12 +155,14 @@ export class DirectHostLink {
   private readonly socketsByAddr = new Map<string, number>()
   private readonly physicalSockets = new Set<PhysicalSocket>()
   private admissionOverdrafts = 0
+  private generation = 0
   private running = false
   private currentStatus: HostLinkStatus = 'stopped'
   private lastError?: string
   private boundHost?: string
   private boundPort?: number
   private startPromise?: Promise<void>
+  private stopPromise?: Promise<void>
   private readonly statusWaiters = new Set<() => void>()
 
   constructor(options: DirectHostLinkOptions) {
@@ -156,6 +173,7 @@ export class DirectHostLink {
       throw new Error('The computer\'s device id does not match its identity key.')
     }
     this.options = { ...options, host: options.host.trim() }
+    this.upgradeRejector = createUpgradeRejector(options.upgradeRejectTimeoutMs)
   }
 
   get status(): HostLinkStatus { return this.currentStatus }
@@ -176,16 +194,12 @@ export class DirectHostLink {
 
   start(): void {
     if (this.running) return
+    const gen = ++this.generation
     this.running = true
+    this.stopPromise = undefined
     this.lastError = undefined
     this.setStatus('connecting')
-    this.startPromise = this.listen().catch((error: unknown) => {
-      this.cleanupServerOnFailure()
-      if (!this.running) return
-      this.running = false
-      this.lastError = error instanceof Error ? error.message : String(error)
-      this.setStatus('offline')
-    })
+    this.startPromise = this.listen(gen)
   }
 
   async waitOnline(timeoutMs = 10_000): Promise<void> {
@@ -209,6 +223,9 @@ export class DirectHostLink {
   }
 
   async stop(): Promise<void> {
+    if (!this.running && this.stopPromise !== undefined) return this.stopPromise
+    const stoppedGen = this.generation
+    const stopToken = ++this.generation
     this.running = false
     const pending = this.startPromise
     this.startPromise = undefined
@@ -217,42 +234,89 @@ export class DirectHostLink {
       this.heartbeat = undefined
     }
     for (const peer of [...this.peers]) {
-      this.closePeer(peer)
+      if (peer.record.generation <= stoppedGen) this.closePeer(peer)
     }
-    this.peers.clear()
+    const rejector = this.upgradeRejector
+    this.upgradeRejector = createUpgradeRejector(this.options.upgradeRejectTimeoutMs)
+    rejector.destroyAll()
+    this.destroyPhysicalSockets(stoppedGen)
     const wss = this.wss
     this.wss = undefined
     wss?.close()
     const server = this.server
     this.server = undefined
-    if (server !== undefined) {
-      server.closeAllConnections()
-      await new Promise<void>(resolve => {
-        if (!server.listening) {
-          try { server.close(() => resolve()) } catch { resolve() }
-          return
-        }
-        server.close(() => resolve())
-      })
-    }
-    if (pending !== undefined) await pending.catch(() => {})
     this.boundHost = undefined
     this.boundPort = undefined
-    this.setStatus('stopped')
+
+    const closing = (async () => {
+      if (server !== undefined) {
+        server.closeAllConnections()
+        await new Promise<void>(resolve => {
+          if (!server.listening) {
+            try { server.close(() => resolve()) } catch { resolve() }
+            return
+          }
+          server.close(() => resolve())
+        })
+      }
+      if (pending !== undefined) await pending.catch(() => {})
+      for (const peer of [...this.peers]) {
+        if (peer.record.generation <= stoppedGen) this.closePeer(peer)
+      }
+      rejector.destroyAll()
+      this.destroyPhysicalSockets(stoppedGen)
+      if (this.generation === stopToken) {
+        this.boundHost = undefined
+        this.boundPort = undefined
+        this.setStatus('stopped')
+      }
+    })()
+
+    this.stopPromise = closing
+    try {
+      await closing
+    } finally {
+      if (this.stopPromise === closing) this.stopPromise = undefined
+    }
   }
 
-  private cleanupServerOnFailure(): void {
-    const wss = this.wss
-    this.wss = undefined
+  private cleanupListener(
+    gen: number,
+    server: Server | undefined,
+    wss: WebSocketServer | undefined,
+    rejector: UpgradeRejector | undefined,
+  ): void {
+    for (const peer of [...this.peers]) {
+      if (peer.record.generation === gen) this.closePeer(peer)
+    }
+    rejector?.destroyAll()
+    this.destroyPhysicalSockets(gen, true)
+    if (this.wss === wss) this.wss = undefined
     try { wss?.close() } catch {}
-    const server = this.server
-    this.server = undefined
+    if (this.server === server) this.server = undefined
     if (server !== undefined) {
       try { server.closeAllConnections() } catch {}
       try { server.close() } catch {}
     }
-    this.boundHost = undefined
-    this.boundPort = undefined
+    if (this.generation === gen) {
+      if (this.heartbeat !== undefined) {
+        clearInterval(this.heartbeat)
+        this.heartbeat = undefined
+      }
+      this.boundHost = undefined
+      this.boundPort = undefined
+    }
+  }
+
+  private destroyPhysicalSockets(generation: number, exact = false): void {
+    for (const record of [...this.physicalSockets]) {
+      if (exact ? record.generation !== generation : record.generation > generation) continue
+      this.releasePhysicalSocket(record)
+      if (!record.socket.destroyed) {
+        if (record.socket.listenerCount('error') === 0) record.socket.on('error', () => {})
+        try { record.socket.destroy() } catch {}
+      }
+    }
   }
 
   connectedDevices(): string[] {
@@ -400,98 +464,128 @@ export class DirectHostLink {
     else this.socketsByAddr.set(record.address, current - 1)
   }
 
-  private async listen(): Promise<void> {
-    const wss = new WebSocketServer({
-      noServer: true,
-      maxPayload: MAX_RELAY_FRAME_BYTES,
-      perMessageDeflate: false,
-    })
-    const server = createServer((req, res) => {
-      const pathname = (req.url ?? '').split('?')[0]
-      if (req.method === 'GET' && pathname === '/healthz') {
-        res.writeHead(200, { 'content-type': 'text/plain' }).end('ok\n')
-        return
-      }
-      if (req.method === 'GET' && pathname === '/v1/auth-info') {
-        res.writeHead(200, {
-          'content-type': 'application/json; charset=utf-8',
-          'cache-control': 'no-store',
-          'x-content-type-options': 'nosniff',
-        }).end(JSON.stringify({ authMode: 'off' }))
-        return
-      }
-      res.writeHead(404).end()
-    })
-    server.on('upgrade', (req, socket, head) => {
-      let pathname = ''
-      try {
-        pathname = new URL(req.url ?? '/', 'http://local').pathname
-      } catch {
-        socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n')
-        return
-      }
-      if (pathname !== LINK_PATH) {
-        socket.end('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n')
-        return
-      }
-      // DirectHostLink serves no /web/ page, so any browser-supplied Origin is refused
-      // to prevent DNS-rebinding or cross-origin pages from probing the local listener.
-      if (req.headers.origin !== undefined) {
-        socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n')
-        return
-      }
-      const address = req.socket.remoteAddress ?? 'unknown'
-      if (!this.admitPhysicalSocket(address)) {
-        const status = this.physicalSockets.size >= this.maxPhysicalSockets() ? '503 Service Unavailable' : '429 Too Many Requests'
-        socket.end(`HTTP/1.1 ${status}\r\nConnection: close\r\n\r\n`)
-        return
-      }
-      const record: PhysicalSocket = { socket, address, openedAt: Date.now(), admissionOverdraft: false }
-      this.physicalSockets.add(record)
-      this.socketsByAddr.set(address, (this.socketsByAddr.get(address) ?? 0) + 1)
-      socket.once('close', () => this.releasePhysicalSocket(record))
-      wss.handleUpgrade(req, socket, head, ws => this.acceptPeer(ws, address, record))
-    })
+  private async listen(gen: number): Promise<void> {
+    let wss: WebSocketServer | undefined
+    let server: Server | undefined
+    let rejector: UpgradeRejector | undefined
+    try {
+      wss = new WebSocketServer({
+        noServer: true,
+        maxPayload: MAX_RELAY_FRAME_BYTES,
+        perMessageDeflate: false,
+      })
+      rejector = createUpgradeRejector(this.options.upgradeRejectTimeoutMs)
+      server = createServer((req, res) => {
+        const pathname = (req.url ?? '').split('?')[0]
+        if (req.method === 'GET' && pathname === '/healthz') {
+          res.writeHead(200, { 'content-type': 'text/plain' }).end('ok\n')
+          return
+        }
+        if (req.method === 'GET' && pathname === '/v1/auth-info') {
+          res.writeHead(200, {
+            'content-type': 'application/json; charset=utf-8',
+            'cache-control': 'no-store',
+            'x-content-type-options': 'nosniff',
+          }).end(JSON.stringify({ authMode: 'off' }))
+          return
+        }
+        res.writeHead(404).end()
+      })
+      const activeWss = wss
+      const activeServer = server
+      const activeRejector = rejector
+      activeServer.on('upgrade', (req, socket, head) => {
+        if (socket.destroyed || socket.closed) return
+        if (!this.running || this.generation !== gen || this.server !== activeServer) {
+          socket.on('error', () => {})
+          try { socket.destroy() } catch {}
+          return
+        }
+        let pathname = ''
+        try {
+          pathname = new URL(req.url ?? '/', 'http://local').pathname
+        } catch {
+          activeRejector.reject(socket, 'HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n')
+          return
+        }
+        if (pathname !== LINK_PATH) {
+          activeRejector.reject(socket, 'HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n')
+          return
+        }
+        // DirectHostLink serves no /web/ page, so any browser-supplied Origin is refused
+        // to prevent DNS-rebinding or cross-origin pages from probing the local listener.
+        if (req.headers.origin !== undefined) {
+          activeRejector.reject(socket, 'HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n')
+          return
+        }
+        const address = req.socket.remoteAddress ?? 'unknown'
+        if (!this.admitPhysicalSocket(address)) {
+          const status = this.physicalSockets.size >= this.maxPhysicalSockets() ? '503 Service Unavailable' : '429 Too Many Requests'
+          activeRejector.reject(socket, `HTTP/1.1 ${status}\r\nConnection: close\r\n\r\n`)
+          return
+        }
+        if (socket.destroyed || socket.closed) return
+        const record: PhysicalSocket = { socket, address, openedAt: Date.now(), admissionOverdraft: false, generation: gen }
+        this.physicalSockets.add(record)
+        this.socketsByAddr.set(address, (this.socketsByAddr.get(address) ?? 0) + 1)
+        socket.once('close', () => this.releasePhysicalSocket(record))
+        activeWss.handleUpgrade(req, socket, head, ws => {
+          if (!this.running || this.generation !== gen || this.server !== activeServer) {
+            this.releasePhysicalSocket(record)
+            try { ws.terminate() } catch {}
+            return
+          }
+          this.acceptPeer(ws, address, record)
+        })
+      })
 
-    this.wss = wss
-    this.server = server
+      this.wss = activeWss
+      this.server = activeServer
+      this.upgradeRejector = activeRejector
 
-    await new Promise<void>((resolve, reject) => {
-      const cleanup = (): void => {
-        server.off('error', onError)
-        server.off('listening', onListening)
-        server.off('close', onClose)
-      }
-      const onError = (error: Error): void => {
-        cleanup()
-        reject(error)
-      }
-      const onListening = (): void => {
-        cleanup()
-        resolve()
-      }
-      const onClose = (): void => {
-        cleanup()
-        resolve()
-      }
-      server.once('error', onError)
-      server.once('listening', onListening)
-      server.once('close', onClose)
-      server.listen(this.options.port, this.options.host)
-    })
+      await new Promise<void>((resolve, reject) => {
+        const cleanup = (): void => {
+          activeServer.off('error', onError)
+          activeServer.off('listening', onListening)
+          activeServer.off('close', onClose)
+        }
+        const onError = (error: Error): void => {
+          cleanup()
+          reject(error)
+        }
+        const onListening = (): void => {
+          cleanup()
+          resolve()
+        }
+        const onClose = (): void => {
+          cleanup()
+          resolve()
+        }
+        activeServer.once('error', onError)
+        activeServer.once('listening', onListening)
+        activeServer.once('close', onClose)
+        activeServer.listen(this.options.port, this.options.host)
+      })
 
-    if (!this.running || !server.listening) {
-      this.cleanupServerOnFailure()
-      return
+      if (!this.running || this.generation !== gen || this.server !== activeServer || !activeServer.listening) {
+        this.cleanupListener(gen, activeServer, activeWss, activeRejector)
+        return
+      }
+
+      const addr = activeServer.address() as AddressInfo
+      this.boundHost = addr.address
+      this.boundPort = addr.port
+      this.heartbeat = setInterval(() => this.beat(), HEARTBEAT_MS)
+      this.heartbeat.unref()
+      this.lastError = undefined
+      this.setStatus('online')
+    } catch (error: unknown) {
+      this.cleanupListener(gen, server, wss, rejector)
+      if (!this.running || this.generation !== gen) return
+      this.running = false
+      this.lastError = error instanceof Error ? error.message : String(error)
+      this.setStatus('offline')
     }
-
-    const addr = server.address() as AddressInfo
-    this.boundHost = addr.address
-    this.boundPort = addr.port
-    this.heartbeat = setInterval(() => this.beat(), HEARTBEAT_MS)
-    this.heartbeat.unref()
-    this.lastError = undefined
-    this.setStatus('online')
   }
 
   private beat(): void {
@@ -517,6 +611,7 @@ export class DirectHostLink {
       ws,
       address,
       helloDone: false,
+      binaryRelay: false,
       lastPong: Date.now(),
       acceptedAt: record.openedAt,
       retired: false,
@@ -541,7 +636,13 @@ export class DirectHostLink {
   private onPeerMessage(peer: ClientPeer, raw: RawData, isBinary: boolean): void {
     if (peer.retired || !this.peers.has(peer)) return
     try {
-      if (isBinary) throw new DirectError('INVALID_MESSAGE', 'Control frames must be text JSON.')
+      if (isBinary) {
+        if (!peer.helloDone || !peer.binaryRelay || peer.tunnel === undefined || !peer.tunnel.binaryRelay) {
+          throw new DirectError('INVALID_MESSAGE', 'Control frames must be text JSON.')
+        }
+        this.handleBinaryRelay(peer.tunnel, rawToUint8Array(raw))
+        return
+      }
       const text = typeof raw === 'string' ? raw : Buffer.isBuffer(raw) ? raw.toString('utf8') : Buffer.concat(raw as Buffer[]).toString('utf8')
       const frame = decodeControlFrame(text, LIMITS)
       if (!peer.helloDone) {
@@ -575,9 +676,11 @@ export class DirectHostLink {
     try { validKey = typeof identityKey === 'string' && typeof deviceId === 'string' && deviceIdFor(identityKey) === deviceId } catch {}
     if (!validKey) throw new DirectError('AUTH_INVALID', 'Invalid device identity.')
 
+    const hasBinaryRelay = payload.capabilities.includes(RELAY_BINARY_CAPABILITY)
     peer.deviceId = deviceId
     peer.identityKey = identityKey
     peer.helloDone = true
+    peer.binaryRelay = hasBinaryRelay
     if (peer.helloTimer !== undefined) {
       clearTimeout(peer.helloTimer)
       peer.helloTimer = undefined
@@ -597,7 +700,7 @@ export class DirectHostLink {
       heartbeatIntervalMs: HEARTBEAT_MS,
       maxControlFrameBytes: MAX_CONTROL_FRAME_BYTES,
       maxRelayFrameBytes: MAX_RELAY_FRAME_BYTES,
-      capabilities: [RELAY_CAPABILITY],
+      capabilities: hasBinaryRelay ? [RELAY_CAPABILITY, RELAY_BINARY_CAPABILITY] : [RELAY_CAPABILITY],
       authMode: 'off',
     } satisfies HelloAckPayload)
   }
@@ -661,8 +764,14 @@ export class DirectHostLink {
     }
     this.makePendingRoom(clientDeviceId)
     const { identity } = this.options
+    const idBytes = peer.binaryRelay ? uuidToBytes(connectionId) : undefined
+    const idHex = idBytes === undefined ? undefined : uuidBytesToHex(idBytes)
     const tunnel: DirectTunnel = {
       connectionId,
+      connectionIdBytes: idBytes,
+      connectionIdHex: idHex,
+      binaryRelay: idBytes !== undefined,
+      binaryRpc: false,
       ws: peer.ws,
       deviceId: clientDeviceId,
       identityKey: clientIdentityKey,
@@ -691,7 +800,7 @@ export class DirectHostLink {
     }
     peer.tunnel = tunnel
     this.pendingTunnels.set(connectionId, tunnel)
-    this.sendControl(peer.ws, 'connect.accepted', { connectionId })
+    this.sendControl(peer.ws, 'connect.accepted', { connectionId, ...(tunnel.binaryRelay ? { binary: true } : {}) })
   }
 
   private async handleHandshake(tunnel: DirectTunnel, payload: Partial<SecureHandshakePayload>): Promise<void> {
@@ -712,7 +821,12 @@ export class DirectHostLink {
       }
       if (this.pendingTunnels.get(tunnel.connectionId) !== tunnel) return
       if (!allowed) throw new DirectError('NOT_PAIRED', 'The phone is not paired.')
-      const reply = tunnel.noise.writeHandshake(encodeHandshakeHello(this.options.name === undefined ? {} : { name: this.options.name }))
+      tunnel.binaryRpc = hello.features?.includes(BINARY_RPC_FEATURE) === true
+      const replyHello: HandshakeHello = {
+        ...(this.options.name === undefined ? {} : { name: this.options.name }),
+        ...(tunnel.binaryRpc ? { features: [BINARY_RPC_FEATURE] } : {}),
+      }
+      const reply = tunnel.noise.writeHandshake(encodeHandshakeHello(replyHello))
       if (tunnel.handshakeTimer !== undefined) {
         clearTimeout(tunnel.handshakeTimer)
         tunnel.handshakeTimer = undefined
@@ -737,6 +851,21 @@ export class DirectHostLink {
     }
   }
 
+  private handleBinaryRelay(tunnel: DirectTunnel, bytes: Uint8Array): void {
+    if (tunnel.stage !== 'ready' || tunnel.connectionIdHex === undefined) {
+      throw new DirectError('INVALID_MESSAGE', 'Binary relay frame received before tunnel was ready.')
+    }
+    const decoded = decodeBinaryRelayFrame(bytes, LIMITS)
+    if (decoded.connectionIdHex !== tunnel.connectionIdHex || decoded.counter <= tunnel.lastCounter) {
+      throw new DirectError('INVALID_MESSAGE', 'Binary relay frame out of order.')
+    }
+    tunnel.lastCounter = decoded.counter
+    const plain = tunnel.incoming.decode(tunnel.noise.decrypt(decoded.ciphertext))
+    if (plain === undefined) return
+    const { message, binary } = decodeMessageWithBinary(plain)
+    void this.serve(tunnel, message, binary)
+  }
+
   private handleRelay(tunnel: DirectTunnel, payload: Partial<RelayPayload>): void {
     if (tunnel.stage !== 'ready' || !Number.isSafeInteger(payload.counter) || payload.counter! <= tunnel.lastCounter
       || typeof payload.ciphertext !== 'string') {
@@ -745,14 +874,16 @@ export class DirectHostLink {
     tunnel.lastCounter = payload.counter!
     const plain = tunnel.incoming.decode(tunnel.noise.decrypt(fromBase64Url(payload.ciphertext)))
     if (plain === undefined) return
-    void this.serve(tunnel, decodeMessage(plain))
+    const { message, binary } = decodeMessageWithBinary(plain)
+    void this.serve(tunnel, message, binary)
   }
 
-  private async serve(tunnel: DirectTunnel, message: RemoteMessage): Promise<void> {
+  private async serve(tunnel: DirectTunnel, message: RemoteMessage, binary?: Uint8Array): Promise<void> {
     if (message.type !== 'rpc.request' || tunnel.calls.has(message.id)) return
     const { method, params } = message.payload as Partial<RpcRequestPayload>
     const requestId = message.id
     let reply: RemoteMessage
+    let replyBinary: Uint8Array | undefined
     if (typeof method !== 'string' || method.length === 0) {
       reply = createMessage('rpc.error', { requestId, code: 'INVALID_REQUEST', message: 'The call has no method.' })
     } else if (tunnel.calls.size >= MAX_CALLS_PER_TUNNEL) {
@@ -761,8 +892,18 @@ export class DirectHostLink {
       const controller = new AbortController()
       tunnel.calls.set(requestId, controller)
       try {
-        const result = await this.options.handle(method, params, { deviceId: tunnel.deviceId, signal: controller.signal })
-        reply = createMessage('rpc.response', { requestId, result: result ?? null })
+        const rawResult = await this.options.handle(method, params, {
+          deviceId: tunnel.deviceId,
+          signal: controller.signal,
+          ...(binary !== undefined ? { binary } : {}),
+          supportsBinary: tunnel.binaryRpc,
+        })
+        if (isBinaryReply(rawResult) && tunnel.binaryRpc) {
+          reply = createMessage('rpc.response', { requestId, result: rawResult.value ?? null })
+          replyBinary = rawResult.binary
+        } else {
+          reply = createMessage('rpc.response', { requestId, result: (isBinaryReply(rawResult) ? rawResult.value : rawResult) ?? null })
+        }
       } catch (error) {
         const code = typeof (error as { code?: unknown })?.code === 'string' ? (error as { code: string }).code : 'HOST_ERROR'
         reply = createMessage('rpc.error', { requestId, code, message: error instanceof Error ? error.message : String(error) })
@@ -772,7 +913,7 @@ export class DirectHostLink {
       if (controller.signal.aborted) return
     }
     if (this.tunnelFor(tunnel.connectionId) !== tunnel) return
-    await this.sendSecure(tunnel, encodeMessage(reply)).catch(() => this.dropTunnel(tunnel, 'SEND_FAILED'))
+    await this.sendSecure(tunnel, encodeMessage(reply, replyBinary)).catch(() => this.dropTunnel(tunnel, 'SEND_FAILED'))
   }
 
   private sendSecure(tunnel: DirectTunnel, data: Uint8Array): Promise<void> {
@@ -782,17 +923,26 @@ export class DirectHostLink {
           throw new Error('The tunnel closed.')
         }
         const ciphertext = tunnel.noise.encrypt(plaintext)
-        const frame = encodeControlFrame(createControlFrame('relay', {
-          connectionId: tunnel.connectionId,
-          targetDeviceId: tunnel.deviceId,
-          counter: tunnel.counter,
-          ciphertext: toBase64Url(ciphertext),
-        } satisfies RelayPayload), LIMITS)
-        await waitForRelayCapacity(tunnel.ws, utf8ByteLength(frame))
-        if (this.tunnelFor(tunnel.connectionId) !== tunnel || tunnel.ws.readyState !== WebSocket.OPEN) {
-          throw new Error('The tunnel closed.')
+        if (tunnel.binaryRelay && tunnel.connectionIdBytes !== undefined) {
+          const frame = encodeBinaryRelayFrame(tunnel.connectionIdBytes, tunnel.counter, ciphertext, LIMITS)
+          await waitForRelayCapacity(tunnel.ws, frame.byteLength)
+          if (this.tunnelFor(tunnel.connectionId) !== tunnel || tunnel.ws.readyState !== WebSocket.OPEN) {
+            throw new Error('The tunnel closed.')
+          }
+          tunnel.ws.send(frame, { binary: true })
+        } else {
+          const frame = encodeControlFrame(createControlFrame('relay', {
+            connectionId: tunnel.connectionId,
+            targetDeviceId: tunnel.deviceId,
+            counter: tunnel.counter,
+            ciphertext: toBase64Url(ciphertext),
+          } satisfies RelayPayload), LIMITS)
+          await waitForRelayCapacity(tunnel.ws, utf8ByteLength(frame))
+          if (this.tunnelFor(tunnel.connectionId) !== tunnel || tunnel.ws.readyState !== WebSocket.OPEN) {
+            throw new Error('The tunnel closed.')
+          }
+          tunnel.ws.send(frame)
         }
-        tunnel.ws.send(frame)
         tunnel.counter += 1
       }
     })
@@ -862,6 +1012,12 @@ export class DirectHostLink {
     if (ws.readyState !== WebSocket.OPEN) throw new Error('The client connection is not open.')
     ws.send(encodeControlFrame(createControlFrame(type, payload), LIMITS))
   }
+}
+
+function rawToUint8Array(raw: RawData): Uint8Array {
+  if (raw instanceof Uint8Array) return raw
+  if (raw instanceof ArrayBuffer) return new Uint8Array(raw)
+  return Buffer.concat(raw)
 }
 
 function positiveLimit(value: number | undefined, fallback: number): number {

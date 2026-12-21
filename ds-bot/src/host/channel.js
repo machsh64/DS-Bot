@@ -6,21 +6,30 @@ import { install as installBtw } from './btw.js'
 import { install as installSide } from './side.js'
 import { handoffReply, partsRoutes, questionReply, viewReply } from './parts.js'
 import { threadCurrentOfPart, threadOfPart } from './threads.js'
-import { validateViewAnswer } from 'deep-view/core'
+import { validateViewAnswer } from '../deep-view/core.js'
 import { validateOnePasswordConfig } from './secret-providers/onepassword.js'
 import { splitRef } from './text.js'
-import { BACKGROUND_AFTER_MAX_SEC, COLORS, EXTRA_COLORS, MAX_USAGE_MODEL_COLORS, ROUTE } from './constants.js'
+import { BACKGROUND_AFTER_MAX_SEC, COLORS, EXTRA_COLORS, MAX_USAGE_MODEL_COLORS, ROUTE, SEND_CONFIRM_CLAIM_WAIT_MS, SEND_CONFIRM_REMOTE_WAIT_MS, SEND_CONFIRM_WAIT_MS, safeSendConfirmErrorCode } from './constants.js'
 import { presentedFileName } from '../shared/group-replies.js'
 import { COMPUTER_APPEARANCE_FIELDS } from '../shared/appearance.js'
 import { listClassicSubagents, readClassicTrace } from './classic-session.js'
-import { errorCode } from './errors.js'
+import { SESSION_OBSERVATION_ABORT_MESSAGE, errorCode, isSessionObservationAbort } from './errors.js'
 import { windowError } from './session-follow.js'
+import { createStagedUploads } from './staged-uploads.js'
 import { createChannelRegistry } from './channel-registry.js'
 import { cloudAuthRoutes } from './cloud-auth.js'
 import { diagnosticsRoutes } from './diagnostics.js'
 import { phoneRoutes } from './phone.js'
+import { providerRoutes } from './providers.js'
 import { telemetryRoutes } from './telemetry.js'
+import { mcpCallsRoutes } from './mcp-calls.js'
 import { sideAppRoutes } from './side-app.js'
+import { localAgentAccountRoutes } from './local-agents/index.js'
+import { xaiPlanRoutes } from './xai-plan.js'
+import { scheduleScriptRoutes } from './script-schedules.js'
+import { REMOTE_CORRUPT_SESSION_MESSAGE } from '../shared/session-corruption.js'
+import { sessionRecoveryRoutes } from './session-recovery.js'
+import { inboxRoutes } from './inbox.js'
 
 // Remaining inline `switch (endpoint)` cases in `handle()` below. Kept in exact parity with
 // the AST of `switch (endpoint)` (guarded by `test/channel-registry.test.js`) and ratcheted
@@ -72,7 +81,7 @@ export const PREFIX_CHANNEL_ROUTES = Object.freeze([
     names: Object.freeze([
       'set-enabled', 'cursor-wait', 'set-level', 'revoke-app', 'provider-retry', 'system-status',
       'permission', 'open-settings', 'stop', 'takeover', 'handback', 'allow-foreground',
-      'user-active', 'shot', 'app-answer', 'hold-answer',
+      'user-active', 'shot', 'target-icon', 'app-answer', 'hold-answer',
     ]),
   }),
   Object.freeze({
@@ -110,7 +119,7 @@ export const PREFIX_CHANNEL_ROUTES = Object.freeze([
     names: Object.freeze([
       'list', 'catalog-refresh', 'install', 'toggle', 'remove', 'update',
       'slot-set', 'bot-toggle', 'consent', 'custom-save', 'custom-remove',
-      'source-save', 'source-remove', 'retry', 'versions', 'detail',
+      'source-save', 'source-remove', 'retry', 'versions', 'detail', 'surface',
     ]),
   }),
   Object.freeze({
@@ -247,18 +256,18 @@ export function install(rt) {
     return LANGUAGES[lower] ?? LANGUAGES[lower.split('-')[0]] ?? uiLocale
   }
 
-  // Photos and files staged by `stage-image` / `stage-file`, kept until the message that names them is sent.
+  // Photos and files staged by `stage-image` / `stage-file` / `stage-upload-*`, kept until the message that names them is sent.
   const staged = new Map()
   const stagedFiles = new Map()
   const stagedTotalBytes = () => {
     let total = 0
-    for (const entry of staged.values()) total += entry.byteLength ?? 0
-    for (const entry of stagedFiles.values()) total += entry.byteLength ?? 0
+    for (const entry of staged.values()) if (!entry.path) total += entry.byteLength ?? 0
+    for (const entry of stagedFiles.values()) if (!entry.path) total += entry.byteLength ?? 0
     return total
   }
   const sweepStaged = (now = Date.now()) => {
-    for (const [id, entry] of staged) if (entry.at < now - STAGED_MS) staged.delete(id)
-    for (const [id, entry] of stagedFiles) if (entry.at < now - STAGED_MS) stagedFiles.delete(id)
+    for (const [id, entry] of staged) if (entry.at < now - STAGED_MS) { staged.delete(id); entry.dispose?.() }
+    for (const [id, entry] of stagedFiles) if (entry.at < now - STAGED_MS) { stagedFiles.delete(id); entry.dispose?.() }
   }
   const evictOldestStaged = () => {
     const oldestImg = staged.entries().next().value
@@ -266,25 +275,57 @@ export function install(rt) {
     if (oldestImg === undefined && oldestFile === undefined) return false
     if (oldestFile === undefined || (oldestImg !== undefined && oldestImg[1].at <= oldestFile[1].at)) {
       staged.delete(oldestImg[0])
+      oldestImg[1].dispose?.()
     } else {
       stagedFiles.delete(oldestFile[0])
+      oldestFile[1].dispose?.()
     }
     return true
   }
   const pruneStaged = (map, incomingBytes, now) => {
     sweepStaged(now)
     while (map.size >= STAGED_MAX_ENTRIES) {
-      const oldest = map.keys().next().value
+      const oldest = map.entries().next().value
       if (oldest === undefined) break
-      map.delete(oldest)
+      map.delete(oldest[0])
+      oldest[1].dispose?.()
     }
     while (stagedTotalBytes() + incomingBytes > STAGED_TOTAL_MAX && evictOldestStaged()) { /* evict oldest across both maps */ }
   }
+  const maxImageBytesOf = () => {
+    const hostImageMax = ctx.get?.('attachments')?.imageLimits?.maxImageBytes
+    return Number.isFinite(hostImageMax) && hostImageMax > 0
+      ? Math.min(hostImageMax, STAGED_FILE_MAX)
+      : STAGED_FILE_MAX
+  }
+  const stagedUploads = createStagedUploads({
+    staged,
+    stagedFiles,
+    stagedTypes: STAGED_TYPES,
+    uploadFileMax: UPLOAD_FILE_MAX,
+    maxImageBytesOf,
+    sanitizeFileName,
+    decodeCanonicalBase64,
+    hasFileUploads: () => typeof ctx.get?.('fileUploads')?.uploadStream === 'function',
+    pruneStaged,
+    sweepStaged,
+  })
   const ok = value => ({ ok: true, value })
   const fail = (message, code = 'bot/error', details = {}) => ({ ok: false, error: { code, message, details } })
   // Models come from DSH, not state.json, so a provider added on the Models pages of Settings
   // changes the view without a new revision.
-  const modelsKey = () => `${rt.cachedCatalog().map(entry => `${entry.ref}${entry.needsKey ? '!' : ''}${entry.reasoning ? `:${JSON.stringify(entry.reasoning)}` : ''}`).join(',')}|${rt.cachedDefault() ?? ''}`
+  let cachedModelsKeyCatalog
+  let cachedModelsKeyDefault
+  let cachedModelsKeyStr = ''
+  const modelsKey = () => {
+    const catalog = rt.cachedCatalog()
+    const def = rt.cachedDefault() ?? ''
+    if (catalog === cachedModelsKeyCatalog && def === cachedModelsKeyDefault) return cachedModelsKeyStr
+    cachedModelsKeyCatalog = catalog
+    cachedModelsKeyDefault = def
+    cachedModelsKeyStr = `${catalog.map(entry => `${entry.ref}${entry.needsKey ? '!' : ''}${entry.reasoning ? `:${JSON.stringify(entry.reasoning)}` : ''}`).join(',')}|${def}`
+    return cachedModelsKeyStr
+  }
   const publicCards = (cards, decorate) => Object.fromEntries(Object.entries(cards ?? {}).map(([sessionId, raw]) => {
     const { imOrigin: _imOrigin, ...card } = raw
     const extra = decorate?.(sessionId, raw)
@@ -561,6 +602,7 @@ export function install(rt) {
       return imWithheld === undefined ? undefined : { imWithheld }
     }),
     views: publicCards(state.views),
+    resolvedViews: state.resolvedViews ?? {},
     closedCards: state.closedCards ?? {},
     // Aside answers of each Bot's current part, newest first. Not part of the
     // model-visible history; earlier parts send their cards on their own pages.
@@ -623,6 +665,8 @@ export function install(rt) {
     memory: rt.memoryEnabled !== false,
     memoryReview: rt.memoryReviewEnabled?.() === true,
     memoryReviewAvailable: rt.memoryEnabled === true && rt.config?.memoryReview !== false,
+    learningEnabled: rt.learningEnabled?.() === true,
+    learningAvailable: rt.learningAvailable?.() === true,
     // Set while another dsh host holds the team (store.js): why this one cannot change it.
     readOnly: rt.readOnly() ?? null,
     // IM connections (settings → IM): one per chat-app bot the user added.
@@ -637,66 +681,76 @@ export function install(rt) {
   // running; `work`: per Bot, the turn it runs and its tool; per group, the members whose
   // turn there runs; the approvals waiting; per Bot, who it waits for to hand back work;
   // and per Session, when its running turn began.
-  const live = () => readOnlyLiveOverlay({
-    secretStore: rt.secretStoreStatus(),
-    secrets: rt.secretsView(),
-    activity: rt.activityView(),
-    work: { bots: rt.workView(), agents: rt.agentWorkView?.() ?? {}, rooms: rt.roomWorkView(), delegations: rt.roomDelegationsView?.() ?? {}, activeRooms: Object.values(state.rooms ?? {}).filter(room => rt.roomActive?.(room.id) === true).map(room => room.id), approvals: rt.approvalsView(), waiting: rt.waitingView?.() ?? {}, paused: rt.pausedWorksView?.() ?? [], turns: rt.turnsView?.() ?? {}, steered: rt.steeredView?.() ?? {}, canBackground: rt.canBackgroundView?.() ?? {} },
-    memoryNews: rt.memoryNews(),
-    memoryReviews: rt.memoryReviews(),
-    learning: rt.learningView(),
-    learningSettled: rt.learningSettledView(),
-    connectors: rt.connectorsView(),
-    capabilityStatuses: rt.capabilityStatusesView(),
-    phone: rt.phoneView(),
-    cloudAuth: rt.cloudAuthView?.() ?? null,
-    api: rt.apiView?.() ?? null,
-    imStatus: rt.imStatusView?.() ?? {},
-    imVia: rt.imViaView?.() ?? {},
-    apiVia: rt.apiViaView?.() ?? {},
-    // Why this host cannot write the team, or null. It changes without a save — the
-    // other dsh can quit while this window stays open and this host takes the lock
-    // over — so a window learns that it may write again without a reload.
-    readOnly: rt.readOnly() ?? null,
-    // Computer use live state: per-Bot control, leases, pending app cards and holds.
-    // Named apart from the state view's `computer`: the live answer merges into the
-    // same object and would wipe its `enabled` and `provider` fields.
-    computerLive: rt.computerLive?.() ?? {},
-    // Browser holds (handoffs and takeovers) change without bumping state.revision,
-    // so they ride on live() to reconcile unchanged-revision polls.
-    browserHolds: rt.browserChannel?.holdSnapshot?.() ?? {},
-    // Everything across the team that waits on the user (inbox.js): one list for the
-    // sidebar, the inbox page, the phone and notifications.
-    inbox: rt.inboxView?.() ?? null,
-    // Plugin runtime summary (active slots, restart status, installed count) updates
-    // asynchronously as slots reconcile, so it rides on live().
-    plugins: rt.pluginsSummary?.() ?? null,
-    // Whether DSH's speech-to-text controller (Voice Input plugin) is active on this host.
-    speech: Boolean(ctx.get?.('speechController')),
-    // Pending DSH user-questions & plan-review requests (Classic sessions & own-window fallback).
-    userQuestions: rt.userQuestionsView?.() ?? [],
-    // User-authored queued messages per active Session (`next-turn` inbox).
-    sessionQueues: rt.sessionQueuesView?.() ?? {},
-    // Per-Bot own-chat tail metadata (lastAt, lastBotAt, latestTurn, preview) changes on
-    // normal turns and stopped retries without bumping state.revision, so it rides on live()
-    // for unchanged-revision mobile polls. Empty sessions stay omitted so cold fillTail
-    // resolving `{ lastAt: 0, preview: '' }` never churns liveKey.
-    botTails: Object.fromEntries(Object.values(state.bots).flatMap((bot) => {
-      const entry = botTailOf(bot.id)
-      const hasData = (entry.lastAt ?? 0) > 0
-        || (entry.preview ?? '') !== ''
-        || entry.lastBotAt !== undefined
-        || entry.latestTurn !== undefined
-      return hasData ? [[bot.id, entry]] : []
-    })),
-    // True once until the user confirms or declines the telemetry privacy notice.
-    telemetryPrompt: rt.telemetry?.shouldPromptNotice?.() === true,
-    // Release notes state for local windows (excluded from remote/relay payloads).
-    releaseNotes: rt.releaseNotesView?.() ?? null,
-    // Side App opens no window has claimed yet. An open appears when a tool call ends,
-    // with no revision bump, so it rides on the live fields.
-    sideAppOpens: rt.sideAppOpensView?.() ?? {},
-  })
+  const live = () => {
+    const approvals = rt.approvalsView()
+    const paused = rt.pausedWorksView?.() ?? []
+    const learning = rt.learningView()
+    const computerLive = rt.computerLive?.() ?? {}
+    const browserHolds = rt.browserChannel?.holdSnapshot?.() ?? {}
+    return readOnlyLiveOverlay({
+      secretStore: rt.secretStoreStatus(),
+      secrets: rt.secretsView(),
+      activity: rt.activityView(),
+      work: { bots: rt.workView(), agents: rt.agentWorkView?.() ?? {}, rooms: rt.roomWorkView(), delegations: rt.roomDelegationsView?.() ?? {}, activeRooms: Object.values(state.rooms ?? {}).filter(room => rt.roomActive?.(room.id) === true).map(room => room.id), approvals, waiting: rt.waitingView?.() ?? {}, paused, turns: rt.turnsView?.() ?? {}, steered: rt.steeredView?.() ?? {}, canBackground: rt.canBackgroundView?.() ?? {} },
+      memoryNews: rt.memoryNews(),
+      memoryReviews: rt.memoryReviews(),
+      learning,
+      learningSettled: rt.learningSettledView(),
+      connectors: rt.connectorsView(),
+      capabilityStatuses: rt.capabilityStatusesView(),
+      phone: rt.phoneView(),
+      cloudAuth: rt.cloudAuthView?.() ?? null,
+      api: rt.apiView?.() ?? null,
+      imStatus: rt.imStatusView?.() ?? {},
+      imVia: rt.imViaView?.() ?? {},
+      apiVia: rt.apiViaView?.() ?? {},
+      // Why this host cannot write the team, or null. It changes without a save — the
+      // other dsh can quit while this window stays open and this host takes the lock
+      // over — so a window learns that it may write again without a reload.
+      readOnly: rt.readOnly() ?? null,
+      // Computer use live state: per-Bot control, leases, pending app cards and holds.
+      // Named apart from the state view's `computer`: the live answer merges into the
+      // same object and would wipe its `enabled` and `provider` fields.
+      computerLive,
+      // Browser holds (handoffs and takeovers) change without bumping state.revision,
+      // so they ride on live() to reconcile unchanged-revision polls.
+      browserHolds,
+      // Everything across the team that waits on the user (inbox.js): one list for the
+      // sidebar, the inbox page, the phone and notifications. Share precomputed subviews
+      // so live() never evaluates approvals/learning/computer/browserHolds twice.
+      inbox: rt.inboxView?.({ approvals, computerLive, browserHolds, learning }) ?? null,
+      // Plugin runtime summary (active slots, restart status, installed count) updates
+      // asynchronously as slots reconcile, so it rides on live().
+      plugins: rt.pluginsSummary?.() ?? null,
+      // Whether DSH's speech-to-text controller (Voice Input plugin) is active on this host.
+      speech: Boolean(ctx.get?.('speechController')),
+      // Pending DSH user-questions & plan-review requests (Classic sessions & own-window fallback).
+      userQuestions: rt.userQuestionsView?.() ?? [],
+      // User-authored queued messages per active Session (`next-turn` inbox).
+      sessionQueues: rt.sessionQueuesView?.() ?? {},
+      // Per-Bot own-chat tail metadata (lastAt, lastBotAt, latestTurn, preview) changes on
+      // normal turns and stopped retries without bumping state.revision, so it rides on live()
+      // for unchanged-revision mobile polls. Empty sessions stay omitted so cold fillTail
+      // resolving `{ lastAt: 0, preview: '' }` never churns liveKey.
+      botTails: Object.fromEntries(Object.values(state.bots).flatMap((bot) => {
+        const entry = botTailOf(bot.id)
+        const hasData = (entry.lastAt ?? 0) > 0
+          || (entry.preview ?? '') !== ''
+          || entry.lastBotAt !== undefined
+          || entry.latestTurn !== undefined
+        return hasData ? [[bot.id, entry]] : []
+      })),
+      // True once until the user confirms or declines the telemetry privacy notice.
+      telemetryPrompt: rt.telemetry?.shouldPromptNotice?.() === true,
+      // Release notes state for local windows (excluded from remote/relay payloads).
+      releaseNotes: rt.releaseNotesView?.() ?? null,
+      // Side App opens no window has claimed yet. An open appears when a tool call ends,
+      // with no revision bump, so it rides on the live fields.
+      sideAppOpens: rt.sideAppOpensView?.() ?? {},
+      // Local-only quarantine records for corrupt v4 session logs (stripped from remoteLive).
+      corruptSessions: rt.corruptSessionsView?.() ?? {},
+    })
+  }
   // The live fields' sources are spread across the host with no single change
   // counter, so the serialized answer itself is the detector: a poll whose `live`
   // still names it gets only the key back, not the fields again. The key carries
@@ -727,12 +781,41 @@ export function install(rt) {
   const registerChannelRoutes = (domain, routes) => registry.register(domain, routes)
 
   // Explicit single-place composition of domain route tables (#3140 Step 2).
+  const unwrapStagedResult = (res) => {
+    if (res?.ok === true) return res.value
+    const err = new Error(res?.error?.message ?? 'Upload failed')
+    err.code = res?.error?.code ?? 'bot/error'
+    if (res?.error?.details !== undefined) err.details = res.error.details
+    throw err
+  }
   registerChannelRoutes('diagnostics', diagnosticsRoutes(rt))
   registerChannelRoutes('telemetry', telemetryRoutes(rt))
+  registerChannelRoutes('mcp-calls', mcpCallsRoutes(rt))
+  registerChannelRoutes('sidebar', {
+    'pin-order': {
+      handler: async ({ body }) => {
+        await rt.load()
+        await rt.reorderPinned(body)
+        return view()
+      },
+    },
+  })
   registerChannelRoutes('side-app', sideAppRoutes(rt))
   registerChannelRoutes('cloud-auth', cloudAuthRoutes(rt))
+  registerChannelRoutes('staged-uploads', {
+    'stage-upload-start': { handler: async ({ body, meta }) => unwrapStagedResult(await stagedUploads.start(body, meta)) },
+    'stage-upload-chunk': { handler: async ({ body, meta }) => unwrapStagedResult(await stagedUploads.chunk(body, meta)) },
+    'stage-upload-finish': { handler: async ({ body, meta }) => unwrapStagedResult(await stagedUploads.finish(body, meta)) },
+    'stage-upload-abort': { handler: async ({ body, meta }) => unwrapStagedResult(await stagedUploads.abort(body, meta)) },
+  })
+  registerChannelRoutes('xai-plan', xaiPlanRoutes(rt))
   registerChannelRoutes('phone', phoneRoutes(rt))
+  registerChannelRoutes('local-agent-accounts', localAgentAccountRoutes(rt))
+  registerChannelRoutes('providers', providerRoutes(rt))
   registerChannelRoutes('parts', partsRoutes(rt))
+  registerChannelRoutes('script-schedules', scheduleScriptRoutes(rt))
+  registerChannelRoutes('inbox', inboxRoutes(rt))
+  registerChannelRoutes('session-recovery', sessionRecoveryRoutes(rt))
 
   const modelRequests = { approvalModel: 0, defaultBotModel: 0, memoryReviewModel: 0 }
 
@@ -772,6 +855,7 @@ export function install(rt) {
       throw error
     }
     if (before.memoryReview !== state.prefs.memoryReview) rt.memoryReviewChanged?.()
+    if (before.learning !== state.prefs.learning) rt.learningChanged?.()
     // The appearance and the user themes (appearance.js); a picture a change stops using is removed later.
     await rt.save()
     if (secretChanges.secretShellModeChanged || secretChanges.secretProvidersChanged) {
@@ -882,6 +966,11 @@ export function install(rt) {
       if (body.memoryReview === false) state.prefs.memoryReview = false
       else if (body.memoryReview === true) delete state.prefs.memoryReview
       else throw invalid('Automatic memory review must be on or off')
+    }
+    if (body.learning !== undefined) {
+      if (body.learning === false) state.prefs.learning = false
+      else if (body.learning === true) delete state.prefs.learning
+      else throw invalid('Automatic learning must be on or off')
     }
     if (body.memoryReviewModel !== undefined && requests.memoryReviewModel === modelRequests.memoryReviewModel) {
       if (memoryReviewModel === undefined) delete state.prefs.memoryReviewModel
@@ -1002,7 +1091,7 @@ export function install(rt) {
           await rt.prepareStateCatalog()
           await rt.loadSecrets()
           const answer = liveAnswer()
-          const { api: _, telemetryPrompt: _tp, releaseNotes: _rn, userQuestions: _uq, sessionQueues: _sq, sideAppOpens: _sao, ...remoteLive } = answer.value
+          const { api: _, telemetryPrompt: _tp, releaseNotes: _rn, userQuestions: _uq, sessionQueues: _sq, sideAppOpens: _sao, corruptSessions: _cs, ...remoteLive } = answer.value
           const liveValue = remote
             ? {
               ...remoteLive,
@@ -1197,7 +1286,7 @@ export function install(rt) {
           return ok(rt.groupRelayReplies(body.sessionId, body.preview))
         case 'create-bot': {
           await rt.bootstrap()
-          const bot = await rt.createBot({ name: body.name, role: body.role, color: body.color, instructions: body.instructions, brief: body.brief, avatar: body.avatar, model: body.model, effort: body.effort, workDir: body.workDir, agentPreset: body.agentPreset, section: body.section, sectionId: body.sectionId })
+          const bot = await rt.createBot({ name: body.name, role: body.role, color: body.color, instructions: body.instructions, brief: body.brief, avatar: body.avatar, model: body.model, effort: body.effort, workDir: body.workDir, extraDirs: body.extraDirs, agentPreset: body.agentPreset, section: body.section, sectionId: body.sectionId })
           return ok(bot)
         }
         case 'update-bot':
@@ -1224,6 +1313,7 @@ export function install(rt) {
         // The repair card's Retry, once the user fixed what failed the Bot's turn.
         case 'resume': {
           await rt.load()
+          if (rt.readOnly?.() !== undefined) return fail(rt.readOnly(), 'bot/read-only')
           const bot = rt.botOf(String(body.botId ?? ''))
           if (bot === undefined) return fail('Unknown Bot', 'bot/not-found')
           await rt.resumeBot(bot, {
@@ -1393,19 +1483,12 @@ export function install(rt) {
           }
           await rt.answerApproval(body.id, body.choice)
           return ok(true)
-        // A stop that fails partway still parks the goal, or it wakes the admin again.
+        // Stopping parks the active goal synchronously at stop entry (inside stopMemberWork /
+        // stopRoomWork) so partial failures still park it, while post-stop messages are never overwritten.
         case 'stop-member-work':
-          try {
-            return ok(await rt.stopMemberWork(String(body.roomId ?? ''), String(body.botId ?? '')))
-          } finally {
-            rt.goalUserStopped?.(String(body.roomId ?? ''))
-          }
+          return ok(await rt.stopMemberWork(String(body.roomId ?? ''), String(body.botId ?? '')))
         case 'stop-room-work':
-          try {
-            return ok(await rt.stopRoomWork(String(body.roomId ?? '')))
-          } finally {
-            rt.goalUserStopped?.(String(body.roomId ?? ''))
-          }
+          return ok(await rt.stopRoomWork(String(body.roomId ?? '')))
         case 'goal-draft': {
           await rt.load()
           const result = await rt.goalDraft(String(body.roomId ?? ''), body.text)
@@ -1557,21 +1640,23 @@ export function install(rt) {
         case 'notices':
         case 'avatar':
         case 'room-chat':
-        case 'file-download':
         case 'usage-summary':
         case 'memory-edit':
         case 'memory-add':
           await rt.load()
           return ok(await rt.mobileEndpoint(endpoint, body))
+        case 'file-download':
+          await rt.load()
+          return ok(await rt.mobileEndpoint(endpoint, body, { supportsBinary: meta?.supportsBinary === true }))
         case 'markdown-image':
           await rt.load()
-          return ok(await rt.mobileEndpoint(endpoint, body, { allowAgentArtifacts: !remote }))
+          return ok(await rt.mobileEndpoint(endpoint, body, { allowAgentArtifacts: !remote, supportsBinary: meta?.supportsBinary === true, remote }))
         case 'image':
           if (remote && body?.parent != null && String(body.parent).trim() !== '') {
             return fail('Session logs are read on the computer', 'bot/refused')
           }
           await rt.load()
-          return ok(await rt.mobileEndpoint(endpoint, body))
+          return ok(await rt.mobileEndpoint(endpoint, body, { supportsBinary: meta?.supportsBinary === true, remote }))
         case 'answer-question': {
           if (typeof body.sessionId !== 'string') return fail('Nothing to send', 'bot/invalid')
           await rt.load()
@@ -1605,7 +1690,7 @@ export function install(rt) {
           const byteLength = data.length
           pruneStaged(staged, byteLength, now)
           const id = randomUUID()
-          staged.set(id, { mediaType, data, byteLength, ...(name ? { name } : {}), at: now })
+          staged.set(id, { mediaType, data, byteLength, ...(name ? { name } : {}), at: now, ownerId: stagedUploads.resolveOwner(meta) })
           return ok({ id })
         }
         // Hold a file for the next `send` until `sendUser` resolves the receiving
@@ -1625,7 +1710,7 @@ export function install(rt) {
           const now = Date.now()
           pruneStaged(stagedFiles, decoded.bytes.length, now)
           const id = randomUUID()
-          stagedFiles.set(id, { name, bytes: decoded.bytes, byteLength: decoded.bytes.length, at: now })
+          stagedFiles.set(id, { name, bytes: decoded.bytes, byteLength: decoded.bytes.length, at: now, ownerId: stagedUploads.resolveOwner(meta) })
           return ok({ id })
         }
         case 'send': {
@@ -1636,11 +1721,22 @@ export function install(rt) {
           if (new Set(ids).size !== ids.length || new Set(fileIds).size !== fileIds.length) return fail('Duplicate attachment reference', 'bot/invalid')
           const callerRequestId = typeof body.requestId === 'string' && body.requestId.trim() !== '' ? body.requestId.trim() : undefined
           const requestId = callerRequestId ?? randomUUID()
+          const freshAttempt = body.fresh === true
+            && callerRequestId !== undefined
+            && !callerRequestId.startsWith('im:')
+            && !callerRequestId.startsWith('api:')
           const mode = body.mode === 'steer' ? 'steer' : 'queue'
-          sweepStaged(Date.now())
-          const images = ids.map(id => staged.get(id))
+          const ownerId = stagedUploads.resolveOwner(meta)
+          stagedUploads.sweep(Date.now())
+          const images = ids.map(id => {
+            const entry = staged.get(id)
+            return entry !== undefined && stagedUploads.ownerMatches(entry, ownerId) ? entry : undefined
+          })
           const missingImage = images.some(entry => entry === undefined)
-          const files = fileIds.map(id => stagedFiles.get(id))
+          const files = fileIds.map(id => {
+            const entry = stagedFiles.get(id)
+            return entry !== undefined && stagedUploads.ownerMatches(entry, ownerId) ? entry : undefined
+          })
           const missingFile = files.some(entry => entry === undefined)
           if (missingImage || missingFile) {
             if (callerRequestId !== undefined) {
@@ -1656,16 +1752,20 @@ export function install(rt) {
                 const confirmed = await confirmSendForHttp(
                   {
                     sessionId: admittedBefore.sessionId,
-                    requestId: callerRequestId,
+                    requestId: admittedBefore.requestId ?? callerRequestId,
                     durable: admittedBefore.durable === true,
                     userMessage: admittedBefore.userMessage === true,
                   },
                   callerRequestId,
                   body.sessionId,
+                  signal,
+                  { remote },
                 )
-                return isConfirmedDurableNow(confirmed)
-                  ? ok(true)
-                  : fail('The message could not be confirmed saved to disk. Retry with the same requestId.', 'bot/unavailable', { requestId: confirmed.requestId })
+                if (isConfirmedDurableNow(confirmed)) {
+                  notifySendConfirmed(confirmed, callerRequestId)
+                  return ok(true)
+                }
+                return unconfirmedSendFailure(confirmed, callerRequestId)
               }
             }
             return missingImage
@@ -1677,33 +1777,50 @@ export function install(rt) {
           const claimedFiles = fileIds.map((id, i) => [id, files[i]])
           for (const id of ids) staged.delete(id)
           for (const id of fileIds) stagedFiles.delete(id)
+          const disposeClaimed = () => {
+            for (const [, entry] of claimedImages) entry.dispose?.()
+            for (const [, entry] of claimedFiles) entry.dispose?.()
+          }
           const restoreClaimed = () => {
             const now = Date.now()
             for (const [id, entry] of claimedImages) {
               if (entry.at >= now - STAGED_MS && !staged.has(id)) {
-                pruneStaged(staged, entry.byteLength ?? entry.data?.length ?? 0, now)
+                pruneStaged(staged, entry.path ? 0 : (entry.byteLength ?? entry.data?.length ?? 0), now)
                 staged.set(id, entry)
+              } else {
+                entry.dispose?.()
               }
             }
             for (const [id, entry] of claimedFiles) {
               if (entry.at >= now - STAGED_MS && !stagedFiles.has(id)) {
-                pruneStaged(stagedFiles, entry.byteLength ?? entry.bytes?.length ?? 0, now)
+                pruneStaged(stagedFiles, entry.path ? 0 : (entry.byteLength ?? entry.bytes?.length ?? 0), now)
                 stagedFiles.set(id, entry)
+              } else {
+                entry.dispose?.()
               }
             }
           }
           let delivered
           try {
             await rt.load()
+            const imageBlocks = await Promise.all(images.map(async (entry) => ({
+              type: 'image',
+              mediaType: entry.mediaType,
+              data: await stagedUploads.loadStagedImage(entry),
+              ...(entry.name ? { name: entry.name } : {}),
+            })))
+            const rawTimeZone = typeof body.timeZone === 'string' ? body.timeZone.trim() : ''
             delivered = await rt.sendUser({
               sessionId: body.sessionId,
               requestId,
               callerSupplied: callerRequestId !== undefined,
+              freshAttempt,
               ownerComposer: meta?.ownerComposer === true,
               mode,
+              ...(rawTimeZone !== '' ? { timeZone: rawTimeZone } : {}),
               content: [
                 ...(text === '' ? [] : [{ type: 'text', text }]),
-                ...images.map(({ mediaType, data, name }) => ({ type: 'image', mediaType, data, ...(name ? { name } : {}) })),
+                ...imageBlocks,
               ],
               ...(files.length > 0 ? { files } : {}),
             })
@@ -1716,14 +1833,17 @@ export function install(rt) {
           // Restore only when the prompt was already admitted earlier or deferred before prompt.
           if (delivered?.alreadyAdmitted === true || delivered?.deferred === true) {
             restoreClaimed()
+          } else {
+            disposeClaimed()
           }
           if (delivered?.deferred === true) {
-            return fail('The message could not be confirmed saved to disk. Retry with the same requestId.', 'bot/unavailable', { requestId: delivered.requestId ?? requestId })
+            return fail('The message could not be confirmed saved to disk. Retry with the same requestId.', 'bot/unavailable', { requestId: callerRequestId ?? requestId })
           }
-          const confirmed = await confirmSendForHttp(delivered, requestId, body.sessionId)
+          const confirmed = await confirmSendForHttp(delivered, requestId, body.sessionId, signal, { remote })
           if (!isConfirmedDurableNow(confirmed)) {
-            return fail('The message could not be confirmed saved to disk. Retry with the same requestId.', 'bot/unavailable', { requestId: confirmed.requestId })
+            return unconfirmedSendFailure(confirmed, callerRequestId ?? requestId)
           }
+          notifySendConfirmed(confirmed, callerRequestId)
           return ok(true)
         }
         case 'btw-delete': {
@@ -1795,7 +1915,7 @@ export function install(rt) {
           // Taking over a handoff keeps its reason, note, and call, so its card stays up.
           const asked = rt.browserChannel.holdOf(botId)
           rt.browserChannel.setHold(botId, asked?.callId !== undefined
-            ? { by: 'user', reason: asked.reason, note: asked.note, callId: asked.callId, ...(Number.isFinite(asked.at) ? { at: asked.at } : {}), ...(asked.sessionId !== undefined ? { sessionId: asked.sessionId } : {}) }
+            ? { by: 'user', reason: asked.reason, note: asked.note, callId: asked.callId, ...(typeof asked.rootCallId === 'string' && asked.rootCallId !== '' ? { rootCallId: asked.rootCallId } : {}), ...(Number.isFinite(asked.at) ? { at: asked.at } : {}), ...(asked.sessionId !== undefined ? { sessionId: asked.sessionId } : {}) }
             : { by: 'user', reason: 'takeover', note: 'The user is controlling this browser.' })
           return ok(true)
         }
@@ -1818,7 +1938,7 @@ export function install(rt) {
             // part the user was not reading must not be answered in the foreground chat.
             const sessionId = threadCurrentOfPart(rt.botOf(botId), hold.sessionId) ?? rt.chatOf(botId)
             const reply = handoffReply(hold, body.outcome)
-            await rt.ensureCapabilities(sessionId)
+            await rt.ensureCapabilities(sessionId, { visible: true })
             const agent = await rt.resolveAgent(sessionId)
             agent.followup(createUserMessage({ content: [{ type: 'text', text: reply.text }], source: reply.source }))
             await ctx.sessions.flush(agent.session)
@@ -1926,10 +2046,61 @@ export function install(rt) {
           }
           const audioBase64 = typeof body?.audioBase64 === 'string' ? body.audioBase64 : ''
           if (!audioBase64) return fail('Audio data is required', 'bot/invalid')
+          const rawProviderId = typeof body?.providerId === 'string' ? body.providerId.trim() : ''
+          const normalizedProviderId = rawProviderId !== '' ? rawProviderId : undefined
+          const rawLanguage = typeof body?.language === 'string' ? body.language.trim() : ''
+          const normalizedLanguage = rawLanguage !== '' ? rawLanguage : undefined
           const req = {
             audioBase64,
-            ...(body?.providerId === undefined ? {} : { providerId: String(body.providerId) }),
-            ...(body?.language === undefined ? {} : { language: String(body.language) }),
+            ...(normalizedProviderId === undefined ? {} : { providerId: normalizedProviderId }),
+            ...(normalizedLanguage === undefined ? {} : { language: normalizedLanguage }),
+          }
+          if (rt.isDeepseekAsrDisabled?.() === true) {
+            let effectiveProvider = req.providerId
+            if (effectiveProvider === undefined) {
+              const rawCatalog = typeof speech.catalog === 'function'
+                ? await Promise.resolve().then(() => speech.catalog()).catch(() => null)
+                : null
+              const catalog = rawCatalog && typeof rawCatalog === 'object'
+                ? (typeof rawCatalog.ok === 'boolean'
+                    ? (rawCatalog.ok === true && rawCatalog.value && typeof rawCatalog.value === 'object'
+                        ? rawCatalog.value
+                        : null)
+                    : rawCatalog)
+                : null
+              const providers = Array.isArray(catalog?.providers) ? catalog.providers : []
+              const usablePhases = new Set(['ready', 'standby', 'waking'])
+              const isUsableNonDeepseek = (item) => (
+                typeof item?.id === 'string'
+                && item.id.trim() !== ''
+                && item.id.trim() !== 'deepseek-asr'
+                && (item.preparation === undefined || usablePhases.has(item.preparation?.phase))
+              )
+              const selectedId = typeof catalog?.selection?.providerId === 'string' ? catalog.selection.providerId.trim() : ''
+              const isAuto = catalog?.selection?.mode === 'auto'
+              if (selectedId !== '') {
+                const matched = providers.find(item => typeof item?.id === 'string' && item.id.trim() === selectedId)
+                if (selectedId === 'deepseek-asr') {
+                  if (isAuto) {
+                    effectiveProvider = providers.find(isUsableNonDeepseek)?.id.trim()
+                  } else {
+                    effectiveProvider = 'deepseek-asr'
+                  }
+                } else if (providers.length === 0) {
+                  effectiveProvider = selectedId
+                } else if (matched !== undefined && isUsableNonDeepseek(matched)) {
+                  effectiveProvider = matched.id.trim()
+                } else if (isAuto) {
+                  effectiveProvider = providers.find(isUsableNonDeepseek)?.id.trim()
+                }
+              } else {
+                effectiveProvider = providers.find(isUsableNonDeepseek)?.id.trim()
+              }
+            }
+            if (!effectiveProvider || effectiveProvider === 'deepseek-asr') {
+              return fail('DeepSeek speech recognition is off. Turn it on in DS Bot settings before using this recognizer.', 'bot/refused')
+            }
+            req.providerId = effectiveProvider
           }
           return ok(await speech.transcribe(req, signal ?? new AbortController().signal))
         }
@@ -1942,31 +2113,48 @@ export function install(rt) {
               if (new Set(ids).size !== ids.length || new Set(fileIds).size !== fileIds.length) return fail('Duplicate attachment reference', 'bot/invalid')
               // Defer claiming staged attachments and uploading to DSH until `runCommand` validates
               // write permission, Classic ownership, slash syntax, and command availability.
+              const ownerId = stagedUploads.resolveOwner(meta)
+              let claimedForDispose = []
+              let lastRestore = null
+              let restored = false
               const claimAttachments = async (targetSessionId, sig) => {
                 if (ids.length === 0 && fileIds.length === 0) return { submittedAttachments: [], restore: () => {} }
-                sweepStaged(Date.now())
-                const images = ids.map(id => staged.get(id))
+                stagedUploads.sweep(Date.now())
+                const images = ids.map(id => {
+                  const entry = staged.get(id)
+                  return entry !== undefined && stagedUploads.ownerMatches(entry, ownerId) ? entry : undefined
+                })
                 if (images.some(entry => entry === undefined)) {
                   throw Object.assign(new Error('A photo did not arrive. Send it again.'), { code: 'bot/stale' })
                 }
-                const files = fileIds.map(id => stagedFiles.get(id))
+                const files = fileIds.map(id => {
+                  const entry = stagedFiles.get(id)
+                  return entry !== undefined && stagedUploads.ownerMatches(entry, ownerId) ? entry : undefined
+                })
                 if (files.some(entry => entry === undefined)) {
                   throw Object.assign(new Error('A file did not arrive. Send it again.'), { code: 'bot/stale' })
                 }
                 const claimedImages = ids.map((id, i) => [id, images[i]])
                 const claimedFiles = fileIds.map((id, i) => [id, files[i]])
+                claimedForDispose = [...images, ...files]
+                restored = false
                 const restore = () => {
+                  restored = true
                   const now = Date.now()
                   for (const [id, entry] of claimedImages) {
                     if (entry.at >= now - STAGED_MS && !staged.has(id)) {
-                      pruneStaged(staged, entry.byteLength ?? entry.data?.length ?? 0, now)
+                      pruneStaged(staged, entry.path ? 0 : (entry.byteLength ?? entry.data?.length ?? 0), now)
                       staged.set(id, entry)
+                    } else {
+                      entry.dispose?.()
                     }
                   }
                   for (const [id, entry] of claimedFiles) {
                     if (entry.at >= now - STAGED_MS && !stagedFiles.has(id)) {
-                      pruneStaged(stagedFiles, entry.byteLength ?? entry.bytes?.length ?? 0, now)
+                      pruneStaged(stagedFiles, entry.path ? 0 : (entry.byteLength ?? entry.bytes?.length ?? 0), now)
                       stagedFiles.set(id, entry)
+                    } else {
+                      entry.dispose?.()
                     }
                   }
                 }
@@ -1984,22 +2172,37 @@ export function install(rt) {
                         uploaded.push({ type: 'file', receiptId: file.receiptId })
                         continue
                       }
-                      if (file.bytes === undefined) {
+                      if (file.bytes === undefined && file.stream === undefined) {
                         throw Object.assign(new Error('A file did not arrive. Send it again.'), { code: 'bot/stale' })
                       }
-                      const bytes = file.bytes
-                      const receipt = await uploads.uploadStream({
-                        sessionId: targetSessionId,
-                        name: file.name,
-                        data: (async function* () { yield bytes })(),
-                        signal: sig ?? AbortSignal.timeout(30_000),
-                      })
-                      uploaded.push({ type: 'file', receiptId: receipt.receiptId })
+                      const sigUse = sig ?? AbortSignal.timeout(30_000)
+                      sigUse.throwIfAborted?.()
+                      const dataStream = file.stream !== undefined
+                        ? file.stream(sigUse)
+                        : (async function* () { yield file.bytes })()
+                      try {
+                        const receipt = await uploads.uploadStream({
+                          sessionId: targetSessionId,
+                          name: file.name,
+                          data: dataStream,
+                          signal: sigUse,
+                        })
+                        uploaded.push({ type: 'file', receiptId: receipt.receiptId })
+                      } catch (err) {
+                        dataStream?.destroy?.()
+                        throw err
+                      }
                     }
                   }
+                  const imageBlocks = await Promise.all(images.map(async (entry) => ({
+                    type: 'image',
+                    mediaType: entry.mediaType,
+                    data: await stagedUploads.loadStagedImage(entry),
+                    ...(entry.name ? { name: entry.name } : {}),
+                  })))
                   return {
                     submittedAttachments: [
-                      ...images.map(({ mediaType, data, name }) => ({ type: 'image', mediaType, data, ...(name ? { name } : {}) })),
+                      ...imageBlocks,
                       ...uploaded,
                     ],
                     restore,
@@ -2009,13 +2212,26 @@ export function install(rt) {
                   throw error
                 }
               }
-              return ok(await rt.sessionControlsEndpoint('command-run', { ...body, claimAttachments }, signal))
+              const commandResult = await rt.sessionControlsEndpoint('command-run', {
+                ...body,
+                claimAttachments: async (targetSessionId, sig) => {
+                  const claimed = await claimAttachments(targetSessionId, sig)
+                  lastRestore = claimed.restore
+                  return claimed
+                },
+              }, signal)
+              if (commandResult?.matched === false && !restored) {
+                lastRestore?.()
+              } else if (!restored) {
+                for (const entry of claimedForDispose) entry.dispose?.()
+              }
+              return ok(commandResult)
             }
             if (rt.hasSessionControlEndpoint?.(name)) return ok(await rt.sessionControlsEndpoint(name, body, signal))
             return ok(await rt.sessionEndpoint(name, body, signal))
           }
           if (endpoint.startsWith('job-')) return ok(await rt.jobEndpoint(endpoint.slice('job-'.length), body, signal))
-          if (endpoint.startsWith('workspace-')) return ok(await rt.workspaceEndpoint(endpoint.slice('workspace-'.length), body, signal))
+          if (endpoint.startsWith('workspace-')) return ok(await rt.workspaceEndpoint(endpoint.slice('workspace-'.length), body, signal, { ...meta, remote }))
           if (endpoint.startsWith('terminal-')) return ok(await rt.terminalEndpoint(endpoint.slice('terminal-'.length), body, signal))
           if (endpoint.startsWith('engine-feedback-')) return ok(await rt.feedbackEndpoint(endpoint.slice('engine-feedback-'.length), body, signal))
           if (endpoint.startsWith('engine-')) return ok(await rt.engineEndpoint(endpoint.slice('engine-'.length), body, signal, meta))
@@ -2027,21 +2243,34 @@ export function install(rt) {
             return ok(await rt.computerEndpoint(endpoint.slice('computer-'.length), body, signal))
           }
           if (endpoint.startsWith('plugins-')) {
+            if (remote && endpoint === 'plugins-surface') return fail('Plugin surface is controlled by the local window', 'bot/refused')
             return ok(await rt.pluginEndpoint(endpoint.slice('plugins-'.length), body, signal))
           }
           return fail(`Unknown endpoint ${endpoint}`, 'bot/not-found')
       }
     } catch (error) {
+      if (remote && (error?.corruptSession !== undefined || error?.code === 'bot/session-corrupt' || rt.isCorruptSessionError?.(error))) {
+        return fail(REMOTE_CORRUPT_SESSION_MESSAGE, 'bot/session-corrupt', {})
+      }
       const code = errorCode(error)
-      const message = error?.message ?? String(error)
+      const observationAborted = isSessionObservationAbort(error)
+      const rawMessage = error?.message ?? String(error)
+      const message = observationAborted ? SESSION_OBSERVATION_ABORT_MESSAGE : rawMessage
       const details = error?.details && typeof error.details === 'object' ? error.details : {}
       if (code === 'bot/internal') {
         rt.noteFailure?.({
           source: 'api',
-          text: `${endpoint}: ${message}`,
+          text: `${endpoint}: ${rawMessage}`,
           errorName: typeof error?.name === 'string' && error.name !== '' ? error.name : undefined,
           code: error?.code ?? error?.name,
           stack: error?.stack,
+        })
+      } else if (observationAborted) {
+        rt.noteFailure?.({
+          level: 'warn',
+          source: 'api',
+          text: `${endpoint}: ${rawMessage}`,
+          code: 'SESSION_QUERY_ABORTED',
         })
       }
       return fail(message, code, details)
@@ -2051,7 +2280,7 @@ export function install(rt) {
   rt.channelCall = handle
   rt.registerChannelRoutes = registerChannelRoutes
   rt.channelRoutes = () => registry.list()
-  rt.phoneServe((endpoint, payload, signal) => handle(endpoint, payload, signal, { remote: true, ownerComposer: true }))
+  rt.phoneServe((endpoint, payload, signal, meta) => handle(endpoint, payload, signal, { remote: true, ownerComposer: true, ...meta }))
 
   const ownerPrompts = new Map()
   const forgetOwnerPrompt = (sid, requestId) => {
@@ -2062,6 +2291,7 @@ export function install(rt) {
   }
   rt.takeOwnerComposerPrompt = forgetOwnerPrompt
   ctx.on('agent/inbox/discarded', ({ agent, message }) => {
+    if (rt.isMovingInboxMessage?.(message?.id)) return
     forgetOwnerPrompt(agent.id, message.source.rpcId)
   })
   ctx.on('agent/disposed', ({ agent }) => ownerPrompts.delete(agent.id))
@@ -2098,13 +2328,20 @@ export function install(rt) {
     let hasUserMessage = false
     let hasPendingInbox = false
     let hasClaimed = false
+    let hasCompletedRoomClaim = false
     if (!Array.isArray(events) || typeof requestId !== 'string' || requestId === '') {
-      return { hasUserMessage, hasPendingInbox, hasClaimed }
+      return { hasUserMessage, hasPendingInbox, hasClaimed, hasCompletedRoomClaim }
     }
-    const pending = { 'next-turn': [], 'next-step': [] }
+    const pending = { __proto__: null, 'next-turn': [], 'next-step': [] }
     const claimed = new Set()
+    const completedRoomClaims = new Set()
     for (const ev of events) {
-      if (ev?.type === 'turn/end') claimed.clear()
+      if (ev?.type === 'turn/end') {
+        if (ev.data?.reason?.kind === 'completed') {
+          for (const id of claimed) completedRoomClaims.add(id)
+        }
+        claimed.clear()
+      }
       if (ev?.type === 'user/message') {
         if (ev.data?.id === requestId
           || ev.data?.message?.id === requestId
@@ -2137,7 +2374,13 @@ export function install(rt) {
       }
     }
     hasClaimed = claimed.has(requestId)
-    return { hasUserMessage, hasPendingInbox, hasClaimed }
+    hasCompletedRoomClaim = completedRoomClaims.has(requestId)
+    return { hasUserMessage, hasPendingInbox, hasClaimed, hasCompletedRoomClaim }
+  }
+
+  function isRoomSession(sid) {
+    if (typeof sid !== 'string' || sid === '') return false
+    return rt.roomOf?.(sid) !== undefined || rt.pastOwners?.get?.(sid)?.roomId !== undefined
   }
 
   function sessionRequestState(sid, requestId) {
@@ -2159,14 +2402,15 @@ export function install(rt) {
     if (typeof session?.snapshotEvents === 'function') {
       const evState = eventsHaveRequestState(session.snapshotEvents(), requestId)
       const hasUserMessage = evState.hasUserMessage
+      const hasCompletedRoomClaim = isRoomSession(sid) && !isSupersededPart(sid) && evState.hasCompletedRoomClaim
       hasPendingInbox = hasPendingInbox || evState.hasPendingInbox
-      const hasClaimed = agent?.status === 'running' && evState.hasClaimed && !hasUserMessage && !hasPendingInbox
+      const hasClaimed = agent?.status === 'running' && evState.hasClaimed && !hasUserMessage && !hasPendingInbox && !hasCompletedRoomClaim
       return {
         live: true,
         hasUserMessage,
         hasPendingInbox,
         hasClaimed,
-        hasEvidence: hasUserMessage || hasPendingInbox || hasClaimed,
+        hasEvidence: hasUserMessage || hasPendingInbox || hasClaimed || hasCompletedRoomClaim,
       }
     }
     let hasUserMessage = false
@@ -2255,22 +2499,38 @@ export function install(rt) {
     return candidates
   }
 
+  const MAX_TIMER_MS = 2_147_483_647
   const activeHandoffWaiters = new Set()
+  let disposed = false
+  // The fiber may be disposing before this module's own disposer ran.
+  const hostStopped = () => disposed || ctx.fiber?.uid === null
 
-  function waitForHandoffSettlement(deliveredSid, requestId, ref, isInFlight, timeoutMs = 5000) {
+  // Resolves how the wait ended: 'settled', 'timeout', 'aborted' or 'disposed'.
+  function waitForHandoffSettlement(deliveredSid, requestId, ref, isInFlight, timeoutMs = SEND_CONFIRM_CLAIM_WAIT_MS, signal) {
     return new Promise((resolve) => {
       let settled = false
       let offEvent
       let interval
       let timer
-      const finish = () => {
+      const finish = (outcome) => {
         if (settled) return
         settled = true
-        activeHandoffWaiters.delete(finish)
+        activeHandoffWaiters.delete(onHostDispose)
         clearTimeout(timer)
         clearInterval(interval)
-        offEvent?.()
-        resolve()
+        signal?.removeEventListener?.('abort', onAbort)
+        try { offEvent?.() } catch {}
+        resolve(outcome)
+      }
+      const onHostDispose = () => finish('disposed')
+      const onAbort = () => finish('aborted')
+      if (hostStopped()) {
+        finish('disposed')
+        return
+      }
+      if (signal?.aborted === true) {
+        finish('aborted')
+        return
       }
       const hasReplacementEvidence = () => {
         for (const candidateSid of replacementSessionsFor(deliveredSid, ref)) {
@@ -2281,25 +2541,53 @@ export function install(rt) {
         return false
       }
       const check = () => {
-        if (hasReplacementEvidence() || !isInFlight()) finish()
+        try {
+          if (hostStopped()) finish('disposed')
+          else if (hasReplacementEvidence() || !isInFlight()) finish('settled')
+        } catch {
+          finish('settled')
+        }
       }
       if (typeof ctx.on === 'function') {
-        offEvent = ctx.on('session/event', (_evSession, ev) => {
-          if (ev?.type === 'user/message' || ev?.type === 'agent/inbox/spliced' || ev?.type === 'turn/end') check()
-        })
+        // A context that is being disposed refuses new listeners: answer now, before
+        // any timer exists.
+        try {
+          offEvent = ctx.on('session/event', (_evSession, ev) => {
+            if (ev?.type === 'user/message' || ev?.type === 'agent/inbox/spliced' || ev?.type === 'turn/end') check()
+          })
+        } catch {
+          finish('disposed')
+          return
+        }
       }
-      activeHandoffWaiters.add(finish)
+      activeHandoffWaiters.add(onHostDispose)
+      signal?.addEventListener?.('abort', onAbort, { once: true })
       interval = setInterval(check, 25)
       interval.unref?.()
       // Keep the bounded timeout timer ref'd while waiting for an active handoff so
       // in-process callers (and Node 22's test runner) do not exit the event loop early;
       // dispose clears every waiter immediately so host shutdown never hangs.
-      timer = setTimeout(finish, timeoutMs)
+      const clampedTimeoutMs = Number.isFinite(timeoutMs) ? Math.min(Math.max(0, timeoutMs), MAX_TIMER_MS) : 0
+      timer = setTimeout(() => finish('timeout'), clampedTimeoutMs)
       check()
     })
   }
 
-  async function confirmSendDurable(delivered, fallbackRequestId, ref) {
+  // Records why the latest check failed. Fields of an earlier check never carry over.
+  const setTrace = (trace, fields) => {
+    delete trace.errorCode
+    delete trace.sessionId
+    delete trace.waitedMs
+    Object.assign(trace, { checkStage: trace.stage }, fields)
+  }
+
+  const PERSISTED_READ_MS = 5000
+  // Failures of a part that a retry within the same confirmation cannot change.
+  const HARD_CHECK_FAILURES = new Set(['no-flush', 'flush-false', 'flush-threw', 'flush-timeout', 'check-threw', 'persisted-read-threw'])
+
+  // `budget` ({ deadline, signal }) bounds every wait of one confirmation; `trace`
+  // collects why the proof failed, for one diagnostics entry.
+  async function confirmSendDurable(delivered, fallbackRequestId, ref, { budget, trace = {} } = {}) {
     const confirmedRequestId = typeof delivered?.requestId === 'string' && delivered.requestId !== ''
       ? delivered.requestId
       : fallbackRequestId
@@ -2318,8 +2606,33 @@ export function install(rt) {
       }
     }
     if (deliveredSid === undefined || typeof rt.confirmSessionFlushed !== 'function') {
+      trace.reason ??= deliveredSid === undefined ? 'no-session' : 'no-check'
       return { durable: false, requestId: confirmedRequestId }
     }
+    const remaining = () => (budget === undefined ? SEND_CONFIRM_CLAIM_WAIT_MS : Math.max(0, budget.deadline - Date.now()))
+    // The caller went away or the host is shutting down: answer now, without
+    // further flushes or disk reads.
+    const stopped = () => budget?.signal?.aborted === true || hostStopped()
+    const unconfirmed = () => ({ durable: false, requestId: confirmedRequestId })
+    const halt = () => {
+      setTrace(trace, { reason: hostStopped() ? 'disposed' : 'aborted' })
+      return unconfirmed()
+    }
+    // One persisted read, bounded by what is left of the wait and cancelled with it.
+    const readSignal = () => {
+      const ms = Math.min(PERSISTED_READ_MS, remaining())
+      if (stopped() || ms <= 0) return undefined
+      const timeout = AbortSignal.timeout(ms)
+      return budget?.signal instanceof AbortSignal ? AbortSignal.any([budget.signal, timeout]) : timeout
+    }
+    let checks = 0
+    let replacementHardFailed = false
+    const failed = (sid, fields) => {
+      setTrace(trace, { ...fields, ...(sid !== undefined ? { sessionId: sid } : {}) })
+      if (sid !== undefined && sid !== deliveredSid && HARD_CHECK_FAILURES.has(fields.reason)) replacementHardFailed = true
+      return false
+    }
+    const failedWith = (reason, error, sid) => failed(sid, { reason, ...(error !== undefined ? { errorCode: safeSendConfirmErrorCode(error) } : {}) })
 
     let confirmedSid
     let confirmedUserMessage = false
@@ -2336,10 +2649,18 @@ export function install(rt) {
     })
 
     const tryConfirm = async (sid) => {
+      if (stopped()) return false
+      checks += 1
+      const attempt = {}
       try {
-        return await rt.confirmSessionFlushed(sid, confirmedRequestId) === true
-      } catch {
-        return false
+        if (await rt.confirmSessionFlushed(sid, confirmedRequestId, {
+          claimWaitMs: remaining(),
+          signal: budget?.signal,
+          trace: attempt,
+        }) === true) return true
+        return failed(sid, { ...attempt, reason: attempt.reason ?? 'unproven' })
+      } catch (error) {
+        return failedWith('check-threw', error, sid)
       }
     }
 
@@ -2350,21 +2671,29 @@ export function install(rt) {
     // never runs again, so the replacement part is where durability must be shown.
     // A `user/message` on the retired part is different — a turn that started there
     // stays append-only on its transcript and counts as durable history.
+    const hasPersistedRoomLedger = (sid, reqId) => {
+      if (typeof sid !== 'string' || sid === '' || typeof reqId !== 'string' || reqId.trim() === '') return false
+      const roomId = rt.roomOwners?.get?.(sid) ?? rt.pastOwners?.get?.(sid)?.roomId ?? rt.roomOf?.(sid)?.id
+      return roomId !== undefined && rt.findRoomLedgerRpc?.(roomId, reqId)?.persisted === true
+    }
+
     const durableEvidenceOnPart = async (sid) => {
+      if (hasPersistedRoomLedger(sid, confirmedRequestId)) return recordConfirmed(sid, true)
       const st = sessionRequestState(sid, confirmedRequestId)
       if (!isSupersededPart(sid)) return recordConfirmed(sid, st.hasUserMessage === true)
-      if (st.live) return st.hasUserMessage === true ? recordConfirmed(sid, true) : false
+      if (st.live) return st.hasUserMessage === true ? recordConfirmed(sid, true) : failedWith('superseded', undefined, sid)
       // Rarely the session detaches right after its flush resolved; fall back to one
       // persisted read and fail closed when it cannot be proven to be a started turn.
-      if (typeof rt.readSessionEvidence !== 'function') return false
+      const signal = typeof rt.readSessionEvidence === 'function' ? readSignal() : undefined
+      if (signal === undefined) return failedWith('superseded', undefined, sid)
       try {
-        const read = await rt.readSessionEvidence(sid, AbortSignal.timeout(5000), { preferPersisted: true })
-        if (read?.status !== 'ok' || read.persisted !== true) return false
+        const read = await rt.readSessionEvidence(sid, signal, { preferPersisted: true })
+        if (read?.status !== 'ok' || read.persisted !== true) return failedWith('persisted-unverified', undefined, sid)
         return eventsHaveRequestState(read.events, confirmedRequestId).hasUserMessage === true
           ? recordConfirmed(sid, true)
-          : false
-      } catch {
-        return false
+          : failedWith('superseded', undefined, sid)
+      } catch (error) {
+        return failedWith('persisted-read-threw', error, sid)
       }
     }
 
@@ -2378,6 +2707,7 @@ export function install(rt) {
       if (!st.live || !st.hasEvidence) return false
       if (isSupersededPart(sid) && !st.hasUserMessage) return false
       if (await confirmPartDurable(sid)) return true
+      if (stopped() || replacementHardFailed) return false
       // If a part-switch parked the claimed prompt back into this part's inbox while
       // confirmSessionFlushed was waiting for claimed admission, re-confirm once now
       // that it sits in the inbox (still fails closed if flush fails).
@@ -2395,17 +2725,22 @@ export function install(rt) {
 
     const confirmPersistedCold = async (sid) => {
       if (typeof rt.readSessionEvidence !== 'function') return false
+      const signal = readSignal()
+      if (signal === undefined) return false
       try {
-        const read = await rt.readSessionEvidence(sid, AbortSignal.timeout(5000), { preferPersisted: true })
+        const read = await rt.readSessionEvidence(sid, signal, { preferPersisted: true })
         if (read?.status === 'ok' && read.persisted === true) {
           const disk = eventsHaveRequestState(read.events, confirmedRequestId)
-          if (disk.hasUserMessage || (disk.hasPendingInbox && !isSupersededPart(sid))) {
-            rt.noteAdmittedRpc?.(sid, confirmedRequestId, { durable: true, userMessage: disk.hasUserMessage })
-            return recordConfirmed(sid, disk.hasUserMessage)
+          const hasTranscript = disk.hasUserMessage
+          const hasLivePartEvidence = (disk.hasPendingInbox || (isRoomSession(sid) && disk.hasCompletedRoomClaim)) && !isSupersededPart(sid)
+          if (hasTranscript || hasLivePartEvidence) {
+            rt.noteAdmittedRpc?.(sid, confirmedRequestId, { durable: true, userMessage: hasTranscript })
+            return recordConfirmed(sid, hasTranscript)
           }
           return false
         }
         if (read?.status !== 'ok' && read?.status !== 'not_found') return false
+        if (stopped()) return false
         // Either `readSessionEvidence` switched to live (or an unverified reader) while
         // awaiting persistence I/O, or the session attached right as `stat` saw not_found.
         // Never treat an unverified/live read as disk evidence: prove durability via
@@ -2416,29 +2751,37 @@ export function install(rt) {
           return await confirmLiveCandidate(sid)
         }
         if (read?.status === 'ok') {
-          const recheck = await rt.readSessionEvidence(sid, AbortSignal.timeout(5000), { preferPersisted: true })
+          const again = readSignal()
+          if (again === undefined) return false
+          const recheck = await rt.readSessionEvidence(sid, again, { preferPersisted: true })
           if (recheck?.status === 'ok' && recheck.persisted === true) {
             const disk = eventsHaveRequestState(recheck.events, confirmedRequestId)
-            if (disk.hasUserMessage || (disk.hasPendingInbox && !isSupersededPart(sid))) {
-              rt.noteAdmittedRpc?.(sid, confirmedRequestId, { durable: true, userMessage: disk.hasUserMessage })
-              return recordConfirmed(sid, disk.hasUserMessage)
+            const hasTranscript = disk.hasUserMessage
+            const hasLivePartEvidence = (disk.hasPendingInbox || (isRoomSession(sid) && disk.hasCompletedRoomClaim)) && !isSupersededPart(sid)
+            if (hasTranscript || hasLivePartEvidence) {
+              rt.noteAdmittedRpc?.(sid, confirmedRequestId, { durable: true, userMessage: hasTranscript })
+              return recordConfirmed(sid, hasTranscript)
             }
           }
         }
         return false
-      } catch {
-        return false
+      } catch (error) {
+        return failedWith('persisted-read-threw', error, sid)
       }
     }
 
     // 1. Primary path: confirm the exact session that accepted the prompt, unless it is
     // already a superseded past part without a logged user/message (whose pre-step will
     // forward the prompt onto its replacement part).
+    trace.stage = 'primary'
+    if (stopped()) return halt()
     const initialDeliveredState = sessionRequestState(deliveredSid, confirmedRequestId)
     if (!isSupersededPart(deliveredSid) || initialDeliveredState.hasUserMessage) {
       if (await confirmPartDurable(deliveredSid)) {
         return durableResult()
       }
+      if (stopped()) return halt()
+      if (remaining() <= 0) return unconfirmed()
       const switchedInPlace = rt.live?.get?.(deliveredSid)?.switched === true
         || rt.live?.get?.(deliveredSid)?.lastSwitched === true
         || rt.isSwitchingPart?.(deliveredSid) === true
@@ -2448,14 +2791,22 @@ export function install(rt) {
           if (await confirmPartDurable(deliveredSid)) {
             return durableResult()
           }
+          if (stopped()) return halt()
+          if (remaining() <= 0) return unconfirmed()
         }
       }
       if (!sessionRequestState(deliveredSid, confirmedRequestId).live && await confirmPersistedCold(deliveredSid)) {
         return durableResult()
       }
-    } else if (!initialDeliveredState.live && await confirmPersistedCold(deliveredSid)) {
-      return durableResult()
+    } else {
+      // A retired part hands what it holds on: the proof belongs on the replacement.
+      setTrace(trace, { reason: 'superseded', sessionId: deliveredSid })
+      if (!initialDeliveredState.live && await confirmPersistedCold(deliveredSid)) {
+        return durableResult()
+      }
     }
+    if (stopped()) return halt()
+    if (remaining() <= 0) return unconfirmed()
 
     // 2. Part-switch / foreground handoff fallback: confirm only a replacement part of the
     // same Bot or Room that actually holds evidence of confirmedRequestId.
@@ -2464,6 +2815,7 @@ export function install(rt) {
         const candidates = replacementSessionsFor(deliveredSid, ref)
         let sawHandoffProgress = false
         for (const candidateSid of candidates) {
+          if (stopped() || replacementHardFailed || remaining() <= 0) return false
           if (candidateSid === deliveredSid) continue
           const st = sessionRequestState(candidateSid, confirmedRequestId)
           if (st.live) {
@@ -2491,35 +2843,104 @@ export function install(rt) {
       return false
     }
 
+    trace.stage = 'replacement'
     if (await tryConfirmReplacements()) {
       return durableResult()
     }
+    if (stopped()) return halt()
+    if (remaining() <= 0) return unconfirmed()
 
-    // 3. In-flight switch / superseded-part forward: wait briefly for handoff settlement
-    // before checking the receiving replacement part (or rolled-back original part).
-    const handoffInFlight = () => {
-      if (rt.isSwitchingPart?.(deliveredSid) === true) {
-        const st = sessionRequestState(deliveredSid, confirmedRequestId)
-        if (!st.hasEvidence || isSupersededPart(deliveredSid)) return true
+    // 3. DS Bot is still moving the request: wait for that work to place it on a part,
+    // then confirm there. Chained switches each take one hop.
+    const agentRunning = sid => ctx.get?.('agents')?.get?.(sid)?.status === 'running'
+    // Work that ends by placing the request on a part: a part switch that is running,
+    // or a retired part's own step handing on what it claimed. A retired part that
+    // only holds it while idle waits for a retry timer instead, and waiting on that
+    // would only delay the honest answer.
+    const movingFrom = (sid, isDelivered) => {
+      const st = sessionRequestState(sid, confirmedRequestId)
+      if (st.hasUserMessage) return false
+      const superseded = isSupersededPart(sid)
+      if (rt.isSwitchingPart?.(sid) === true) {
+        return isDelivered ? (!st.hasEvidence || superseded) : (st.hasEvidence && superseded)
       }
-      if (isSupersededPart(deliveredSid)) {
-        const st = sessionRequestState(deliveredSid, confirmedRequestId)
-        if (st.live && (st.hasPendingInbox || st.hasClaimed)) return true
+      if (!superseded || !st.live) return false
+      return st.hasClaimed || (st.hasPendingInbox && agentRunning(sid))
+    }
+    const handoffInFlight = () => {
+      if (movingFrom(deliveredSid, true)) return true
+      for (const sid of replacementSessionsFor(deliveredSid, ref)) {
+        if (sid !== deliveredSid && movingFrom(sid, false)) return true
       }
       return false
     }
 
-    if (handoffInFlight()) {
-      await waitForHandoffSettlement(deliveredSid, confirmedRequestId, ref, handoffInFlight)
+    // A replacement that failed for good is the answer: waiting again cannot change it.
+    for (let hop = 0; hop < 4 && remaining() > 0 && !replacementHardFailed && handoffInFlight(); hop += 1) {
+      trace.stage = 'handoff'
+      trace.hops = hop + 1
+      const checksBefore = checks
+      const outcome = await waitForHandoffSettlement(deliveredSid, confirmedRequestId, ref, handoffInFlight, remaining(), budget?.signal)
+      if (stopped()) return halt()
+      if (outcome === 'timeout' || remaining() <= 0) {
+        if (handoffInFlight() || trace.reason === undefined) setTrace(trace, { reason: 'handoff-timeout' })
+        break
+      }
       if (await tryConfirmReplacements()) {
         return durableResult()
       }
+      if (stopped()) return halt()
+      if (remaining() <= 0) break
       if (!isSupersededPart(deliveredSid) && await confirmLiveCandidate(deliveredSid)) {
         return durableResult()
       }
+      if (stopped()) return halt()
+      if (remaining() <= 0) break
+      // The move ended without placing the request on any part.
+      if (checks === checksBefore && !handoffInFlight()) setTrace(trace, { reason: 'not-forwarded' })
     }
+    if (handoffInFlight()) trace.handoffInFlight = true
 
-    return { durable: false, requestId: confirmedRequestId }
+    return unconfirmed()
+  }
+
+  function notifySendConfirmed(confirmed, callerRequestId) {
+    const reqId = typeof confirmed?.requestId === 'string' && confirmed.requestId.trim() !== ''
+      ? confirmed.requestId.trim()
+      : ''
+    const callerId = typeof callerRequestId === 'string' && callerRequestId.trim() !== ''
+      ? callerRequestId.trim()
+      : ''
+    if (reqId === '' && callerId === '') return
+    const sid = typeof confirmed?.sessionId === 'string' && confirmed.sessionId !== ''
+      ? confirmed.sessionId
+      : undefined
+    const botId = sid ? (rt.chatOwners?.get?.(sid) ?? rt.pastOwners?.get?.(sid)?.botId) : undefined
+    const roomId = sid ? (rt.roomOwners?.get?.(sid) ?? rt.pastOwners?.get?.(sid)?.roomId) : undefined
+    const chatId = botId ?? roomId
+    const emit = (id) => {
+      rt.publishFeed?.('send-confirmed', {
+        requestId: id,
+        ...(sid ? { sessionId: sid } : {}),
+        ...(chatId ? { chatId } : {}),
+      })
+    }
+    if (reqId !== '') emit(reqId)
+    if (callerId !== '' && callerId !== reqId) emit(callerId)
+  }
+
+  function unconfirmedSendFailure(confirmed, callerRequestId) {
+    if (confirmed?.turnError !== undefined) {
+      return fail(
+        confirmed.turnError.message || 'Turn failed before saving message',
+        'bot/error',
+        confirmed.turnError.code ? { turnErrorCode: confirmed.turnError.code } : {},
+      )
+    }
+    const callerId = typeof callerRequestId === 'string' && callerRequestId.trim() !== ''
+      ? callerRequestId.trim()
+      : (typeof confirmed?.requestId === 'string' && confirmed.requestId.trim() !== '' ? confirmed.requestId.trim() : undefined)
+    return fail('The message could not be confirmed saved to disk. Retry with the same requestId.', 'bot/unavailable', { requestId: callerId })
   }
 
   // Synchronous zero-await check called right before returning HTTP `ok(true)` so a
@@ -2529,34 +2950,128 @@ export function install(rt) {
     if (confirmed?.durable !== true) return false
     if (confirmed.userMessage === true) return true
     if (typeof confirmed.sessionId !== 'string' || confirmed.sessionId === '') return false
+    const roomId = rt.roomOwners?.get?.(confirmed.sessionId)
+      ?? rt.pastOwners?.get?.(confirmed.sessionId)?.roomId
+      ?? rt.roomOf?.(confirmed.sessionId)?.id
+    if (roomId !== undefined && typeof confirmed.requestId === 'string' && confirmed.requestId.trim() !== '') {
+      if (rt.findRoomLedgerRpc?.(roomId, confirmed.requestId)?.persisted === true) return true
+    }
     if (!isSupersededPart(confirmed.sessionId)) return true
     return sessionRequestState(confirmed.sessionId, confirmed.requestId).hasUserMessage === true
+  }
+
+  // How long one send may wait for its proof. A send from the phone must answer
+  // before the phone link gives up on the call.
+  const sendConfirmLimitMs = (remote) => {
+    const override = Number(rt.sendConfirmWaitMs)
+    const limit = Number.isFinite(override) && override > 0 && override <= MAX_TIMER_MS ? override : SEND_CONFIRM_WAIT_MS
+    return remote ? Math.min(limit, SEND_CONFIRM_REMOTE_WAIT_MS) : limit
   }
 
   // Final guard around `confirmSendDurable`: if a part switch retired the inbox-only
   // confirmed part on the microtask hop between resolution and return, re-verify once
   // against the replacement part (and fail closed if still superseded).
-  async function confirmSendForHttp(delivered, fallbackRequestId, ref) {
-    let confirmed = await confirmSendDurable(delivered, fallbackRequestId, ref)
+  async function confirmSendForHttp(delivered, fallbackRequestId, ref, signal, { remote = false } = {}) {
+    const limitMs = sendConfirmLimitMs(remote === true)
+    const startedAt = Date.now()
+    const budget = { deadline: startedAt + limitMs, signal, limitMs }
+    const trace = {}
+    let confirmed = await confirmSendDurable(delivered, fallbackRequestId, ref, { budget, trace })
     if (confirmed.durable === true && !isConfirmedDurableNow(confirmed)) {
-      confirmed = await confirmSendDurable({ ...delivered, durable: false }, fallbackRequestId, ref)
+      setTrace(trace, { reason: 'superseded-after-check', checkStage: 'final' })
+      confirmed = await confirmSendDurable({ ...delivered, durable: false }, fallbackRequestId, ref, { budget, trace })
     }
     if (confirmed.durable === true && !isConfirmedDurableNow(confirmed)) {
-      return { durable: false, requestId: confirmed.requestId }
+      setTrace(trace, { reason: 'superseded-after-check', checkStage: 'final' })
+      confirmed = { durable: false, requestId: confirmed.requestId }
+    }
+    if (confirmed.durable !== true) {
+      const deliveredSid = typeof delivered?.sessionId === 'string' && delivered.sessionId !== ''
+        ? delivered.sessionId
+        : undefined
+      const checkSid = typeof trace.sessionId === 'string' && trace.sessionId !== ''
+        ? trace.sessionId
+        : deliveredSid
+      if (checkSid !== undefined
+        && (trace.reason === 'claim-ended' || trace.reason === 'no-evidence')
+        && !isSupersededPart(checkSid)
+        && rt.isSwitchingPart?.(checkSid) !== true
+        && rt.chatOwners?.has?.(checkSid) === true) {
+        const burned = await rt.inspectBurnedPrompt?.(checkSid, confirmed.requestId)
+        if (burned?.burned === true && burned.turnError !== undefined) {
+          confirmed = { ...confirmed, turnError: burned.turnError }
+        }
+      }
+      noteUnconfirmedSend(delivered, confirmed.requestId, trace, { startedAt, budget })
     }
     return confirmed
   }
 
-  async function sendUser({ sessionId: ref, content, files = [], requestId: providedRequestId, callerSupplied = providedRequestId !== undefined, mode = 'queue', ownerComposer = false, checkFileDispatch, beforePrompt, dispatchSignal, fileReceipts }) {
+  // One diagnostics entry for each send that could not be proven saved: which check
+  // failed and what state the receiving part was in. Never the message or its requestId.
+  function noteUnconfirmedSend(delivered, requestId, trace, { startedAt, budget }) {
+    try {
+      const deliveredSid = typeof delivered?.sessionId === 'string' && delivered.sessionId !== '' ? delivered.sessionId : undefined
+      const st = sessionRequestState(deliveredSid, requestId)
+      const yes = value => (value === true ? 'yes' : 'no')
+      const fields = [
+        `reason=${trace.reason ?? 'unknown'}`,
+        `stage=${trace.checkStage ?? trace.stage ?? 'none'}`,
+        ...(trace.errorCode !== undefined ? [`error=${safeSendConfirmErrorCode(trace.errorCode)}`] : []),
+        ...(trace.stage !== undefined && trace.checkStage !== undefined && trace.stage !== trace.checkStage ? [`reached=${trace.stage}`] : []),
+        ...(trace.sessionId !== undefined && trace.sessionId !== deliveredSid ? ['checked=replacement'] : []),
+        `superseded=${yes(deliveredSid !== undefined && isSupersededPart(deliveredSid))}`,
+        `switching=${yes(deliveredSid !== undefined && rt.isSwitchingPart?.(deliveredSid) === true)}`,
+        `live=${yes(st.live)}`,
+        `pending=${yes(st.hasPendingInbox)}`,
+        `claimed=${yes(st.hasClaimed)}`,
+        ...(trace.hops !== undefined ? [`hops=${trace.hops}`] : []),
+        ...(trace.handoffInFlight === true ? ['handoff=in-flight'] : []),
+        ...(budget.signal?.aborted === true ? ['aborted=yes'] : []),
+        `waited=${Date.now() - startedAt}ms`,
+        `limit=${budget.limitMs}ms`,
+      ]
+      const text = `send not confirmed saved (${fields.join(', ')})`
+      ctx.logger?.warn?.('ds-bot: %s on %s', text, deliveredSid ?? 'no session')
+      rt.noteFailure?.({ level: 'warn', source: 'host', code: 'SEND_UNCONFIRMED', text, sessionId: deliveredSid })
+    } catch {}
+  }
+
+  // DSH 0.3.0 rejects non-IANA or unrecognised timeZone values on `session/prompt`;
+  // only forward `'UTC'` or a valid IANA Area/Location string.
+  const validPromptTimeZone = (raw) => {
+    if (typeof raw !== 'string') return undefined
+    const zone = raw.trim()
+    if (zone === '') return undefined
+    if (zone !== 'UTC' && !/^[A-Za-z_]+\/[A-Za-z0-9_+-]+(?:\/[A-Za-z0-9_+-]+)?$/.test(zone)) return undefined
+    try {
+      new Intl.DateTimeFormat('en-US', { timeZone: zone })
+      return zone
+    } catch {
+      return undefined
+    }
+  }
+
+  async function sendUser({ sessionId: ref, content, files = [], requestId: providedRequestId, callerSupplied = providedRequestId !== undefined, freshAttempt = false, mode = 'queue', ownerComposer = false, timeZone: providedTimeZone, checkFileDispatch, beforePrompt, dispatchSignal, fileReceipts }) {
     const requestId = providedRequestId ?? randomUUID()
     const beforeGroupPrompt = rt.prepareApiGroupPrompt?.(requestId)
     const resolveTarget = () => resolveSendTarget(ref)
     const sessionId = resolveTarget()
-    const admittedBefore = await rt.findAdmittedForSend?.({ ref, sessionId, requestId, callerSupplied })
+    const reconcileCommittedRoomRetry = async (sid, { skipColdRecovery = false } = {}) => {
+      if (typeof sid !== 'string' || sid === '') return
+      const roomId = rt.roomOwners?.get?.(sid) ?? rt.pastOwners?.get?.(sid)?.roomId ?? rt.roomOf?.(sid)?.id
+      if (roomId === undefined) return
+      const liveRoomAgent = ctx.get?.('agents')?.get?.(sid)
+      if (liveRoomAgent !== undefined) rt.pruneCommittedRoomInbox?.(roomId, liveRoomAgent)
+      else if (skipColdRecovery) return
+      await rt.recoverPendingRoomLedgerDispatches?.(roomId, liveRoomAgent)
+    }
+    const admittedBefore = await rt.findAdmittedForSend?.({ ref, sessionId, requestId, callerSupplied, freshAttempt })
     if (admittedBefore?.admitted === true) {
+      await reconcileCommittedRoomRetry(admittedBefore.sessionId ?? sessionId)
       return {
         sessionId: admittedBefore.sessionId,
-        requestId,
+        requestId: admittedBefore.requestId ?? requestId,
         alreadyAdmitted: true,
         durable: admittedBefore.durable === true,
         userMessage: admittedBefore.userMessage === true,
@@ -2581,38 +3096,79 @@ export function install(rt) {
           blocks.splice(file.contentIndex ?? blocks.length, 0, { type: 'file', receiptId: cached.receiptId })
           continue
         }
-        if (file.load === undefined && file.bytes === undefined) {
+        if (file.load === undefined && file.bytes === undefined && file.stream === undefined) {
           throw Object.assign(new Error('A file did not arrive. Send it again.'), { code: 'bot/stale' })
         }
-        const timeout = AbortSignal.timeout(30_000)
+        const timeout = AbortSignal.timeout(60_000)
         const signal = dispatchSignal ? AbortSignal.any([dispatchSignal, timeout]) : timeout
-        const bytes = file.load !== undefined ? await file.load(signal) : file.bytes
         if (checkFileDispatch !== undefined) await checkFileDispatch()
         signal.throwIfAborted()
-        const receipt = await uploads.uploadStream({
-          sessionId,
-          name: sanitizeFileName(file.name) || 'upload.bin',
-          data: (async function* () { yield bytes })(),
-          signal,
-        })
+        const dataStream = file.stream !== undefined
+          ? file.stream(signal)
+          : (async function* () {
+              const bytes = file.load !== undefined ? await file.load(signal) : file.bytes
+              if (checkFileDispatch !== undefined) await checkFileDispatch()
+              signal.throwIfAborted()
+              yield bytes
+            })()
+        let receipt
+        try {
+          receipt = await uploads.uploadStream({
+            sessionId,
+            name: sanitizeFileName(file.name) || 'upload.bin',
+            data: dataStream,
+            signal,
+          })
+        } catch (err) {
+          dataStream?.destroy?.()
+          throw err
+        }
         if (checkFileDispatch !== undefined) await checkFileDispatch()
         fileReceipts?.set(file.id, { sessionId, receiptId: receipt.receiptId })
         blocks.splice(file.contentIndex ?? blocks.length, 0, { type: 'file', receiptId: receipt.receiptId })
       }
     }
-    await rt.ensureCapabilities(sessionId)
+    await rt.ensureCapabilities(sessionId, { visible: true })
+    // DSH's SessionCommandController.hasPromptRequest permanently deduplicates historical
+    // inbox insertions even after a pre-user/message failure kills the claim; mint a fresh
+    // internal rpcId once `findAdmittedForSend` proved the prior attempt is dead.
+    // Room sessions keep the caller's requestId: stop/cancel tombstones and same-ID
+    // retries must stay DSH no-ops (or bot/unavailable), never a fresh prompt.
+    const canReissueBurned = callerSupplied
+      && rt.chatOwners.has(sessionId)
+      && !requestId.startsWith('im:')
+      && !requestId.startsWith('api:')
+    const issuePrompt = async () => {
+    // resumeBot may have delivered this prompt while capabilities were loading.
+    if (canReissueBurned) {
+      const admittedAgain = await rt.findAdmittedForSend?.({ ref, sessionId, requestId, callerSupplied, freshAttempt })
+      if (admittedAgain?.admitted === true) {
+        await reconcileCommittedRoomRetry(admittedAgain.sessionId ?? sessionId)
+        return {
+          sessionId: admittedAgain.sessionId,
+          requestId: admittedAgain.requestId ?? requestId,
+          alreadyAdmitted: true,
+          durable: admittedAgain.durable === true,
+          userMessage: admittedAgain.userMessage === true,
+        }
+      }
+    }
+    const burnedBefore = canReissueBurned
+      ? await rt.inspectBurnedPrompt?.(sessionId, requestId, { checkCold: true, freshAttempt, ref })
+      : undefined
+    const promptRequestId = burnedBefore?.burned === true ? randomUUID() : requestId
     // Never inject user `mode: 'steer'` into a running hidden peer delegation turn:
     // degrade cleanly to `'queue'` so foreground user input stays in the user's turn.
     const ownerBotId = rt.chatOwners.get(sessionId)
     const liveEntry = ownerBotId !== undefined ? rt.live?.get(sessionId) : undefined
-    const activeInfo = liveEntry?.info ?? liveEntry?.claimed?.find(item => item?.silent !== true)
+    const activeInfo = liveEntry?.info ?? liveEntry?.pending ?? liveEntry?.claimed?.find(item => item?.silent !== true)
     const hiddenPeerTurn = ownerBotId !== undefined && rt.isHiddenBotWorkTurn?.(ownerBotId, activeInfo) === true
     const promptMode = mode === 'steer' && !hiddenPeerTurn ? 'steer' : 'queue'
     // Linked clients choose their own idempotency key; it must not claim another channel's ID.
-    const registerOwner = ownerComposer && !requestId.startsWith('im:') && !requestId.startsWith('api:')
+    const registerOwner = ownerComposer && !promptRequestId.startsWith('im:') && !promptRequestId.startsWith('api:')
     if (registerOwner) {
       const pending = ownerPrompts.get(sessionId) ?? new Set()
-      pending.add(requestId)
+      pending.add(promptRequestId)
       ownerPrompts.set(sessionId, pending)
     }
     let accepted = false
@@ -2626,11 +3182,26 @@ export function install(rt) {
         }
         try {
           if (beforeGroupPrompt?.(sessionId) === false) return false
+          // When the room agent is cold, `sessionController.prompt` immediately loads it and
+          // serially awaits `agent/created` recovery against the in-memory session; skip the
+          // redundant cold disk pre-read here so large historical rooms never double-read on send.
+          await reconcileCommittedRoomRetry(sessionId, { skipColdRecovery: true })
+          await rt.drainPendingNotes?.(sessionId)
+          if (callerSupplied && !requestId.startsWith('im:') && !requestId.startsWith('api:')) {
+            rt.recordSendAttempt?.({
+              ref,
+              sessionId,
+              requestId,
+              ...(promptRequestId !== requestId ? { promptRequestId } : {}),
+            })
+          }
           beforePrompt?.()
+          const timeZone = validPromptTimeZone(providedTimeZone)
           await ctx.sessionController.prompt({
-            requestId,
+            requestId: promptRequestId,
             sessionId,
             mode: modeToUse,
+            ...(timeZone !== undefined ? { timeZone } : {}),
             content: blocks,
           }, AbortSignal.timeout(30_000))
           return true
@@ -2642,18 +3213,25 @@ export function install(rt) {
         }
       }
       try {
-        if (!await sendPrompt(promptMode)) return { sessionId, requestId, deferred: true }
+        if (!await sendPrompt(promptMode)) return { sessionId, requestId: promptRequestId, deferred: true }
       } catch (error) {
         if (promptMode !== 'steer' || error?.code !== 'session/steer-unavailable') throw error
-        if (!await sendPrompt('queue')) return { sessionId, requestId, deferred: true }
+        if (!await sendPrompt('queue')) return { sessionId, requestId: promptRequestId, deferred: true }
       }
       rt.clearCorruptSession?.(sessionId)
       accepted = true
-      rt.noteSendPrompted?.(sessionId, requestId)
-      return { sessionId, requestId, alreadyAdmitted: false, durable: false }
+      if (promptRequestId !== requestId) rt.noteReissuedPrompt?.(sessionId, requestId, promptRequestId)
+      rt.clearLostUserPrompt?.(sessionId, { unlessRpcId: promptRequestId })
+      rt.noteSendPrompted?.(sessionId, promptRequestId)
+      return { sessionId, requestId: promptRequestId, alreadyAdmitted: false, durable: false }
     } finally {
-      if (registerOwner && !accepted) forgetOwnerPrompt(sessionId, requestId)
+      if (registerOwner && !accepted) forgetOwnerPrompt(sessionId, promptRequestId)
     }
+    }
+    if (canReissueBurned && typeof rt.withLostPromptRecovery === 'function') {
+      return rt.withLostPromptRecovery(sessionId, issuePrompt)
+    }
+    return issuePrompt()
   }
 
   // The user's answer to an ask_user card, from the web or an IM chat. A Bot id or an
@@ -2680,8 +3258,9 @@ export function install(rt) {
           source,
         })
       } else {
-        await rt.ensureCapabilities(sessionId)
+        await rt.ensureCapabilities(sessionId, { visible: true })
         const agent = await rt.resolveAgent(sessionId)
+        await rt.drainPendingNotes?.(sessionId, { agent })
         agent.followup(createUserMessage({ content, source }))
         await ctx.sessions.flush(agent.session)
       }
@@ -2715,7 +3294,7 @@ export function install(rt) {
     let consumed = false
     let issueReportResult
     try {
-      await rt.ensureCapabilities(sessionId)
+      await rt.ensureCapabilities(sessionId, { visible: true })
       const agent = await rt.resolveAgent(sessionId)
       if (pending.issueDraft !== undefined && action === PUBLISH_ISSUE && checked.confirmed === true) {
         // Persist the claim before sending a write that cannot be safely retried.
@@ -2736,6 +3315,7 @@ export function install(rt) {
           source,
         })
       } else {
+        await rt.drainPendingNotes?.(sessionId, { agent })
         agent.followup(createUserMessage({ content, source }))
         await ctx.sessions.flush(agent.session)
       }
@@ -2755,7 +3335,29 @@ export function install(rt) {
     return issueReportResult === undefined ? true : { issueReportResult }
   }
 
-  Object.assign(rt, { sendUser, answerQuestion, answerView, resolveUserQuestionWait })
+  // Caller-supplied requestIds must not overlap: two retries of a burned DM
+  // key can both observe admitted:false before either records the reissue alias.
+  const inFlightCallerSends = new Map()
+  async function sendUserSerialized(args) {
+    const requestId = args?.requestId
+    const callerSupplied = args?.callerSupplied ?? requestId !== undefined
+    if (callerSupplied !== true || typeof requestId !== 'string' || requestId === '') {
+      return sendUser(args)
+    }
+    const sessionId = resolveSendTarget(args.sessionId)
+    const owner = rt.chatOwners?.get?.(sessionId) ?? rt.roomOwners?.get?.(sessionId) ?? sessionId
+    const key = `${owner}\0${requestId}`
+    const previous = inFlightCallerSends.get(key) ?? Promise.resolve()
+    const run = previous.catch(() => {}).then(() => sendUser(args))
+    inFlightCallerSends.set(key, run)
+    try {
+      return await run
+    } finally {
+      if (inFlightCallerSends.get(key) === run) inFlightCallerSends.delete(key)
+    }
+  }
+
+  Object.assign(rt, { sendUser: sendUserSerialized, answerQuestion, answerView, resolveUserQuestionWait })
 
   async function handleBinaryUpload(request) {
     const jsonRes = (payload, status = 200) => new Response(JSON.stringify(payload), {
@@ -2774,10 +3376,27 @@ export function install(rt) {
         .trim()
         .toLowerCase()
       const rawSessionId = String(request.headers.get('x-session-id') ?? '').trim()
+      const rawIdempotencyKey = String(request.headers.get('x-upload-idempotency-key') ?? '').trim()
+      const idempotencyKey = /^[\w-]{1,128}$/.test(rawIdempotencyKey) ? rawIdempotencyKey : ''
+      const findIdempotentStaged = (map, expectedSessionId) => {
+        if (idempotencyKey === '') return undefined
+        sweepStaged(Date.now())
+        for (const [existingId, entry] of map) {
+          if (entry.ownerId !== 'local' || entry.idempotencyKey !== idempotencyKey) continue
+          if (expectedSessionId !== undefined && (entry.targetSessionId ?? null) !== expectedSessionId) continue
+          return existingId
+        }
+        return undefined
+      }
 
       if (kind === 'image') {
         if (!STAGED_TYPES.has(rawMediaType)) {
           return jsonRes(fail('This is not a photo DS Bot can send', 'bot/invalid'), 200)
+        }
+        const existingId = findIdempotentStaged(staged)
+        if (existingId !== undefined) {
+          void request.body?.cancel?.().catch(() => {})
+          return jsonRes(ok({ id: existingId }), 200)
         }
         const hostImageMax = ctx.get?.('attachments')?.imageLimits?.maxImageBytes
         const maxBytes = Number.isFinite(hostImageMax) && hostImageMax > 0
@@ -2793,12 +3412,24 @@ export function install(rt) {
         if (!read.bytes || read.bytes.length === 0) {
           return jsonRes(fail('This is not a photo DS Bot can send', 'bot/invalid'), 200)
         }
+        const existingAfterRead = findIdempotentStaged(staged)
+        if (existingAfterRead !== undefined) {
+          return jsonRes(ok({ id: existingAfterRead }), 200)
+        }
         const data = read.bytes.toString('base64')
         const now = Date.now()
         const byteLength = data.length
         pruneStaged(staged, byteLength, now)
         const id = randomUUID()
-        staged.set(id, { mediaType: rawMediaType, data, byteLength, ...(name ? { name } : {}), at: now })
+        staged.set(id, {
+          mediaType: rawMediaType,
+          data,
+          byteLength,
+          ...(name ? { name } : {}),
+          ...(idempotencyKey !== '' ? { idempotencyKey } : {}),
+          at: now,
+          ownerId: 'local',
+        })
         return jsonRes(ok({ id }), 200)
       }
 
@@ -2827,6 +3458,12 @@ export function install(rt) {
           || rt.roomOf?.(resolved) !== undefined
           || rt.botOf?.(resolved) !== undefined
         if (isOwned) targetSessionId = resolved
+      }
+
+      const existingFileId = findIdempotentStaged(stagedFiles, targetSessionId)
+      if (existingFileId !== undefined) {
+        void request.body?.cancel?.().catch(() => {})
+        return jsonRes(ok({ id: existingFileId }), 200)
       }
 
       if (targetSessionId !== null && request.body) {
@@ -2859,10 +3496,21 @@ export function install(rt) {
             data: streamChunks(),
             signal: request.signal ?? AbortSignal.timeout(120_000),
           })
+          const existingAfterStream = findIdempotentStaged(stagedFiles, targetSessionId)
+          if (existingAfterStream !== undefined) return jsonRes(ok({ id: existingAfterStream }), 200)
           const now = Date.now()
           pruneStaged(stagedFiles, 0, now)
           const id = randomUUID()
-          stagedFiles.set(id, { name, receiptId: receipt.receiptId, targetSessionId, byteLength: 0, fileSize: totalBytes, at: now })
+          stagedFiles.set(id, {
+            name,
+            receiptId: receipt.receiptId,
+            targetSessionId,
+            byteLength: 0,
+            fileSize: totalBytes,
+            ...(idempotencyKey !== '' ? { idempotencyKey } : {}),
+            at: now,
+            ownerId: 'local',
+          })
           return jsonRes(ok({ id }), 200)
         } catch (error) {
           if (tooLarge || error?.code === 'bot/refused') {
@@ -2880,7 +3528,14 @@ export function install(rt) {
       const now = Date.now()
       pruneStaged(stagedFiles, read.bytes.length, now)
       const id = randomUUID()
-      stagedFiles.set(id, { name, bytes: read.bytes, byteLength: read.bytes.length, at: now })
+      stagedFiles.set(id, {
+        name,
+        bytes: read.bytes,
+        byteLength: read.bytes.length,
+        ...(idempotencyKey !== '' ? { idempotencyKey } : {}),
+        at: now,
+        ownerId: 'local',
+      })
       return jsonRes(ok({ id }), 200)
     } catch (error) {
       if (request.signal?.aborted) return jsonRes(fail('Upload aborted', 'bot/aborted'), 200)
@@ -2890,7 +3545,7 @@ export function install(rt) {
 
   // An exact Fetch route on the shared /api channel; the browser authenticates with its session cookie.
   ctx.effect(() => {
-    const timer = setInterval(() => sweepStaged(Date.now()), STAGED_SWEEP_MS)
+    const timer = setInterval(() => stagedUploads.sweep(Date.now()), STAGED_SWEEP_MS)
     timer.unref?.()
     const stopUploadRoute = ctx.connection.fetch.register({
       path: `${ROUTE}/upload`,
@@ -2913,10 +3568,11 @@ export function install(rt) {
       fetch: async (request) => {
         let body
         try { body = await request.json() } catch { body = {} }
+        const requestHost = request.headers?.get?.('host') ?? undefined
         let requestOrigin
         try { requestOrigin = new URL(request.url).origin } catch { requestOrigin = undefined }
         const endpoint = String(body?.endpoint ?? '')
-        const result = await handle(endpoint, body?.payload, request.signal, { requestOrigin })
+        const result = await handle(endpoint, body?.payload, request.signal, { requestOrigin, requestHost })
         const headers = { 'content-type': 'application/json' }
         if (endpoint === 'session-trace' || endpoint === 'session-subagents') headers['cache-control'] = 'no-store'
         return new Response(JSON.stringify(result), { status: 200, headers })
@@ -2924,6 +3580,7 @@ export function install(rt) {
     })
     return () => {
       clearInterval(timer)
+      void stagedUploads.dispose()
       staged.clear()
       stagedFiles.clear()
       stopRoute?.()
@@ -2939,7 +3596,9 @@ export function install(rt) {
     // In-flight side questions abort here; their entries stay answering for the
     // next owner.
     return () => {
+      disposed = true
       for (const finish of Array.from(activeHandoffWaiters)) finish()
+      stagedUploads.disposeSync()
       staged.clear()
       stagedFiles.clear()
       return Promise.all([rt.btwDispose?.(), rt.sideDispose?.()])

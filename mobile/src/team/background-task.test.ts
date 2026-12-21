@@ -19,10 +19,14 @@ interface BgMocks {
   savedCursors: { hostId: string; boot: string; seq: number }[]
   delivered: { notice: any; options: any }[]
   statusTexts: string[]
+  liveUpdates: any[]
+  liveClears: number
   openImpl: () => Promise<any>
   callBotImpl: (client: any, endpoint: string, payload: any) => Promise<any>
   deliverImpl?: (notice: any, options: any) => Promise<boolean>
   statusTextImpl?: (text: string) => Promise<void>
+  readPrefsImpl?: () => Promise<Record<string, string>>
+  liveUpdateImpl?: (payload: any) => Promise<boolean>
 }
 
 const mocks: BgMocks = {
@@ -33,6 +37,8 @@ const mocks: BgMocks = {
   savedCursors: [],
   delivered: [],
   statusTexts: [],
+  liveUpdates: [],
+  liveClears: 0,
   openImpl: async () => ({
     onClose: () => () => {},
     onEvent: () => () => {},
@@ -52,6 +58,7 @@ before(async () => {
         || specifier === './notice-cursor-store.ts'
         || specifier === './notification-bridge.ts'
         || specifier === './notifications-native'
+        || specifier === './live-activity-native'
       ) {
         return { url: `mock:bg:${specifier}`, shortCircuit: true }
       }
@@ -83,7 +90,9 @@ before(async () => {
           format: 'module',
           shortCircuit: true,
           source: `
-            export const readPrefs = async () => ({ ...globalThis.__bgMocks.prefs })
+            export const readPrefs = async () => globalThis.__bgMocks.readPrefsImpl
+              ? globalThis.__bgMocks.readPrefsImpl()
+              : ({ ...globalThis.__bgMocks.prefs })
             export const loadIdentity = async () => globalThis.__bgIdentity
             export const loadComputer = async () => globalThis.__bgComputer
             export const listComputers = async () => ({ activeId: globalThis.__bgComputer.hostDeviceId, computers: [globalThis.__bgComputer] })
@@ -91,7 +100,7 @@ before(async () => {
         }
       }
       if (url === 'mock:bg:../ui/i18n.ts') {
-        return { format: 'module', shortCircuit: true, source: `export const setLang = () => {}; export const t = (s) => s` }
+        return { format: 'module', shortCircuit: true, source: `export const setLang = () => {}; export const getLang = () => 'en'; export const resolvedLang = () => 'en'; export const t = (s) => s` }
       }
       if (url === 'mock:bg:./notice-cursor-store.ts') {
         return {
@@ -133,6 +142,23 @@ before(async () => {
           `,
         }
       }
+      if (url === 'mock:bg:./live-activity-native') {
+        return {
+          format: 'module',
+          shortCircuit: true,
+          source: `
+            export const updateNativeLiveActivity = async (payload) => {
+              globalThis.__bgMocks.liveUpdates.push(payload)
+              if (globalThis.__bgMocks.liveUpdateImpl) return globalThis.__bgMocks.liveUpdateImpl(payload)
+              return true
+            }
+            export const clearNativeLiveActivity = async () => {
+              globalThis.__bgMocks.liveClears += 1
+              return true
+            }
+          `,
+        }
+      }
       return nextLoad(url, context)
     },
   })
@@ -168,8 +194,12 @@ function resetMocks() {
   mocks.savedCursors = []
   mocks.delivered = []
   mocks.statusTexts = []
+  mocks.liveUpdates = []
+  mocks.liveClears = 0
   mocks.deliverImpl = undefined
   mocks.statusTextImpl = undefined
+  mocks.readPrefsImpl = undefined
+  mocks.liveUpdateImpl = undefined
 }
 
 test('push wakeup delivers host-authenticated E2E notices and drops forged envelopes', async () => {
@@ -552,4 +582,202 @@ test('periodic sync keeps socket open until catch-up batch finishes delivering a
   await bgMod.runBackgroundTask({ kind: 'sync' })
   assert.deepEqual(order, ['deliver:41', 'deliver:42', 'deliver:43', 'close'])
   assert.equal(mocks.savedCursor?.seq, 42)
+})
+
+test('keepalive debounces live/revision events, polls state, updates Live Activity, and clears on background stop', async (t) => {
+  resetMocks()
+  mocks.prefs = { notifyEnabled: 'on', notifyBgMode: 'instant', notifyLiveActivity: 'on' }
+  mocks.savedCursor = { boot: 'boot-1', seq: 1 }
+
+  const origSetTimeout = globalThis.setTimeout
+  ;(globalThis as any).setTimeout = (fn: (...args: any[]) => void, ms?: number, ...args: any[]) =>
+    origSetTimeout(fn, ms === 800 ? 10 : ms === 5_000 ? 5 : ms, ...args)
+  t.after(() => { globalThis.setTimeout = origSetTimeout })
+
+  let eventHandler: ((ev: { event: string; data: unknown }) => void) | undefined
+  let stateCalls = 0
+  mocks.openImpl = async () => ({
+    onClose() { return () => {} },
+    onEvent(fn: (ev: { event: string; data: unknown }) => void) {
+      eventHandler = fn
+      return () => { eventHandler = undefined }
+    },
+    async close() {},
+  })
+  mocks.callBotImpl = async (_client, endpoint) => {
+    if (endpoint === 'hello') return { api: 1, boot: 'boot-1', seq: 1 }
+    if (endpoint === 'notices') return { boot: 'boot-1', seq: 1, reset: false, notices: [] }
+    if (endpoint === 'state') {
+      stateCalls += 1
+      if (stateCalls === 1) {
+        return {
+          revision: 2,
+          liveKey: 'k1',
+          bots: [{ id: 'b1', name: 'Chief', sessionId: 's1' }],
+          work: { bots: { b1: { tool: 'web_search', target: 'docs' } }, turns: { s1: 1_700_000_000_000 } },
+        }
+      }
+      return {
+        revision: 3,
+        liveKey: 'k2',
+        bots: [{ id: 'b1', name: 'Chief', sessionId: 's1' }],
+        inbox: {
+          count: 1,
+          counts: { decide: 1, fix: 0, suggest: 0 },
+          items: [{ id: 'approval:a1', kind: 'approval', group: 'decide', ref: 'a1', at: 1_700_000_005_000, botId: 'b1', tool: 'bash', text: 'npm test' }],
+        },
+        work: { bots: {}, approvals: [{ id: 'a1', sessionId: 's1', botId: 'b1', tool: 'bash', reason: 'npm test', answerable: true }] },
+      }
+    }
+    return {}
+  }
+
+  const runPromise = bgMod.runBackgroundTask({ kind: 'keepalive' })
+  // Wait for initial state hydration
+  await new Promise(resolve => origSetTimeout(resolve, 40))
+  assert.equal(stateCalls, 1)
+  assert.equal(mocks.liveUpdates.length, 1)
+  assert.equal(mocks.liveUpdates[0].kind, 'running')
+  assert.equal(mocks.liveUpdates[0].title, 'Chief')
+
+  // Burst of live + revision events coalesces into a single debounced state poll
+  eventHandler?.({ event: 'live', data: {} })
+  eventHandler?.({ event: 'revision', data: { revision: 3 } })
+  await new Promise(resolve => origSetTimeout(resolve, 40))
+  assert.equal(stateCalls, 2)
+  assert.equal(mocks.liveUpdates.length, 2)
+  assert.equal(mocks.liveUpdates[1].kind, 'waiting')
+  assert.equal(mocks.liveUpdates[1].deepLink, `dsbot://open?kind=bot&id=b1&host=${hostDeviceId}`)
+
+  bgMod.stopHeadlessKeepalive()
+  await runPromise
+  assert.equal(mocks.liveClears, 1, 'keepalive stopping in background should clear Live Activity')
+})
+
+test('keepalive serializes overlapping settle timer and state poll Live Activity pushes in strict order', async (t) => {
+  resetMocks()
+  mocks.prefs = { notifyEnabled: 'on', notifyBgMode: 'instant', notifyLiveActivity: 'on' }
+  mocks.savedCursor = { boot: 'boot-1', seq: 1 }
+
+  const origSetTimeout = globalThis.setTimeout
+  const origDateNow = Date.now
+  let fakeNow = 1_700_000_000_000
+  Date.now = () => fakeNow
+  ;(globalThis as any).setTimeout = (fn: (...args: any[]) => void, ms?: number, ...args: any[]) =>
+    origSetTimeout(fn, ms === 800 ? 5 : ms && ms >= 15_000 ? 15 : ms === 5_000 ? 5 : ms, ...args)
+  t.after(() => {
+    globalThis.setTimeout = origSetTimeout
+    Date.now = origDateNow
+  })
+
+  let eventHandler: ((ev: { event: string; data: unknown }) => void) | undefined
+  let stateCalls = 0
+  let inFlight = 0
+  let maxConcurrent = 0
+  const events: string[] = []
+  let releaseDonePush: (() => void) | undefined
+  let doneEntered!: () => void
+  const doneEnteredPromise = new Promise<void>(resolve => { doneEntered = resolve })
+
+  mocks.openImpl = async () => ({
+    onClose() { return () => {} },
+    onEvent(fn: (ev: { event: string; data: unknown }) => void) {
+      eventHandler = fn
+      return () => { eventHandler = undefined }
+    },
+    async close() {},
+  })
+  mocks.callBotImpl = async (_client, endpoint) => {
+    if (endpoint === 'hello') return { api: 1, boot: 'boot-1', seq: 1 }
+    if (endpoint === 'notices') return { boot: 'boot-1', seq: 1, reset: false, notices: [] }
+    if (endpoint === 'state') {
+      stateCalls += 1
+      if (stateCalls === 1) {
+        return {
+          revision: 2,
+          liveKey: 'k1',
+          bots: [{ id: 'b1', name: 'Chief', sessionId: 's1' }],
+          work: { bots: { b1: { tool: 'read_file' } }, turns: { s1: fakeNow } },
+        }
+      }
+      if (stateCalls === 2) {
+        return {
+          revision: 3,
+          liveKey: 'k2',
+          bots: [{ id: 'b1', name: 'Chief', sessionId: 's1' }],
+          work: { bots: {} },
+        }
+      }
+      return {
+        revision: 4,
+        liveKey: 'k3',
+        bots: [{ id: 'b1', name: 'Chief', sessionId: 's1' }],
+        work: { bots: { b1: { tool: 'web_search', target: 'next' } }, turns: { s1: fakeNow } },
+      }
+    }
+    return {}
+  }
+  mocks.liveUpdateImpl = async (payload) => {
+    inFlight += 1
+    maxConcurrent = Math.max(maxConcurrent, inFlight)
+    const tag = payload.active ? payload.kind : 'idle'
+    events.push(`enter:${tag}`)
+    if (tag === 'done') {
+      doneEntered()
+      await new Promise<void>(resolve => { releaseDonePush = resolve })
+    }
+    events.push(`exit:${tag}`)
+    inFlight -= 1
+    return true
+  }
+
+  const runPromise = bgMod.runBackgroundTask({ kind: 'keepalive' })
+  // 1) Initial running state
+  await new Promise(resolve => origSetTimeout(resolve, 25))
+  assert.equal(stateCalls, 1)
+
+  // 2) Transition to idle -> enters 'done' settle push and pauses inside updateNativeLiveActivity
+  fakeNow += 2_000
+  eventHandler?.({ event: 'live', data: {} })
+  await doneEnteredPromise
+
+  // 3) While 'done' push is still in flight, both the settle timer fires AND a new 'running' state arrives
+  fakeNow += 20_000
+  eventHandler?.({ event: 'revision', data: { revision: 4 } })
+  await new Promise(resolve => origSetTimeout(resolve, 35))
+  assert.equal(maxConcurrent, 1, 'overlapping Live Activity pushes must stay strictly serialized')
+  assert.equal(events.includes('enter:running'), true)
+  // Second running push must NOT have entered updateNativeLiveActivity yet while done push is blocked
+  assert.deepEqual(events, ['enter:running', 'exit:running', 'enter:done'])
+
+  // 4) Release blocked 'done' push -> queued updates drain sequentially and settle on latest 'running' state
+  releaseDonePush?.()
+  await new Promise(resolve => origSetTimeout(resolve, 35))
+  assert.equal(maxConcurrent, 1)
+  assert.equal(events[events.length - 1], 'exit:running')
+  assert.equal(mocks.liveUpdates[mocks.liveUpdates.length - 1].kind, 'running')
+
+  bgMod.stopHeadlessKeepalive()
+  await runPromise
+  assert.equal(mocks.liveClears, 1)
+})
+
+test('keepalive exits immediately on ANDROID_RELAY_TLS_REQUIRED without looping to Reconnecting', async () => {
+  resetMocks()
+  mocks.prefs = { notifyEnabled: 'on', notifyBgMode: 'instant' }
+  mocks.savedCursor = { boot: 'boot-1', seq: 1 }
+
+  let openCount = 0
+  mocks.openImpl = async () => {
+    openCount += 1
+    throw Object.assign(new Error('TLS is required for nonlocal Android relay addresses'), { code: 'ANDROID_RELAY_TLS_REQUIRED' })
+  }
+
+  const finished = await Promise.race([
+    bgMod.runBackgroundTask({ kind: 'keepalive' }).then(() => 'exited'),
+    new Promise(resolve => setTimeout(() => resolve('hung'), 500)),
+  ])
+  assert.equal(finished, 'exited')
+  assert.equal(openCount, 1, 'keepalive must not retry ANDROID_RELAY_TLS_REQUIRED')
+  assert.ok(!mocks.statusTexts.includes('Reconnecting…'), 'keepalive must not cycle notification to Reconnecting…')
 })

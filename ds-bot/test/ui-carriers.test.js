@@ -4,7 +4,7 @@ import { loadClientBundle, makeStatefulReact } from './stateful-react.js'
 
 const code = await loadClientBundle(`
   export * from './src/client/ui/index.js'
-  export { ViewCard } from './src/client/view-card.js'
+  export { BlueprintCard } from './src/client/deep-view-blueprint.js'
 `)
 
 function loadUi(extraGlobals = {}) {
@@ -42,18 +42,21 @@ function textOf(node) {
 test('UI_CSS bundles all canonical carrier stylesheets', () => {
   const { ui } = loadUi()
   assert.match(ui.UI_CSS, /\.bt-island-pod-bar/)
-  assert.match(ui.UI_CSS, /\.bt-card-dock/)
+  assert.match(ui.UI_CSS, /\.bt-q\{/)
+  assert.match(ui.UI_CSS, /\.bt-q-error\{/)
+  assert.doesNotMatch(ui.UI_CSS, /\.bt-q-dock\b/)
+  assert.doesNotMatch(ui.UI_CSS, /\.bt-q-raised\b/)
+  assert.doesNotMatch(ui.UI_CSS, /\.bt-card-dock\b/)
   assert.match(ui.UI_CSS, /\.bt-slider-row/)
   assert.match(ui.UI_CSS, /\.bt-ui-dialog-mask/)
   assert.match(ui.UI_CSS, /\.bt-ui-search/)
 })
 
-test('ViewCard renders one card anatomy for host cards, settled cards and show_view blueprints', () => {
+test('DeepView renders one card anatomy for host cards, settled cards and show_view blueprints', () => {
   const { ui, render } = loadUi()
   const clicks = []
   let dismissed = 0
-  const tree = render(ui.ViewCard, {
-    raised: true,
+  const tree = render(ui.DeepView, {
     title: 'Confirm action',
     detail: 'Runs a command',
     error: 'Failed once',
@@ -63,10 +66,10 @@ test('ViewCard renders one card anatomy for host cards, settled cards and show_v
       { label: 'Allow', variant: 'primary', onClick: () => clicks.push('allow') },
     ],
   })
-  assert.equal(findAll(tree, n => String(n.props?.className ?? '').includes('bt-q-dock')).length, 1)
-  assert.equal(findAll(tree, n => String(n.props?.className ?? '').includes('bt-q-raised')).length, 1)
+  assert.equal(findAll(tree, n => String(n.props?.className ?? '').includes('bt-q-dock')).length, 0)
+  assert.equal(findAll(tree, n => String(n.props?.className ?? '').includes('bt-q-raised')).length, 0)
   assert.equal(textOf(findAll(tree, n => n.props?.className === 'bt-q-title')[0]), 'Confirm action')
-  assert.equal(textOf(findAll(tree, n => n.props?.className === 'bt-card-error')[0]), 'Failed once')
+  assert.equal(textOf(findAll(tree, n => n.props?.className === 'bt-q-error')[0]), 'Failed once')
   const dismissBtn = findAll(tree, n => n.props?.className === 'bt-q-x')[0]
   dismissBtn.props.onClick()
   assert.equal(dismissed, 1)
@@ -74,30 +77,35 @@ test('ViewCard renders one card anatomy for host cards, settled cards and show_v
   allowBtn.props.onClick()
   assert.deepEqual(clicks, ['allow'])
 
-  const settled = render(ui.ViewCard, {
+  const settled = render(ui.DeepView, {
     settled: true,
+    expandable: true,
     title: 'Action approved',
     checked: true,
     answered: true,
+    headerAction: { type: 'button', props: { type: 'button', className: 'bt-extra' }, children: ['Extra'] },
   })
   assert.equal(findAll(settled, n => String(n.props?.className ?? '').includes('bt-q-settled')).length, 1)
   assert.equal(findAll(settled, n => n.props?.className === 'bt-q-check').length, 1)
+  // SettledFrame head uses <div role="button"> (never nested <button> / <p>) with headerAction as sibling.
+  const settledHead = findAll(settled, n => /(^| )bt-q-head( |$)/.test(String(n.props?.className ?? '')))[0]
+  assert.equal(settledHead.type, 'div')
+  assert.equal(settledHead.props.role, 'button')
+  assert.equal(findAll(settledHead, n => n.type === 'button').length, 0, 'no nested <button> inside settled head')
 
-  // A show_view blueprint wears the very same frame: same title, same dismiss, raised the same way.
+  // A show_view blueprint wears the very same DeepView frame via BlueprintCard.
   let viewDismissed = 0
-  const blueprint = render(ui.ViewCard, {
-    raised: true,
+  const blueprint = render(ui.BlueprintCard, {
     title: 'Pick a lane',
     view: { type: 'options', id: 'lane', options: ['Fast', 'Careful'] },
     onDismiss: () => { viewDismissed += 1 },
   })
   const frame = findAll(blueprint, n => /(^| )bt-q( |$)/.test(String(n.props?.className ?? '')))
   assert.equal(frame.length, 1)
-  assert.match(frame[0].props.className, /bt-q-raised/)
   assert.match(frame[0].props.className, /bt-view-card/)
   assert.equal(textOf(findAll(blueprint, n => n.props?.className === 'bt-q-title')[0]), 'Pick a lane')
   assert.equal(findAll(blueprint, n => /(^| )dv-q( |$)/.test(String(n.props?.className ?? ''))).length, 0, 'no second card frame inside')
-  assert.equal(findAll(blueprint, n => n.props?.className === 'dv-q-opt').length, 2)
+  assert.equal(findAll(blueprint, n => String(n.props?.className || '').split(/\s+/).includes('dv-q-opt')).length, 2)
   findAll(blueprint, n => n.props?.className === 'bt-q-x')[0].props.onClick()
   assert.equal(viewDismissed, 1)
 })
@@ -241,6 +249,82 @@ test('DynamicIsland, IslandPod, IslandPanel, and IslandPager compose cleanly', (
   const nextBtn = findAll(tree, n => n.type === 'button' && n.props?.['aria-label'] === 'Next')[0]
   nextBtn.props.onClick()
   assert.equal(page, 1)
+})
+
+test('useIslandExit keeps the closing panel in the same .bt-island-slot without remounting and clears inert on reopen', () => {
+  const { ui, h, render } = loadUi()
+  const prevElement = globalThis.Element
+  const prevSetTimeout = globalThis.setTimeout
+  const prevClearTimeout = globalThis.clearTimeout
+  const timers = new Map()
+  let nextTimerId = 1
+  const fakeNode = { inert: false, offsetWidth: 520 }
+  function Harness({ open, panel }) {
+    return ui.useIslandExit(open, panel)
+  }
+  try {
+    globalThis.Element = { prototype: { animate() {} } }
+    globalThis.setTimeout = (cb) => {
+      const id = nextTimerId++
+      timers.set(id, cb)
+      return id
+    }
+    globalThis.clearTimeout = (id) => { timers.delete(id) }
+
+    // 1. Open state mounts panel inside .bt-island-slot (not closing, inert=false)
+    const openTree = render(Harness, { open: true, panel: h('div', { className: 'bt-island-panel' }, 'Live') })
+    assert.equal(openTree.type, 'div')
+    assert.equal(openTree.props.className, 'bt-island-slot')
+    assert.equal(openTree.props['data-closing'], undefined)
+    openTree.props.ref(fakeNode)
+    assert.equal(fakeNode.inert, false)
+    // Re-open cycle lets useLayoutEffect observe slotRef.current.offsetWidth after ref attachment
+    render(Harness, { open: false, panel: null })
+    for (const cb of [...timers.values()]) cb()
+    render(Harness, { open: true, panel: h('div', { className: 'bt-island-panel' }, 'Live') })
+
+    // 2. Close keeps the EXACT same .bt-island-slot wrapper type with data-closing, frozen width, + inert=true
+    const closeTree = render(Harness, { open: false, panel: null })
+    assert.equal(closeTree.type, 'div')
+    assert.equal(closeTree.props.className, 'bt-island-slot')
+    assert.equal(closeTree.props['data-closing'], true)
+    assert.equal(closeTree.props['aria-hidden'], true)
+    assert.equal(closeTree.props.style?.['--bt-slot-w'], '520px')
+    assert.equal(textOf(closeTree), 'Live')
+    closeTree.props.ref(fakeNode)
+    assert.equal(fakeNode.inert, true)
+    assert.equal(timers.size, 1)
+
+    // 3. CSS defines --bt-slot-w, hides non-last closing slots, and reverses smoothly via transition
+    assert.match(ui.ISLAND_CSS, /:where\(\.bt-island-slot\)\{--bt-slot-w:100%;[^}]*transition:opacity \.2s ease-out,translate \.2s ease-out/)
+    assert.match(ui.ISLAND_CSS, /:where\(\.bt-island-slot\[data-closing\]:not\(:last-child\)\)\{display:none\}/)
+
+    // 4. Re-opening mid-close cancels the exit timer and clears inert & data-closing
+    const reopenTree = render(Harness, { open: true, panel: h('div', { className: 'bt-island-panel' }, 'Live2') })
+    assert.equal(reopenTree.props.className, 'bt-island-slot')
+    assert.equal(reopenTree.props['data-closing'], undefined)
+    reopenTree.props.ref(fakeNode)
+    assert.equal(fakeNode.inert, false)
+    assert.equal(timers.size, 0)
+
+    // 5. Close again and let the exit timer settle -> unmounts cleanly
+    render(Harness, { open: false, panel: null })
+    assert.equal(timers.size, 1)
+    for (const cb of [...timers.values()]) cb()
+    const settledTree = render(Harness, { open: false, panel: null })
+    assert.equal(settledTree, null)
+
+    // 6. Opening with null panel clears stale lastPanel so a subsequent close does not flash old content
+    render(Harness, { open: true, panel: h('div', null, 'Old') })
+    render(Harness, { open: true, panel: null })
+    const afterNullClose = render(Harness, { open: false, panel: null })
+    assert.equal(afterNullClose, null)
+  } finally {
+    if (prevElement === undefined) delete globalThis.Element
+    else globalThis.Element = prevElement
+    globalThis.setTimeout = prevSetTimeout
+    globalThis.clearTimeout = prevClearTimeout
+  }
 })
 
 test('controls.js primitives (Switch, SettingSection, SettingRow, StatusAlert, SearchInput) work cleanly', () => {

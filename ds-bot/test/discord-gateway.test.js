@@ -68,8 +68,10 @@ function fixture(t, {
   routes = {},
   heartbeatInterval = 60_000,
   fetchTimeoutMs,
+  socketTimeoutMs,
   failConstruct = () => false,
   onConstruct,
+  noHello,
 } = {}) {
   const sockets = []
   const attempts = []
@@ -91,7 +93,7 @@ function fixture(t, {
       sockets.push(this)
       onConstruct?.(this, sockets.length - 1)
       queueMicrotask(() => {
-        if (!this.closed) this.receive({ op: 10, d: { heartbeat_interval: heartbeatInterval } })
+        if (!this.closed && noHello?.(url) !== true) this.receive({ op: 10, d: { heartbeat_interval: heartbeatInterval } })
       })
     }
 
@@ -148,6 +150,7 @@ function fixture(t, {
 
   const config = { api: 'https://rest.fixture/api/v10', gateway: gatewayUrl }
   if (fetchTimeoutMs !== undefined) config.fetchTimeoutMs = fetchTimeoutMs
+  if (socketTimeoutMs !== undefined) config.socketTimeoutMs = socketTimeoutMs
   const env = {
     fetch: fetchImpl,
     WebSocket: Socket,
@@ -247,6 +250,212 @@ test('a WebSocket constructor that throws forgets the resume address and retries
   recovered.receive({ op: 0, t: 'RESUMED', s: 9, d: {} })
   await until(() => statuses.filter(status => status.state === 'ready').length === 2)
   assert.ok(fix.warnings.some(line => line.includes('could not open a socket')), 'the cause is logged, not swallowed')
+})
+
+test('a resume gateway url that closes before RESUMED is forgotten and the next reconnect falls back to the gateway', async (t) => {
+  // The regression this guards: a shard migration or an expired
+  // resume_gateway_url accepts no connection, but the refusal is asynchronous —
+  // the constructor returns fine and the socket closes later. resumeUrl stayed
+  // set, so every retry dialed the dead address and the main gateway was never
+  // tried again. Here the peer answers the hello, reads the RESUME frame and
+  // then dies: the asynchronous close before any READY or RESUMED is exactly
+  // the proof that this resume address does not work.
+  const fix = fixture(t, {
+    onConstruct: (sock) => {
+      if (sock.url.includes('resume.discord.example')) {
+        setTimeout(() => { if (!sock.closed) sock.lose(1006, 'shard gone') }, 20)
+      }
+    },
+  })
+  const { socket } = await connectReady(t, fix)
+  socket.lose()
+  const resuming = await until(() => fix.sockets[1])
+  assert.ok(resuming, 'the first reconnect dials the resume address')
+  assert.equal(resuming.url, 'wss://resume.discord.example/?v=10&encoding=json')
+  assert.ok(await until(() => resuming.sent.some(packet => packet.op === 6)), 'the resume frame goes out before the socket dies')
+  const recovered = await until(() => fix.sockets[2], 200)
+  assert.ok(recovered, 'the dead socket reconnects again instead of stranding')
+  assert.equal(recovered.url, 'wss://gw.fixture/?v=10&encoding=json', 'the dead resume address is forgotten and the main gateway is dialed')
+  assert.ok(
+    fix.attempts.filter(url => url.includes('resume.discord.example')).length === 1,
+    'the dead resume address is never retried',
+  )
+  const resume = await until(() => recovered.sent.find(packet => packet.op === 6))
+  assert.ok(resume, 'the session itself survives: the fallback still resumes instead of re-identifying')
+  assert.equal(resume.d.session_id, 's1')
+  assert.equal(resume.d.seq, 1)
+})
+
+test('a resume gateway url that never delivers a hello times out into the drop path, which forgets it and falls back', async (t) => {
+  // Same failure through a different door: the dead resume address accepts the
+  // socket but never speaks. The hello deadline drops it, the detached close
+  // classifies the drop, and that verdict — not only the live close — has to
+  // carry the dead-resume forgetting. This socket is given a terminate() so it
+  // takes the ws path, where no fallback reconnect timer exists at all.
+  const fix = fixture(t, {
+    socketTimeoutMs: 100,
+    noHello: url => url.includes('resume.discord.example'),
+    onConstruct: (sock) => {
+      if (sock.url.includes('resume.discord.example')) sock.terminate = () => { sock.close(4000, 'terminated') }
+    },
+  })
+  const { socket } = await connectReady(t, fix)
+  socket.lose()
+  const resuming = await until(() => fix.sockets[1])
+  assert.ok(resuming, 'the first reconnect dials the resume address')
+  assert.equal(resuming.url, 'wss://resume.discord.example/?v=10&encoding=json')
+  assert.ok(await until(() => resuming.closeCalls.length >= 1, 100), 'the hello deadline drops the silent resume socket')
+  assert.equal(resuming.sent.some(packet => packet.op === 6), false, 'no hello means no resume frame was ever written')
+  const recovered = await until(() => fix.sockets[2], 200)
+  assert.ok(recovered, 'the classified drop reconnects')
+  assert.equal(recovered.url, 'wss://gw.fixture/?v=10&encoding=json', 'the timed-out resume address is forgotten in favour of the main gateway')
+  const resume = await until(() => recovered.sent.find(packet => packet.op === 6))
+  assert.ok(resume, 'the fallback still attempts the resume')
+  assert.equal(resume.d.session_id, 's1')
+})
+
+test('a resume gateway url that never delivers a hello is forgotten even when only the fallback timer can reclaim the socket', async (t) => {
+  // The other side of the same drop: a socket without terminate() emits no
+  // guaranteed close event at all, so the fallback timer — not the
+  // classification — is what reclaims it. The fallback has to carry the dead
+  // resume address' verdict itself, or this shape of socket would still loop
+  // on the dead address forever. The close override swallows the event so the
+  // fallback really is the only way out.
+  const fix = fixture(t, {
+    socketTimeoutMs: 100,
+    noHello: url => url.includes('resume.discord.example'),
+    onConstruct: (sock) => {
+      if (!sock.url.includes('resume.discord.example')) return
+      sock.close = (code, reason) => { sock.closeCalls.push({ code, reason }); sock.readyState = 2 }
+    },
+  })
+  const { socket } = await connectReady(t, fix)
+  socket.lose()
+  const resuming = await until(() => fix.sockets[1])
+  assert.ok(resuming, 'the first reconnect dials the resume address')
+  assert.ok(await until(() => resuming.closeCalls.some(call => call.reason === 'Hello timed out'), 100), 'the hello deadline tries to close the silent socket')
+  const recovered = await until(() => fix.sockets[2], 200)
+  assert.ok(recovered, 'the fallback timer reconnects even without any close event')
+  assert.equal(recovered.url, 'wss://gw.fixture/?v=10&encoding=json', 'the dead resume address is forgotten before the fallback reconnect dials')
+  const resume = await until(() => recovered.sent.find(packet => packet.op === 6))
+  assert.ok(resume, 'the fallback still attempts the resume')
+  assert.equal(resume.d.session_id, 's1')
+})
+
+test('a resume that completes RESUMED keeps its resume address on a later normal drop', async (t) => {
+  // The forgetting must be scoped to sockets that never got confirmed: a
+  // resume address that carried a socket all the way to RESUMED is a working
+  // address, and a later unlucky drop must not disown it.
+  const fix = fixture(t)
+  const { socket, statuses } = await connectReady(t, fix)
+  socket.lose()
+  const resuming = await until(() => fix.sockets[1])
+  assert.ok(resuming, 'the first reconnect dials the resume address')
+  assert.equal(resuming.url, 'wss://resume.discord.example/?v=10&encoding=json')
+  await until(() => resuming.sent.some(packet => packet.op === 6))
+  resuming.receive({ op: 0, t: 'RESUMED', s: 9, d: {} })
+  await until(() => statuses.filter(status => status.state === 'ready').length === 2)
+  resuming.lose(1006, 'unlucky')
+  const redialed = await until(() => fix.sockets[2], 200)
+  assert.ok(redialed, 'the established socket\'s drop still reconnects')
+  assert.equal(redialed.url, 'wss://resume.discord.example/?v=10&encoding=json', 'a proven resume address is kept after a normal drop')
+  assert.ok(await until(() => redialed.sent.some(packet => packet.op === 6)), 'the session resumes on the same address again')
+})
+
+for (const code of [4003, 4007, 4009]) {
+  test(`a live ${code} close discards the session and reconnects with IDENTIFY, without an error`, async (t) => {
+    // 4003/4007/4009 are reconnectable but never resumable: the session they
+    // name is dead for good, so holding on to its id, resume address and
+    // sequence loops op 6 frames the gateway can only refuse again. Unlike the
+    // fatal codes they are not the token being refused, so the status stays
+    // connecting and the recovery is a fresh IDENTIFY.
+    const fix = fixture(t)
+    const { socket, statuses } = await connectReady(t, fix)
+    socket.lose(code, 'session invalidated')
+    const recovered = await until(() => fix.sockets[1], 200)
+    assert.ok(recovered, 'the non-resumable close still reconnects')
+    assert.equal(recovered.url, 'wss://gw.fixture/?v=10&encoding=json', 'the dead session\'s resume address is discarded with it')
+    const identify = await until(() => recovered.sent.find(packet => packet.op === 2))
+    assert.ok(identify, 'the reconnect identifies a fresh session instead of resuming the dead one')
+    assert.equal(recovered.sent.some(packet => packet.op === 6), false, 'no RESUME frame is ever sent for the invalidated session')
+    assert.equal(statuses.some(status => status.state === 'error'), false, 'a non-resumable close is a reconnect, not an error')
+  })
+}
+
+test('a 4007 or 4009 close on a detached socket awaiting classification still discards the session', async (t) => {
+  // The same verdict arriving one step later: the watchdog already detached
+  // the socket for an op 7 reconnect request, so the close event is the
+  // detached classification path, not the live close. That verdict decides
+  // what the pending reconnect dials, and a non-resumable code in it must
+  // discard the session exactly like the live close does — otherwise the
+  // reconnect resumes a session the gateway just declared dead.
+  for (const code of [4007, 4009]) {
+    const fix = fixture(t)
+    const { handle, socket, statuses } = await connectReady(t, fix)
+    socket.close = (closeCode, reason) => {
+      socket.closeCalls.push({ code: closeCode, reason })
+      socket.readyState = 2
+    }
+    socket.receive({ op: 7, d: null })
+    assert.ok(await until(() => socket.closeCalls.some(call => call.reason === 'Reconnect requested'), 60), 'the drop detaches the socket before its close verdict is classified')
+    socket.emitClose(code, 'session invalidated')
+    const recovered = await until(() => fix.sockets[1], 200)
+    assert.ok(recovered, `the classified ${code} close still reconnects`)
+    assert.equal(recovered.url, 'wss://gw.fixture/?v=10&encoding=json', 'the dead session\'s resume address is discarded with it')
+    const identify = await until(() => recovered.sent.find(packet => packet.op === 2))
+    assert.ok(identify, `the reconnect identifies after a detached ${code}`)
+    assert.equal(recovered.sent.some(packet => packet.op === 6), false, 'no RESUME frame is sent for the dead session')
+    assert.equal(statuses.some(status => status.state === 'error'), false, 'a detached non-resumable close is not fatal')
+    handle.stop()
+  }
+})
+
+test('a late non-resumable close from a long-dead socket never wipes a session that already established itself', async (t) => {
+  // The zombie race the session matching exists for: a resuming socket dies
+  // silently, the fallback timer reclaims it because no close event ever
+  // comes, and the connection moves on — a resume, a fresh identify, a brand
+  // new session with its own READY. Only then does the dead socket's close
+  // verdict finally arrive. The code is real and non-resumable, but the
+  // session it invalidates no longer exists: honoring it blindly would wipe
+  // the brand-new live session. The verdict must be scoped to the session the
+  // dead socket's own attempt belonged to.
+  const fix = fixture(t)
+  const { socket, statuses } = await connectReady(t, fix)
+  socket.lose()
+  const resuming = await until(() => fix.sockets[1])
+  assert.ok(resuming, 'the first reconnect dials the resume address')
+  assert.equal(resuming.url, 'wss://resume.discord.example/?v=10&encoding=json')
+  await until(() => resuming.sent.some(packet => packet.op === 6))
+  // The resuming socket goes silent: its close never emits, so only the
+  // fallback timer (CLOSE_GRACE_MS + backoff) can move the connection on.
+  resuming.close = (code, reason) => { resuming.closeCalls.push({ code, reason }); resuming.readyState = 2 }
+  resuming.receive({ op: 7, d: null })
+  assert.ok(await until(() => resuming.closeCalls.some(call => call.reason === 'Reconnect requested'), 60), 'the drop detaches the resuming socket')
+  const replacement = await until(() => fix.sockets[2], 200)
+  assert.ok(replacement, 'the fallback timer reconnects without any close event')
+  assert.equal(replacement.url, 'wss://gw.fixture/?v=10&encoding=json', 'the resuming socket never reached RESUMED, so the fallback itself forgets the unproven resume address')
+  assert.ok(await until(() => replacement.sent.some(packet => packet.op === 6)), 'the fallback still tries the same session on the main gateway')
+  // The gateway answers the resume with a definitive invalid session instead:
+  // the connection re-identifies and earns a brand-new session.
+  replacement.receive({ op: 9, d: false })
+  const identifying = await until(() => fix.sockets[3], 200)
+  assert.ok(identifying, 'the invalid session re-identifies')
+  assert.ok(await until(() => identifying.sent.some(packet => packet.op === 2)), 'the re-identify goes out')
+  identifying.receive({
+    op: 0, t: 'READY', s: 2,
+    d: { session_id: 's2', resume_gateway_url: 'wss://resume2.discord.example', user: { id: '81', username: 'fakebot' } },
+  })
+  await until(() => statuses.filter(status => status.state === 'ready').length === 2)
+  // Only now does the long-dead resuming socket deliver its close verdict.
+  resuming.emitClose(4007, 'late verdict')
+  await sleep(400)
+  identifying.lose()
+  const final = await until(() => fix.sockets[4], 200)
+  assert.ok(final, 'the connection reconnects after the zombie verdict')
+  assert.equal(final.url, 'wss://resume2.discord.example/?v=10&encoding=json', 'the new session\'s resume address survives the dead socket\'s verdict')
+  const resume = await until(() => final.sent.find(packet => packet.op === 6))
+  assert.ok(resume, 'the brand-new session is still resumed')
+  assert.equal(resume.d.session_id, 's2', 'the zombie\'s invalidation never touched the new session')
 })
 
 test('a heartbeat write that throws closes the socket and reconnects instead of crashing the process', async (t) => {

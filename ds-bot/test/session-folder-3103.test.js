@@ -51,12 +51,29 @@ async function start(t) {
     rmSync(home, { recursive: true, force: true, maxRetries: 5 })
   })
   await rt.load()
-  // DSH's own `workingDirectory` projection, stubbed so it can disagree with the header.
-  const projectTo = (value) => {
-    const get = ctx.get.bind(ctx)
-    ctx.get = name => (name === 'workingDirectory' ? { get: () => value } : get(name))
-  }
-  return { rt, team, mine, group, old, member, projected, projectTo }
+  return { rt, ctx, team, mine, group, old, member, projected }
+}
+
+const sessionView = ({ id, cwd, events = [] }) => ({
+  id,
+  header: { cwd },
+  inheritedEventCount: 0,
+  seq: events.length,
+  snapshotEvents: () => events,
+  eventAt: seq => events[seq],
+})
+
+const strictWorkingDirectory = (fallback, calls) => ({
+  get(session) {
+    calls.push(session)
+    if (typeof session?.snapshotEvents !== 'function') throw new TypeError('view.snapshotEvents is not a function')
+    return session.snapshotEvents().findLast(event => event?.type === 'workspace-root/change' || event?.type === 'working-directory/change')?.data?.cwd ?? fallback ?? session.header?.cwd
+  },
+})
+
+const useWorkingDirectory = (ctx, service) => {
+  const get = ctx.get.bind(ctx)
+  ctx.get = name => (name === 'workingDirectory' ? service : get(name))
 }
 
 test('a local Agent Bot works in its own folder, not the team folder DSH reported (#3103)', async (t) => {
@@ -96,10 +113,137 @@ test('an archived local Agent segment keeps the folder it ran in (#3103)', async
 // from the Session DSH made with the team folder, so the Bot's or the group's own folder has to win;
 // a host model Bot keeps the projection, which is where DSH runs it.
 test('a local Agent ignores the workingDirectory projection, a host model keeps it (#3103)', async (t) => {
-  const { rt, team, mine, projected, projectTo } = await start(t)
-  projectTo(projected)
-  assert.equal(rt.sessionFolder({ id: 'b', header: { cwd: team } }), mine, 'the local Agent keeps its own folder')
-  assert.equal(rt.sessionFolder({ id: 'c', header: { cwd: team } }), projected, 'the host model Bot follows the projection')
+  const { rt, ctx, team, mine, projected } = await start(t)
+  const calls = []
+  useWorkingDirectory(ctx, strictWorkingDirectory(projected, calls))
+  assert.equal(rt.sessionFolder(sessionView({ id: 'b', cwd: team })), mine, 'the local Agent keeps its own folder')
+  assert.equal(calls.length, 0, 'the local Agent does not consult the projection')
+  assert.equal(rt.sessionFolder(sessionView({ id: 'c', cwd: team })), projected, 'the host model Bot follows the projection')
+  assert.equal(calls.length, 1)
+})
+
+test('a live or prepared Session view keeps the projected folder without waking the Agent (#3822)', async (t) => {
+  const { rt, ctx, team, projected } = await start(t)
+  const calls = []
+  useWorkingDirectory(ctx, strictWorkingDirectory(team, calls))
+  const view = sessionView({
+    id: 'c',
+    cwd: team,
+    events: [{ type: 'workspace-root/change', data: { cwd: projected } }],
+  })
+  let wakeups = 0
+  const resolveAgent = rt.resolveAgent
+  rt.resolveAgent = async (...args) => {
+    wakeups += 1
+    return resolveAgent(...args)
+  }
+
+  ctx.sessions = { get: id => (id === 'c' ? view : undefined), list: () => [view] }
+  assert.equal(await rt.readSessionFolder('c'), projected, 'a live Session reads the moving projection')
+
+  ctx.sessions = { get: () => undefined, list: () => [] }
+  ctx.sessionQuery = { inspectSession: async (id, read) => read(view) }
+  assert.equal(await rt.readSessionFolder('c'), projected, 'a cold prepared Session reads the same projection')
+  assert.deepEqual(calls, [view, view])
+  assert.equal(wakeups, 0)
+})
+
+test('a DSH 0.3 cold observation reads the workingDirectory projection without a Session view (#3822)', async (t) => {
+  const { rt, ctx, team, mine, projected } = await start(t)
+  const calls = []
+  const deployment = join(team, 'deployment')
+  useWorkingDirectory(ctx, { ...strictWorkingDirectory(team, calls), defaultDirectory: deployment })
+  const observations = []
+  const disposals = []
+  ctx.sessionQuery = {
+    observeSession: async (id, options) => {
+      observations.push([id, options])
+      return {
+        source: 'prepared',
+        header: { id, version: 4, createdAt: 1, isSeeded: false, ...(id === 'e' ? {} : { cwd: team }) },
+        projections: { values: id === 'd' ? {} : { workingDirectory: id === 'e' ? null : projected } },
+        [Symbol.dispose]() { disposals.push(id) },
+      }
+    },
+  }
+  let wakeups = 0
+  const resolveAgent = rt.resolveAgent
+  rt.resolveAgent = async (...args) => {
+    wakeups += 1
+    return resolveAgent(...args)
+  }
+
+  assert.equal(await rt.readSessionFolder('c'), projected, 'a host model Bot follows the cold observation projection')
+  assert.equal(await rt.readSessionFolder('b'), mine, 'a local Agent keeps its configured folder')
+  assert.equal(await rt.readSessionFolder('d'), team, 'a missing projection key keeps the immutable header folder')
+  assert.equal(await rt.readSessionFolder('e'), deployment, 'a null projection keeps the service default folder')
+  assert.deepEqual(observations.map(([id, options]) => [id, options?.projectionMode]), [['c', 'all'], ['b', 'all'], ['d', 'all'], ['e', 'all']])
+  assert.deepEqual(disposals, ['c', 'b', 'd', 'e'])
+  assert.equal(calls.length, 0, 'a cold observation already carries the folded projection and needs no Session view')
+  assert.equal(wakeups, 0)
+})
+
+test('a header-only cold lookup falls back without calling the strict projection or waking the Agent (#3822)', async (t) => {
+  const { rt, ctx, team } = await start(t)
+  const calls = []
+  useWorkingDirectory(ctx, strictWorkingDirectory(join(team, 'moved'), calls))
+  ctx.sessionPersistence = {
+    stat: async id => (id === 'c'
+      ? { header: { id: 'c', version: 4, createdAt: 1, isSeeded: false, cwd: team }, revision: '1' }
+      : undefined),
+  }
+  let wakeups = 0
+  const resolveAgent = rt.resolveAgent
+  rt.resolveAgent = async (...args) => {
+    wakeups += 1
+    return resolveAgent(...args)
+  }
+
+  assert.equal(await rt.readSessionFolder('c'), team)
+  assert.equal(calls.length, 0, 'a plain id+header record is not a Session view and must not enter DSH projections')
+  assert.equal(wakeups, 0)
+})
+
+test('a projection failure on a real Session view is not swallowed as a header fallback (#3822)', async (t) => {
+  const { rt, ctx, team } = await start(t)
+  const failure = new Error('projection fold failed')
+  const get = ctx.get.bind(ctx)
+  ctx.get = name => (name === 'workingDirectory'
+    ? {
+        get(session) {
+          if (typeof session?.snapshotEvents !== 'function') throw new TypeError('view.snapshotEvents is not a function')
+          throw failure
+        },
+      }
+    : get(name))
+  const view = sessionView({ id: 'c', cwd: team })
+  ctx.sessionQuery = { inspectSession: async (id, read) => read(view) }
+  ctx.sessionPersistence = { stat: async () => ({ header: view.header, revision: '1' }) }
+
+  await assert.rejects(rt.readSessionFolder('c'), error => error === failure)
+})
+
+test('a cold local Agent start keeps its configured folder with a strict projection service (#3822)', async (t) => {
+  const { rt, ctx, team, mine } = await start(t)
+  mkdirSync(team, { recursive: true })
+  mkdirSync(mine, { recursive: true })
+  const calls = []
+  useWorkingDirectory(ctx, strictWorkingDirectory(join(team, 'moved'), calls))
+  ctx.sessionPersistence = {
+    stat: async id => (id === 'b'
+      ? { header: { id: 'b', version: 4, createdAt: 1, isSeeded: false, cwd: team }, revision: '1' }
+      : undefined),
+  }
+
+  const folder = await cliStartFolder({
+    sessionId: 'b',
+    readSessionHeader: rt.readSessionHeader,
+    sessionFolder: rt.sessionFolder,
+    isFolder: rt.isFolder,
+    fallbacks: [team],
+  })
+  assert.equal(folder, mine)
+  assert.equal(calls.length, 0)
 })
 
 // #3103 review: a configured folder that no longer exists would make spawn fail with ENOENT, so the

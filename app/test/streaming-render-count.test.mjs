@@ -20,7 +20,6 @@ installMiniDom()
 const appDir = fileURLToPath(new URL('..', import.meta.url))
 const assistantStream = fileURLToPath(import.meta.resolve('@deepseek-ai/dsh-llm/assistant-stream'))
 const utilValues = fileURLToPath(import.meta.resolve('@deepseek-ai/dsh-util-values'))
-const deepViewReact = fileURLToPath(import.meta.resolve('deep-view/react'))
 
 const dir = mkdtempSync(join(tmpdir(), 'dsb-stream-render-test-'))
 
@@ -129,12 +128,12 @@ const stubs = {
   `,
   'widget-cell.js': `
     export const WidgetCell = () => null
-    export const WidgetDock = () => null
+    export const ViewTail = () => null
     export const AnsweredReply = () => null
     export const ViewCard = () => null
   `,
   'model-menu.js': `
-    export const ModelChoiceDock = () => null
+    export const ModelChoiceTail = () => null
     export const ModelKeyCard = () => null
     export const ModelMenu = () => null
     export const Caret = () => null
@@ -193,7 +192,6 @@ const { outputFiles } = await build({
       bundler.onResolve({ filter: /^react-dom\/client$/ }, () => ({ path: reactDomClientEntry }))
       bundler.onResolve({ filter: /^@deepseek-ai\/dsh-llm\/assistant-stream$/ }, () => ({ path: assistantStream }))
       bundler.onResolve({ filter: /^@deepseek-ai\/dsh-util-values$/ }, () => ({ path: utilValues }))
-      bundler.onResolve({ filter: /^deep-view\/react$/ }, () => ({ path: deepViewReact }))
       bundler.onResolve({ filter: /(src\/client\/(cells|widget-cell|model-menu|api|dsh-primitives)|ui\/src\/primitives)\.js$|^\.\/(dsh-)?primitives\.js$/ }, (args) => {
         const name = args.path.split('/').pop()
         return { path: name === 'dsh-primitives.js' ? 'primitives.js' : name, namespace: 'stub' }

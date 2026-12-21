@@ -542,6 +542,8 @@ test('L3: LoopbackMcp advertises tools.listChanged, streams notifications/tools/
     presetFor: () => 'workspace-write',
     cwdFor: async () => tmpdir(),
     toolsFor: () => [{ name: 'list_bots', description: 'List bots', parameters: { type: 'object', properties: {} } }],
+    // Give 3 concurrent loopback HTTP POSTs enough coalescing headroom under loaded CI runners.
+    callBatchWindowMs: 80,
   })
   t.after(() => adapter.dispose())
 
@@ -732,6 +734,7 @@ test('regression: incremental memory-update and memory-recall messages with form
   assert.equal(isContextOnlySource({ kind: 'ds-bot-memory-recall', form: 'snapshot' }), true)
   assert.equal(isSnapshotContextSource({ kind: 'ds-bot-memory-update', form: 'snapshot' }), false, 'incremental memory updates must not overwrite earlier updates')
   assert.equal(isSnapshotContextSource({ kind: 'ds-bot-memory-recall', form: 'snapshot' }), false, 'per-query auto-recall must not overwrite earlier recalls')
+  assert.equal(isSnapshotContextSource({ kind: 'ds-bot-im-channel', form: 'snapshot' }), false, 'per-message IM channel notes must not overwrite one another')
   assert.equal(isSnapshotContextSource({ kind: 'ds-bot-own-memory', form: 'snapshot' }), true)
   assert.equal(isSnapshotContextSource({ kind: 'ds-bot-group-memory', form: 'snapshot' }), true)
 

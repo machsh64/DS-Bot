@@ -20,10 +20,46 @@ const teardown = terminateSocket
 const API = 'https://slack.com/api/'
 const TEXT_LIMIT = 4000
 const CHANNEL_TITLES_MAX = 500
+// Defaults for the channel history that rides along with a wake-up. A connection
+// can override both through historyLimit / historyMessageLimit: 0 historyLimit
+// turns the context block off, other limits clamp to the bounds below.
+const HISTORY_LIMIT = 15
+const HISTORY_LIMIT_MAX = 50
+const HISTORY_MESSAGE_LIMIT = 500
+const HISTORY_MESSAGE_LIMIT_MIN = 50
+const HISTORY_MESSAGE_LIMIT_MAX = 2000
+// Bot-authored triggers are rate limited so two bots cannot loop: at most two
+// answers per channel in a minute, and at most three in a row inside one thread.
+// A human message in the thread resets that thread's streak; human triggers are
+// never limited.
+const BOT_CHANNEL_WINDOW_MS = 60_000
+const BOT_CHANNEL_MAX = 2
+const BOT_THREAD_MAX = 3
+const PARTICIPATED_MAX = 500
+const RECENT_EVENTS_MAX = 500
 // How long a fresh socket gets to deliver the Socket Mode `hello` envelope.
 // Without this deadline a server that accepts the connection but never speaks
 // held the adapter open forever: no close event, no reconnect, no status.
 const SOCKET_TIMEOUT = 30_000
+// A half-open Socket Mode connection (TCP alive, no close, no frames) used to
+// stay "ready" forever. Any received frame refreshes lastFrameAt, and a health
+// check armed after `hello` tears the socket down once it has been silent longer
+// than SOCKET_IDLE_TIMEOUT. Slack normally sends a frame every few seconds, so
+// 60s of silence is a dead peer, not a quiet channel.
+const SOCKET_IDLE_TIMEOUT = 60_000
+const SOCKET_HEALTH_INTERVAL = 30_000
+// The hourglass reaction put on a triggered message while the Bot works on it.
+const WORKING_REACTION = 'hourglass_flowing_sand'
+// Pending reactions without a reply are cleared after this long (the next
+// trigger in the same channel also prunes them).
+const REACTION_PENDING_TTL = 15 * 60 * 1000
+const REACTION_SWEEP_INTERVAL = 60_000
+const REACTION_PENDING_MAX_PER_CHAT = 50
+
+const positiveMs = (value, fallback) => {
+  const number = Number(value)
+  return Number.isFinite(number) && number > 0 ? number : fallback
+}
 // A section block's `text` is capped at 3000 characters. Slack rejects the whole
 // message with invalid_blocks when one is longer, so the blocks have to be split
 // by that limit even though the message-level `text` field allows more.
@@ -37,11 +73,21 @@ const delivered = new WeakMap()
 
 const apiBase = env => `${String(env.config?.api ?? API).replace(/\/+$/, '')}/`
 
+// The Retry-After header is numeric seconds or an RFC 9110 HTTP-date; the date
+// form is a delta from now, so it has to be re-read when the error is built —
+// a hint the response already spent sitting in a stalled body still counts
+// from now, not from when Slack wrote it. Zero, negative, past, or unreadable
+// values are no hint at all (matching discord.js and the > 0 contract
+// im/index.js reads).
 const parseRetryAfter = (headers) => {
   const raw = headers?.get?.('retry-after')?.trim()
   if (!raw) return undefined
   const seconds = Number(raw)
-  return Number.isFinite(seconds) && seconds > 0 ? seconds : undefined
+  if (Number.isFinite(seconds)) return seconds > 0 ? seconds : undefined
+  const at = Date.parse(raw)
+  if (Number.isNaN(at)) return undefined
+  const delta = Math.ceil((at - Date.now()) / 1000)
+  return delta > 0 ? delta : undefined
 }
 
 // Slack reports most logical errors as HTTP 200 with `ok: false` and an error
@@ -72,6 +118,10 @@ const fail = (reason, status, headers) => {
     || (bare === null && code !== '')
   )
   const error = new Error(`Slack answered ${code.replaceAll('_', ' ')}`)
+  // The raw Slack error code (or `HTTP <status>`) travels separately from the
+  // human sentence, so logs and the settings page can name the failure without
+  // quoting a response body.
+  error.code = code
   error.permanent = permanent
   // `failClass` in im/index.js reads any 4xx status except 429 as permanent on
   // its own, no matter what `permanent` says, so a retryable 408 must not carry
@@ -85,6 +135,37 @@ const fail = (reason, status, headers) => {
     if (retryAfter !== undefined) error.retryAfter = retryAfter
   }
   return error
+}
+
+// The one place a non-2xx refusal may lose its verdict: the body read itself.
+// readJson() throws transport errors (deadline TimeoutError, stop() AbortError,
+// a reset stream) untouched, and rethrowing one of those bare dropped the HTTP
+// status, the permanent/transient verdict, and the Retry-After hint with it —
+// a 401 or 403 with a stalled error page retried forever instead of failing,
+// a 429 lost its Retry-After, and files.completeUploadExternal even misread the
+// throw as `unknown` and the queue dropped the image reply outright. A response
+// that carries any status at all is a definite answer (Slack refused the send,
+// so nothing was delivered), never an unknown outcome: the verdict is rebuilt
+// from the status and headers, with the transport error kept as the cause.
+// When the response IS ok, delivery may already have happened server-side, so
+// callers that must not duplicate (chat.postMessage, completeUploadExternal)
+// pass `unknownOnOkError` instead and everything else rethrows the bare error.
+const readSlackJson = async (response, signal, { unknownOnOkError } = {}) => {
+  let value
+  try {
+    ({ value } = await readJson(response, { allowInvalid: true, signal }))
+  } catch (error) {
+    if (!response.ok) {
+      const failure = fail(`HTTP ${response.status}`, response.status, response.headers)
+      failure.cause = error
+      throw failure
+    }
+    if (unknownOnOkError !== undefined) {
+      throw Object.assign(new Error(unknownOnOkError), { unknown: true, cause: error })
+    }
+    throw error
+  }
+  return value && typeof value === 'object' ? value : {}
 }
 
 const toMrkdwn = (markdown) => String(markdown ?? '')
@@ -116,8 +197,78 @@ export default {
     let generation = 0
     let reconnectTimer
     let helloTimer
+    let healthTimer
+    let lastFrameAt = 0
     let reconnectAttempt = 0
     let selfId = ''
+    // Optional tuning hooks (tests use short values); production keeps 60s/30s.
+    const socketIdleMs = positiveMs(env.config?.socketIdleTimeoutMs, SOCKET_IDLE_TIMEOUT)
+    const socketHealthMs = positiveMs(env.config?.socketHealthIntervalMs, SOCKET_HEALTH_INTERVAL)
+    const reactionPendingTtlMs = positiveMs(env.config?.reactionPendingTtlMs, REACTION_PENDING_TTL)
+    const reactionSweepMs = positiveMs(env.config?.reactionSweepIntervalMs, REACTION_SWEEP_INTERVAL)
+    // Bot ids this connection posted as (learned from auth.test and our own
+    // chat.postMessage answers): their events are our own echo and are ignored.
+    const selfBotIds = new Set()
+    // Empty or missing wake names mean the wake-name channel is off: only an
+    // @mention (or, when threads are on, a reply in a thread this Bot joined) wakes it.
+    const wakeNames = parseWakeNames(fields.wakeNames)
+    // `auto` (the default, including for connections saved before the field
+    // existed) answers in the channel, and inside the thread when the message is
+    // already in one; `thread` always replies in a thread; `flat` always answers
+    // in the channel and never sets thread_ts outbound or joins a thread.
+    const replyMode = fields.replyMode === 'flat' ? 'flat' : fields.replyMode === 'thread' ? 'thread' : 'auto'
+    // Auto and thread keep the participated-thread trigger and may send into a
+    // thread; flat does neither.
+    const allowThreads = replyMode !== 'flat'
+    const historyLimit = parseHistoryLimit(fields.historyLimit)
+    const historyMessageLimit = parseHistoryMessageLimit(fields.historyMessageLimit)
+    // In-memory, per connection (documented limitation): threads this Bot has
+    // spoken in, keyed `channel:threadTs`. A reply inside one of them triggers
+    // the Bot without an @mention or a wake name.
+    const participated = new Map()
+    const rememberParticipated = (channel, threadTs) => {
+      if (!channel || !threadTs) return
+      const key = `${channel}:${threadTs}`
+      participated.delete(key)
+      participated.set(key, Date.now())
+      while (participated.size > PARTICIPATED_MAX) participated.delete(participated.keys().next().value)
+    }
+    // Bot-trigger rate limits: sliding one-minute window per channel, consecutive
+    // streak per thread. Both are in-memory and forget on reconnect.
+    const botChannelHits = new Map()
+    const botThreadStreak = new Map()
+    const botMayTrigger = (channelId, threadRoot) => {
+      const now = Date.now()
+      const hits = (botChannelHits.get(channelId) ?? []).filter(at => now - at < BOT_CHANNEL_WINDOW_MS)
+      const threadKey = `${channelId}:${threadRoot ?? ''}`
+      const streak = botThreadStreak.get(threadKey) ?? 0
+      if (hits.length >= BOT_CHANNEL_MAX || streak >= BOT_THREAD_MAX) {
+        botChannelHits.set(channelId, hits)
+        return false
+      }
+      hits.push(now)
+      botChannelHits.delete(channelId)
+      botChannelHits.set(channelId, hits)
+      while (botChannelHits.size > CHANNEL_TITLES_MAX) botChannelHits.delete(botChannelHits.keys().next().value)
+      botThreadStreak.delete(threadKey)
+      botThreadStreak.set(threadKey, streak + 1)
+      while (botThreadStreak.size > CHANNEL_TITLES_MAX) botThreadStreak.delete(botThreadStreak.keys().next().value)
+      return true
+    }
+    // Slack sends both an app_mention and a message.channels event for one
+    // @mention; the message ts is the same, so the event is handled once.
+    const recentEvents = new Set()
+    const rememberEvent = (ts) => {
+      if (ts === '') return
+      recentEvents.add(ts)
+      while (recentEvents.size > RECENT_EVENTS_MAX) recentEvents.delete(recentEvents.values().next().value)
+    }
+    // A ts whose delivery failed is released from recentEvents again and paced
+    // here: the next redelivery of the same ts is accepted only after an
+    // attempts-based backoff (5s, 10s, ... up to 60s). The host keeps the durable
+    // attempt count and drops a ts after three failed attempts.
+    const inboundFailures = new Map()
+    const inboundBackoffMs = attempts => Math.min(5_000 * 2 ** Math.max(0, attempts - 1), 60_000)
 
     // Slack's events carry the channel id, never the channel's name. It is
     // read once per channel through conversations.info and kept for the life
@@ -167,11 +318,72 @@ export default {
       headers: { authorization: `Bearer ${appToken}` },
       signal: stopping.signal,
     }, async (response, signal) => {
-      const { value } = await readJson(response, { allowInvalid: true, signal })
-      const body = value && typeof value === 'object' ? value : {}
-      if (!body.ok) throw fail(body.error ?? `HTTP ${response.status}`, response.status, response.headers)
+      const body = await readSlackJson(response, signal)
+      // The HTTP status is part of the verdict, not just the body's `ok`: an
+      // edge proxy answering non-2xx with a replayed `{ ok: true }` page must
+      // not open a socket against an URL the refusal never handed out.
+      if (!response.ok || !body.ok) throw fail(body.error ?? `HTTP ${response.status}`, response.status, response.headers)
       return body.url
     }, fetchTimeoutOf(env))
+
+    // ---- working reaction (hourglass) -------------------------------------
+    // Per chat, triggered inbound messages whose reply has not been sent yet.
+    // A successful (or definitively failed) reply removes the oldest pending
+    // reaction for that chat; entries still waiting after the TTL (no reply was
+    // ever produced) are cleaned on the next trigger and by a periodic sweep.
+    // Reaction API failures only log — they never block the message or a send.
+    const pendingReactions = new Map() // channel key -> [{ channel, ts, at, add, added, released }]
+    const releaseReaction = async (entry) => {
+      if (entry === undefined || entry.released === true) return
+      entry.released = true
+      await Promise.resolve(entry.add).catch(() => {})
+      if (entry.added !== true) return
+      try {
+        await api('reactions.remove', { channel: entry.channel, timestamp: entry.ts, name: WORKING_REACTION })
+      } catch (error) {
+        env.log?.warn?.('ds-bot im: slack reactions.remove for %s/%s failed: %s', entry.channel, entry.ts, error?.message ?? error)
+      }
+    }
+    const pruneReactions = (now = Date.now(), onlyChannel) => {
+      const keys = onlyChannel === undefined ? [...pendingReactions.keys()] : [onlyChannel]
+      for (const key of keys) {
+        const list = pendingReactions.get(key)
+        if (list === undefined) continue
+        const kept = []
+        for (const entry of list) {
+          if (now - entry.at > reactionPendingTtlMs) void releaseReaction(entry)
+          else kept.push(entry)
+        }
+        if (kept.length === 0) pendingReactions.delete(key)
+        else pendingReactions.set(key, kept)
+      }
+    }
+    const reactionSweep = setInterval(() => pruneReactions(Date.now()), reactionSweepMs)
+    reactionSweep.unref?.()
+    const addWorkingReaction = (channelId, eventTs) => {
+      if (channelId === '' || eventTs === '') return
+      pruneReactions(Date.now(), channelId)
+      const list = pendingReactions.get(channelId) ?? []
+      // A redelivery of the same message must not stack a second pending entry.
+      if (list.some(entry => entry.ts === eventTs && entry.released !== true)) return
+      const entry = { channel: channelId, ts: eventTs, at: Date.now(), added: undefined, released: false }
+      entry.add = api('reactions.add', { channel: channelId, timestamp: eventTs, name: WORKING_REACTION })
+        .then(() => { entry.added = true })
+        .catch((error) => {
+          entry.added = false
+          env.log?.warn?.('ds-bot im: slack reactions.add for %s/%s failed: %s', channelId, eventTs, error?.message ?? error)
+        })
+      list.push(entry)
+      while (list.length > REACTION_PENDING_MAX_PER_CHAT) void releaseReaction(list.shift())
+      pendingReactions.set(channelId, list)
+    }
+    const settleWorkingReaction = (channelId) => {
+      const list = pendingReactions.get(channelId)
+      if (list === undefined || list.length === 0) return
+      const entry = list.shift()
+      if (list.length === 0) pendingReactions.delete(channelId)
+      void releaseReaction(entry)
+    }
 
     // Inbound envelopes are processed one at a time in socket order. A group
     // mention now awaits its channel's name and downloads await their files,
@@ -184,12 +396,90 @@ export default {
       return run
     }
 
+    // The last `historyLimit` messages of a channel before `currentTs`, rendered
+    // as a context block with time and author. It is context only: triggers are
+    // decided from the triggering message alone, before this is ever fetched, and
+    // a failure here never blocks the message.
+    const historyContextOf = async (channel, currentTs) => {
+      if (historyLimit === 0) return undefined
+      try {
+        // `latest` keeps the page from running past the triggering message when
+        // the inbound queue has a backlog (Slack's `latest` is inclusive, so the
+        // trigger and anything at or after it are still filtered out below).
+        const params = { channel, limit: historyLimit, ...(currentTs !== '' ? { latest: currentTs } : {}) }
+        const answer = await api('conversations.history', params, 'get')
+        const messages = Array.isArray(answer?.messages) ? answer.messages : []
+        const current = Number(currentTs)
+        const lines = []
+        for (const item of messages.slice().reverse()) {
+          if (item === null || typeof item !== 'object') continue
+          const ts = String(item.ts ?? '')
+          if (ts === currentTs || (currentTs !== '' && Number.isFinite(current) && Number(ts) >= current)) continue
+          const subtype = item.subtype
+          if (subtype !== undefined && subtype !== 'file_share' && subtype !== 'thread_broadcast' && subtype !== 'bot_message') continue
+          const raw = typeof item.text === 'string' ? item.text.replace(/\s+/g, ' ').trim() : ''
+          if (raw === '') continue
+          const text = raw.length > historyMessageLimit ? `${raw.slice(0, historyMessageLimit)}…` : raw
+          const from = item.bot_id !== undefined || subtype === 'bot_message'
+            ? `bot ${item.username ?? item.bot_id ?? '?'}`
+            : `user ${item.user ?? item.username ?? '?'}`
+          lines.push(`[${slackTime(item.ts)}] ${from}: ${text}`)
+        }
+        // Slack may return more than asked for (or entries we filtered): keep only
+        // the most recent `historyLimit` lines, still oldest first.
+        const kept = lines.slice(-historyLimit)
+        return kept.length === 0 ? undefined : kept.join('\n')
+      } catch (error) {
+        // A missing history scope, a slow API or stop() all land here: the
+        // message still goes through, just without the context block.
+        env.log?.warn?.('ds-bot im: slack history for %s failed: %s', channel, error?.message ?? error)
+        return undefined
+      }
+    }
+
     const onEvent = async (event) => {
-      // Bots and message subtypes (joins, edits) are not user messages.
-      if (event.bot_id !== undefined || (event.subtype !== undefined && event.subtype !== 'file_share')) return
-      const direct = event.type === 'message' && event.channel_type === 'im'
-      const mentioned = event.type === 'app_mention'
-      if (!direct && !mentioned) return
+      if (event === null || typeof event !== 'object') return
+      if (event.type !== 'message' && event.type !== 'app_mention') return
+      // Plain messages, file shares, bot messages and thread broadcasts are read;
+      // joins, edits, deletes and the rest are not messages a person wrote.
+      const subtype = event.subtype
+      if (subtype !== undefined && subtype !== 'file_share' && subtype !== 'bot_message' && subtype !== 'thread_broadcast') return
+      const channelId = String(event.channel ?? '')
+      const eventTs = String(event.ts ?? '')
+      const direct = event.channel_type === 'im' || (event.channel_type === undefined && channelId.startsWith('D'))
+      if (eventTs !== '' && recentEvents.has(eventTs)) return
+      const held = eventTs !== '' ? inboundFailures.get(eventTs) : undefined
+      if (held !== undefined && Date.now() < held.nextAt) return
+      const botAuthor = event.bot_id !== undefined || subtype === 'bot_message'
+      const authorId = String(event.user ?? event.bot_id ?? '')
+      // Our own posts come back as events: never answer ourselves.
+      if (authorId === '' || authorId === selfId || (event.bot_id !== undefined && selfBotIds.has(String(event.bot_id)))) return
+
+      const eventThreadTs = event.thread_ts !== undefined && String(event.thread_ts) !== '' ? String(event.thread_ts) : undefined
+      const threadRoot = direct ? undefined : (eventThreadTs ?? (eventTs !== '' ? eventTs : undefined))
+      const inParticipatedThread = allowThreads && !direct && eventThreadTs !== undefined && participated.has(`${channelId}:${eventThreadTs}`)
+      // A person speaking in a thread clears the Bot streak there (whether or
+      // not that message itself triggers anything).
+      if (!botAuthor && !direct && event.thread_ts !== undefined) botThreadStreak.delete(`${channelId}:${String(event.thread_ts)}`)
+
+      const rawText = String(event.text ?? '').replaceAll(`<@${selfId}>`, '')
+      const mentionEvent = event.type === 'app_mention'
+      const woke = mentionsWake(rawText, wakeNames)
+      // A direct message from a person always talks to the Bot; in channels it
+      // takes an @mention, a wake name, or a reply in a thread the Bot joined.
+      // A bot author has to earn the turn the same way even in a DM, so two bots
+      // never ping-pong on every message.
+      const triggered = direct
+        ? (!botAuthor || mentionEvent || woke)
+        : (mentionEvent || woke || inParticipatedThread)
+      if (!triggered) return
+      // Only bot-authored triggers are rate limited; a person is never throttled.
+      if (botAuthor && !botMayTrigger(channelId, threadRoot)) return
+      rememberEvent(eventTs)
+      // Show an hourglass on the triggered message right away; best effort, the
+      // add request runs in the background and is paired with the reply remove.
+      addWorkingReaction(channelId, eventTs)
+
       const images = []
       const files = []
       for (const file of event.files ?? []) {
@@ -206,18 +496,48 @@ export default {
       // answers them without one — so a direct chat keeps the empty title the
       // settings page reads as a direct message. A group channel is titled by
       // its real name, or by its id when the name cannot be read.
-      const key = String(event.channel ?? '')
+      const key = channelId
       const title = direct || key.startsWith('D')
         ? ''
         : (await channelTitle(key)) || key
       if (stopped) return
-      const text = String(event.text ?? '').replaceAll(`<@${selfId}>`, '').trim()
-      await handlers.onMessage({
-        chat: { key, kind: direct ? 'direct' : 'group', title },
-        sender: { id: String(event.user ?? ''), name: String(event.user ?? '') },
-        text, images, files, mentioned,
-        messageId: String(event.ts ?? ''),
-      })
+      const text = rawText.trim()
+      // Channel history is fetched only after the trigger was decided from this
+      // message alone; it can never be the reason the Bot woke up.
+      const historyContext = direct ? undefined : await historyContextOf(key, eventTs)
+      if (stopped) return
+      const mentioned = !direct || mentionEvent
+      // Auto only carries a thread when the triggering message is already in one
+      // (never event.ts); thread starts one for top-level messages too; flat
+      // carries none, so replies, cards and images stay in the channel.
+      const chatThreadTs = direct || !allowThreads
+        ? undefined
+        : replyMode === 'thread' ? threadRoot : eventThreadTs
+      try {
+        await handlers.onMessage({
+          chat: { key, kind: direct ? 'direct' : 'group', title, ...(chatThreadTs !== undefined ? { threadTs: chatThreadTs } : {}) },
+          sender: {
+            id: authorId,
+            name: String(botAuthor ? (event.username ?? authorId) : authorId),
+            ...(botAuthor ? { bot: true } : {}),
+          },
+          text, images, files, mentioned,
+          messageId: eventTs,
+          ...(historyContext !== undefined ? { historyContext } : {}),
+        })
+        if (eventTs !== '') inboundFailures.delete(eventTs)
+      } catch (error) {
+        // The host rejected the message: release the ts so a redelivery can be
+        // tried again after the backoff, instead of being swallowed as a duplicate.
+        if (eventTs !== '') {
+          recentEvents.delete(eventTs)
+          const attempts = (inboundFailures.get(eventTs)?.attempts ?? 0) + 1
+          inboundFailures.delete(eventTs)
+          inboundFailures.set(eventTs, { attempts, nextAt: Date.now() + inboundBackoffMs(attempts) })
+          while (inboundFailures.size > RECENT_EVENTS_MAX) inboundFailures.delete(inboundFailures.keys().next().value)
+        }
+        throw error
+      }
     }
 
     const onInteractive = async (payload) => {
@@ -235,8 +555,15 @@ export default {
         ? (named !== '' ? named : (await channelTitle(key)) || key)
         : ''
       if (stopped) return
+      // A button pressed on a card answers where the card lives: thread mode
+      // falls back to the card message's own ts, auto only follows an existing
+      // thread_ts (never message.ts), and flat never carries a thread.
+      const messageThreadTs = payload.message?.thread_ts !== undefined && String(payload.message.thread_ts) !== '' ? String(payload.message.thread_ts) : undefined
+      const actionThreadTs = !group || !allowThreads
+        ? ''
+        : replyMode === 'thread' ? String(payload.message?.thread_ts ?? payload.message?.ts ?? '') : (messageThreadTs ?? '')
       await handlers.onAction({
-        chat: { key, kind: group ? 'group' : 'direct', title },
+        chat: { key, kind: group ? 'group' : 'direct', title, ...(actionThreadTs !== '' ? { threadTs: actionThreadTs } : {}) },
         sender: { id: String(payload.user?.id ?? ''), name: String(payload.user?.name ?? payload.user?.id ?? '') },
         data: String(action.value ?? action.action_id ?? ''),
         messageId: String(payload.message?.ts ?? ''),
@@ -258,6 +585,36 @@ export default {
       reconnectTimer.unref?.()
     }
 
+    const stopHealthCheck = () => {
+      if (healthTimer !== undefined) clearInterval(healthTimer)
+      healthTimer = undefined
+    }
+    // Armed once `hello` arrives (the socket is then expected to stay alive).
+    // Any frame — message, ping or pong — refreshes lastFrameAt; a silent socket
+    // past the idle threshold is half-open, so tear it down and reconnect. The
+    // generation/socket guards keep a stale timer from touching a replacement.
+    const startHealthCheck = (gen, next) => {
+      stopHealthCheck()
+      lastFrameAt = Date.now()
+      healthTimer = setInterval(() => {
+        if (stopped || generation !== gen || socket !== next) {
+          stopHealthCheck()
+          return
+        }
+        if (Date.now() - lastFrameAt <= socketIdleMs) return
+        generation += 1
+        stopHealthCheck()
+        clearTimeout(helloTimer)
+        helloTimer = undefined
+        const previous = socket
+        socket = undefined
+        try { teardown(previous, 4001, 'idle timeout') } catch { /* already gone */ }
+        handlers.onStatus({ state: 'connecting' })
+        scheduleReconnect(generation)
+      }, socketHealthMs)
+      healthTimer.unref?.()
+    }
+
     // A socket that never delivers its `hello` is torn down like a dropped one:
     // close it (a half-open socket may never answer with a close event, so the
     // generation moves on here rather than waiting for one) and schedule the
@@ -267,6 +624,7 @@ export default {
       generation += 1
       clearTimeout(helloTimer)
       helloTimer = undefined
+      stopHealthCheck()
       const previous = socket
       socket = undefined
       try { teardown(previous, 4001, 'hello timeout') } catch { /* already gone */ }
@@ -279,6 +637,7 @@ export default {
     const open = async () => {
       if (stopped) return
       const gen = ++generation
+      stopHealthCheck()
       const previous = socket
       socket = undefined
       try { teardown(previous, 1000, 'replaced') } catch { /* not open */ }
@@ -315,13 +674,17 @@ export default {
         return
       }
       next.addEventListener('message', (event) => {
-        if (stopped || generation !== gen) return
+        if (stopped || generation !== gen || socket !== next) return
+        // Any frame proves the TCP link is still alive (hello, events_api,
+        // interactive, disconnect, even an unparsable frame).
+        lastFrameAt = Date.now()
         let packet
         try { packet = JSON.parse(String(event.data)) } catch { return }
         if (packet.type === 'hello') {
           clearTimeout(helloTimer)
           helloTimer = undefined
           reconnectAttempt = 0
+          startHealthCheck(gen, next)
           handlers.onStatus({ state: 'ready' })
           return
         }
@@ -348,10 +711,19 @@ export default {
         if (stopped || generation !== gen || socket !== next) return
         clearTimeout(helloTimer)
         helloTimer = undefined
+        stopHealthCheck()
         handlers.onStatus({ state: 'connecting' })
         scheduleReconnect(gen)
       })
       next.addEventListener('error', () => {})
+      // The WHATWG WebSocket has no ping/pong events; a `ws` instance exposes
+      // them through EventEmitter. Refresh the liveness stamp for either when
+      // available (the message listener above covers every actual frame).
+      const touchControlFrame = () => { if (!stopped && generation === gen && socket === next) lastFrameAt = Date.now() }
+      for (const kind of ['ping', 'pong']) {
+        try { next.addEventListener?.(kind, touchControlFrame) } catch { /* not supported */ }
+        try { if (typeof next.on === 'function') next.on(kind, touchControlFrame) } catch { /* not supported */ }
+      }
       // The hello deadline is armed only after the socket exists: constructing
       // it can throw, and a socket that never opens must not double with the
       // close its refusal already produces.
@@ -365,6 +737,7 @@ export default {
       try {
         const me = await api('auth.test', {})
         selfId = String(me?.user_id ?? '')
+        if (me?.bot_id !== undefined) selfBotIds.add(String(me.bot_id))
       } catch { /* the socket still tells us what it is */ }
       if (!stopped) await open()
     })()
@@ -395,6 +768,9 @@ export default {
         const rawText = String(text ?? '')
         const chunks = chunkMarkdown(text, TEXT_LIMIT)
         const done = delivered.get(message)?.text === rawText ? delivered.get(message) : undefined
+        // Flat mode drops thread_ts on every outbound path, whatever thread the
+        // host hands over (reply, card, approval, image).
+        const threadTs = allowThreads && typeof chat?.threadTs === 'string' && chat.threadTs !== '' ? chat.threadTs : undefined
         let count = done?.count ?? 0
         let messageId = done?.messageId
         try {
@@ -405,14 +781,25 @@ export default {
               channel: chat.key,
               text: chunk,
               blocks: blocksFor(toMrkdwn(chunk), index === chunks.length - 1 ? buttons : undefined),
+              // A group reply stays in the thread the trigger came from; a DM
+              // keeps Slack's flat layout (no thread_ts).
+              ...(threadTs !== undefined ? { thread_ts: threadTs } : {}),
             })
+            if (result?.message?.bot_id !== undefined) selfBotIds.add(String(result.message.bot_id))
             messageId = String(result?.ts ?? messageId ?? '')
             count += 1
             delivered.set(message, { text: rawText, count, messageId })
           }
           delivered.delete(message)
+          // Speaking in a thread is what makes later replies there address the
+          // Bot without an @mention or a wake name. Flat mode never speaks in threads.
+          if (allowThreads && threadTs !== undefined && chat.kind === 'group') rememberParticipated(chat.key, threadTs)
+          settleWorkingReaction(chat.key)
           return { messageId }
         } catch (error) {
+          // A definite terminal failure also clears the hourglass; a retryable
+          // failure keeps it for the retry (and for the TTL sweep if it never lands).
+          if (error?.permanent === true || error?.unknown === true) settleWorkingReaction(chat.key)
           if ((stopped || stopping.signal.aborted) && error?.permanent !== true && error?.unknown !== true) throw interruptedByStopError()
           throw error
         }
@@ -422,6 +809,7 @@ export default {
         if (bytes.byteLength === 0) throw Object.assign(new Error('Empty image'), { permanent: true })
         if (stopped || stopping.signal.aborted) throw stoppedError()
         const name = image.name || 'image.png'
+        const threadTs = allowThreads && typeof chat?.threadTs === 'string' && chat.threadTs !== '' ? chat.threadTs : undefined
         const imageTimeoutMs = fetchTimeoutOf(env, 30_000)
         try {
           const { response: metaResp, body: meta } = await fetchWithDeadline(env.fetch, `${apiBase(env)}files.getUploadURLExternal`, {
@@ -433,8 +821,7 @@ export default {
             body: new URLSearchParams({ filename: name, length: String(bytes.byteLength) }),
             signal: stopping.signal,
           }, async (response, signal) => {
-            const { value } = await readJson(response, { allowInvalid: true, signal })
-            return { response, body: value && typeof value === 'object' ? value : {} }
+            return { response, body: await readSlackJson(response, signal) }
           }, imageTimeoutMs)
           let uploadUrl
           try { uploadUrl = meta?.upload_url ? new URL(String(meta.upload_url)) : undefined } catch { uploadUrl = undefined }
@@ -443,7 +830,7 @@ export default {
             && ((customApiHost !== '' && uploadUrl.host === customApiHost && (uploadUrl.protocol === 'http:' || uploadUrl.protocol === 'https:'))
               || (uploadUrl.protocol === 'https:' && (uploadUrl.port === '' || uploadUrl.port === '443')
                 && /(^|\.)(slack\.com|slack-edge\.com|slack-files\.com)$/i.test(uploadUrl.hostname)))
-          if (!meta?.ok || !meta.file_id || !trustedSlackHost) {
+          if (!metaResp.ok || !meta?.ok || !meta.file_id || !trustedSlackHost) {
             throw fail(meta?.error ?? (!trustedSlackHost && meta?.ok ? 'untrusted_upload_url' : `HTTP ${metaResp.status}`), metaResp.status, metaResp.headers)
           }
           await fetchWithDeadline(env.fetch, uploadUrl, {
@@ -465,31 +852,40 @@ export default {
             ({ response: doneResp, body: done } = await fetchWithDeadline(env.fetch, `${apiBase(env)}files.completeUploadExternal`, {
               method: 'POST',
               headers: { authorization: `Bearer ${botToken}`, 'content-type': 'application/json; charset=utf-8' },
-              body: JSON.stringify({ files: [{ id: meta.file_id, title: image.alt || name }], channel_id: chat.key }),
+              body: JSON.stringify({
+                files: [{ id: meta.file_id, title: image.alt || name }],
+                channel_id: chat.key,
+                ...(threadTs !== undefined ? { thread_ts: threadTs } : {}),
+              }),
               signal: stopping.signal,
             }, async (response, signal) => {
-              let value
-              try {
-                ({ value } = await readJson(response, { allowInvalid: true, signal }))
-              } catch (error) {
-                if (response.ok) {
-                  throw Object.assign(new Error('Slack did not finish answering the image send'), { unknown: true, cause: error })
-                }
-                throw error
-              }
-              return { response, body: value && typeof value === 'object' ? value : {} }
+              return { response, body: await readSlackJson(response, signal, { unknownOnOkError: 'Slack did not finish answering the image send' }) }
             }, imageTimeoutMs))
           } catch (error) {
             if (error?.unknown === true) throw error
+            // A definite permanent refusal (any 4xx except 429/408) keeps its
+            // verdict even when stop() raced the stalled error body: there is
+            // no point handing the restarted connection an image Slack already
+            // refused. Transient verdicts still convert to the retryable
+            // interruption below, so the reply is preserved for the retry.
+            if (error?.permanent === true) throw error
             if (stopped || stopping.signal.aborted) throw interruptedByStopError()
+            // A TimeoutError/AbortError reaching this point means the response
+            // never arrived at all (a response that did arrive — even a stalled
+            // non-2xx error page — already threw its own verdict above), so
+            // Slack may have completed the upload and a retry could duplicate
+            // the image: the outcome stays genuinely unknown.
             if (error?.name === 'TimeoutError' || error?.name === 'AbortError') {
               throw Object.assign(new Error('Slack did not answer the image send in time'), { unknown: true })
             }
             throw error
           }
           if (!doneResp.ok || !done?.ok) throw fail(done?.error ?? `HTTP ${doneResp.status}`, doneResp.status, doneResp.headers)
+          if (allowThreads && threadTs !== undefined && chat.kind === 'group') rememberParticipated(chat.key, threadTs)
+          settleWorkingReaction(chat.key)
           return { messageId: String(meta.file_id) }
         } catch (error) {
+          if (error?.permanent === true || error?.unknown === true) settleWorkingReaction(chat.key)
           if ((stopped || stopping.signal.aborted) && error?.permanent !== true && error?.unknown !== true) throw interruptedByStopError()
           throw error
         }
@@ -529,6 +925,10 @@ export default {
         clearTimeout(reconnectTimer)
         clearTimeout(helloTimer)
         helloTimer = undefined
+        clearInterval(healthTimer)
+        healthTimer = undefined
+        clearInterval(reactionSweep)
+        pendingReactions.clear()
         const previous = socket
         socket = undefined
         try { teardown(previous, 1000, 'stop') } catch { /* not open */ }
@@ -553,20 +953,18 @@ async function call(env, fields, method, params, signal, encoding) {
     ...(get ? {} : { body: JSON.stringify(params) }),
     ...(signal !== undefined ? { signal } : {}),
   }, async (response, deadlineSignal) => {
-    let value
-    try {
-      ({ value } = await readJson(response, { allowInvalid: true, signal: deadlineSignal }))
-    } catch (error) {
-      // Once Slack returns HTTP 2xx on a delivery call (`chat.postMessage`),
-      // an abort/timeout while reading the body leaves delivery outcome unknown:
-      // retrying would risk posting a duplicate message.
-      if (response.ok && method === 'chat.postMessage') {
-        throw Object.assign(new Error('Slack accepted the HTTP request but did not finish the response body'), { unknown: true, cause: error })
-      }
-      throw error
-    }
-    const body = value && typeof value === 'object' ? value : {}
-    if (!body.ok) throw fail(body.error ?? `HTTP ${response.status}`, response.status, response.headers)
+    // Once Slack returns HTTP 2xx on a delivery call (`chat.postMessage`), an
+    // abort/timeout while reading the body leaves delivery outcome unknown:
+    // retrying would risk posting a duplicate message. `chat.update` is
+    // idempotent — a retry overwrites the same `ts` — so it deliberately stays
+    // retryable and does not take this branch.
+    const body = await readSlackJson(response, deadlineSignal, {
+      unknownOnOkError: method === 'chat.postMessage' ? 'Slack accepted the HTTP request but did not finish the response body' : undefined,
+    })
+    // The HTTP status is part of the verdict alongside the body's `ok`, so an
+    // edge proxy answering non-2xx with a replayed success page is still a
+    // refusal rather than a phantom delivery.
+    if (!response.ok || !body.ok) throw fail(body.error ?? `HTTP ${response.status}`, response.status, response.headers)
     return body
   }, fetchTimeoutOf(env))
 }
@@ -706,3 +1104,70 @@ function clipText(text, limit) {
 }
 
 const isHighSurrogate = code => code >= 0xd800 && code <= 0xdbff
+
+// `wakeNames` is a comma/space separated list (ASCII or full-width separators),
+// matched case-insensitively and deduplicated. An empty or missing value turns
+// the wake-name channel off ([]) — there is no built-in fallback name, so a
+// connection saved before the field existed only wakes on an @mention (and, in
+// thread mode, a reply in a thread the Bot joined).
+export function parseWakeNames(raw) {
+  const seen = new Set()
+  const names = []
+  for (const part of String(raw ?? '').split(/[\s,，、;；]+/)) {
+    const name = part.trim()
+    if (name === '') continue
+    const key = name.toLowerCase()
+    if (seen.has(key)) continue
+    seen.add(key)
+    names.push(name)
+  }
+  return names
+}
+
+// Channel history size for a connection. Empty, missing or non-integer values
+// fall back to the default 15; 0 turns the context block off; larger values
+// clamp to HISTORY_LIMIT_MAX.
+export function parseHistoryLimit(raw) {
+  const text = String(raw ?? '').trim()
+  if (text === '') return HISTORY_LIMIT
+  const value = Number(text)
+  if (!Number.isFinite(value) || !Number.isInteger(value) || value < 0) return HISTORY_LIMIT
+  return Math.min(value, HISTORY_LIMIT_MAX)
+}
+
+// Per-message character cap inside the history block. Empty, missing, invalid
+// or non-positive values fall back to 500; positive values clamp to 50..2000.
+export function parseHistoryMessageLimit(raw) {
+  const text = String(raw ?? '').trim()
+  if (text === '') return HISTORY_MESSAGE_LIMIT
+  const value = Number(text)
+  if (!Number.isFinite(value) || !Number.isInteger(value) || value <= 0) return HISTORY_MESSAGE_LIMIT
+  return Math.min(Math.max(value, HISTORY_MESSAGE_LIMIT_MIN), HISTORY_MESSAGE_LIMIT_MAX)
+}
+
+// Wake names only count in what the sender wrote in this message: quoted lines
+// (`> …`, the shape reply fallbacks take) and fenced code blocks are dropped
+// first, so a pasted log or an old message can never address the Bot.
+export function mentionsWake(text, wakeNames) {
+  let fenced = false
+  const visible = []
+  for (const line of String(text ?? '').split('\n')) {
+    const trimmed = line.trimStart()
+    if (trimmed.startsWith(FENCE)) {
+      fenced = !fenced
+      continue
+    }
+    if (fenced || trimmed.startsWith('>')) continue
+    visible.push(trimmed)
+  }
+  const body = visible.join('\n').toLowerCase()
+  if (body === '' || !Array.isArray(wakeNames) || wakeNames.length === 0) return false
+  return wakeNames.some(name => body.includes(name.toLowerCase()))
+}
+
+// `1712345678.000100` → `2026-12-21 09:15 UTC`, so a context line says when it was said.
+function slackTime(ts) {
+  const seconds = Number(ts)
+  if (!Number.isFinite(seconds) || seconds <= 0) return 'unknown time'
+  return `${new Date(seconds * 1000).toISOString().slice(0, 16).replace('T', ' ')} UTC`
+}

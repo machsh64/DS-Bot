@@ -14,5 +14,5 @@ export function orderedTeamEntries(roster, updatedAtOf) {
     }
     const ids = Array.isArray(item.sessions) ? item.sessions : []
     return ids.reduce((latest, id) => Math.max(latest, activityTime(updatedAtOf(id))), 0)
-  })
+  }, { sections: roster.sections })
 }

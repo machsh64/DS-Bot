@@ -1,0 +1,171 @@
+name: Release Auto-Fixes
+
+# Ensures every release PR into main carries a complete <!-- auto-fixes --> block
+# covering Fixes/Closes/Resolves #N from both commit messages AND merged PR bodies
+# in origin/main..<PR head SHA> (even when the release PR was opened manually outside
+# cut-release.yml), prunes cut-release's <!-- milestone-fixes --> block to issues
+# still verified at the current head (e.g. after a pushed revert), and runs a
+# post-merge safety net on push to main for any closing keyword missed by
+# GitHub's native auto-close (re-verified against the latest main tip).
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, reopened, synchronize, ready_for_review]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: >-
+    ${{ github.event_name == 'pull_request'
+        && format('release-auto-fixes-pr-{0}', github.event.pull_request.number)
+        || 'release-auto-fixes-main' }}
+  cancel-in-progress: false
+
+jobs:
+  reconcile-pr:
+    name: Reconcile release PR auto-fixes
+    if: >-
+      github.event_name == 'pull_request'
+      && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Reconcile <!-- auto-fixes --> and <!-- milestone-fixes --> blocks on release PR
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          git fetch origin main --no-tags
+          # Pin the scanned range to immutable SHAs. Every write below is gated on the PR head
+          # still being HEAD_SHA, so a run for an older head can never overwrite the body a newer
+          # head's run (or cut-release) produced; that newer run reconciles instead.
+          BASE_SHA="$(git rev-parse origin/main)"
+          HEAD_SHA="$(git rev-parse HEAD)"
+          pr_head() {
+            gh pr view "$PR_NUMBER" --repo "$GH_REPO" --json headRefOid --jq .headRefOid
+          }
+          if [ "$(pr_head)" != "$HEAD_SHA" ]; then
+            echo "::warning::Release PR #$PR_NUMBER head moved past $HEAD_SHA before the scan; leaving the body to the newer run."
+            exit 0
+          fi
+          # Collect first (slow API scan) and re-verify every cut-release <!-- milestone-fixes -->
+          # issue against HEAD_SHA (a pushed revert can drop it), then read the latest PR body and
+          # head together immediately before editing, then once more right before the write. Entries
+          # added to <!-- milestone-fixes --> after the snapshot must all verify against the same
+          # evidence or the rewrite is abandoned.
+          gh pr view "$PR_NUMBER" --repo "$GH_REPO" --json body --jq .body > "$RUNNER_TEMP/pr-body-snapshot.md"
+          node scripts/release-auto-fixes.mjs \
+            --mode collect \
+            --base-ref "$BASE_SHA" \
+            --head-ref "$HEAD_SHA" \
+            --repo "$GH_REPO" \
+            --milestone-body-file "$RUNNER_TEMP/pr-body-snapshot.md" \
+            --json > "$RUNNER_TEMP/collect.json"
+          read_nums() {
+            node -e 'const d = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8")); process.stdout.write((d[process.argv[2]] || []).join(" "));' "$RUNNER_TEMP/collect.json" "$1"
+          }
+          collected="$(read_nums issues)"
+          milestone_verified="$(read_nums verifiedMilestoneIssues)"
+          # Read the PR body and head together into <body-file>; prints the head SHA.
+          read_pr_state() {
+            gh pr view "$PR_NUMBER" --repo "$GH_REPO" --json body,headRefOid > "$RUNNER_TEMP/pr-state.json"
+            node -e 'const fs = require("node:fs"); const d = JSON.parse(fs.readFileSync(process.argv[1], "utf8")); fs.writeFileSync(process.argv[2], String(d.body ?? "")); process.stdout.write(String(d.headRefOid || ""));' "$RUNNER_TEMP/pr-state.json" "$1"
+          }
+          latest_head="$(read_pr_state "$RUNNER_TEMP/pr-body-in.md")"
+          out="$(node scripts/release-auto-fixes.mjs \
+            --mode reconcile-body \
+            --body-file "$RUNNER_TEMP/pr-body-in.md" \
+            --out-file "$RUNNER_TEMP/pr-body-out.md" \
+            --issues "$collected" \
+            --milestone-issues "$milestone_verified" \
+            --milestone-baseline-file "$RUNNER_TEMP/pr-body-snapshot.md" \
+            --collect-file "$RUNNER_TEMP/collect.json" \
+            --base-ref "$BASE_SHA" \
+            --head-ref "$HEAD_SHA" \
+            --expected-head-sha "$HEAD_SHA" \
+            --current-head-sha "$latest_head" \
+            --repo "$GH_REPO" \
+            --json)"
+          echo "$out"
+          changed="$(printf '%s' "$out" | node -e 'const d = JSON.parse(require("node:fs").readFileSync(0, "utf8")); process.stdout.write(String(Boolean(d.changed)));')"
+          if [ "$changed" = "true" ]; then
+            # GitHub has no compare-and-swap for PR bodies: re-read head and body right before the
+            # write and leave the body alone if either moved since the reconcile read.
+            final_head="$(read_pr_state "$RUNNER_TEMP/pr-body-final.md")"
+            if [ "$final_head" != "$HEAD_SHA" ]; then
+              echo "::warning::Release PR #$PR_NUMBER head moved past $HEAD_SHA during reconcile; leaving the body to the newer run."
+              exit 0
+            fi
+            if ! cmp -s "$RUNNER_TEMP/pr-body-in.md" "$RUNNER_TEMP/pr-body-final.md"; then
+              echo "::warning::Release PR #$PR_NUMBER body changed during reconcile; leaving it to the next run instead of overwriting the edit."
+              exit 0
+            fi
+            gh pr edit "$PR_NUMBER" --repo "$GH_REPO" --body-file "$RUNNER_TEMP/pr-body-out.md"
+          fi
+
+  close-on-main:
+    name: Close missed fixed issues on main push
+    if: >-
+      github.event_name == 'push'
+      && github.ref == 'refs/heads/main'
+      && github.repository == 'Fei-Craft/DS-Bot'
+      && github.event.forced != true
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Close any still-open issues fixed in pushed range
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          BEFORE_SHA: ${{ github.event.before }}
+          AFTER_SHA: ${{ github.sha }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if [ -z "$BEFORE_SHA" ] || [[ "$BEFORE_SHA" =~ ^0+$ ]]; then
+            echo "Skipping: no prior commit SHA on main."
+            exit 0
+          fi
+          if ! git merge-base --is-ancestor "$BEFORE_SHA" "$AFTER_SHA"; then
+            echo "Skipping: BEFORE_SHA ($BEFORE_SHA) is not an ancestor of AFTER_SHA ($AFTER_SHA)."
+            exit 0
+          fi
+          # Keep BEFORE_SHA as the base; before each write the script fetches the latest main tip
+          # and re-verifies the issue in BEFORE_SHA..<latest tip>, so a fix reverted by a later
+          # push is never closed (an unresolvable or rewritten tip skips the write).
+          node scripts/release-auto-fixes.mjs \
+            --mode close-on-main \
+            --base-ref "$BEFORE_SHA" \
+            --head-ref "$AFTER_SHA" \
+            --tip-remote origin --tip-branch main \
+            --repo "$GH_REPO" \
+            --json

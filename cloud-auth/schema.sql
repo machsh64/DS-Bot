@@ -76,7 +76,7 @@ CREATE TABLE IF NOT EXISTS refresh_tokens (
 
 CREATE INDEX IF NOT EXISTS idx_refresh_tokens_user_id ON refresh_tokens(user_id);
 CREATE INDEX IF NOT EXISTS idx_refresh_tokens_family_id ON refresh_tokens(family_id);
-CREATE INDEX IF NOT EXISTS idx_refresh_tokens_expires ON refresh_tokens(expires_at);
+DROP INDEX IF EXISTS idx_refresh_tokens_expires;
 
 -- OAuth 2.0 / OIDC Identity Provider tables (additive & idempotent on existing D1 deployments).
 
@@ -141,3 +141,24 @@ CREATE TABLE IF NOT EXISTS oauth_codes (
 );
 
 CREATE INDEX IF NOT EXISTS idx_oauth_codes_expires ON oauth_codes(expires_at);
+
+-- Remote / NAS / Docker device-code sign-in sessions (additive & idempotent).
+
+CREATE TABLE IF NOT EXISTS device_auth_sessions (
+  id TEXT PRIMARY KEY,
+  device_code_hash TEXT UNIQUE NOT NULL,
+  user_code TEXT NOT NULL,
+  provider TEXT NOT NULL,
+  code_challenge TEXT NOT NULL,
+  code_challenge_method TEXT NOT NULL,
+  device_label TEXT,
+  csrf_token TEXT NOT NULL,
+  verify_attempts INTEGER NOT NULL DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'pending',
+  user_id TEXT REFERENCES users(id) ON DELETE CASCADE,
+  expires_at INTEGER NOT NULL,
+  consumed_at TEXT,
+  created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_device_auth_sessions_expires ON device_auth_sessions(expires_at);

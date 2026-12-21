@@ -19,36 +19,24 @@ export function BotConnectors({ bot, roster, actions, run, Card, disabled = fals
   if (list.length === 0 && !mailOn) return null
   const local = isLocalAgentBot(bot)
   const mailRow = mailOn ? [{ id: 'mail', name: t('Mailbox'), offFor: (data.mail?.offFor ?? []) }] : []
-  const switchFor = (connector, { blocked = false } = {}) => {
-    const off = blocked || (connector.offFor ?? []).includes(bot.id)
-    const rowDisabled = disabled || blocked
+  const switchFor = (connector) => {
+    const off = (connector.offFor ?? []).includes(bot.id)
     return h(SwitchRow, {
       key: connector.id,
       label: connector.name,
       on: !off,
-      disabled: rowDisabled,
+      disabled,
       onChange: (checked) => {
-        if (rowDisabled) return
+        if (disabled) return
         const next = checked ? (connector.offFor ?? []).filter(id => id !== bot.id) : [...(connector.offFor ?? []), bot.id]
         void run(actions.connectorSet(connector.id, { offFor: next }))
       },
     })
   }
-  const localNote = local && list.length > 0
-    ? t('MCP connectors do not reach local agents. Local agents use their own integrations.')
-    : null
-  const note = localNote
-    ? (Card
-        ? h('div', { key: 'local-note', className: 'bt-set-row' }, h('span', { className: 'bt-set-hint' }, localNote))
-        : h('div', { key: 'local-note', className: 'bt-note' }, localNote))
-    : null
-  const content = local
-    ? [
-        ...mailRow.map(connector => switchFor(connector)),
-        ...(note ? [note] : []),
-        ...list.map(connector => switchFor(connector, { blocked: true })),
-      ]
-    : [...list, ...mailRow].map(connector => switchFor(connector))
+  const bridged = list.filter(c => c.bridged === true || c.id === 'x')
+  const visible = local ? [...mailRow, ...bridged] : [...list, ...mailRow]
+  if (visible.length === 0) return null
+  const content = visible.map(connector => switchFor(connector))
   if (Card) return h(Card, { title: t('Connectors') }, content)
   return h('div', { className: 'bt-drawer-model' },
     h('div', { key: 't', className: 'bt-section-title' }, t('Connectors')),

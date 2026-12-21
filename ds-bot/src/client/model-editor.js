@@ -3,7 +3,7 @@
 // to add, and a picker over what the endpoint (or the installed catalog) offers. The
 // list is a draft; the page saves it with everything else.
 import { createElement as h, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { CheckIcon, ChevronDownIcon, CloseIcon, GripIcon, ImageIcon, PlusIcon, RefreshIcon, SearchIcon, TextIcon, TrashIcon } from './icons.js'
+import { BoltIcon, CheckIcon, ChevronDownIcon, CloseIcon, GripIcon, ImageIcon, PlusIcon, RefreshIcon, SearchIcon, SpinnerIcon, TextIcon, TrashIcon } from './icons.js'
 import { SPRING_SHAPE, reducedMotion, useFlip, useMorph } from './motion.js'
 import { t } from './i18n.js'
 import { SelectMenu, Switch } from './ui/controls.js'
@@ -477,7 +477,27 @@ export function parseModelIds(raw) {
   return out
 }
 
-export function ModelsEditor({ detail, draft, update, disabled, discover, expandId, onExpanded }) {
+// A probe round-trip duration as a short tabular label: "240 ms", "1.4 s", "12 s".
+export function formatLatency(ms) {
+  if (!Number.isFinite(ms) || ms < 0) return ''
+  const rounded = Math.round(ms)
+  if (rounded < 1000) return `${rounded} ms`
+  return `${(rounded / 1000).toFixed(rounded >= 10_000 ? 0 : 1)} s`
+}
+
+function testBadgeText(entry) {
+  if (!entry) return ''
+  if (entry.status === 'ok') return formatLatency(entry.latencyMs) || t('OK')
+  if (Number.isInteger(entry.statusCode) && entry.statusCode >= 400) return String(entry.statusCode)
+  if (entry.code === 'TIMEOUT') return t('Timeout')
+  if (entry.code === 'MISSING_CREDENTIAL') return t('No key')
+  return t('Failed')
+}
+
+export function ModelsEditor({
+  detail, draft, update, disabled, discover, discoverCatalog,
+  onTestModel, modelTests, onDismissTest, onNeedEndpoint, expandId, onExpanded,
+}) {
   const view = modelRows(detail, draft)
   const editable = view.mode !== 'readonly' && !disabled
   const [open, setOpen] = useState(null)
@@ -485,6 +505,7 @@ export function ModelsEditor({ detail, draft, update, disabled, discover, expand
   const [picker, setPicker] = useState(null)
   const [asking, setAsking] = useState(false)
   const [askError, setAskError] = useState('')
+  const [askSource, setAskSource] = useState(null)
   const [addError, setAddError] = useState('')
   const [filter, setFilter] = useState('')
   const [showAll, setShowAll] = useState(false)
@@ -494,6 +515,7 @@ export function ModelsEditor({ detail, draft, update, disabled, discover, expand
   const box = useRef(null)
   const mounted = useRef(true)
   useEffect(() => { mounted.current = true; return () => { mounted.current = false } }, [])
+  useEffect(() => { setAskError(''); setAskSource(null); setPicker(null) }, [draft.baseURL, draft.api, draft.key])
   const order = view.rows.map(row => row.id).join('\u0000')
   useFlip(list, order, '[data-flip]:not([data-dragging])')
   useMorph(box, picker === null ? 'list' : 'picker')
@@ -520,13 +542,18 @@ export function ModelsEditor({ detail, draft, update, disabled, discover, expand
     const before = models[index]?.id
     models[index] = next
     setList(models)
-    if (open === before && next.id !== before) setOpen(next.id)
+    if (before !== undefined && next.id !== before) {
+      if (open === before) setOpen(next.id)
+      onDismissTest?.(before)
+    }
   }
   const removeRow = (index) => {
     const models = materialize(detail, draft, view.rows)
+    const removedId = models[index]?.id
     models.splice(index, 1)
     setList(models)
-    setOpen(null)
+    if (open === removedId) setOpen(null)
+    if (removedId !== undefined) onDismissTest?.(removedId)
   }
   const moveRow = (from, to) => {
     if (to < 0 || to >= view.rows.length || from === to) return
@@ -560,11 +587,24 @@ export function ModelsEditor({ detail, draft, update, disabled, discover, expand
     setOpen(ids.length === 1 ? added[0] : null)
     return true
   }
-  const ask = () => {
+  const canFetchRemote = Boolean(detail.models?.listable)
+  const hasCatalog = detail.models?.hasCatalog !== undefined
+    ? Boolean(detail.models.hasCatalog)
+    : (view.mode === 'catalog' || (detail.family === 'pi-ai' && !detail.declared && (detail.models?.installed?.length ?? 0) > 0))
+  const showAsk = canFetchRemote || hasCatalog || view.mode === 'catalog' || (detail.family === 'pi-ai' && !detail.declared)
+  const ask = (source = canFetchRemote ? 'remote' : 'catalog') => {
     if (asking) return
+    if (source === 'remote' && (detail.isCustom || (detail.declared && !detail.baseURL?.placeholder)) && String(draft.baseURL ?? '').trim() === '') {
+      setAskError(t('Enter the endpoint first'))
+      setAskSource('validation')
+      onNeedEndpoint?.()
+      return
+    }
     setAsking(true)
     setAskError('')
-    void Promise.resolve(discover())
+    setAskSource(source)
+    const runDiscover = source === 'catalog' && typeof discoverCatalog === 'function' ? discoverCatalog : discover
+    void Promise.resolve(runDiscover())
       .then((candidates) => {
         if (!mounted.current) return
         // Gateways can list an id twice; the first entry stands.
@@ -575,6 +615,7 @@ export function ModelsEditor({ detail, draft, update, disabled, discover, expand
           return true
         })
         if (found.length === 0) { setAskError(t('The endpoint lists no models. Add them by id.')); return }
+        setAskSource(null)
         setPicker(found)
       })
       .catch((error) => { if (mounted.current) setAskError(error?.message ?? String(error)) })
@@ -605,20 +646,26 @@ export function ModelsEditor({ detail, draft, update, disabled, discover, expand
   const matched = needle === '' ? indexed : indexed.filter(row => row.id.toLowerCase().includes(needle) || String(row.model.name ?? row.info?.name ?? '').toLowerCase().includes(needle))
   const shownRows = long && needle === '' && !showAll ? matched.slice(0, SHORT_LIST).concat(open !== null && matched.findIndex(row => row.id === open) >= SHORT_LIST ? [matched.find(row => row.id === open)] : []) : matched
   const hidden = needle === '' ? view.rows.length - shownRows.length : 0
-  const fetchLabel = detail.declared || detail.isCustom ? t('Fetch models') : t('Choose models')
+  const fetchLabel = canFetchRemote ? t('Fetch models') : t('Choose models')
   const head = h('div', { className: 'bt-la-sec-head' },
     h('h3', null, t('Models'), view.rows.length > 0 ? h('span', { className: 'bt-pv-count' }, view.rows.length) : null),
     editable && picker === null ? h('div', { className: 'bt-pv-sec-actions' },
-      detail.models?.listable || (view.mode === 'catalog' || (detail.family === 'pi-ai' && !detail.declared))
-        ? h('button', { type: 'button', className: 'bt-soft bt-soft-sm bt-with-icon', disabled: asking, 'aria-busy': asking || undefined, onClick: ask },
+      showAsk
+        ? h('button', { type: 'button', className: 'bt-soft bt-soft-sm bt-with-icon', disabled: asking, 'aria-busy': asking || undefined, onClick: () => ask(canFetchRemote ? 'remote' : 'catalog') },
             h('span', { className: 'bt-pv-spin', 'data-on': asking || undefined }, h(RefreshIcon)), asking ? t('Asking…') : fetchLabel)
         : null,
       h('button', { type: 'button', className: 'bt-soft bt-soft-sm bt-with-icon', 'aria-expanded': adding, onClick: () => setAdding(value => !value) }, h(PlusIcon), t('Add'))) : null)
 
+  const canDelete = view.rows.length > 1
   const body = picker !== null
     ? h(ModelPicker, { key: 'picker', candidates: picker, rows: view.rows, catalogMode: view.mode === 'catalog' && !overridden, keepUnlisted, error: askError, onClearError: () => { if (askError) setAskError('') }, onCancel: () => { setAskError(''); setPicker(null) }, onApply: applyPicker })
     : h('div', { key: 'list' },
         adding && editable ? h(AddModel, { onAdd: id => addRow(id), onEdit: () => { if (addError) setAddError('') }, onClose: () => { setAdding(false); setAddError('') }, error: addError }) : null,
+        askError ? h('div', { className: 'bt-pv-row-note bt-pv-note-bar bt-pv-note-top', 'data-error': '', role: 'alert' },
+          h('span', { className: 'bt-pv-note-text' }, askError),
+          askSource === 'remote' && hasCatalog && typeof discoverCatalog === 'function'
+            ? h('button', { type: 'button', className: 'bt-pv-link', disabled: asking, onClick: () => ask('catalog') }, t('Choose built-in models'))
+            : null) : null,
         long ? h('div', { className: 'bt-pv-filter' },
           h('label', { className: 'bt-pv-search' }, h(SearchIcon),
             h('input', { value: filter, placeholder: t('Filter {count} models', { count: view.rows.length }), 'aria-label': t('Filter models'), spellCheck: false, onChange: event => setFilter(event.target.value) }))) : null,
@@ -628,7 +675,12 @@ export function ModelsEditor({ detail, draft, update, disabled, discover, expand
               listRef: list, rows: shownRows, open, draggable: editable && needle === '' && view.rows.length > 1, detail,
               onToggle: id => setOpen(current => (current === id ? null : id)),
               onMove: moveRow,
+              onRemove: removeRow,
+              canDelete,
               editable,
+              onTestModel,
+              modelTests,
+              onDismissTest,
               onContext: (row, value) => {
                 if (value === CUSTOM_CONTEXT) { setOpen(row.id); setFocusContext(row.id); return }
                 editRow(row.index, { ...row.model, contextWindow: value })
@@ -637,7 +689,9 @@ export function ModelsEditor({ detail, draft, update, disabled, discover, expand
                 key: `${row.id}-form`, row, index, detail, mode: view.mode, disabled: !editable,
                 focusContext: focusContext === row.id, onFocused: () => setFocusContext(null),
                 taken: new Set(view.rows.filter(other => other.id !== row.id).map(other => other.id)),
-                canDelete: view.rows.length > 1,
+                canDelete,
+                onTest: onTestModel ? () => onTestModel(row.id) : undefined,
+                testing: modelTests?.[row.id]?.status === 'running',
                 onChange: next => editRow(index, next),
                 onDelete: () => removeRow(index),
               }),
@@ -645,7 +699,6 @@ export function ModelsEditor({ detail, draft, update, disabled, discover, expand
         needle !== '' && shownRows.length === 0 ? h('div', { className: 'bt-pv-empty' }, t('No model matches')) : null,
         hidden > 0 ? h('div', { className: 'bt-pv-list-foot bt-pv-more' },
           h('button', { type: 'button', className: 'bt-pv-link', onClick: () => setShowAll(true) }, t('Show all {count} models', { count: view.rows.length }))) : null,
-        askError ? h('div', { className: 'bt-pv-row-note', 'data-error': '', role: 'alert' }, askError) : null,
         canReset ? h('div', { className: 'bt-pv-list-foot' },
           h('button', { type: 'button', className: 'bt-pv-link', disabled, onClick: () => { update({ models: undefined, overrides: undefined }); setOpen(null) } },
             detail.family === 'deepseek' ? t('Restore default models') : t('Restore the built-in model list'))) : null)
@@ -688,7 +741,10 @@ function AddModel({ onAdd, onEdit, onClose, error = '' }) {
 
 // Rows that drag by their handle (or move with the arrow keys on it) and slide aside for
 // each other; a row opens in place to show its form.
-function DragList({ listRef, rows, open, draggable, detail, editable, onToggle, onMove, onContext, renderEditor }) {
+function DragList({
+  listRef, rows, open, draggable, detail, editable, canDelete,
+  onToggle, onMove, onRemove, onContext, onTestModel, modelTests, onDismissTest, renderEditor,
+}) {
   const drag = useRef(null)
   const [dragging, setDragging] = useState(null)
   const positionDragged = () => {
@@ -743,6 +799,9 @@ function DragList({ listRef, rows, open, draggable, detail, editable, onToggle, 
       const shownContext = context ?? fallbackContext
       const name = row.model.name || row.info?.name || row.id
       const expanded = open === row.id
+      const rowTest = modelTests?.[row.id]
+      const testing = rowTest?.status === 'running'
+      const badge = rowTest && rowTest.status !== 'running' ? testBadgeText(rowTest) : ''
       return h('div', {
         key: row.id, 'data-row': '', 'data-flip': row.id, className: 'bt-pv-model',
         'data-open': expanded || undefined, 'data-dragging': dragging === row.id ? '' : undefined,
@@ -758,6 +817,13 @@ function DragList({ listRef, rows, open, draggable, detail, editable, onToggle, 
         }, h(GripIcon)) : null,
         h('button', { type: 'button', className: 'bt-pv-model-main', 'aria-expanded': expanded, onClick: () => onToggle(row.id) },
           h('span', { className: 'bt-pv-model-name' }, h('span', { className: 'bt-pv-model-title' }, name), name !== row.id ? h('code', { className: 'bt-pv-model-id' }, row.id) : null)),
+        badge ? h('span', {
+          className: 'bt-pv-test-badge',
+          'data-state': rowTest.status,
+          role: rowTest.status === 'ok' ? 'status' : undefined,
+          'aria-hidden': rowTest.status === 'error' && rowTest.message ? true : undefined,
+          title: rowTest.status === 'error' ? (rowTest.message || badge) : t('Connected · {latency}', { latency: badge }),
+        }, rowTest.status === 'ok' ? h(CheckIcon) : null, badge) : null,
         h('span', { className: 'bt-pv-facts' },
           editable && shownContext
             ? h(SelectMenu, {
@@ -770,8 +836,34 @@ function DragList({ listRef, rows, open, draggable, detail, editable, onToggle, 
             : context ? h('span', { className: 'bt-pv-fact', title: t('Context window') }, shortCapacity(context)) : null,
           image ? h('span', { className: 'bt-pv-fact', title: t('Images') }, h(ImageIcon)) : null,
           reasoning ? h('span', { className: 'bt-pv-fact', title: t('Reasoning') }, t('Reasoning')) : null),
-        h('button', { type: 'button', className: 'bt-pv-model-toggle', tabIndex: -1, 'aria-hidden': true, onClick: () => onToggle(row.id) },
-          h('span', { className: 'bt-chevron bt-collapse-chevron', 'data-open': expanded || undefined }, h(ChevronDownIcon)))),
+        h('span', { className: 'bt-pv-row-actions' },
+          onTestModel ? h('button', {
+            type: 'button',
+            className: 'bt-icon-btn bt-pv-row-btn',
+            'data-testing': testing || undefined,
+            disabled: testing,
+            'aria-busy': testing || undefined,
+            'aria-label': t('Test {name}', { name }),
+            title: testing ? t('Testing…') : t('Test model'),
+            onClick: (event) => { event.stopPropagation(); onTestModel(row.id) },
+          }, testing ? h('span', { className: 'bt-pv-spin', 'data-on': '' }, h(SpinnerIcon)) : h(BoltIcon)) : null,
+          editable ? h('button', {
+            type: 'button',
+            className: 'bt-icon-btn bt-pv-row-btn bt-pv-row-del',
+            disabled: !canDelete,
+            'aria-label': t('Remove {name}', { name }),
+            title: canDelete ? t('Remove model') : t('Keep at least one model'),
+            onClick: (event) => { event.stopPropagation(); if (canDelete) onRemove(index) },
+          }, h(TrashIcon)) : null,
+          h('button', { type: 'button', className: 'bt-pv-model-toggle', tabIndex: -1, 'aria-hidden': true, onClick: () => onToggle(row.id) },
+            h('span', { className: 'bt-chevron bt-collapse-chevron', 'data-open': expanded || undefined }, h(ChevronDownIcon))))),
+      rowTest?.status === 'error' && rowTest.message ? h('div', { className: 'bt-pv-model-err', role: 'alert' },
+        h('span', { className: 'bt-pv-model-err-text' }, rowTest.message),
+        onDismissTest ? h('button', {
+          type: 'button', className: 'bt-icon-btn bt-pv-err-close',
+          'aria-label': t('Dismiss'), title: t('Dismiss'),
+          onClick: () => onDismissTest(row.id),
+        }, h(CloseIcon)) : null) : null,
       expanded ? renderEditor(row, index) : null)
     }))
 }
@@ -831,7 +923,7 @@ function IdField({ id, disabled, taken, onChange }) {
 }
 
 // One model's form, opened under its row.
-function ModelForm({ row, detail, mode, disabled, canDelete, taken, focusContext, onFocused, onChange, onDelete }) {
+function ModelForm({ row, detail, mode, disabled, canDelete, taken, focusContext, onFocused, onTest, testing = false, onChange, onDelete }) {
   const model = row.model
   const info = row.info ?? {}
   const family = detail.family
@@ -855,7 +947,7 @@ function ModelForm({ row, detail, mode, disabled, canDelete, taken, focusContext
       const next = ['text', 'image'].filter(kind => nextSet.has(kind))
       if (next.length === 0) return
       const updated = { ...model, [key]: next }
-      if (family === 'deepseek' && !next.includes('image')) { delete updated.imagePixelBudget; delete updated.imageMaxBytes }
+      if (family === 'deepseek' && !next.includes('image')) { delete updated.imagePixelBudget; delete updated.imageMaxBytes; delete updated.imageTargetBytes }
       onChange(updated)
     },
   })
@@ -889,8 +981,10 @@ function ModelForm({ row, detail, mode, disabled, canDelete, taken, focusContext
       disabled,
       onChange: value => set('reasoningEfforts', value),
     }) : null,
-    canDelete ? h('div', { className: 'bt-pv-form-foot' },
-      h('button', { type: 'button', className: 'bt-pv-link bt-pv-danger', disabled, onClick: onDelete }, h(TrashIcon), t('Remove model'))) : null)
+    (canDelete || onTest) ? h('div', { className: 'bt-pv-form-foot' },
+      onTest ? h('button', { type: 'button', className: 'bt-pv-link', disabled: testing, 'aria-busy': testing || undefined, onClick: onTest },
+        testing ? h('span', { className: 'bt-pv-spin', 'data-on': '' }, h(SpinnerIcon)) : h(BoltIcon), testing ? t('Testing…') : t('Test model')) : null,
+      canDelete ? h('button', { type: 'button', className: 'bt-pv-link bt-pv-danger', disabled, onClick: onDelete }, h(TrashIcon), t('Remove model')) : null) : null)
 }
 
 // A model's reasoning levels: which levels it offers, and the value each one sends.
@@ -1068,7 +1162,27 @@ export const MODEL_EDITOR_CSS = `
 .bt-pv-facts .bt-sel.bt-pv-fact-sel:hover:not(:disabled),.bt-pv-facts .bt-sel.bt-pv-fact-sel[aria-expanded=true]{background:var(--bt-hover);border:0}
 .bt-pv-facts .bt-sel.bt-pv-fact-sel .bt-sel-caret svg{width:10px;height:10px}
 .bt-pv-facts .bt-sel.bt-pv-fact-inherited .bt-sel-label{color:var(--bt-ink-3)}
-.bt-pv-model-toggle{flex:none;display:inline-flex;align-items:center;justify-content:center;width:28px;height:28px;margin-left:4px;padding:0;border:0;border-radius:8px;background:none;color:inherit;cursor:pointer}
+.bt-pv-row-actions{flex:none;display:inline-flex;align-items:center;gap:2px;margin-left:6px}
+.bt-pv-row-btn{flex:none;width:28px;height:28px;border-radius:6px;color:var(--bt-ink-3);transition:background .12s ease,color .12s ease,opacity .12s ease}
+.bt-pv-row-btn svg{width:14px;height:14px}
+.bt-pv-model:hover .bt-pv-row-btn:not(:disabled){color:var(--bt-ink-2)}
+.bt-pv-row-btn:hover:not(:disabled){background:var(--bt-hover);color:var(--bt-ink)}
+.bt-pv-row-btn[data-testing]{color:var(--bt-accent);opacity:1}
+.bt-pv-row-del:hover:not(:disabled),.bt-pv-row-del:focus-visible:not(:disabled){color:var(--bt-danger);background:color-mix(in srgb,var(--bt-danger) 10%,transparent)}
+.bt-pv-row-btn:disabled:not([data-testing]){opacity:.28;cursor:default}
+.bt-pv-row-btn:focus-visible{outline:2px solid var(--bt-accent);outline-offset:-1px}
+.bt-pv-test-badge{flex:none;display:inline-flex;align-items:center;gap:3px;height:20px;margin-right:6px;padding:0 6px;border-radius:4px;font-size:11px;line-height:16px;font-weight:500;font-variant-numeric:tabular-nums;white-space:nowrap}
+.bt-pv-test-badge svg{width:11px;height:11px}
+.bt-pv-test-badge[data-state=ok]{background:color-mix(in srgb,var(--bt-green) 12%,transparent);color:var(--bt-green)}
+.bt-pv-test-badge[data-state=error]{background:color-mix(in srgb,var(--bt-danger) 10%,transparent);color:var(--bt-danger)}
+.bt-pv-model-err{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:-6px;padding:0 8px 8px 40px;font-size:12px;line-height:16px;color:var(--bt-danger);animation:bt-veil-in .22s ease-out backwards}
+.bt-pv-model-line:not(:has(.bt-pv-grip))+.bt-pv-model-err{padding-left:16px}
+.bt-pv-model-err-text{min-width:0;overflow-wrap:anywhere}
+.bt-pv-err-close{flex:none;width:28px;height:28px;border-radius:6px;color:var(--bt-ink-3)}
+.bt-pv-err-close svg{width:12px;height:12px}
+.bt-pv-err-close:hover{background:var(--bt-hover);color:var(--bt-ink)}
+.bt-pv-model-toggle{flex:none;display:inline-flex;align-items:center;justify-content:center;width:28px;height:28px;padding:0;border:0;border-radius:6px;background:none;color:inherit;cursor:pointer;transition:background .12s ease}
+.bt-pv-model-toggle:hover{background:var(--bt-hover)}
 .bt-pv-capacity{position:relative;display:flex;align-items:center;min-width:0}
 .bt-pv-capacity .bt-input{flex:1;padding-right:34px}
 .bt-pv-capacity .bt-sel.bt-pv-preset{position:absolute;right:2px;top:2px;min-width:0;width:28px;height:28px;padding:0;justify-content:center;border:0;border-radius:6px;background:none}
@@ -1102,7 +1216,7 @@ export const MODEL_EDITOR_CSS = `
 .bt-pv-wire{display:flex;align-items:center;gap:6px;min-width:0}
 .bt-pv-wire>span{flex:none;font-size:12px;color:var(--bt-ink-3);min-width:44px}
 .bt-pv-wire .bt-input{height:30px;flex:1;min-width:0}
-.bt-pv-form-foot{display:flex;justify-content:flex-end}
+.bt-pv-form-foot{display:flex;justify-content:flex-end;gap:8px}
 .bt-pv-add{display:flex;align-items:center;gap:8px;padding:10px 12px;border-bottom:1px solid var(--bt-line);animation:bt-veil-in .22s ease-out backwards}
 .bt-pv-add .bt-input{flex:1;min-width:0;height:32px}
 .bt-pv-filter{padding:8px 10px;border-bottom:1px solid var(--bt-line)}
@@ -1112,6 +1226,14 @@ export const MODEL_EDITOR_CSS = `
 .bt-pv-list-foot{display:flex;justify-content:flex-start;padding:8px 12px;border-top:1px solid var(--bt-line)}
 .bt-pv-row-note{padding:8px 16px;font-size:12px;line-height:16px;color:var(--bt-ink-2);border-top:1px solid var(--bt-line)}
 .bt-pv-row-note[data-error]{color:var(--bt-danger)}
+.bt-pv-note-bar{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 8px 6px 14px}
+.bt-pv-note-top{border-top:0;border-bottom:1px solid var(--bt-line);animation:bt-veil-in .22s ease-out backwards}
+.bt-pv-note-text{min-width:0;overflow-wrap:anywhere}
+.bt-pv-conn-status{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 8px 6px 14px;border-top:1px solid var(--bt-line);font-size:12px;line-height:16px;color:var(--bt-ink-2);animation:bt-veil-in .22s ease-out backwards}
+.bt-pv-conn-status-copy{display:inline-flex;align-items:center;gap:6px;min-width:0;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
+.bt-pv-conn-status[data-state=ok] .bt-pv-conn-status-copy{color:var(--bt-green)}
+.bt-pv-conn-status[data-state=ok] .bt-pv-conn-status-copy svg{flex:none;width:13px;height:13px}
+.bt-pv-conn-status[data-state=error] .bt-pv-conn-status-copy{color:var(--bt-danger)}
 .bt-pv-spin{display:inline-flex}
 .bt-pv-spin[data-on]{animation:bt-pv-turn .9s linear infinite}
 @keyframes bt-pv-turn{to{rotate:360deg}}
@@ -1133,7 +1255,7 @@ export const MODEL_EDITOR_CSS = `
 .bt-pv-picker-foot{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 12px;border-top:1px solid var(--bt-line)}
 .bt-pv-picker-foot .bt-set-hint{margin:0;font-variant-numeric:tabular-nums}
 .bt-pv-picker-actions{display:flex;gap:8px}
-@container (max-width:520px){.bt-pv-grid{grid-template-columns:minmax(0,1fr)}.bt-pv-form{padding-left:16px}.bt-pv-levels{padding-left:0}.bt-pv-facts{display:none}}
-@media (max-width:768px){.bt-pv-grid{grid-template-columns:minmax(0,1fr)}.bt-pv-form{padding-left:16px}.bt-pv-levels{padding-left:0}.bt-pv-grip{opacity:1}}
-@media (prefers-reduced-motion:reduce){.bt-pv-form,.bt-pv-add,.bt-pv-picker{animation:none}.bt-pv-spin[data-on]{animation:none}}
+@container (max-width:520px){.bt-pv-grid{grid-template-columns:minmax(0,1fr)}.bt-pv-form{padding-left:16px}.bt-pv-model-err,.bt-pv-model-line:not(:has(.bt-pv-grip))+.bt-pv-model-err{padding-left:16px}.bt-pv-levels{padding-left:0}.bt-pv-facts{display:none}}
+@media (max-width:768px){.bt-pv-grid{grid-template-columns:minmax(0,1fr)}.bt-pv-form{padding-left:16px}.bt-pv-model-err,.bt-pv-model-line:not(:has(.bt-pv-grip))+.bt-pv-model-err{padding-left:16px}.bt-pv-levels{padding-left:0}.bt-pv-grip{opacity:1}}
+@media (prefers-reduced-motion:reduce){.bt-pv-form,.bt-pv-add,.bt-pv-picker,.bt-pv-model-err,.bt-pv-conn-status,.bt-pv-note-top{animation:none}.bt-pv-spin[data-on]{animation:none}}
 `

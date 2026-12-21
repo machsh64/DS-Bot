@@ -6,6 +6,7 @@ import { describe, test } from 'node:test'
 import { importTeam } from '../src/import.mjs'
 import { createDeferredPrompt } from '../src/update-prompt.mjs'
 import { summarizeReleaseNotes, watchReleases, watchUpdates } from '../src/updates.mjs'
+import { formatAlphaReleaseNotes } from '../../scripts/alpha-version.mjs'
 
 describe('pre-update release notes summary', () => {
   test('summarizeReleaseNotes strips download blocks, tables, HTML, and PR citations', () => {
@@ -146,5 +147,79 @@ describe('pre-update release notes summary', () => {
     assert.match(summary, /<ThemedShell \/>/)
     assert.match(summary, /&lt;/)
     assert.match(summary, /'ok'/)
+  })
+
+  test('summarizeReleaseNotes extracts plain highlights from Alpha pre-release notes ahead of commit hashes', () => {
+    const alphaBody = [
+      '<!-- downloads -->',
+      '## Download / 下载',
+      '| System | File |',
+      '| --- | --- |',
+      '| macOS | DS-Bot-0.4.10-alpha.4-mac-arm64.zip |',
+      '<!-- /downloads -->',
+      '',
+      formatAlphaReleaseNotes({
+        version: '0.4.10-alpha.4',
+        devSha: '6eb1a663756055d35907a20a5884814006fdf025',
+        shortSha: '6eb1a663',
+        mainTag: 'v0.4.9',
+        prevAlphaTag: 'v0.4.10-alpha.3',
+        buildAndroid: true,
+        recentCommits: ['- `d5092be66` fix(app): internal commit'],
+        releaseNotes: [{
+          version: '0.4.10',
+          date: '2026-12-11',
+          notes: {
+            zh: {
+              intro: '卡片与灵动岛全面统一。',
+              items: ['新增代码模式与脚本定时任务', '新增内置 X 连接器与实时预览'],
+            },
+            en: {
+              intro: 'Unified cards and Dynamic Island.',
+              items: ['Added Code Mode and scheduled scripts', 'Added X connector and Live Preview'],
+            },
+          },
+        }],
+      }),
+    ].join('\n')
+
+    const summary = summarizeReleaseNotes(alphaBody)
+    assert.match(summary, /新增代码模式与脚本定时任务/)
+    assert.match(summary, /Added Code Mode and scheduled scripts/)
+    assert.doesNotMatch(summary, /d5092be66|Source commit|DS-Bot-0\.4\.10/)
+
+    // Short (< 4 highlights) Alpha notes in both Markdown and rendered HTML must strip
+    // collapsible <details> blocks so build metadata and commit hashes never leak.
+    const shortMd = formatAlphaReleaseNotes({
+      version: 'v0.4.10-alpha.5',
+      devSha: '6eb1a663756055d35907a20a5884814006fdf025',
+      shortSha: '6eb1a663',
+      mainTag: 'v0.4.9',
+      prevAlphaTag: 'v0.4.10-alpha.4',
+      buildAndroid: false,
+      recentCommits: ['- `d5092be66` fix(app): internal commit'],
+      releaseNotes: [{
+        version: '0.4.10-alpha.5',
+        date: '2026-12-11',
+        notes: {
+          zh: { items: ['修复启动弹窗'] },
+          en: { items: ['Fixed startup dialog'] },
+        },
+      }],
+    })
+    assert.match(shortMd, /- \*\*Version\*\*: `v0\.4\.10-alpha\.5`/u)
+    const shortMdSummary = summarizeReleaseNotes(shortMd)
+    assert.equal(shortMdSummary, '• 修复启动弹窗\n• Fixed startup dialog')
+    assert.doesNotMatch(shortMdSummary, /Version|Source commit|d5092be66/u)
+
+    const shortHtml = [
+      '<h3>更新亮点 / Highlights (v0.4.10-alpha.5)</h3>',
+      '<ul><li>修复启动弹窗</li></ul>',
+      '<ul><li>Fixed startup dialog</li></ul>',
+      '<details><summary>Build details</summary><ul><li><strong>Version</strong>: <code>v0.4.10-alpha.5</code></li><li><code>d5092be66</code> fix(app): internal commit</li></ul></details>',
+    ].join('\n')
+    const shortHtmlSummary = summarizeReleaseNotes(shortHtml)
+    assert.equal(shortHtmlSummary, '• 修复启动弹窗\n• Fixed startup dialog')
+    assert.doesNotMatch(shortHtmlSummary, /Version|d5092be66|Build details/u)
   })
 })

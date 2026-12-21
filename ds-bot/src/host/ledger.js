@@ -805,6 +805,19 @@ export function install(rt) {
   const importers = new Map()
   /** @type {Map<string, Promise<object>>} */
   const opening = new Map()
+  // Records currently held in memory that have not yet been confirmed written to disk
+  // (in-flight appends/prepends, read-only mutations, or unpersisted legacy imports).
+  const unpersisted = new WeakSet()
+  /** @type {Map<string, number>} */
+  const persistedGen = new Map()
+  const bumpPersistedGen = (book) => {
+    persistedGen.set(book, (persistedGen.get(book) ?? 0) + 1)
+  }
+  const clearImportedUnpersisted = (entry) => {
+    if (!Array.isArray(entry.importedRecords)) return
+    for (const item of entry.importedRecords) unpersisted.delete(item)
+    entry.importedRecords = undefined
+  }
   let disposed = false
 
   const evict = (keepBook) => {
@@ -1081,6 +1094,9 @@ export function install(rt) {
         }
       }
     }
+    if (text === undefined && records.length > 0 && (!canWrite || pendingImport !== undefined)) {
+      for (const record of records) unpersisted.add(record)
+    }
     // An interruption can leave the last line without its end; the next record starts on a
     // line of its own, or it would join the cut one and be lost with it.
     const entry = {
@@ -1092,7 +1108,7 @@ export function install(rt) {
       dev,
       readOnly: !canWrite,
       torn: buf !== undefined && buf.length > 0 && buf[buf.length - 1] !== 0x0a,
-      ...(pendingImport === undefined ? {} : { pendingImport, pendingImportSet }),
+      ...(pendingImport === undefined ? {} : { pendingImport, pendingImportSet, importedRecords: [...records] }),
     }
     if (!skipCache) setBook(book, entry)
     return entry
@@ -1372,6 +1388,9 @@ export function install(rt) {
       if (racedFull(latest) || writeRaced || writes() !== fullWritable) {
         return liveFallback(latest)
       }
+      if (text === undefined && !fullWritable && records.length > 0) {
+        for (const record of records) unpersisted.add(record)
+      }
       const entry = {
         records,
         bySeq: index(records),
@@ -1441,6 +1460,7 @@ export function install(rt) {
     // second copy — it only pays the owed file/dir barriers and clears the credential.
     const resend = hasPendingRecord(book, gen, record)
     if (!resend) {
+      unpersisted.add(record)
       entry.records.push(record)
       noteAdded(book, [record])
       if (Number.isInteger(record.seq)) entry.bySeq.set(record.seq, record)
@@ -1455,6 +1475,8 @@ export function install(rt) {
         assertWriteLease(lease, `ledger:${book}`)
         await confirmBookDurability(book, lease)
         clearPendingRecord(book, gen, record)
+        unpersisted.delete(record)
+        bumpPersistedGen(book)
       })
       const confirmCurrent = confirmRun.catch((error) => {
         rt.warn('ds-bot: a record of %s was not confirmed: %s', book, error?.message ?? error)
@@ -1529,6 +1551,7 @@ export function install(rt) {
         }
         entry.pendingImport = undefined
         entry.pendingImportSet = undefined
+        clearImportedUnpersisted(entry)
       }
       await mkdirDurable()
       assertWriteLease(lease, `ledger:${book}`)
@@ -1684,6 +1707,8 @@ export function install(rt) {
         const dirPending = pendingDirSync.get(book)
         if (dirPending !== undefined && dirSyncedGen >= dirPending.publishGen) pendingDirSync.delete(book)
       }
+      unpersisted.delete(record)
+      bumpPersistedGen(book)
     })
     const current = run.catch((error) => {
       rt.warn('ds-bot: a record of %s was not written: %s', book, error?.message ?? error)
@@ -1766,6 +1791,7 @@ export function install(rt) {
       return 0
     }
     added.sort((a, b) => a.seq - b.seq)
+    for (const record of added) unpersisted.add(record)
     noteAdded(book, added)
     entry.records = added.concat(entry.records)
     entry.view = undefined
@@ -1821,6 +1847,7 @@ export function install(rt) {
               recomputed.push(rec)
             }
             recomputed.sort((a, b) => a.seq - b.seq)
+            for (const rec of recomputed) unpersisted.add(rec)
             activeAdded = recomputed
             const rebuilt = recomputed.concat(winner.records, otherLocal)
             const delta = winner.size - entry.bytes
@@ -1835,14 +1862,17 @@ export function install(rt) {
             if (books.get(book) === entry) totalBytes += delta
             entry.pendingImport = undefined
             entry.pendingImportSet = undefined
+            clearImportedUnpersisted(entry)
             if (recomputed.length === 0) {
               landed = true
               await confirmBookDurability(book, lease)
+              bumpPersistedGen(book)
               return
             }
           } else {
             entry.pendingImport = undefined
             entry.pendingImportSet = undefined
+            clearImportedUnpersisted(entry)
           }
         }
         wasTorn = entry.torn
@@ -1883,6 +1913,8 @@ export function install(rt) {
           await unlink(temp).catch(() => {})
           throw error
         }
+        for (const record of activeAdded) unpersisted.delete(record)
+        bumpPersistedGen(book)
       } finally {
         untrack()
       }
@@ -2117,6 +2149,8 @@ export function install(rt) {
             notePublish()
             markDirSyncPending(book, gen)
             clearBookWriteDebtForRewrite(book, gen)
+            for (const record of merged) unpersisted.delete(record)
+            bumpPersistedGen(book)
             if (prepared.mode === 'update') {
               const live = prepared.live
               totalBytes += prepared.bytes - live.bytes
@@ -2191,6 +2225,7 @@ export function install(rt) {
   function drop(book) {
     const nextGen = (dropGen.get(book) ?? 0) + 1
     dropGen.set(book, nextGen)
+    persistedGen.delete(book)
     clearBookDurabilityForDrop(book)
     const prev = books.get(book)
     if (prev !== undefined) {
@@ -2248,13 +2283,44 @@ export function install(rt) {
     flush,
     // Rejects when the last record of the book did not reach the disk — or when any
     // owed repair, file fsync, drop error, or directory barrier cannot be confirmed.
+    // Callers may hold the returned promise across an `await` (e.g. `cancelWrites`)
+    // before awaiting it, so attach a no-op observer to prevent spurious
+    // `unhandledRejection` while keeping the rejection intact for consumers.
     written: (book) => {
       const tail = lastWrite.get(book)
-      if (tail === undefined) {
-        return enqueueBookDurability(book)
-      }
-      return tail.then(() => enqueueBookDurability(book))
+      const done = tail === undefined
+        ? enqueueBookDurability(book)
+        : tail.then(() => enqueueBookDurability(book))
+      done.catch(() => {})
+      return done
     },
+    // True only when `record` is present in `book` and confirmed persisted on disk.
+    isPersisted: (book, record) => {
+      if (!record || typeof record !== 'object') return false
+      // A known-unpersisted record (queued append, rolled-back append, read-only append,
+      // pending import) answers from memory without opening the book or checking the lease.
+      if (unpersisted.has(record)) return false
+      const entry = open(book)
+      if (entry.pendingImport !== undefined) return false
+      if (Number.isInteger(record.seq)) return entry.bySeq.get(record.seq) === record
+      return entry.records.includes(record)
+    },
+    // Reuses one `open(book)` result (which resolves the current write-lease/lock state and
+    // the entry's `pendingImport` state) for a single synchronous scan. Each returned check
+    // is O(1) in-memory (`unpersisted` WeakSet plus the same `bySeq`/`records` identity
+    // comparison as `isPersisted`) and never opens the book or stats the lock again.
+    // Do not carry the returned predicate across an `await`: appends and settlements can
+    // change persistence in the next synchronous frame.
+    persistedSnapshot: (book) => {
+      const entry = open(book)
+      const importable = entry.pendingImport === undefined
+      return (record) => {
+        if (!importable || !record || typeof record !== 'object' || unpersisted.has(record)) return false
+        if (Number.isInteger(record.seq)) return entry.bySeq.get(record.seq) === record
+        return entry.records.includes(record)
+      }
+    },
+    persistedGen: book => persistedGen.get(book) ?? 0,
     drop,
     records: book => open(book).records,
     record: (book, seq) => open(book).bySeq.get(seq),
@@ -2302,6 +2368,7 @@ export function install(rt) {
       const last = viewOf(open(book)).last
       return last > 0 ? last : 0
     },
+    hasAnchor: book => viewOf(open(book)).anchorEntries.length > 0,
     // Newest first: every word has to be in the record's text. Accepts either a `pick`
     // function or `{ pick, filter, limit }`; checks `filter` before lowercasing and stops
     // as soon as `limit` hits are collected from the tail.

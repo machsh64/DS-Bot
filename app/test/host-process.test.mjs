@@ -890,3 +890,73 @@ await proc.stop()
   await promisify(execFile)(process.execPath, [runner], { timeout: 3_000 })
   assert.ok(Date.now() - startedAt < 2_500, 'Node process must exit cleanly with no dangling 10s/5s timers')
 })
+
+test('hostChildEnv defaults PYTHONDONTWRITEBYTECODE=1 without overriding explicit settings (#2352)', () => {
+  const input = { PATH: '/usr/bin', GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'a', GIT_CONFIG_VALUE_0: 'b' }
+  const snapshot = { ...input }
+  const defaulted = host.hostChildEnv(input, 'darwin')
+  assert.deepEqual(input, snapshot, 'hostChildEnv must not mutate its input')
+  assert.equal(defaulted.ELECTRON_RUN_AS_NODE, '1')
+  assert.equal(defaulted.PYTHONDONTWRITEBYTECODE, '1')
+  assert.equal('GIT_CONFIG_COUNT' in defaulted, false)
+
+  assert.equal(host.hostChildEnv({ PATH: '/usr/bin', PYTHONDONTWRITEBYTECODE: undefined }, 'darwin').PYTHONDONTWRITEBYTECODE, '1')
+  assert.equal(host.hostChildEnv({ PATH: '/usr/bin', PYTHONDONTWRITEBYTECODE: '0' }, 'darwin').PYTHONDONTWRITEBYTECODE, '0')
+  assert.equal(host.hostChildEnv({ PATH: '/usr/bin', PYTHONDONTWRITEBYTECODE: '' }, 'darwin').PYTHONDONTWRITEBYTECODE, '')
+
+  // Windows environment names are case-insensitive; a lowercase override must be preserved.
+  const winOverride = host.hostChildEnv({ PATH: 'C:\\Windows', pythondontwritebytecode: '0' }, 'win32')
+  assert.equal(winOverride.pythondontwritebytecode, '0')
+  assert.equal('PYTHONDONTWRITEBYTECODE' in winOverride, false)
+})
+
+test('HostProcess propagates PYTHONDONTWRITEBYTECODE=1 through scrubbedParentEnv and respects overrides (#2352)', async (t) => {
+  const work = mkdtempSync(join(tmpdir(), 'ds-bot-host-pyc-env-'))
+  t.after(() => { rmSync(work, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }) })
+  const subprocessModuleUrl = pathToFileURL(createRequire(import.meta.url).resolve('@deepseek-ai/dsh-subprocess')).href
+  const entry = join(work, 'pyc-env-host.mjs')
+  writeFileSync(entry, `
+import { scrubbedParentEnv } from ${JSON.stringify(subprocessModuleUrl)}
+const scrubbed = scrubbedParentEnv()
+process.send({
+  type: 'ready',
+  url: 'http://127.0.0.1:0',
+  injections: [{
+    direct: process.env.PYTHONDONTWRITEBYTECODE ?? null,
+    scrubbed: scrubbed.PYTHONDONTWRITEBYTECODE ?? null,
+  }],
+})
+process.on('message', message => { if (message?.type === 'shutdown') process.exit(0) })
+`)
+  const cleanParent = Object.fromEntries(
+    Object.entries(process.env).filter(([key]) => key.toUpperCase() !== 'PYTHONDONTWRITEBYTECODE'),
+  )
+  const platform = process.platform === 'linux' ? 'darwin' : process.platform
+  const runCase = async (extraEnv) => {
+    const failures = []
+    const child = new host.HostProcess({
+      entry,
+      cwd: work,
+      env: {
+        ...cleanParent,
+        ...(platform === 'darwin' ? { PATH: '/opt/homebrew/bin:/usr/bin:/bin' } : {}),
+        DS_BOT_RUNTIME_DIR: work,
+        ...extraEnv,
+      },
+      pnpm: '',
+      onFailure: error => failures.push(error),
+      output: () => {},
+    }, platform)
+    try {
+      const { injections } = await child.start()
+      return injections[0]
+    } finally {
+      await child.stop()
+      assert.deepEqual(failures, [])
+    }
+  }
+
+  assert.deepEqual(await runCase({}), { direct: '1', scrubbed: '1' })
+  assert.deepEqual(await runCase({ PYTHONDONTWRITEBYTECODE: '0' }), { direct: '0', scrubbed: '0' })
+  assert.deepEqual(await runCase({ PYTHONDONTWRITEBYTECODE: '' }), { direct: '', scrubbed: '' })
+})

@@ -17,6 +17,7 @@ import com.facebook.react.bridge.ReactMethod
 import com.facebook.react.bridge.ReadableMap
 import com.facebook.react.modules.core.DeviceEventManagerModule
 import java.lang.ref.WeakReference
+import java.util.concurrent.Executors
 
 /**
  * Native Android bridge for notification channels, system notifications with chat deep links,
@@ -32,6 +33,8 @@ class DsBotNotificationsModule(reactContext: ReactApplicationContext) : ReactCon
 
     @Volatile
     private var activeContext: WeakReference<ReactApplicationContext>? = null
+
+    private val statusExecutor = Executors.newSingleThreadExecutor()
 
     fun emitUnifiedPush(type: String, endpoint: String?, error: String?) {
       val ctx = activeContext?.get() ?: return
@@ -120,6 +123,7 @@ class DsBotNotificationsModule(reactContext: ReactApplicationContext) : ReactCon
         "needs_you" -> DsBotNotifyHelper.CHANNEL_NEEDS_YOU
         "replies" -> DsBotNotifyHelper.CHANNEL_REPLIES
         "background" -> DsBotNotifyHelper.CHANNEL_BACKGROUND
+        "live" -> DsBotNotifyHelper.CHANNEL_LIVE
         else -> null
       }
       val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && channelId != null) {
@@ -336,6 +340,56 @@ class DsBotNotificationsModule(reactContext: ReactApplicationContext) : ReactCon
       if (err != null) putString("unifiedPushError", err) else putNull("unifiedPushError")
     }
     promise.resolve(map)
+  }
+
+  @ReactMethod
+  fun refreshNotificationChannels(locale: String, promise: Promise) {
+    try {
+      DsBotNotifyHelper.ensureChannels(reactApplicationContext, locale)
+      promise.resolve(true)
+    } catch (error: Exception) {
+      promise.reject("CHANNEL_REFRESH_FAILED", error)
+    }
+  }
+
+  @ReactMethod
+  fun updateLiveActivity(payloadJson: String, promise: Promise) {
+    try {
+      promise.resolve(DsBotLiveActivity.update(reactApplicationContext, payloadJson))
+    } catch (error: Exception) {
+      promise.reject("LIVE_ACTIVITY_UPDATE_FAILED", error)
+    }
+  }
+
+  @ReactMethod
+  fun getLiveActivityStatus(fresh: Boolean, promise: Promise) {
+    val ctx = reactApplicationContext
+    statusExecutor.execute {
+      try {
+        promise.resolve(DsBotLiveActivity.statusJson(ctx, fresh))
+      } catch (error: Exception) {
+        promise.reject("LIVE_ACTIVITY_STATUS_FAILED", error)
+      }
+    }
+  }
+
+  @ReactMethod
+  fun openLiveActivitySettings(promise: Promise) {
+    try {
+      promise.resolve(DsBotLiveActivity.openSettings(reactApplicationContext))
+    } catch (error: Exception) {
+      promise.reject("LIVE_ACTIVITY_SETTINGS_FAILED", error)
+    }
+  }
+
+  @ReactMethod
+  fun clearLiveActivity(promise: Promise) {
+    try {
+      DsBotLiveActivity.clear(reactApplicationContext)
+      promise.resolve(true)
+    } catch (error: Exception) {
+      promise.reject("LIVE_ACTIVITY_CLEAR_FAILED", error)
+    }
   }
 
   @ReactMethod

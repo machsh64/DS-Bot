@@ -36,31 +36,101 @@ const seed = () => ({
 
 // A host over the plugin's own folder. Starting the same folder again is a restart:
 // the first host is closed before the second one starts.
-async function startHost(home, team, configure) {
+async function startHost(home, team, configure, sessionLogs = new Map()) {
   if (team !== undefined) writeFileSync(join(home, 'state.json'), JSON.stringify(team))
-  const ctx = fakeContext()
   const agents = new Map()
+  const sessionStoreOf = (sessionId) => {
+    if (!sessionLogs.has(sessionId)) {
+      sessionLogs.set(sessionId, {
+        events: [],
+        inbox: { nextStep: [], nextTurn: [] },
+        nextSeq: 0,
+        nextMsgId: 0,
+        turns: 0,
+      })
+    }
+    return sessionLogs.get(sessionId)
+  }
+  const normalizeInboxMessage = (store, message) => (
+    message && typeof message === 'object' && message.id !== undefined
+      ? message
+      : { ...(message && typeof message === 'object' ? message : {}), id: `msg-${++store.nextMsgId}` }
+  )
+  const recordSplice = (store, target, start, removedCount, inserted, outcome) => {
+    store.events.push({
+      type: 'agent/inbox/spliced',
+      seq: ++store.nextSeq,
+      data: { target, start, removedCount, inserted, ...(outcome !== undefined ? { outcome } : {}) },
+    })
+  }
+  const matchesQueuedSource = (queued, source) => {
+    if (!queued?.source || !source || typeof source !== 'object') return false
+    if (queued.source === source) return true
+    if (typeof source.idempotencyKey === 'string' && source.idempotencyKey !== '' && queued.source.idempotencyKey === source.idempotencyKey) return true
+    if (typeof source.exchangeId === 'string' && source.exchangeId !== '' && queued.source.exchangeId === source.exchangeId) return true
+    return false
+  }
+  const consumeQueuedMessage = (store, source) => {
+    if (!source || typeof source !== 'object') return
+    for (const [target, list] of [['next-step', store.inbox.nextStep], ['next-turn', store.inbox.nextTurn]]) {
+      const at = list.findIndex(message => matchesQueuedSource(message, source))
+      if (at !== -1) {
+        list.splice(at, 1)
+        recordSplice(store, target, at, 1, [], 'claimed')
+        return
+      }
+    }
+  }
+  const ctx = fakeContext({
+    services: {
+      agents: {
+        get: id => agents.get(id),
+        list: () => [...agents.values()],
+      },
+    },
+  })
   const agentOf = (sessionId) => {
     if (!agents.has(sessionId)) {
+      const store = sessionStoreOf(sessionId)
       const calls = []
       agents.set(sessionId, {
-        session: { id: sessionId, requestHeader: () => undefined },
+        session: {
+          id: sessionId,
+          requestHeader: () => undefined,
+          snapshotEvents: () => [...store.events],
+        },
         id: sessionId,
         calls,
         status: 'idle',
-        followup(message) { calls.push(['followup', message]) },
-        steer(message) { calls.push(['steer', message]) },
+        followup(message) {
+          calls.push(['followup', message])
+          const entry = normalizeInboxMessage(store, message)
+          const at = store.inbox.nextTurn.length
+          store.inbox.nextTurn.push(entry)
+          recordSplice(store, 'next-turn', at, 0, [entry])
+        },
+        steer(message) {
+          calls.push(['steer', message])
+          const entry = normalizeInboxMessage(store, message)
+          const at = store.inbox.nextStep.length
+          store.inbox.nextStep.push(entry)
+          recordSplice(store, 'next-step', at, 0, [entry])
+        },
         inject(message) { calls.push(['inject', message]) },
         cancel(cause) { calls.push(['cancel', cause]) },
         async whenIdle() {},
         async runMaintenance(fn) { return fn(AbortSignal.timeout(60_000)) },
         inbox: {
-          nextStep: [],
-          nextTurn: [],
+          get nextStep() { return store.inbox.nextStep },
+          get nextTurn() { return store.inbox.nextTurn },
           remove(id) {
-            for (const list of [this.nextStep, this.nextTurn]) {
+            for (const [target, list] of [['next-step', store.inbox.nextStep], ['next-turn', store.inbox.nextTurn]]) {
               const at = list.findIndex(message => message.id === id)
-              if (at !== -1) return list.splice(at, 1).length === 1
+              if (at !== -1) {
+                list.splice(at, 1)
+                recordSplice(store, target, at, 1, [], 'canceled')
+                return true
+              }
             }
             return false
           },
@@ -81,7 +151,11 @@ async function startHost(home, team, configure) {
       create: async () => ({ sessionId: 's1' }),
       resolveAgent: async sessionId => ({ agent: agentOf(sessionId) }),
       selectModel: async () => {},
-      page: async () => ({ records: [], hasMore: false }),
+      page: async (request) => {
+        const sid = request?.address?.sessionId
+        const events = typeof sid === 'string' ? (sessionLogs.get(sid)?.events ?? []) : []
+        return { records: events.map(event => ({ event })), hasMore: false }
+      },
     },
     sessionTitle: { rename: async () => {} },
     sessions: { flush: async () => {} },
@@ -94,13 +168,24 @@ async function startHost(home, team, configure) {
   }
   rt = createRuntime(ctx, { home })
   configure?.(rt)
-  let seq = 0
   const emit = (id, type, data) => {
-    if (type === 'turn/start') agentOf(id).status = 'running'
-    if (type === 'turn/end') agentOf(id).status = 'idle'
-    for (const listener of ctx.listeners.get('session/event') ?? []) {
-      if (listener.length >= 2) listener({ id }, { type, seq: ++seq, data })
+    const store = sessionStoreOf(id)
+    if (type === 'turn/start') {
+      agentOf(id).status = 'running'
+      if (Number.isInteger(data?.turn)) store.turns = Math.max(store.turns, data.turn)
     }
+    if (type === 'user/message') consumeQueuedMessage(store, data?.source)
+    if (type === 'turn/end') agentOf(id).status = 'idle'
+    const event = { type, seq: ++store.nextSeq, data }
+    store.events.push(event)
+    for (const listener of ctx.listeners.get('session/event') ?? []) {
+      if (listener.length >= 2) listener({ id }, event)
+    }
+  }
+  emit.nextTurn = (id) => {
+    const store = sessionStoreOf(id)
+    store.turns += 1
+    return store.turns
   }
   // Scoped Cordis events (subagent lifecycle, tool results) reach the plugin
   // through a dispatch carrier DSH keys by the agent the event is for — that
@@ -123,11 +208,19 @@ async function startHost(home, team, configure) {
 function bench(t) {
   const home = mkdtempSync(join(tmpdir(), 'ds-bot-handoff-results-'))
   const hosts = []
+  const sessionLogs = new Map()
   t.after(async () => {
     for (const host of hosts.reverse()) await host.stop()
     rmSync(home, { recursive: true, force: true, maxRetries: 5 })
   })
-  return { home, start: async (team, configure) => { const host = await startHost(home, team, configure); hosts.push(host); return host } }
+  return {
+    home,
+    start: async (team, configure) => {
+      const host = await startHost(home, team, configure, sessionLogs)
+      hosts.push(host)
+      return host
+    },
+  }
 }
 
 const textBlock = content => [{ type: 'text', text: content }]
@@ -148,9 +241,14 @@ const waitOptions = (t, label) => ({ signal: t.signal, label })
 // Each Session takes up the newest message it was sent as its next turn.
 function turnTaker(agents, emit) {
   const turns = new Map()
+  const nextTurn = (id) => {
+    const turn = typeof emit.nextTurn === 'function' ? emit.nextTurn(id) : (turns.get(id) ?? 0) + 1
+    turns.set(id, turn)
+    return turn
+  }
   const open = (id, message) => {
-    turns.set(id, (turns.get(id) ?? 0) + 1)
-    emit(id, 'turn/start', { turn: turns.get(id) })
+    const turn = nextTurn(id)
+    emit(id, 'turn/start', { turn })
     emit(id, 'user/message', { content: message.content, source: message.source })
     return message
   }
@@ -160,8 +258,8 @@ function turnTaker(agents, emit) {
     emit(id, 'turn/end', { turn: turns.get(id), reason: { kind: 'completed' } })
   }
   const userTurn = (id, text) => {
-    turns.set(id, (turns.get(id) ?? 0) + 1)
-    emit(id, 'turn/start', { turn: turns.get(id) })
+    const turn = nextTurn(id)
+    emit(id, 'turn/start', { turn })
     emit(id, 'user/message', { content: textBlock(text), source: { kind: 'user' } })
   }
   return { take, open, end, userTurn }
@@ -204,8 +302,8 @@ const worksIn = async ({ rt }) => {
 const keptIn = home => (existsSync(join(home, 'handoff-results')) ? readdirSync(join(home, 'handoff-results')) : [])
 
 // Chief asks Writer, which hands part of it on to Tester, which answers.
-async function handedOn({ start, t }, review) {
-  const first = await start(seed())
+async function handedOn({ start, t, configure }, review) {
+  const first = await start(seed(), configure)
   const { agents, emit, tool } = first
   const turns = turnTaker(agents, emit)
   turns.userTurn('a', 'have Writer do it')
@@ -243,6 +341,24 @@ for (const restart of [false, true]) {
     if (restart) {
       await first.stop()
       host = await start()
+    }
+    assert.ok((await answerChief(host, result, t)).includes(LONG))
+  })
+}
+
+for (const restart of [false, true]) {
+  test(`periodic scheduler reconcile preserves queued handoff delivery claim ${restart ? 'with' : 'without'} a restart`, async (t) => {
+    const { start } = bench(t)
+    const fastReconcile = (runtime) => { runtime.schedulerReconcileIntervalMs = 50 }
+    const { first, agents, result } = await handedOn({ start, t, configure: fastReconcile }, LONG)
+    // Let multiple periodic reconcile ticks fire while Writer's delivery sits queued in inbox.
+    await delay(160)
+    assert.equal(callsOf(agents, 'b').length, 2, 'periodic reconcile must not falsely requeue a delivery already parked in Writer inbox')
+    let host = first
+    if (restart) {
+      await first.stop()
+      host = await start(undefined, fastReconcile)
+      await delay(160)
     }
     assert.ok((await answerChief(host, result, t)).includes(LONG))
   })

@@ -953,6 +953,7 @@ test('stop() during a 401 token refresh with a hung HTTP body immediately aborts
   //   resolves and the new runner's send queue delivers promptly!
   let tokenReqs = 0
   let hangSecondToken = true
+  let hungRefreshAborted = false
   let markHungRefreshStarted
   const hungRefreshStarted = new Promise(resolve => { markHungRefreshStarted = resolve })
   const stalledSockets = new Set()
@@ -983,6 +984,9 @@ test('stop() during a 401 token refresh with a hung HTTP body immediately aborts
         // Any call with updated secret 'sekret-2' (im-update check + new runner) succeeds immediately.
         if (parsed.clientSecret === 'sekret' && hangSecondToken && tokenReqs === 3) {
           stalledSockets.add(res.socket)
+          res.on('close', () => {
+            if (!res.writableEnded) hungRefreshAborted = true
+          })
           res.writeHead(200, { 'content-type': 'application/json' })
           res.write('{"access_token":')
           res.flushHeaders()
@@ -1117,8 +1121,11 @@ test('stop() during a 401 token refresh with a hung HTTP body immediately aborts
   emitEvent('a', 'assistant/message', { message: { content: [{ type: 'text', text: 'second reply' }] } })
   emitEvent('a', 'turn/end', { turn: 2 })
 
-  assert.equal(await until(() => delivered.some(item => item.content === 'second reply'), 60), true, 'new connection delivered without waiting on old hung 401 refresh')
-  assert.ok(Date.now() - handoffStarted < 3_000, 'send queue handoff unblocked immediately after stop()')
+  const deliverTries = process.platform === 'win32' ? 200 : 80
+  const maxHandoffMs = process.platform === 'win32' ? 15_000 : 5_000
+  assert.equal(await until(() => delivered.some(item => item.content === 'second reply'), deliverTries), true, 'new connection delivered without waiting on old hung 401 refresh')
+  assert.equal(await until(() => hungRefreshAborted, deliverTries), true, 'stop() must abort the stalled 401 token refresh socket instead of leaving it hung')
+  assert.ok(Date.now() - handoffStarted < maxHandoffMs, `send queue handoff unblocked promptly after stop() (limit ${maxHandoffMs}ms, well below 60s FETCH_TIMEOUT_MS)`)
 })
 
 // ---- real TCP blackhole tests ----------------------------------------------

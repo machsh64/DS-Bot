@@ -3,6 +3,7 @@
 // through, no window carries the token again.
 import assert from 'node:assert/strict'
 import { before, test } from 'node:test'
+import { hostAuthCookieName } from '../src/frame-navigation.mjs'
 import { state } from './helpers/fake-electron.mjs'
 import { state as hostState } from './helpers/fake-host-process.mjs'
 import { startAct, startApp, startState, startWindows, teamWindows, trayMenu, waitFor, window } from './helpers/app-harness.mjs'
@@ -51,9 +52,20 @@ test('failed reload on an already-connected team window enters viewFailed via di
   if (!start.webContents.mainFrame.url && start.loaded[0]) start.webContents.mainFrame.url = start.loaded[0]
   const win = window()
   await waitFor(() => startState()?.view === 'viewFailed', 'wait for viewFailed before establishing host cookie')
-  // Establish an authenticated Host cookie so connectHost marks hostReady = true and loads ${origin}/.
+  // A non-HttpOnly (or Partitioned) cookie planted by a loopback preview iframe must NOT
+  // fool hostCookie() into marking hostReady = true.
   const originUrl = `${win.loaded[0].split('?')[0]}`
-  state.cookies.push({ name: 'dsh-auth', value: 'cookie', domain: '127.0.0.1', path: '/' })
+  const expectedCookieName = hostAuthCookieName(originUrl)
+  state.cookies.push({ name: expectedCookieName, value: 'forged-chips', domain: '127.0.0.1', path: '/', httpOnly: false, secure: true })
+  state.cookies.push({ name: 'dsh-auth', value: 'legacy-ignored', domain: '127.0.0.1', path: '/', httpOnly: true, sameSite: 'strict' })
+  const loadsBeforeForged = win.loaded.length
+  await startAct('reloadView')
+  await waitFor(() => win.loaded.length > loadsBeforeForged, 'connectHost ignores non-HttpOnly and legacy cookies')
+  await waitFor(() => startState()?.view === 'viewFailed', 'stay in viewFailed when no authority-scoped HttpOnly cookie exists')
+  assert.equal(win.webContents.reloads, 0)
+
+  // Establish an authenticated Host cookie so connectHost marks hostReady = true and loads ${origin}/.
+  state.cookies.push({ name: expectedCookieName, value: 'cookie', domain: '127.0.0.1', path: '/', httpOnly: true, sameSite: 'strict' })
   const loadsBeforeCookie = win.loaded.length
   await startAct('reloadView')
   await waitFor(() => win.loaded.length > loadsBeforeCookie, 'connectHost with cookie')

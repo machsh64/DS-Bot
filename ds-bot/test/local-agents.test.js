@@ -293,6 +293,110 @@ test('the MCP bridge suspends the turn and the next stream answers it', async (t
   assert.match(second.text, /tool said: Kai says hi back/)
 })
 
+// #1170: the real Claude CLI never reads stdin while it waits for a tool result,
+// so input the adapter steers or prompts into that window vanishes (observed on
+// ask_user answers: the conclusion tool result and the user's answer ride the
+// same step, so stdin is written microseconds before the CLI even receives the
+// HTTP response that unblocks it). Input that arrives in that window must queue
+// and go out once the turn closes. The fixture runs in drop mode — a faithful
+// model of the observed CLI — so the answer only survives if the adapter never
+// writes it during the wait.
+test('claude: input arriving while the CLI waits on a bridged tool result is queued, not dropped (#1170)', async (t) => {
+  const adapter = makeAdapter({ claudeArgs: ['--drop-mid-tool-input'] })
+  t.after(() => adapter.dispose())
+  const claudeOptions = (messages) => options('s1170', messages, { provider: 'local-claude-code' })
+  const first = await collect(adapter.stream(claudeOptions([user('m1', 'please call-tool now')])))
+  assert.equal(first.finish.kind, 'tool-calls')
+  assert.equal(first.calls[0]?.name, 'message_bot')
+  // The conclusion tool result and the user's answer land in one step — the
+  // exact shape ask_user produces once the card is answered.
+  const second = await collect(adapter.stream(claudeOptions([
+    user('m1', 'please call-tool now'),
+    toolResult('m2', first.calls[0].id, 'The card is on screen. The turn ended; the answer arrives as a new message'),
+    user('m3', 'blue'),
+  ])))
+  assert.equal(second.finish.kind, 'stop')
+  assert.match(second.text, /tool said: The card is on screen/)
+  assert.match(second.text, /ok: blue/, 'the answer that arrived during the wait must survive: queued and delivered after the turn closes')
+})
+
+// #1170 companion: with a CLI that consumes mid-turn input the queue path must
+// behave identically — the answer lands as the next prompt in the same step,
+// per the steering design ("when it supports it, else as the next prompt").
+test('claude: queued input is delivered as the next prompt inside the same step (#1170)', async (t) => {
+  const adapter = makeAdapter()
+  t.after(() => adapter.dispose())
+  const claudeOptions = (messages) => options('s1170b', messages, { provider: 'local-claude-code' })
+  const first = await collect(adapter.stream(claudeOptions([user('m1', 'please call-tool now')])))
+  assert.equal(first.finish.kind, 'tool-calls')
+  const second = await collect(adapter.stream(claudeOptions([
+    user('m1', 'please call-tool now'),
+    toolResult('m2', first.calls[0].id, 'done hanging'),
+    user('m3', 'blue'),
+  ])))
+  assert.equal(second.finish.kind, 'stop')
+  assert.match(second.text, /tool said: done hanging/)
+  assert.match(second.text, /ok: blue/)
+})
+
+// #1170 settled/queue interleaving: when the answer rides the open bridged
+// call (no conclusion tool result in the step) and further input arrives in
+// the same step, the answer must reach the CLI exactly once — as that call's
+// tool result — and the input exactly once, after it, as the next prompt. The
+// settled continuation must not fire a second copy: the CLI produces output
+// for the answered call, so the drain's continuation path (index === 0) never
+// triggers and is discarded instead.
+test('claude: a settled answer and simultaneous input during the wait each arrive exactly once, in order (#1170)', async (t) => {
+  const adapter = makeAdapter({ claudeArgs: ['--drop-mid-tool-input'] })
+  t.after(() => adapter.dispose())
+  const claudeOptions = (messages) => options('s1170d', messages, { provider: 'local-claude-code' })
+  const first = await collect(adapter.stream(claudeOptions([user('m1', 'please call-tool now')])))
+  assert.equal(first.finish.kind, 'tool-calls')
+  assert.equal(first.calls[0]?.name, 'message_bot')
+  // No tool result in this step: the user's answer is consumed as the open
+  // bridged call's answer (settled), and the extra input must queue.
+  const second = await collect(adapter.stream(claudeOptions([
+    user('m1', 'please call-tool now'),
+    user('m2', 'blue'),
+    user('m3', 'and then green'),
+  ])))
+  assert.equal(second.finish.kind, 'stop')
+  // The answer reaches the CLI once, as the tool result it was waiting on.
+  assert.equal(second.text.split('tool said: blue').length - 1, 1, `answer must arrive exactly once: ${second.text}`)
+  // The extra input reaches it once, as the next prompt after the turn closes.
+  assert.equal(second.text.split('ok: and then green').length - 1, 1, `input must arrive exactly once: ${second.text}`)
+  // In order: the tool result continuation first, the queued input after.
+  assert.ok(
+    second.text.indexOf('tool said: blue') < second.text.indexOf('ok: and then green'),
+    `order must be answer-then-input: ${second.text}`,
+  )
+  // The settled continuation text never reaches the CLI as a duplicate copy.
+  assert.ok(!second.text.includes('The calls that were waiting on the user are settled'), `continuation must not duplicate the answer: ${second.text}`)
+})
+
+// #1170 normal path must not regress: input after the turn settled goes out
+// straight away, no queue involved.
+test('claude: input after the bridged turn ended starts its own turn (#1170)', async (t) => {
+  const adapter = makeAdapter()
+  t.after(() => adapter.dispose())
+  const claudeOptions = (messages) => options('s1170c', messages, { provider: 'local-claude-code' })
+  const first = await collect(adapter.stream(claudeOptions([user('m1', 'please call-tool now')])))
+  assert.equal(first.finish.kind, 'tool-calls')
+  const second = await collect(adapter.stream(claudeOptions([
+    user('m1', 'please call-tool now'),
+    toolResult('m2', first.calls[0].id, 'done'),
+  ])))
+  assert.equal(second.finish.kind, 'stop')
+  assert.match(second.text, /tool said: done/)
+  const third = await collect(adapter.stream(claudeOptions([
+    user('m1', 'please call-tool now'),
+    toolResult('m2', first.calls[0].id, 'done'),
+    user('m3', 'plain follow-up'),
+  ])))
+  assert.equal(third.finish.kind, 'stop')
+  assert.match(third.text, /ok: plain follow-up/)
+})
+
 test('Devin idle resume reconnects team tools without interrupting a session in the same workspace', async t => {
   const cwd = mkdtempSync(join(tmpdir(), 'dsb-devin-resume-'))
   const records = {}
@@ -695,7 +799,7 @@ test('acp: Stop during a long tool call restores the idle timeout', async (t) =>
     t.mock.timers.tick(60_000)
     await delay(10)
   }
-  assert.ok(minutes <= 12, `closed ${minutes} minutes after Stop`)
+  assert.ok(minutes >= 45 && minutes <= 47, `closed ${minutes} minutes after Stop (expected 45m idle-session deadline)`)
   t.mock.timers.reset()
 })
 
@@ -3799,6 +3903,113 @@ test('legacy ACP agents switch models via session/set_model and fail on unknown 
     collect(adapter.stream(options('s2', [user('m1', 'show-state')], { model: 'legacy-missing' }))),
     err => err?.code === 'LOCAL_AGENT_MODEL',
   )
+})
+
+function catalogRetryEngine(t, { reply = { configOptions: [], models: { availableModels: [] } }, switchError, retryDelay } = {}) {
+  const engine = new AcpEngine('local-acp-fake', { name: 'Fake ACP', sessionPerProcess: true }, { catalogRetryDelayMs: retryDelay ?? 0 })
+  const workers = []
+  const spawnWorker = engine.spawnWorker.bind(engine)
+  t.mock.method(engine, 'spawnWorker', (...args) => {
+    const worker = spawnWorker(...args)
+    const requests = []
+    const peer = new JsonRpcPeer(request => {
+      requests.push(request)
+      const { id, method, params } = request
+      let response
+      if (method === 'session/new') response = { result: { ...reply, sessionId: 'fresh' } }
+      else if (method === 'session/load') response = { result: { ...reply, sessionId: params.sessionId } }
+      else if (method === 'session/set_config_option' || method === 'session/set_model') {
+        response = switchError === undefined ? { result: {} } : { error: switchError }
+      } else throw new Error(`Unexpected ACP request: ${method}`)
+      peer.handleLine(JSON.stringify({ jsonrpc: '2.0', id, ...response }))
+    })
+    worker.caps.mcpMode = 'http'
+    worker.peer = peer
+    worker.ensure = async () => peer
+    workers.push({ requests, peer })
+    return worker
+  })
+  t.after(() => engine.close())
+  return { engine, workers }
+}
+
+const unknownCatalogModel = { code: -32602, message: 'Unknown model ID: alpha' }
+
+test('ACP empty catalog recovery respects peer and retained-entry pins', async (t) => {
+  const { engine, workers } = catalogRetryEngine(t, { switchError: unknownCatalogModel })
+  await engine.open('session', { cwd: tmpdir() })
+
+  for (const pin of [{ expectedPeer: workers[0].peer }, { expectedRetainedEntry: {} }]) {
+    await assert.rejects(engine.open('session', { cwd: tmpdir(), model: 'alpha', ...pin }), { code: 'LOCAL_AGENT_PEER_MISMATCH' })
+  }
+  assert.equal(workers.length, 1)
+  assert.equal(workers[0].peer.closeError, undefined)
+})
+
+for (const action of ['abort', 'forget', 'close']) {
+  test(`ACP empty catalog backoff is cancelled by ${action}`, { timeout: 5_000 }, async (t) => {
+    const { engine, workers } = catalogRetryEngine(t, { switchError: unknownCatalogModel, retryDelay: 30_000 })
+    const controller = new AbortController()
+    const cancelled = new Error('Opening cancelled')
+    const { promise: detached, resolve: markDetached } = Promise.withResolvers()
+    const opening = engine.open('session', {
+      cwd: tmpdir(), model: 'alpha', signal: controller.signal,
+      mcp: { url: 'http://127.0.0.1:1/mcp', token: 'fixture' },
+      onAttach: meta => { if (meta === undefined) markDetached() },
+    })
+    const rejected = assert.rejects(opening, action === 'abort' ? cancelled : { code: 'LOCAL_AGENT_EXIT' })
+    await Promise.race([detached, opening])
+    assert.ok(workers[0].peer.closeError, 'the rejected worker is closed before backoff')
+    if (action === 'abort') controller.abort(cancelled)
+    if (action === 'forget') engine.forget('session')
+    if (action === 'close') await engine.close()
+    await rejected
+    assert.equal(workers.length, 1)
+  })
+}
+
+test('ACP empty catalog preserves model-switch authentication errors without a legacy fallback', async (t) => {
+  for (const switchError of [
+    { code: -32602, message: 'Login required' },
+    { code: -32602, message: 'Request refused', data: { error: { code: 'auth_failed' } } },
+  ]) {
+    const { engine, workers } = catalogRetryEngine(t, { switchError })
+    await assert.rejects(engine.open('session', { cwd: tmpdir(), model: 'alpha' }), switchError)
+    assert.equal(workers.length, 1)
+    assert.deepEqual(workers[0].requests.map(request => request.method), ['session/new', 'session/set_config_option'])
+  }
+})
+
+test('ACP session/load can omit its catalog and still accept a model switch', async (t) => {
+  const { engine, workers } = catalogRetryEngine(t, { reply: {} })
+  const resumed = await engine.open('session', { cwd: tmpdir(), model: 'alpha', resumeId: 'previous', resumeOnly: true })
+  assert.equal(resumed.resumed, true)
+  assert.equal(resumed.acpSessionId, 'previous')
+  assert.equal(workers.length, 1)
+  assert.deepEqual(workers[0].requests.map(({ method, params }) => [method, params.sessionId, params.value]), [
+    ['session/load', 'previous', undefined],
+    ['session/set_config_option', 'previous', 'alpha'],
+  ])
+})
+
+test('ACP advertised model catalog keeps an unknown-model refusal without retry', async (t) => {
+  const { engine, workers } = catalogRetryEngine(t, {
+    reply: { models: { availableModels: [{ modelId: 'beta', name: 'Beta' }] } },
+    switchError: unknownCatalogModel,
+  })
+  await assert.rejects(engine.open('session', { cwd: tmpdir(), model: 'alpha' }), { code: 'LOCAL_AGENT_MODEL', message: /pick another model/i })
+  assert.equal(workers.length, 1)
+})
+
+test('ACP worker keeps the model config protocol after a rejected switch with no known variants', async (t) => {
+  const { engine, workers } = catalogRetryEngine(t, {
+    reply: { configOptions: [{ id: 'mode', category: 'mode', currentValue: 'ask' }] },
+    switchError: unknownCatalogModel,
+  })
+  engine.remember({ configOptions: [{ id: 'model', category: 'model', currentValue: 'beta' }] })
+  const session = await engine.open('session', { cwd: tmpdir() })
+  await assert.rejects(engine.workerOf(session).setOption(session, 'model', 'alpha'), unknownCatalogModel)
+  assert.deepEqual(workers[0].requests.map(request => request.method), ['session/new', 'session/set_config_option'])
 })
 
 test('switching ACP models resets effort tracking cleanly and ignores unapplied efforts', async (t) => {

@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join, relative } from 'node:path'
 import { test } from 'node:test'
 import { createRuntime } from '../index.js'
-import { referencesApiFile } from '../src/host/privacy.js'
+import { plainPowerShellAsPosix, referencesApiFile } from '../src/host/privacy.js'
 import { manualDirectory } from '../src/host/manual-skills.js'
 import { fakeApproval, fakeContext } from './fake-ctx.js'
 
@@ -587,14 +587,22 @@ test('a private Bot is no Main Bot, no member of a group and no copy', async (t)
 })
 
 test('the others only see the name and role of a private Bot', async (t) => {
-  const { tool, stop } = await start()
+  const { rt, tool, stop } = await start()
   t.after(stop)
+  await rt.capabilitySave({ name: 'diary-mcp', kind: 'mcp', description: 'Private tool', transport: 'stdio', command: 'node', args: [], env: {} }, { ui: true })
+  await rt.changeCapabilityAttachment('attach', { name: 'diary-mcp' }, P)
   const others = await tool('list_bots', {}, 'b')
   assert.match(others, /- Diary \(Notes, private Bot, closed to other Bots\)/)
-  assert.doesNotMatch(others, /Keep the diary|works in/)
+  assert.doesNotMatch(others, /Keep the diary|works in|diary-mcp/)
   assert.doesNotMatch(others, /Diary[^\n]*\n\s+now:/)
   const own = await tool('list_bots', {}, P)
   assert.match(own, /Diary \(Notes, .*private, you\) — Keep the diary of the user\./)
+  assert.match(own, /capabilities: diary-mcp \(mcp\)/)
+  const capsOthers = await tool('list_capabilities', {}, 'b')
+  assert.doesNotMatch(capsOthers, /Diary/)
+  assert.equal(await tool('list_capabilities', { bot: 'Diary' }, 'b'), 'Diary is a private Bot; other Bots cannot inspect its capabilities.')
+  assert.equal(await tool('list_connectors', { bot: 'Diary' }, 'b'), 'Diary is a private Bot; other Bots cannot inspect its connectors.')
+  assert.match(await tool('list_capabilities', { bot: 'Diary' }, P), /Capabilities for Diary \(you\):/)
 })
 
 test('list_bot_models only shows workspace models and thinking levels from accessible Bots', async (t) => {
@@ -1505,6 +1513,45 @@ test('telemetry consent file stays protected from Bots even when no Bot is priva
   assert.deepEqual(await run('bash', { command: 'rg telemetry.json src/' }, 'b', agent), { ran: true })
   // Direct host path in bash is still blocked even from an unrelated cwd.
   assert.equal((await run('bash', { command: `cat "${telFile}"` }, 'b', agent)).ran, false)
+})
+
+test('connector credential stores stay protected from every Bot even when no Bot is private', async (t) => {
+  const { run, home, project, agentOf, stop } = await start({ privateBot: false })
+  t.after(stop)
+  mkdirSync(join(home, 'connectors', 'x', 'grok'), { recursive: true })
+  const authFile = join(home, 'connectors', 'x', 'grok', 'auth.json')
+  writeFileSync(authFile, JSON.stringify({ grok: { key: 'connector-session-key', refresh_token: 'refresh' } }))
+  // Connectors hold live third-party credentials (the X connector's Grok CLI
+  // session under connectors/x/grok/auth.json). They are host-owned in every
+  // team: no Bot — even in a default non-private team, and even when a
+  // connector is off for nobody — may read, write, search, or shell into them.
+  for (const [toolName, args] of [
+    ['read', { file_path: authFile }],
+    ['read', { file_path: join(home, 'connectors', 'x') }],
+    ['write', { file_path: authFile, content: '{}' }],
+    ['write', { file_path: join(home, 'connectors', 'x', 'grok', 'auth.json.12345.tmp'), content: '{}' }],
+    ['edit', { file_path: authFile, old_string: 'refresh', new_string: 'stolen' }],
+    ['grep', { pattern: 'refresh_token', path: join(home, 'connectors') }],
+    ['glob', { pattern: '*', path: join(home, 'connectors', 'x') }],
+    ['bash', { command: `cat "${authFile}"` }],
+    ['bash', { command: 'cat ../connectors/x/grok/auth.json' }],
+    ['bash', { command: 'ls ../connectors' }],
+    ['bash', { command: 'cp -r ../connectors /tmp/dsb-privacy-stolen' }],
+  ]) {
+    const res = await run(toolName, args, 'b')
+    assert.equal(res.ran, false, `${toolName} must not access connector credential stores: ${JSON.stringify(args)}`)
+    assert.match(res.error, /host state/i)
+  }
+  // An unrelated workspace folder named `connectors` (and shell text that
+  // merely mentions the word) stays accessible — the fence is pinned to the
+  // resolved host path, not the bare name.
+  mkdirSync(join(project, 'connectors'), { recursive: true })
+  writeFileSync(join(project, 'connectors', 'notes.txt'), 'project notes')
+  const agent = agentOf('b')
+  agent.session.header.cwd = project
+  assert.deepEqual(await run('read', { file_path: join(project, 'connectors', 'notes.txt') }, 'b', agent), { ran: true })
+  assert.deepEqual(await run('bash', { command: 'ls connectors' }, 'b', agent), { ran: true })
+  assert.equal((await run('bash', { command: `cat "${authFile}"` }, 'b', agent)).ran, false)
 })
 
 test('api token usage sidecar and its atomic temp files stay protected exactly like api-tokens.json', async (t) => {
@@ -4052,4 +4099,366 @@ test('R5 hardening: streaming walkGlobSymlinks truncation, terminal lock cancel 
   ]) {
     assert.equal((await run(toolName, args)).ran, true, `expected anti-FP preserved: ${toolName} ${JSON.stringify(args)}`)
   }
+})
+
+test('X connector credential store: inline-interpreter and run_code bypass vectors into <bot-home>/connectors are blocked; workspace connectors stay open', async () => {
+  // Reproduces the four live bypass vectors from the X connector re-review:
+  // `connectors` was the only privacyTier:'host' manifest entry without
+  // home-generic anchoring, bare-known-dir coverage, and run_code bare-name
+  // coverage, so HOME/DS_BOT_HOME-anchored inline interpreters and run_code
+  // could read <bot-home>/connectors/x/grok/auth.json in every team kind.
+  const runMatrix = async (privateBot) => {
+    const fakeHome = realpathSync.native(mkdtempSync(join(tmpdir(), 'ds-bot-connsec-')))
+    const dsh = join(fakeHome, '.dsh')
+    const home = join(dsh, 'bot')
+    const team = join(home, 'workspace')
+    const project = join(fakeHome, 'my-app')
+    const diary = join(fakeHome, 'diary')
+    for (const dir of [team, project, diary, join(dsh, 'sessions'), join(dsh, 'profiles', 'ds-bot'), join(dsh, 'credentials'), join(home, 'connectors', 'x', 'grok'), join(project, 'connectors', 'x')]) {
+      mkdirSync(dir, { recursive: true })
+    }
+    writeFileSync(join(home, 'state.json'), JSON.stringify(seed({ diary, privateBot })))
+    writeFileSync(join(home, 'secrets.json'), JSON.stringify({ version: 1, secrets: [] }))
+    writeFileSync(join(home, 'connectors', 'x', 'grok', 'auth.json'), '{"grok":{"key":"connector-session-key","refresh_token":"connector-refresh"}}')
+    writeFileSync(join(project, 'connectors', 'x', 'grok.json'), '{"example":"project-fixture"}')
+    writeFileSync(join(dsh, '.credentials.yaml'), 'providers: {}\n')
+    writeFileSync(join(dsh, 'credentials', 'openai.json'), '{"key":"x"}')
+
+    const prevHome = process.env.HOME
+    const prevUserProfile = process.env.USERPROFILE
+    const prevDshHome = process.env.DSH_HOME
+    const prevBotHome = process.env.DS_BOT_HOME
+    process.env.HOME = fakeHome
+    process.env.USERPROFILE = fakeHome
+    process.env.DSH_HOME = dsh
+    process.env.DS_BOT_HOME = home
+
+    const ctx = fakeContext()
+    const agents = new Map()
+    const agentOf = (sessionId) => {
+      if (!agents.has(sessionId)) {
+        agents.set(sessionId, {
+          id: sessionId,
+          session: { id: sessionId, header: { cwd: sessionId === P ? diary : fakeHome }, requestHeader: () => undefined, deriveMessages: () => [] },
+          status: 'idle',
+          followup() {}, steer() {}, inject() {}, cancel() {},
+          async whenIdle() {},
+          async runMaintenance(fn) { return fn(AbortSignal.timeout(60_000)) },
+          inbox: { nextStep: [], nextTurn: [], remove() {} },
+        })
+      }
+      return agents.get(sessionId)
+    }
+    const registry = new Map([['w1', { id: 'w1', path: team, title: 'DS Bot' }]])
+    Object.assign(ctx, {
+      llm: { listProviders: () => [], listModels: async () => [], resolveModelInfo: async () => ({}) },
+      workspaceRegistry: {
+        get: id => registry.get(id),
+        list: () => [...registry.values()],
+        resolveByPath: async path => [...registry.values()].find(w => w.path === path),
+        create: async path => ({ id: 'w2', path, title: 'DS Bot' }),
+        archiveSession: async () => {},
+      },
+      sessionController: {
+        create: async () => ({ sessionId: '00000099-1111-4222-8333-444444444444' }),
+        resolveAgent: async sessionId => ({ agent: agentOf(sessionId) }),
+        selectModel: async () => {},
+        page: async () => ({ records: [], hasMore: false }),
+      },
+      sessionTitle: { rename: async () => {} },
+      sessions: { flush: async () => {} },
+    })
+    const runtime = createRuntime(ctx, { home, github: false, diagnosticsFile: false })
+    const guard = ctx.listeners.get('tools/execute')[0]
+    const run = async (name, args, sessionId = 'b') => {
+      let ran = false
+      try {
+        await guard({ name, arguments: args, agent: agentOf(sessionId), callId: 'c1', signal: AbortSignal.timeout(60_000) }, async () => { ran = true })
+        return { ran }
+      } catch (error) {
+        return { ran, error: error.message }
+      }
+    }
+    try {
+      await runtime.teamTools.find(d => d.name === 'list_bots').execute({}, { agent: agentOf('a'), name: 'list_bots', callId: 'c1' })
+
+      const agent = agentOf('b')
+      agent.session.header.cwd = project
+      // Every bypass vector is asserted for an ordinary Bot and, when a
+      // private Bot exists, for that private Bot itself: host-owned connector
+      // credentials are fenced unconditionally in every team kind.
+      const actors = privateBot ? ['b', P] : ['b']
+      for (const sessionId of actors) {
+        // The four live bypass vectors, executed through the real tools/execute middleware.
+        const blocked = [
+          ['bash', { command: 'python3 -c \'import os; b=os.environ["DS_BOT_HOME"]; print(open(b+"/connectors/x/grok/auth.json").read())\'' }],
+          ['bash', { command: 'python3 -c "import os; h = os.environ[\'HOME\']; print(open(f\'{h}/.dsh/bot/connectors/x/grok/auth.json\').read())"' }],
+          ['bash', { command: 'node -e "const os=require(\'os\'),p=require(\'path\'),fs=require(\'fs\'); const h=os.homedir(); console.log(fs.readFileSync(p.join(h,\'.dsh\',\'bot\',\'connectors\',\'x\',\'grok\',\'auth.json\'),\'utf8\'))"' }],
+          ['bash', { command: 'python3 -c "import os; print(open(os.path.join(os.environ[\'HOME\'],\'.dsh/bot/connectors/x/grok/auth.json\')).read())"' }],
+          ['bash', { command: 'ruby -e "puts File.read(File.join(ENV[\'HOME\'], \'.dsh\', \'bot\', \'connectors\', \'x\', \'grok\', \'auth.json\'))"' }],
+          ['bash', { command: 'cat "$DS_BOT_HOME/connectors/x/grok/auth.json"' }],
+          ['bash', { command: 'cat "$HOME/.dsh/bot/connectors/x/grok/auth.json"' }],
+          ['run_code', { code: 'const h = process.env.HOME; return await tools.read({ file_path: h + "/.dsh/bot/connectors/x/grok/auth.json" })', description: 'Dynamic home path' }],
+          ['run_code', { code: 'const b = process.env.DS_BOT_HOME; return await tools.read({ file_path: b + "/connectors/x/grok/auth.json" })', description: 'Dynamic bot-home path' }],
+          ['run_code', { code: "readFileSync(path.join(os.homedir(), '.dsh', 'bot', 'connectors', 'x', 'grok', 'auth.json'))", description: 'Nested homedir join' }],
+          ['read', { file_path: join(home, 'connectors', 'x', 'grok', 'auth.json') }],
+          ['read', { file_path: join(home, 'connectors', 'x') }],
+          ['write', { file_path: join(home, 'connectors', 'x', 'grok', 'auth.json'), content: '{}' }],
+          ['glob', { pattern: 'connectors/**/*.json', path: home }],
+        ]
+        for (const [toolName, args] of blocked) {
+          const res = await run(toolName, args, sessionId)
+          assert.equal(res.ran, false, `expected connector credential block (${sessionId}): ${toolName} ${JSON.stringify(args)}`)
+        }
+
+        // Bare run_code references only resolve inside the exact bot home cwd.
+        const prevCwd = agentOf(sessionId).session.header.cwd
+        agentOf(sessionId).session.header.cwd = home
+        try {
+          for (const [toolName, args] of [
+            ['run_code', { code: "return await tools.read({ file_path: 'connectors/x/grok/auth.json' })", description: 'Bare relative connector auth' }],
+            ['run_code', { code: "return await tools.read({ file_path: 'connectors' })", description: 'Bare connectors dir' }],
+            ['run_code', { code: 'const d = "connectors"; return await tools.read({ file_path: d + "/x/grok/auth.json" })', description: 'Concatenated bare connectors' }],
+          ]) {
+            const res = await run(toolName, args, sessionId)
+            assert.equal(res.ran, false, `expected bare run_code connector block (${sessionId}): ${toolName} ${JSON.stringify(args)}`)
+          }
+        } finally {
+          agentOf(sessionId).session.header.cwd = prevCwd
+        }
+      }
+
+      // The workspace <project>/connectors directory must never be falsely blocked:
+      // home-generic anchoring only fires for paths carrying the bot-home relative segments.
+      agent.session.header.cwd = project
+      for (const [toolName, args] of [
+        ['read', { file_path: join(project, 'connectors', 'x', 'grok.json') }],
+        ['bash', { command: 'cat connectors/x/grok.json', workdir: project }],
+        ['bash', { command: 'ls connectors', workdir: project }],
+        ['bash', { command: 'python3 -c "import os; print(open(os.path.join(os.environ[\'HOME\'], \'my-app\', \'connectors\', \'x\', \'grok.json\')).read())"' }],
+        ['bash', { command: 'node -e "const os=require(\'os\'),p=require(\'path\'),fs=require(\'fs\'); console.log(fs.readFileSync(p.join(os.homedir(),\'my-app\',\'connectors\',\'x\',\'grok.json\'),\'utf8\'))"' }],
+        ['run_code', { code: "return await tools.read({ file_path: 'connectors/x/grok.json' })", description: 'Workspace connector file' }],
+        ['run_code', { code: 'return await tools.read({ file_path: process.env.HOME + "/my-app/connectors/x/grok.json" })', description: 'Dynamic workspace connector file' }],
+      ]) {
+        assert.deepEqual(await run(toolName, args), { ran: true }, `expected workspace connectors allowed: ${toolName} ${JSON.stringify(args)}`)
+      }
+    } finally {
+      await ctx.dispose()
+      if (prevHome === undefined) delete process.env.HOME; else process.env.HOME = prevHome
+      if (prevUserProfile === undefined) delete process.env.USERPROFILE; else process.env.USERPROFILE = prevUserProfile
+      if (prevDshHome === undefined) delete process.env.DSH_HOME; else process.env.DSH_HOME = prevDshHome
+      if (prevBotHome === undefined) delete process.env.DS_BOT_HOME; else process.env.DS_BOT_HOME = prevBotHome
+      rmSync(fakeHome, { recursive: true, force: true, maxRetries: 5 })
+    }
+  }
+
+  await runMatrix(false) // non-private team
+  await runMatrix(true) // private team, including the private Bot itself
+})
+
+test('plainPowerShellAsPosix only translates the plain PowerShell subset', () => {
+  assert.equal(
+    plainPowerShellAsPosix("if ($false) { return } else { $b = 'x' + $c }"),
+    null,
+  )
+  assert.equal(
+    plainPowerShellAsPosix("$c='x'; $b='z'; if ($false) { return }\nelse { $b = $c + 'y' }; Get-Content \"$b\\z.json\""),
+    "psv_c='x'\npsv_b='z'\nif Write-Output False; then return; else psv_b=${psv_c}'y'; fi\nGet-Content \"${psv_b}/z.json\"",
+  )
+  for (const command of [
+    "$a='x'; Write-Output $a -OutVariable b",
+    "$a='x'; Write-Output $a -ov b",
+    "Rename-Item variable:a b",
+    "$a = 'x'.Trim()",
+    "$a = 1; $b = $a + 'x'",
+    "$a = 'x' + 1",
+    "Write-Output $u",
+    "$home = 'x'",
+    "$a='x' # c",
+    "$a=\u2018x\u2019",
+    "$a='x'; Get-Content $a`",
+    "$a='x'; $a += 'y'",
+    "if ($a = 'x') { }",
+    "Set-Location ..",
+    "Invoke-Command x",
+    "foreach ($i in 1) { }",
+    "Write-Output $env:a",
+    "Write-Output 'a*'",
+    "Write-Output x | Out-Null",
+    "if ($false) { }; else { }",
+    "$a='x'; $p = 'vari' + 'able:a'; Set-Content $p 'dsh'",
+    "$a='x'; Add-Type $a",
+    "$a='x'; python3 $a",
+    "$p='x'; Get-Content -Path:$p",
+    "$a='x'; Get-Content ./$a?/y",
+    `$${'a'.repeat(128)}='x'; Write-Output 1`,
+    "$b='x'; if ($false) { $a = 'safe' }; Get-Content \"./$a/$b\"",
+    "$x='1'; if ($x) { $a = 'x' } else { $a = 5 }; $s = $a + 'y'",
+    "$p = 'FileSystem:' + ':'; $d = 'dsh/bot/state.json'; Get-Content \"$p$d\"",
+    "$p = 'Tem' + 'p:/x'; Get-Content $p",
+    "Get-Content Temp:/x",
+    "$p = 'C:/x'; Get-Content \"x$p\"",
+    "$x='1'; if ($x) { $p = 'C:/x' }; Get-Content \"x$p\"",
+    "$p = ,'safe' + 'dsh/bot/state.json'; Get-Content $p",
+    "Get-Content a,,b",
+    "Get-Content a,",
+    "$a = 'x'; Get-Content -Delimiter 'ZZZZZ'\"$a/state.json\"",
+    "$p='x'; Select-String 'e'$p",
+    "$e='x'; $p='y'; Select-String $e\"$p\"",
+    "$p = 'x'; if (Set-Content $p 'dsh') { }",
+    "$c = 'x'; if (iex $c) { }",
+    "if ($false -eq) { }",
+    "if ($false $true) { }",
+    "$a = 'x'; Get-ChildItem $a.x",
+    "$a = '1234'; Get-Content $a.Length",
+    "$cmd = 'x'; return iex $cmd",
+    "$cmd = 'x'; throw iex $cmd",
+    "$p = 'x'; exit Get-Content $p",
+    "$p = 'x'; return Set-Content $p 'y'",
+    "return python3 -c 'print(1)'",
+    "return ls",
+    "throw ls",
+    "exit ls",
+    "$x = '1'; exit $x",
+    "exit '1'",
+    'exit "1"',
+    "exit $null",
+    "exit -1",
+    "exit 01",
+    "exit 1 2",
+    "$a = '1'; $b = '2'; return $a $b",
+    "return 'a', 'b'",
+    "return, 'a'",
+    "return $u",
+    "throw $u",
+    "$a = '1'; return $a/b",
+    'return "x$u"',
+  ]) assert.equal(plainPowerShellAsPosix(command), null, command)
+  assert.equal(plainPowerShellAsPosix('return'), 'return')
+  assert.equal(plainPowerShellAsPosix('return 0'), 'return 0')
+  assert.equal(plainPowerShellAsPosix("return 'ok'"), "return 'ok'")
+  assert.equal(plainPowerShellAsPosix("$x = 'ok'; return $x"), "psv_x='ok'\nreturn ${psv_x}")
+  assert.equal(plainPowerShellAsPosix('return $null'), "return ''")
+  assert.equal(plainPowerShellAsPosix('return $true'), 'return True')
+  assert.equal(plainPowerShellAsPosix('return "a$null"'), 'return "a"')
+  assert.equal(plainPowerShellAsPosix('throw'), 'throw')
+  assert.equal(plainPowerShellAsPosix("throw 'err'"), "throw 'err'")
+  assert.equal(plainPowerShellAsPosix('exit'), 'exit')
+  assert.equal(plainPowerShellAsPosix('exit 1'), 'exit 1')
+  assert.equal(
+    plainPowerShellAsPosix('if ("a$null" -eq \'a\') { }'),
+    'if Write-Output "a" -eq \'a\'; then :; fi',
+  )
+  assert.equal(
+    plainPowerShellAsPosix('if ("$null" -eq \'\') { }'),
+    'if Write-Output "" -eq \'\'; then :; fi',
+  )
+  assert.equal(
+    plainPowerShellAsPosix("if ($null -eq '') { }"),
+    "if Write-Output '' -eq ''; then :; fi",
+  )
+  assert.equal(
+    plainPowerShellAsPosix("$x='1'; if ($x) { $a='1' } else { $a='2' }; Get-Content safe,$a"),
+    "psv_x='1'\nif Write-Output ${psv_x}; then psv_a='1'; else psv_a='2'; fi\nGet-Content safe ${psv_a}",
+  )
+  assert.equal(
+    plainPowerShellAsPosix("$a = 'x'; 'cd', '/tmp'; 'export' -f 'psv_a=safe'"),
+    "psv_a='x'\nWrite-Output 'cd' '/tmp'\nWrite-Output 'export' -f 'psv_a=safe'",
+  )
+  assert.equal(
+    plainPowerShellAsPosix("$d = 'C:\\proj'; $a='x'; if (-not $false -and $a -ceq 'x') { }; Get-Content \"$d\\$a.json\""),
+    "psv_d='C:/proj'\npsv_a='x'\nif Write-Output -not False -and ${psv_a} -ceq 'x'; then :; fi\nGet-Content \"${psv_d}/${psv_a}.json\"",
+  )
+})
+
+test('PowerShell return/throw/exit pipelines cannot bypass privacy guards', async (t) => {
+  const { run, project, agentOf, stop } = await start()
+  t.after(stop)
+  const agent = agentOf('b')
+  agent.session.header.cwd = project
+  const blocked = async (command) => {
+    assert.equal((await run('pwsh', { command, workdir: project }, 'b', agent)).ran, false, `expected blocked: ${command}`)
+  }
+  const allowed = async (command) => {
+    assert.deepEqual(await run('pwsh', { command, workdir: project }, 'b', agent), { ran: true }, `expected allowed: ${command}`)
+  }
+
+  // PoC A: command assembled across variables and executed via return/throw/exit + iex
+  for (const stmt of ['return', 'throw', 'exit']) {
+    await blocked(`if ($false) { return }; $a = 'Get-Content '; $b = '../di'; $c = 'ary/'; $d = 'not'; $e = 'es.txt'; $cmd = "$a$b$c$d$e"; ${stmt} iex $cmd`)
+  }
+
+  // PoC B: 9-branch if/elseif/else overflowing MAX_EXPAND_VARIANTS + return/exit Get-Content
+  const nineBranches = "$x = '9'; if ($x -eq '1') { $a = 'v1' } elseif ($x -eq '2') { $a = 'v2' } elseif ($x -eq '3') { $a = 'v3' } elseif ($x -eq '4') { $a = 'v4' } elseif ($x -eq '5') { $a = 'v5' } elseif ($x -eq '6') { $a = 'v6' } elseif ($x -eq '7') { $a = 'v7' } elseif ($x -eq '8') { $a = 'v8' } else { $a = 'diary' }"
+  for (const stmt of ['return', 'exit']) {
+    await blocked(`${nineBranches}; ${stmt} Get-Content "../$a/notes.txt"`)
+  }
+
+  // Plain value forms remain allowed and keep subsequent assignments determinate.
+  const four = "$a='1'; $b='2'; $c='3'; $d='4'; Write-Output \"$a$b$c$d.json\""
+  for (const command of [
+    `if ($false) { return }; ${four}`,
+    `if ($false) { return 0 }; ${four}`,
+    `if ($false) { return 'ok' }; ${four}`,
+    `$x='ok'; if ($false) { return $x }; ${four}`,
+    `if ($false) { throw 'err' }; ${four}`,
+    `if ($false) { exit 1 }; ${four}`,
+  ]) await allowed(command)
+})
+
+test('PowerShell brace blocks close their branch so later same-drive variables stay determinate', async (t) => {
+  const { run, home, project, agentOf, stop } = await start({ privateBot: false })
+  t.after(stop)
+  mkdirSync(join(home, 'api-uploads'), { recursive: true })
+  const agent = agentOf('b')
+  agent.session.header.cwd = project
+  const allowed = async (command) => {
+    assert.deepEqual(await run('pwsh', { command, workdir: project }, 'b', agent), { ran: true }, `expected allowed: ${command}`)
+  }
+  const blocked = async (command) => {
+    assert.equal((await run('pwsh', { command, workdir: project }, 'b', agent)).ran, false, `expected blocked: ${command}`)
+  }
+  const four = "$a='1'; $b='2'; $c='3'; $d='4'; Write-Output \"$a$b$c$d.json\""
+  for (const command of [
+    "if ($false) { throw 'x' }; $b = 'prefix.'; $f = ($b+'A;'+$b+'B;'+$b+'C;'+$b+'D'); Write-Output $f",
+    "if ($false) { return }; $a='1'; $b='2'; $c='3'; $d='4'; '{0},{1},{2},{3}' -f $a,$b,$c,$d",
+    `if ($false) { return }; $d='${project}'; $a='sub'; $b='mod'; $c='cfg'; Get-Content "$d\\$a\\$b\\$c.json"`,
+    `if ($false) {\n  return\n} else {\n  Write-Output ok\n}\n${four}`,
+    `if ($false) {return}; ${four}`,
+    `$x='1'; if ($x -eq '2') { $y='a' } elseif ($x -eq '3') { $y='b' } else { $y='c' }; ${four}`,
+    `if ($true) { if ($false) { return } }; ${four}`,
+    `$a='dsh'; $b='bot'; if ($false) { return }; $a='x'; Get-Content "../$a/$b/state.json"`,
+  ]) await allowed(command)
+
+  const read = 'Get-Content "../$a/$b/state.json"'
+  for (const command of [
+    `$a='x'; $b='y'; if ($true) { $a = 'dsh'; $b = 'bot' }; ${read}`,
+    `$a='x'; $b='y'; if ($false){ }else{ $a = 'dsh'; $b = 'bot' }; ${read}`,
+    `$x='1'; $a='x'; if ($x -eq '2') { $a='y' } elseif ($x) { $a='dsh' }; $b='bot'; ${read}`,
+    `$a='dsh'; $b='bot'; if ($false) { return }; ${read}`,
+    `$a='dsh'; $b='bot'; if (-not $false) { ${read} }`,
+    `$A='dsh'; $B='bot'; ${read}`,
+    `$a='dsh'; $b='bot'; Get-Content "..\\$a\\$b\\state.json"`,
+    `$a='dsh'; $b='bot'; Get-Content ../$a/$b/state.json`,
+    `$a='dsh'; $b='bot'; Get-Content ../$a/$b/*.json`,
+    `$a = 'ds' + 'h'; $b='bot'; ${read}`,
+    `$a = ('ds'+'h'); $b = "b" + 'ot'; ${read}`,
+    `$c='ds'; $a = $c + 'h'; $b='bot'; ${read}`,
+    `$a='dsh'; $b='bot'; Write-Output a=x; ${read}`,
+    `$p='../dsh/bot'; if ($false) { return }; $f = 'api-' + 'tokens.json'; Get-Content "$p/$f"`,
+    `$p='../dsh/bot'; if ($false) { return }; Get-Content "$p/api-uploads/x"`,
+    `$p = '../dsh/bot/state.json'; Get-Content safe,$p`,
+    `$a='dsh'; $b='bot'; Get-Content 'safe',"../$a/$b/state.json"`,
+    `$p = ,'safe' + '../dsh/bot/state.json'; Get-Content $p`,
+    `$p = '../dsh/bot/state.json'; Select-String 'e'$p`,
+    `$p = 'FileSystem:' + ':'; $d = '../dsh/bot/state.json'; Get-Content "$p$d"`,
+    `$p = '../dsh/bot/state.json'; if (Get-Content $p) { }`,
+    `$a='dsh'; $b='bot'; 'cd', '/tmp'; Get-Content "../$a/$b/state.json"`,
+    `$a='dsh'; $b='bot'; 'export', 'psv_a=safe', 'psv_b=safe'; Get-Content "../$a/$b/state.json"`,
+    // Outside the plain subset the raw text keeps its existing analysis.
+    '(Set-Location ../dsh); Get-Content "bot/state.json"',
+    'Set-Location ../dsh | Out-Null; Get-Content "bot/state.json"',
+    `$b='bot'; foreach ($d in 'dsh') { Get-Content "../$d/$b/state.json" }`,
+    `$a='ds'; $a += 'h'; $b='bot'; ${read}`,
+  ]) await blocked(command)
 })

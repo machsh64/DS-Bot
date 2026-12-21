@@ -5,7 +5,7 @@ import { createChunkLoader, createRetryableLazy } from '../retryable-lazy.js'
 
 const loadMod = createChunkLoader(
   () => import('../../../../ds-bot/src/client/reload-recovery.js'),
-  /\/reload-recovery(?:-[^/?#]+)?\.js(?:$|[?#])/i,
+  'reload-recovery',
 )
 
 const LazyReloadConfirmHost = createRetryableLazy(loadMod, m => m.ReloadConfirmHost)

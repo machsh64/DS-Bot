@@ -121,3 +121,73 @@ test('the session dock only draws host-projected group rows, never native rows o
   assert.deepEqual(render('private', {}, { ...roster, byId: { private: { id: 'private' } } }).texts, [raw.content[0].text])
   assert.equal(nativeReads, 1)
 })
+
+test('idle queued row enables the send button and dispatches kind=send instead of trapping the user', async () => {
+  const calls = []
+  const findButtons = (node, out = []) => {
+    if (!node || typeof node !== 'object') return out
+    if (Array.isArray(node)) { for (const item of node) findButtons(item, out); return out }
+    if (typeof node.type === 'function') return findButtons(node.type(node.props), out)
+    if (node.type === 'button') out.push(node)
+    return findButtons(node.props?.children, out)
+  }
+
+  const idleTree = QueueDock({
+    useSession: selector => selector({ running: false, pendingSubmissions: [], subagent: null }),
+    useProjection: () => ({ 'next-turn': [row('u1', 'user', 'stuck while idle')] }),
+    updateQueue: async (itemId, action) => { calls.push({ itemId, action }); return { ok: true } },
+    loadImage: async () => 'about:blank',
+    actions: { reportError: () => {} },
+  })
+  const idleSendBtn = findButtons(idleTree).find(btn => btn.props['aria-label'] === 'Send queued message')
+  assert.ok(idleSendBtn, 'idle queued row renders an enabled Send queued message button')
+  assert.equal(idleSendBtn.props.disabled, false, 'send button must NOT be disabled while idle')
+  assert.notEqual(idleSendBtn.props.title, 'Only while a turn is running')
+  idleSendBtn.props.onClick()
+  await Promise.resolve()
+  assert.deepEqual(JSON.parse(JSON.stringify(calls)), [{ itemId: 'u1', action: { kind: 'send' } }])
+
+  const runningTree = QueueDock({
+    useSession: selector => selector({ running: true, pendingSubmissions: [], subagent: null }),
+    useProjection: () => ({ 'next-turn': [row('u2', 'user', 'while running')] }),
+    updateQueue: async (itemId, action) => { calls.push({ itemId, action }); return { ok: true } },
+    loadImage: async () => 'about:blank',
+    actions: { reportError: () => {} },
+  })
+  const runningSteerBtn = findButtons(runningTree).find(btn => btn.props['aria-label'] === 'Steer queued message')
+  assert.ok(runningSteerBtn, 'running queued row keeps Steer queued message label')
+  assert.equal(runningSteerBtn.props.disabled, false)
+  runningSteerBtn.props.onClick()
+  await Promise.resolve()
+  assert.deepEqual(JSON.parse(JSON.stringify(calls[1])), { itemId: 'u2', action: { kind: 'steer' } })
+
+  // Idle send returning session/steer-unavailable surfaces the failure notice instead of swallowing it.
+  const reported = []
+  const blockedTree = QueueDock({
+    useSession: selector => selector({ running: false, pendingSubmissions: [], subagent: null }),
+    useProjection: () => ({ 'next-turn': [row('u3', 'user', 'blocked by switch')] }),
+    updateQueue: async () => ({ ok: false, error: { code: 'session/steer-unavailable' } }),
+    loadImage: async () => 'about:blank',
+    actions: { reportError: err => reported.push(err.message) },
+  })
+  findButtons(blockedTree).find(btn => btn.props['aria-label'] === 'Send queued message').props.onClick()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(reported.length, 1, 'idle send steer-unavailable must report an error notice')
+
+  // Group room dock keeps arrow-up disabled while idle (`canSendIdle: false`).
+  const SessionQueueDock = module.exports.SessionQueueDock
+  const roomRoster = { ready: true, rooms: [{ id: 'room', sessionId: 'relay', ownParts: [], parts: [] }], byId: {}, agentOf: {} }
+  const roomTree = SessionQueueDock({
+    sessionId: 'relay',
+    useProjection: () => ({ 'next-turn': [] }),
+    useSession: selector => selector({ running: false, pendingSubmissions: [], subagent: null }),
+    useRoster: selector => selector(roomRoster),
+    useSessionQueues: selector => selector({ relay: [row('r1', 'user', 'group queued')] }),
+    updateQueue: async () => ({ ok: true }),
+    actions: { reportError: () => {} },
+  })
+  const roomBtn = findButtons(roomTree).find(btn => btn.props['aria-label'] === 'Steer queued message')
+  assert.ok(roomBtn, 'group room keeps Steer queued message label while idle')
+  assert.equal(roomBtn.props.disabled, true, 'group room keeps steer button disabled while idle')
+  assert.equal(roomBtn.props.title, 'Only while a turn is running')
+})

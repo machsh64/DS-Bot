@@ -12,12 +12,138 @@ import { AgentLogo } from './agent-cards.js'
 import { call } from './api.js'
 import { dateLocale, t } from './i18n.js'
 import { ResetIcon } from './icons.js'
+import { ESCAPE_PRIORITY, useEscape } from './overlay-hooks.js'
+import { HOVER_TIMING, createHoverGroup, useHoverIntent } from './ui/hover.js'
+import { useScrollFade } from './ui/scroll-fade.js'
 
 const AUTO_REFRESH_MS = 120_000
 const RETURN_REFETCH_MS = 60_000
 const CLOCK_TICK_MS = 30_000
+const CLIENT_CACHE_TTL_MS = 55_000
+const QUOTA_WARM_DEBOUNCE_MS = 45_000
 
 const isVisiblePage = () => (typeof document === 'undefined' ? true : document.visibilityState !== 'hidden')
+
+// Shared in-memory quota cache across Settings → Models and Settings → Usage so
+// prefetched readings are immediately available on hover and across tab switches.
+// Monotonic sequence gates (`nextQuotaSeq`, `globalMinSeq`, `routeMinSeq`) prevent
+// superseded prefetches or pre-invalidation requests from backfilling stale data.
+let nextQuotaSeq = 1
+let globalMinSeq = 0
+let globalInvalidatedAt = 0
+let lastQuotaWarmAt = 0
+let quotaWarmDisabled = false
+const routeMinSeq = new Map() // route -> min valid seq
+const routeInvalidatedAt = new Map() // route -> timestamp of last explicit invalidation
+const quotaCache = new Map() // route -> { result, updatedAt }
+const quotaInFlight = new Map() // route -> { promise, refresh, seq }
+const quotaListeners = new Set()
+
+const minSeqFor = route => Math.max(globalMinSeq, routeMinSeq.get(route) ?? 0)
+
+const notifyQuotaListeners = () => {
+  for (const listener of [...quotaListeners]) listener()
+}
+
+function seedQuotaEntry(route, value) {
+  if (!route || value === null || value === undefined) return false
+  const invalidatedAt = Math.max(globalInvalidatedAt, routeInvalidatedAt.get(route) ?? 0)
+  if (invalidatedAt > 0 && (typeof value.fetchedAt !== 'number' || value.fetchedAt < invalidatedAt)) {
+    return false
+  }
+  const existing = quotaCache.get(route)?.result
+  if (existing === undefined || existing === null || ((value.fetchedAt ?? 0) > (existing.fetchedAt ?? 0))) {
+    quotaCache.set(route, { result: value, updatedAt: value.fetchedAt ?? Date.now() })
+    return true
+  }
+  return false
+}
+
+function readSharedQuota(route, { refresh = false } = {}) {
+  if (!route) return Promise.resolve(null)
+  const existingFlight = quotaInFlight.get(route)
+  // Reuse an in-flight probe unless a forced refresh needs to supersede a background prefetch.
+  if (existingFlight !== undefined && (!refresh || existingFlight.refresh)) {
+    return existingFlight.promise
+  }
+  const cached = quotaCache.get(route)
+  if (!refresh && cached !== undefined && (Date.now() - cached.updatedAt) < CLIENT_CACHE_TTL_MS) {
+    return Promise.resolve(cached.result)
+  }
+  if (refresh) routeMinSeq.set(route, nextQuotaSeq++)
+  const seq = nextQuotaSeq++
+  const promise = call('local-agent-quota', { route, ...(refresh ? { refresh: true } : {}) })
+    .then((result) => {
+      if (seq >= minSeqFor(route)) {
+        quotaCache.set(route, { result, updatedAt: Date.now() })
+      }
+      return result
+    }, () => {
+      const prev = quotaCache.get(route)?.result
+      const next = prev?.status === 'ok'
+        ? { ...prev, stale: true, staleError: 'probe-failed' }
+        : { status: 'error', fetchedAt: null, groups: [], unsupportedReason: null, error: 'probe-failed' }
+      if (seq >= minSeqFor(route)) {
+        quotaCache.set(route, { result: next, updatedAt: Date.now() })
+      }
+      return next
+    })
+    .finally(() => {
+      if (quotaInFlight.get(route)?.promise === promise) quotaInFlight.delete(route)
+      notifyQuotaListeners()
+    })
+  quotaInFlight.set(route, { promise, refresh, seq })
+  notifyQuotaListeners()
+  return promise
+}
+
+export function invalidateClientQuotas(routes = null) {
+  const now = Date.now()
+  if (routes === null) {
+    globalMinSeq = nextQuotaSeq++
+    globalInvalidatedAt = now
+    quotaCache.clear()
+    quotaInFlight.clear()
+  } else {
+    for (const route of routes) {
+      if (!route) continue
+      routeMinSeq.set(route, nextQuotaSeq++)
+      routeInvalidatedAt.set(route, now)
+      quotaCache.delete(route)
+      quotaInFlight.delete(route)
+    }
+  }
+  notifyQuotaListeners()
+}
+
+// Warms both host and client quota caches when Settings opens in a local browser session.
+// Skips headless/Node test contexts without an http(s) origin and latches off when a remote
+// host refuses COMPUTER_ONLY quota endpoints.
+export function warmClientQuotas() {
+  if (quotaWarmDisabled) return
+  if (typeof window === 'undefined' || typeof document === 'undefined' || typeof fetch !== 'function') return
+  const origin = typeof window.location?.origin === 'string' ? window.location.origin : ''
+  if (!/^https?:/i.test(origin)) return
+  const now = Date.now()
+  if (now - lastQuotaWarmAt < QUOTA_WARM_DEBOUNCE_MS) return
+  lastQuotaWarmAt = now
+  const seq = nextQuotaSeq++
+  void call('local-agent-quotas').then((response) => {
+    const entries = response?.quotas
+    if (!entries || typeof entries !== 'object') return
+    let changed = false
+    for (const [route, value] of Object.entries(entries)) {
+      if (!route || value === null || value === undefined) continue
+      if (seq < minSeqFor(route)) continue
+      if (seedQuotaEntry(route, value)) changed = true
+    }
+    if (changed) notifyQuotaListeners()
+  }, (failure) => {
+    if (failure?.code === 'bot/refused' || failure?.code === 'bot/not-found') {
+      quotaWarmDisabled = true
+    }
+  })
+}
 
 export function formatResetCountdown(resetAt, now = Date.now()) {
   if (typeof resetAt !== 'number' || !Number.isFinite(resetAt)) return null
@@ -59,84 +185,54 @@ function formatPlanBadge(planType) {
 }
 
 // Automatically fetches and keeps quota readings warm for `routes` while the view is mounted
-// and visible. Seeds immediately from any cached snapshots attached to the agent list.
+// and visible. Seeds immediately from both the shared client cache and any cached snapshots
+// attached to the agent list, so hovering a row or switching between Models and Usage shows
+// readings with zero wait.
 export function useAutoQuotas(routes, initialByRoute = {}) {
-  const [quotas, setQuotas] = useState(() => ({ ...initialByRoute }))
-  const [loadingByRoute, setLoadingByRoute] = useState({})
+  const [, bump] = useState(0)
   const mounted = useRef(true)
-  const inFlight = useRef(new Set())
   const lastFetchedAt = useRef(0)
+  const seededSnapshots = useRef(new Map())
   const routeKey = useMemo(() => routes.join('\u0000'), [routes])
   const routesRef = useRef(routes)
   routesRef.current = routes
 
+  // Seed only when a new host snapshot reference arrives so explicit cache invalidations
+  // are never undone by re-renders carrying the previous view's cached snapshot.
   useEffect(() => {
-    mounted.current = true
-    return () => { mounted.current = false }
-  }, [])
-
-  // Merge fresh cached snapshots from parent refreshes without clobbering newer readings.
-  useEffect(() => {
-    const entries = Object.entries(initialByRoute)
-    if (entries.length === 0) return
-    setQuotas((prev) => {
-      let changed = false
-      const next = { ...prev }
-      for (const [route, value] of entries) {
-        if (value === null || value === undefined) continue
-        const existing = next[route]
-        if (existing === undefined || existing === null || ((value.fetchedAt ?? 0) > (existing.fetchedAt ?? 0))) {
-          next[route] = value
-          changed = true
-        }
-      }
-      return changed ? next : prev
-    })
+    let changed = false
+    for (const [route, value] of Object.entries(initialByRoute)) {
+      if (!route || value === null || value === undefined) continue
+      if (seededSnapshots.current.get(route) === value) continue
+      seededSnapshots.current.set(route, value)
+      if (seedQuotaEntry(route, value)) changed = true
+    }
+    if (changed) notifyQuotaListeners()
   }, [initialByRoute])
 
+  useEffect(() => {
+    mounted.current = true
+    const onChange = () => { if (mounted.current) bump(n => n + 1) }
+    quotaListeners.add(onChange)
+    return () => {
+      mounted.current = false
+      quotaListeners.delete(onChange)
+    }
+  }, [])
+
   const fetchRoutes = useCallback(async (targetRoutes, { refresh = false } = {}) => {
-    const pending = targetRoutes.filter(route => route && !inFlight.current.has(route))
-    if (pending.length === 0) return
-    for (const route of pending) inFlight.current.add(route)
-    setLoadingByRoute((prev) => {
-      const next = { ...prev }
-      for (const route of pending) next[route] = true
-      return next
-    })
-    try {
-      await Promise.all(pending.map(async (route) => {
-        try {
-          const result = await call('local-agent-quota', { route, ...(refresh ? { refresh: true } : {}) })
-          if (!mounted.current) return
-          setQuotas(prev => ({ ...prev, [route]: result }))
-        } catch {
-          if (!mounted.current) return
-          setQuotas((prev) => {
-            const existing = prev[route]
-            // Keep last good reading visible on transient network/host error.
-            if (existing?.status === 'ok') {
-              return { ...prev, [route]: { ...existing, stale: true, staleError: 'probe-failed' } }
-            }
-            return { ...prev, [route]: { status: 'error', fetchedAt: null, groups: [], unsupportedReason: null, error: 'probe-failed' } }
-          })
-        } finally {
-          inFlight.current.delete(route)
-          if (mounted.current) {
-            setLoadingByRoute((prev) => {
-              if (!prev[route]) return prev
-              const next = { ...prev }
-              delete next[route]
-              return next
-            })
-          }
-        }
-      }))
-      lastFetchedAt.current = Date.now()
-    } catch { /* per-route errors handled above */ }
+    const unique = [...new Set(targetRoutes.filter(Boolean))]
+    if (unique.length === 0) return
+    await Promise.all(unique.map(route => readSharedQuota(route, { refresh })))
+    lastFetchedAt.current = Date.now()
   }, [])
 
   const refreshOne = useCallback((route) => {
     void fetchRoutes([route], { refresh: true })
+  }, [fetchRoutes])
+
+  const refreshRoutes = useCallback((targetRoutes, force = true) => {
+    void fetchRoutes(targetRoutes, { refresh: force })
   }, [fetchRoutes])
 
   const refreshAll = useCallback((force = true) => {
@@ -172,7 +268,15 @@ export function useAutoQuotas(routes, initialByRoute = {}) {
     }
   }, [routeKey, fetchRoutes])
 
-  return { quotas, loadingByRoute, refreshOne, refreshAll }
+  const quotas = {}
+  const loadingByRoute = {}
+  for (const route of routes) {
+    const cached = quotaCache.get(route)
+    if (cached !== undefined) quotas[route] = cached.result
+    if (quotaInFlight.has(route)) loadingByRoute[route] = true
+  }
+
+  return { quotas, loadingByRoute, refreshOne, refreshRoutes, refreshAll }
 }
 
 function MeterRow({ entry, now, datetime, percent, reserveReset = false }) {
@@ -364,148 +468,324 @@ export function collectQuotaTargets(view, accountsView = null) {
   return items
 }
 
-const HOVER_OPEN_MS = 150
-const HOVER_CLOSE_MS = 160
 const POPOVER_MAX_WIDTH = 360
+const PATHS_POPOVER_MAX_WIDTH = 340
+const POPOVER_MAX_HEIGHT = 340
+const QUOTA_HOVER_GROUP = createHoverGroup()
 
-function computePopoverPlace(rect) {
-  if (!rect || (rect.width === 0 && rect.height === 0)) return { right: 16, top: 16 }
-  const vw = typeof window === 'undefined' ? 1280 : window.innerWidth
-  const vh = typeof window === 'undefined' ? 800 : window.innerHeight
-  const width = Math.max(0, Math.min(POPOVER_MAX_WIDTH, vw - 24))
-  const desiredLeft = rect.right - width - 16
-  const left = Math.max(12, Math.min(desiredLeft, Math.max(12, vw - width - 12)))
-  const below = vh - rect.bottom
-  return below >= 132 || below >= rect.top
-    ? { left, top: rect.bottom + 6 }
-    : { left, bottom: vh - rect.top + 6 }
+// Shared active-popover coordinator:
+// - Hovering another row immediately replaces a hover-opened card so lower rows stay unobstructed.
+// - Clicking a row pins its card so loose mouse movement never dismisses it; hover on sibling
+//   rows will not steal focus from a pinned card until the user clicks elsewhere, clicks the row
+//   again, presses Escape, or scrolls.
+let activeHover = null // { close: () => void, pinned: boolean }
+function claimHoverSlot(closeFn, pinned = false) {
+  if (activeHover && activeHover.close !== closeFn) activeHover.close()
+  activeHover = { close: closeFn, pinned }
+}
+function releaseHoverSlot(closeFn) {
+  if (activeHover?.close === closeFn) activeHover = null
+}
+function otherPinned(closeFn) {
+  return Boolean(activeHover?.pinned && activeHover.close !== closeFn)
+}
+export function closeActiveQuotaPopover() {
+  if (activeHover) activeHover.close()
 }
 
-// Wraps a Local agents row so hovering over it opens a compact floating quota
-// popover without adding any button to the row's action bar (never crowding Edit).
-// Portaled to document.body so .bt-set-card's overflow:clip never cuts it off.
-export function QuotaHoverRow({ route, initialQuota = null, children }) {
+function quotaVisible(result, loading) {
+  if (loading) return true
+  if (result === null || result === undefined) return false
+  if (result.status === 'unsupported' && (result.unsupportedReason === 'not-signed-in' || result.unsupportedReason === 'api-key')) {
+    return false
+  }
+  return true
+}
+
+function computePopoverPlace(rect, pathsOnly = false) {
+  if (!rect || (rect.width === 0 && rect.height === 0)) return { style: { right: 16, top: 16 }, side: 'bottom' }
+  const vw = typeof window === 'undefined' ? 1280 : window.innerWidth
+  const vh = typeof window === 'undefined' ? 800 : window.innerHeight
+  const width = Math.max(0, Math.min(pathsOnly ? PATHS_POPOVER_MAX_WIDTH : POPOVER_MAX_WIDTH, vw - 24))
+  // Anchor toward the right half of the row so the left column of agent logos, names,
+  // and accounts below stays completely unobstructed while scanning down the list.
+  const desiredLeft = rect.right - width - 16
+  const left = Math.max(12, Math.min(desiredLeft, Math.max(12, vw - width - 12)))
+  const below = Math.max(0, vh - rect.bottom)
+  const above = Math.max(0, rect.top)
+  const needed = pathsOnly ? 140 : 220
+  const openBelow = below >= needed || below >= above
+  const avail = openBelow ? below : above
+  const maxHeight = Math.min(POPOVER_MAX_HEIGHT, Math.max(0, Math.floor(avail - 16)))
+  return openBelow
+    ? { style: { left, top: rect.bottom + 4, maxHeight }, side: 'bottom' }
+    : { style: { left, bottom: vh - rect.top + 4, maxHeight }, side: 'top' }
+}
+
+// Wraps a Local agents row so:
+// - Hovering opens ONE unified right-aligned detail card (quick peek, never blocks left names;
+//   path-only cards stay pointer-events:none while unpinned so scanning straight down never snags).
+// - Clicking (or pressing Enter/Space on) the row body pins the card open without strict
+//   mouse-leave dismissal, making it easy to read multi-group quotas, click refresh, or copy paths.
+export function QuotaHoverRow({
+  route = null,
+  supportsQuota = true,
+  initialQuota = null,
+  quota = undefined,
+  loading: controlledLoading = undefined,
+  onRefresh = undefined,
+  paths = [],
+  disabled = false,
+  children,
+}) {
   const popId = useId()
   const anchorRef = useRef(null)
   const popRef = useRef(null)
-  const openTimer = useRef(null)
-  const closeTimer = useRef(null)
-  const pending = useRef(false)
+  const popBodyRef = useRef(null)
   const mounted = useRef(true)
+  const seededInitial = useRef(null)
   const [place, setPlace] = useState(null)
-  const [result, setResult] = useState(initialQuota)
-  const [loading, setLoading] = useState(false)
-  const open = place !== null
+  const [pinned, setPinned] = useState(false)
+  const [, bump] = useState(0)
+  const managed = quota !== undefined || controlledLoading !== undefined || onRefresh !== undefined
+  const open = !disabled && place !== null
+  const openRef = useRef(open)
+  openRef.current = open
+  const pinnedRef = useRef(pinned)
+  pinnedRef.current = pinned
+  const closeNowRef = useRef(null)
+  const openNowRef = useRef(null)
 
-  const clearTimers = () => {
-    if (openTimer.current !== null) { clearTimeout(openTimer.current); openTimer.current = null }
-    if (closeTimer.current !== null) { clearTimeout(closeTimer.current); closeTimer.current = null }
-  }
+  const clearOpenState = useCallback(() => {
+    releaseHoverSlot(closeNowRef.current)
+    if (mounted.current) {
+      setPinned(false)
+      setPlace(null)
+    }
+  }, [])
+
+  const hover = useHoverIntent({
+    group: QUOTA_HOVER_GROUP,
+    openDelay: HOVER_TIMING.CARD_OPEN_MS,
+    closeDelay: HOVER_TIMING.CARD_LEAVE_MS,
+    disabled,
+    onOpen: (reason) => {
+      if (reason !== 'pin') openNowRef.current?.(false)
+    },
+    onClose: clearOpenState,
+  })
+
+  const closeNow = useCallback(() => {
+    hover.closeNow('close', { cool: false })
+    clearOpenState()
+  }, [hover, clearOpenState])
+  closeNowRef.current = closeNow
 
   useEffect(() => {
     mounted.current = true
     return () => {
       mounted.current = false
-      clearTimers()
+      releaseHoverSlot(closeNow)
     }
-  }, [])
+  }, [closeNow])
 
   useEffect(() => {
-    if (initialQuota === null || initialQuota === undefined) return
-    setResult((prev) => (prev === null || prev === undefined || ((initialQuota.fetchedAt ?? 0) > (prev.fetchedAt ?? 0)) ? initialQuota : prev))
-  }, [initialQuota])
+    if (managed) return undefined
+    const onChange = () => { if (mounted.current) bump(n => n + 1) }
+    quotaListeners.add(onChange)
+    return () => { quotaListeners.delete(onChange) }
+  }, [managed])
 
-  const check = useCallback(async (refresh = false) => {
-    if (pending.current) return
-    pending.current = true
-    setLoading(true)
-    try {
-      const next = await call('local-agent-quota', { route, ...(refresh ? { refresh: true } : {}) })
-      if (mounted.current) setResult(next)
-    } catch {
-      if (mounted.current) {
-        setResult((prev) => (prev?.status === 'ok'
-          ? { ...prev, stale: true, staleError: 'probe-failed' }
-          : { status: 'error', fetchedAt: null, groups: [], unsupportedReason: null, error: 'probe-failed' }))
-      }
-    } finally {
-      pending.current = false
-      if (mounted.current) setLoading(false)
+  useEffect(() => {
+    if (managed || !supportsQuota || !route || initialQuota === null || initialQuota === undefined) return
+    if (seededInitial.current === initialQuota) return
+    seededInitial.current = initialQuota
+    if (seedQuotaEntry(route, initialQuota)) notifyQuotaListeners()
+  }, [managed, supportsQuota, route, initialQuota])
+
+  useEffect(() => {
+    if (disabled) closeNow()
+  }, [disabled, closeNow])
+
+  const result = !supportsQuota ? null : (managed ? quota : (quotaCache.get(route)?.result ?? initialQuota ?? null))
+  const loading = !supportsQuota ? false : (managed ? controlledLoading === true : quotaInFlight.has(route))
+  const hasQuota = supportsQuota && quotaVisible(result, loading)
+  const hasPaths = Array.isArray(paths) && paths.length > 0
+  const canShow = hasQuota || hasPaths
+  const canOpen = !disabled && (canShow || (supportsQuota && result === null && !loading))
+
+  useEffect(() => {
+    if (open && !canShow && !loading) closeNow()
+  }, [open, canShow, loading, closeNow])
+
+  const check = useCallback((refresh = false) => {
+    if (!supportsQuota || !route) return
+    if (refresh && onRefresh) {
+      onRefresh()
+      return
     }
-  }, [route])
+    void readSharedQuota(route, { refresh })
+  }, [supportsQuota, route, onRefresh])
 
-  const openNow = useCallback(() => {
-    clearTimers()
+  const pathsOnly = !hasQuota && hasPaths
+  const openNow = useCallback((pin = false) => {
+    if (!canOpen) return
+    if (!pin && otherPinned(closeNow)) {
+      hover.closeNow('pinned', { cool: false })
+      return
+    }
+    if (pin && !hover.isOpen()) {
+      hover.openNow('pin')
+    } else {
+      hover.cancelClose()
+    }
+    claimHoverSlot(closeNow, pin)
     const rect = anchorRef.current?.getBoundingClientRect?.()
-    setPlace(computePopoverPlace(rect))
-    void check(false)
-  }, [check])
+    setPlace(computePopoverPlace(rect, pathsOnly))
+    if (pin) setPinned(true)
+    if (supportsQuota && route) check(false)
+  }, [canOpen, closeNow, hover, pathsOnly, supportsQuota, route, check])
+  openNowRef.current = openNow
 
-  const isRowButton = (event) => {
+  const isRowInteractive = (event) => {
     const target = event?.target
     if (!target || typeof target.closest !== 'function') return false
     if (popRef.current && typeof popRef.current.contains === 'function' && popRef.current.contains(target)) return false
-    return Boolean(target.closest('button'))
+    return Boolean(target.closest('button, a, input, select, textarea, .bt-la-login'))
   }
 
   const scheduleOpen = (event) => {
-    // Don't pop up while the user is directly targeting an action button like Edit / Remove.
-    if (isRowButton(event)) return
-    if (closeTimer.current !== null) { clearTimeout(closeTimer.current); closeTimer.current = null }
-    if (open) return
-    if (openTimer.current !== null) return
-    openTimer.current = setTimeout(() => {
-      openTimer.current = null
-      if (mounted.current) openNow()
-    }, HOVER_OPEN_MS)
+    if (!canOpen || isRowInteractive(event)) return
+    if (pinnedRef.current || otherPinned(closeNow)) return
+    hover.scheduleOpen(false)
   }
 
   const scheduleClose = () => {
-    if (openTimer.current !== null) { clearTimeout(openTimer.current); openTimer.current = null }
-    if (!open || closeTimer.current !== null) return
-    closeTimer.current = setTimeout(() => {
-      closeTimer.current = null
-      if (mounted.current) setPlace(null)
-    }, HOVER_CLOSE_MS)
+    // Pinned cards ignore mouse-leave so users can freely move around to read or copy.
+    if (pinnedRef.current) return
+    // Path-only hover cards have pointer-events:none so they need zero linger delay.
+    if (!hasQuota) {
+      hover.scheduleClose(0)
+      return
+    }
+    hover.scheduleClose()
   }
 
-  const cancelClose = () => {
-    if (closeTimer.current !== null) { clearTimeout(closeTimer.current); closeTimer.current = null }
+  const cancelClose = () => hover.cancelClose()
+
+  const onRowClick = (event) => {
+    if (!canOpen) return
+    if (isRowInteractive(event)) {
+      if (pinnedRef.current) closeNow()
+      return
+    }
+    const target = event?.target
+    if (popRef.current && typeof popRef.current.contains === 'function' && target && popRef.current.contains(target)) return
+    const sel = typeof window !== 'undefined' ? window.getSelection?.() : null
+    if (sel && String(sel).trim() !== '') return
+    if (pinnedRef.current) {
+      closeNow()
+    } else {
+      openNow(true)
+    }
   }
+
+  const onRowKeyDown = (event) => {
+    if (!canOpen) return
+    if (event.key !== 'Enter' && event.key !== ' ') return
+    if (event.target !== anchorRef.current || isRowInteractive(event)) return
+    event.preventDefault?.()
+    if (pinnedRef.current) closeNow()
+    else openNow(true)
+  }
+
+  const showPopover = open && canShow
+  useScrollFade(popBodyRef, { axis: 'y', active: showPopover })
+
+  // Pinned cards participate in the shared Escape layer stack above SettingsDialog (0)
+  // and below Tour (5), Palette (10), Menu (15), ModalChild (30), and SelectMenu (35),
+  // so later menus/selects/palettes always receive Escape first and IME composition is respected.
+  useEscape(closeNow, showPopover && pinned, { priority: ESCAPE_PRIORITY.ISLAND })
 
   useEffect(() => {
-    if (!open || typeof window === 'undefined') return undefined
+    if (!open || typeof window === 'undefined' || typeof window.addEventListener !== 'function') return undefined
+    const isNode = value => (typeof Node !== 'undefined' ? value instanceof Node : Boolean(value && typeof value.contains === 'function'))
     const onScroll = (event) => {
-      if (popRef.current && typeof Node !== 'undefined' && event.target instanceof Node && popRef.current.contains(event.target)) return
-      clearTimers()
-      setPlace(null)
-    }
-    const onKeyDown = (event) => {
-      if (event.key === 'Escape') {
-        clearTimers()
-        setPlace(null)
+      const target = event?.target
+      if (popRef.current && isNode(target) && popRef.current.contains?.(target)) return
+      const doc = typeof document !== 'undefined' ? document : null
+      if (target === doc || target === doc?.scrollingElement || (isNode(target) && anchorRef.current && target.contains?.(anchorRef.current))) {
+        closeNow()
       }
     }
+    const onResize = () => { closeNow() }
+    const onPassiveEscape = (event) => {
+      if (pinnedRef.current) return
+      if (event.defaultPrevented || event.key !== 'Escape' || event.isComposing || event.keyCode === 229) return
+      closeNow()
+    }
+    const onPointerDown = (event) => {
+      if (!pinnedRef.current) return
+      const target = event?.target
+      if (isNode(target)) {
+        if (popRef.current?.contains?.(target)) return
+        if (anchorRef.current?.contains?.(target)) {
+          // Clicking an interactive button inside the pinned row (e.g. Sign out / Remove / Sign in)
+          // dismisses the popover immediately so it never overlaps expanded row confirmations.
+          if (isRowInteractive(event)) closeNow()
+          return
+        }
+      }
+      closeNow()
+    }
+    const onFocusIn = (event) => {
+      if (!pinnedRef.current) return
+      const target = event?.target
+      if (!isNode(target)) return
+      if (popRef.current?.contains?.(target) || anchorRef.current?.contains?.(target)) return
+      const overlay = typeof target.closest === 'function'
+        ? target.closest('.bt-set-palette-layer, .bt-tour-layer, .bt-menu, [aria-modal="true"], [role="alertdialog"]')
+        : null
+      if (overlay && !overlay.contains?.(anchorRef.current)) closeNow()
+    }
     window.addEventListener('scroll', onScroll, true)
-    window.addEventListener('keydown', onKeyDown)
+    window.addEventListener('resize', onResize)
+    window.addEventListener('keydown', onPassiveEscape, false)
+    window.addEventListener('mousedown', onPointerDown, true)
+    const doc = typeof document !== 'undefined' && typeof document.addEventListener === 'function' ? document : null
+    doc?.addEventListener('focusin', onFocusIn, true)
     return () => {
       window.removeEventListener('scroll', onScroll, true)
-      window.removeEventListener('keydown', onKeyDown)
+      window.removeEventListener('resize', onResize)
+      window.removeEventListener('keydown', onPassiveEscape, false)
+      window.removeEventListener('mousedown', onPointerDown, true)
+      doc?.removeEventListener('focusin', onFocusIn, true)
     }
-  }, [open])
+  }, [open, closeNow])
 
-  const popNode = open
+  if (!supportsQuota && !hasPaths) return children
+
+  const passThrough = pathsOnly && !pinned
+  const popNode = showPopover
     ? h('div', {
       ref: popRef,
       id: popId,
       className: 'bt-la-q-pop',
-      role: 'region',
-      'aria-label': t('Quotas'),
-      style: place,
-      onMouseEnter: (event) => { event?.stopPropagation?.(); cancelClose() },
-      onMouseMove: (event) => { event?.stopPropagation?.() },
-      onMouseLeave: (event) => { event?.stopPropagation?.(); scheduleClose() },
-    }, h(QuotaStrip, { result, loading, onRefresh: () => void check(true), compact: true }))
+      'data-side': place.side,
+      'data-paths-only': pathsOnly ? 'true' : undefined,
+      'data-pinned': pinned ? 'true' : undefined,
+      role: hasQuota || pinned ? 'region' : 'tooltip',
+      'aria-label': hasQuota ? t('Quotas') : undefined,
+      style: place.style,
+      ...(passThrough ? {} : {
+        onMouseEnter: (event) => { event?.stopPropagation?.(); cancelClose() },
+        onMouseMove: (event) => { event?.stopPropagation?.() },
+        onMouseLeave: (event) => { event?.stopPropagation?.(); scheduleClose() },
+      }),
+    }, h('div', { ref: popBodyRef, className: 'bt-la-q-body' },
+      hasQuota ? h(QuotaStrip, { result, loading, onRefresh: () => check(true), compact: true }) : null,
+      hasPaths ? h('div', { className: hasQuota ? 'bt-la-pop-paths bt-la-pop-paths-sep' : 'bt-la-pop-paths' },
+        paths.map((item, idx) => h('div', { key: idx, className: 'bt-la-pop-path' }, item))) : null))
     : null
 
   const portal = popNode === null
@@ -514,17 +794,23 @@ export function QuotaHoverRow({ route, initialQuota = null, children }) {
 
   return h('div', {
     ref: anchorRef,
-    className: 'bt-la-item bt-la-hover-quota',
-    'aria-describedby': open ? popId : undefined,
+    className: supportsQuota ? 'bt-la-item bt-la-hover-quota' : 'bt-la-item bt-la-hover-detail',
+    tabIndex: canOpen ? 0 : undefined,
+    'data-pinned': showPopover && pinned ? 'true' : undefined,
+    'aria-expanded': canOpen ? String(showPopover) : undefined,
+    'aria-describedby': showPopover ? popId : undefined,
+    onClick: onRowClick,
+    onKeyDown: onRowKeyDown,
     onMouseEnter: scheduleOpen,
     onMouseMove: (event) => {
-      if (isRowButton(event)) {
-        if (openTimer.current !== null) { clearTimeout(openTimer.current); openTimer.current = null }
-        if (open) scheduleClose()
+      if (pinnedRef.current || otherPinned(closeNow)) return
+      if (isRowInteractive(event)) {
+        if (openRef.current) scheduleClose()
+        else hover.closeNow('button', { cool: true })
         return
       }
       cancelClose()
-      if (!open && openTimer.current === null) scheduleOpen(event)
+      if (!openRef.current) scheduleOpen(event)
     },
     onMouseLeave: scheduleClose,
   }, children, portal)

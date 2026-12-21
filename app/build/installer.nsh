@@ -376,6 +376,60 @@
   IfErrors rollbackCleanupDone
   RMDir /r "${DSB_ROLLBACK_STAGING}"
   rollbackCleanupDone:
+
+  ; #3581: uninstaller.nsh removes $INSTDIR and fires SHChangeNotify before the new
+  ; executable is extracted, so kept shortcuts can cache a broken or stale icon.
+  ; Re-bind existing shortcuts in place (never recreating ones the user removed) and
+  ; notify Shell once the new executable is on disk.
+  ${If} ${FileExists} "$INSTDIR\${APP_EXECUTABLE_FILENAME}"
+    !ifdef APP_ID
+      !ifdef APP_DESCRIPTION
+        ${If} ${isUpdated}
+          SetOutPath "$INSTDIR"
+          !ifndef DO_NOT_CREATE_START_MENU_SHORTCUT
+            ${If} $newStartMenuLink != ""
+            ${AndIf} ${FileExists} "$newStartMenuLink"
+              CreateShortCut "$newStartMenuLink" "$INSTDIR\${APP_EXECUTABLE_FILENAME}" "" "$INSTDIR\${APP_EXECUTABLE_FILENAME}" 0 "" "" "${APP_DESCRIPTION}"
+              ClearErrors
+              WinShell::SetLnkAUMI "$newStartMenuLink" "${APP_ID}"
+              ClearErrors
+            ${EndIf}
+          !endif
+          !ifndef DO_NOT_CREATE_DESKTOP_SHORTCUT
+            ${IfNot} ${isNoDesktopShortcut}
+              ${If} $newDesktopLink != ""
+              ${AndIf} ${FileExists} "$newDesktopLink"
+                CreateShortCut "$newDesktopLink" "$INSTDIR\${APP_EXECUTABLE_FILENAME}" "" "$INSTDIR\${APP_EXECUTABLE_FILENAME}" 0 "" "" "${APP_DESCRIPTION}"
+                ClearErrors
+                WinShell::SetLnkAUMI "$newDesktopLink" "${APP_ID}"
+                ClearErrors
+              ${EndIf}
+            ${EndIf}
+          !endif
+        ${EndIf}
+      !endif
+    !endif
+    ; SHCNE_UPDATEITEM (0x00002000), SHCNF_PATHW | SHCNF_FLUSHNOWAIT (0x3005)
+    Push $0
+    !ifdef APP_ID
+      ${If} $newStartMenuLink != ""
+      ${AndIf} ${FileExists} "$newStartMenuLink"
+        StrCpy $0 "$newStartMenuLink"
+        System::Call 'shell32::SHChangeNotify(i 0x00002000, i 0x3005, w r0, p 0)'
+      ${EndIf}
+      ${If} $newDesktopLink != ""
+      ${AndIf} ${FileExists} "$newDesktopLink"
+        StrCpy $0 "$newDesktopLink"
+        System::Call 'shell32::SHChangeNotify(i 0x00002000, i 0x3005, w r0, p 0)'
+      ${EndIf}
+    !endif
+    StrCpy $0 "$INSTDIR\${APP_EXECUTABLE_FILENAME}"
+    System::Call 'shell32::SHChangeNotify(i 0x00002000, i 0x3005, w r0, p 0)'
+    Pop $0
+  ${EndIf}
+  ; SHCNE_ASSOCCHANGED (0x08000000), SHCNF_IDLIST (0)
+  System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, p 0, p 0)'
+  ClearErrors
 !macroend
 
 ; The LANG_* symbols exist only after addLangs, which runs just before this

@@ -385,3 +385,34 @@ test('reconcileLostWorks abandons all lost works (open + paused) before kicking 
   assert.equal(rt.coordDb.getWork(fg2.workId).status, 'queued')
   assert.equal(kicks, 1, 'reconcileLostWorks({ kick: false }) must defer scheduling to caller')
 })
+test('#3975-R4: abandonWork(gone) on a plain bot work never re-anchors zombie reports onto the missing bot foreground', async (t) => {
+  const { rt } = await startHost(t)
+  // The ghost bot HAS a foreground row (it chatted before vanishing from the roster) — the
+  // exact shape the reviewer flagged: `fg` rows are skipped by reconcileLostWorks, so the
+  // row survives and a wrong scan would happily re-anchor into it.
+  rt.coordDb.ensureForegroundWork({ botId: 'ghost-bot', workId: 'fg:ghost-bot', logicalAddress: 'foreground:ghost-bot', sessionId: 'ghost-bot' })
+  const lost = rt.coordDb.createWork({ workId: 'task:lost-report', workRef: 'WL9', botId: 'ghost-bot', kind: 'task', logicalAddress: 'task:lost-report', status: 'running' }).work
+
+  // An unread report-back zombie row sits in the lost work's inbox (delivered live onto it
+  // while it was still running, never consumed).
+  rt.coordDb.receiveMessage({
+    workId: lost.workId,
+    kind: 'result',
+    dedupKey: 'call:rep-ghost:result',
+    senderAddress: 'room-report:r1:rep-ghost',
+    senderBotId: 'ghost-bot',
+    bodyPreview: 'replies',
+    payload: { role: 'report', renderedText: 'replies' },
+    wake: false,
+  })
+  assert.equal(rt.botOf('ghost-bot'), undefined, 'the bot is already off the roster')
+
+  rt.reconcileLostWorks()
+  assert.equal(rt.coordDb.getWork(lost.workId).status, 'stopped', 'the lost work is abandoned as stopped')
+  const fgRow = rt.coordDb.getWork('fg:ghost-bot')
+  assert.equal(rt.coordDb.listInbox(fgRow.workId).filter(row => row.payload?.role === 'report').length, 0, 'no report copy is re-anchored onto the missing bot foreground')
+  assert.equal(fgRow.status === 'queued', false, 'the dead foreground is never queued')
+  assert.equal(rt.coordDb.peekReady({}).some(row => row.botId === 'ghost-bot'), false, 'nothing is scheduled for the missing bot')
+  // The zombie row itself is also left untouched: the scan never runs for the missing bot.
+  assert.equal(rt.coordDb.listInbox(lost.workId).find(row => row.payload?.role === 'report')?.archived, false, 'the original row is untouched when the scan is skipped')
+})

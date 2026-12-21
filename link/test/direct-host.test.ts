@@ -8,6 +8,7 @@ import {
   deviceIdFor,
   generateKeyPair,
   randomToken,
+  withBinary,
 } from '../src/index.ts'
 import { DirectHostLink } from '../src/direct-host.ts'
 
@@ -267,4 +268,102 @@ test('DirectHostLink closes idle post-hello peers that never send connect.reques
   })
   assert.equal(invalidClosed.code, 4001)
   assert.equal(invalidClosed.reason, 'CONNECT_TIMEOUT')
+})
+
+test('DirectHostLink negotiates binary relay + DSBB binary RPC, falls back for legacy text clients, and rejects pre-ready binary frames', async (t) => {
+  const host = identity()
+  const registry = new DeviceRegistry()
+  const link = new DirectHostLink({
+    host: '127.0.0.1',
+    port: 0,
+    identity: host,
+    name: 'Studio Mac',
+    admits: (id, key) => registry.admits(id, key),
+    authorize: (id, key, hello) => registry.authorize(id, key, hello),
+    handle: async (method, params, req) => {
+      if (method === 'echo-bin') {
+        const incoming = req.binary ?? new Uint8Array(0)
+        const mirrored = new Uint8Array(incoming.length)
+        for (let i = 0; i < incoming.length; i += 1) mirrored[i] = incoming[i]! ^ 0x5a
+        return req.supportsBinary
+          ? withBinary({ ok: true, len: incoming.length, params }, mirrored)
+          : { ok: true, len: incoming.length, legacy: true }
+      }
+      return { method, params }
+    },
+  })
+  t.after(() => link.stop())
+  link.start()
+  await link.waitOnline()
+
+  // Modern client negotiates binary relay + DSBB binary RPC end-to-end.
+  const { code: binCode } = registry.openPairing()
+  const modernPhone = identity()
+  const modernRelay = new RelayTransport(link.url!, {
+    deviceId: modernPhone.deviceId,
+    identityKey: modernPhone.publicKey,
+    accessToken: randomToken(),
+    targetDeviceId: host.deviceId,
+  })
+  const modernSecure = new SecureTransport(modernRelay, modernPhone, { deviceId: host.deviceId, identityKey: host.publicKey }, {
+    hello: { name: 'Modern Phone', pairingCode: binCode },
+    handshakeTimeoutMs: 3_000,
+  })
+  const modernClient = new RpcClient(modernSecure, 5_000)
+  t.after(() => modernClient.close())
+  await modernClient.connect()
+  assert.equal(modernClient.supportsBinary(), true)
+
+  const payload = new Uint8Array(32 * 1024)
+  for (let i = 0; i < payload.length; i += 1) payload[i] = (i * 17) & 0xff
+  const reply = await modernClient.rpcBinary<{ ok: boolean; len: number; params: { tag: string } }>('echo-bin', { tag: 'direct' }, payload)
+  assert.deepEqual(reply.result, { ok: true, len: payload.length, params: { tag: 'direct' } })
+  assert.ok(reply.binary instanceof Uint8Array)
+  assert.equal(reply.binary.length, payload.length)
+  for (let i = 0; i < payload.length; i += 1) {
+    assert.equal(reply.binary[i], payload[i]! ^ 0x5a)
+  }
+
+  // Legacy text-only client negotiates cleanly without binary relay or binary RPC.
+  const { code: legacyCode } = registry.openPairing()
+  const legacyPhone = identity()
+  const legacyRelay = new RelayTransport(link.url!, {
+    deviceId: legacyPhone.deviceId,
+    identityKey: legacyPhone.publicKey,
+    accessToken: randomToken(),
+    targetDeviceId: host.deviceId,
+    capabilities: ['transport.relay'],
+  })
+  const legacySecure = new SecureTransport(legacyRelay, legacyPhone, { deviceId: host.deviceId, identityKey: host.publicKey }, {
+    hello: { name: 'Legacy Phone', pairingCode: legacyCode, features: [] },
+    handshakeTimeoutMs: 3_000,
+  })
+  const legacyClient = new RpcClient(legacySecure, 5_000)
+  t.after(() => legacyClient.close())
+  await legacyClient.connect()
+  assert.equal(legacyClient.supportsBinary(), false)
+  const legacyRes = await legacyClient.rpc('echo-bin', { tag: 'legacy' })
+  assert.deepEqual(legacyRes, { ok: true, len: 0, legacy: true })
+
+  // Pre-hello binary WebSocket frame is rejected immediately without affecting paired clients.
+  const { WebSocket: NodeWs } = await import('ws')
+  const rogue = new NodeWs(link.url!)
+  t.after(() => { try { rogue.terminate() } catch {} })
+  await new Promise<void>((resolve, reject) => {
+    rogue.once('open', () => resolve())
+    rogue.once('error', reject)
+  })
+  rogue.send(Buffer.from([1, 0, 1, 2, 3, 4]), { binary: true })
+  const rogueClosed = await new Promise<{ code: number; reason: string }>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('pre-hello binary frame was not rejected')), 2_000)
+    rogue.once('close', (code, reason) => {
+      clearTimeout(timer)
+      resolve({ code, reason: reason.toString('utf8') })
+    })
+  })
+  assert.equal(rogueClosed.code, 4001)
+  assert.equal(rogueClosed.reason, 'INVALID_MESSAGE')
+
+  // Existing modern client stays healthy after rogue peer rejection.
+  assert.deepEqual(await modernClient.rpc('ping', { ok: 1 }), { method: 'ping', params: { ok: 1 } })
 })

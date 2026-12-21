@@ -12,8 +12,13 @@ import BrowseDirectoryPicker from '@deepseek-ai/dsh-host-directory-picker-browse
 import NativeDirectoryPicker from '@deepseek-ai/dsh-host-directory-picker-native'
 import {
   UI_PLUGINS_API_PREFIX,
+  UI_PLUGINS_CONSENT_PATH,
+  UI_PLUGINS_MANIFEST_PATH,
+  createUiPluginConsentHandler,
   createUiPluginsResource,
   discoverUiPlugins,
+  grantLocalUiPluginConsent,
+  resolveBotHome,
   resolveUiPluginsDir,
 } from './ui-plugins.js'
 
@@ -327,16 +332,28 @@ export function apply(ctx, config) {
     return appBootPromise
   }
 
-  const getUiSnapshot = async ({ refresh = false } = {}) => {
-    if (!refresh && cachedUiSnapshot !== null) return cachedUiSnapshot
+  const resolveUiPaths = () => {
     const profileContext = ctx.get?.('profileContext') ?? null
     const uiPluginsDir = typeof config?.uiPluginsDir === 'string' && config.uiPluginsDir.trim() !== ''
       ? resolve(config.uiPluginsDir.trim())
       : resolveUiPluginsDir(profileContext, process.env.DSH_HOME ?? '')
+    const botHome = typeof config?.botHome === 'string' && config.botHome.trim() !== ''
+      ? resolve(config.botHome.trim())
+      : resolveBotHome(profileContext, process.env.DSH_HOME ?? '')
+    return { profileContext, uiPluginsDir, botHome }
+  }
+
+  const getUiSnapshot = async ({ refresh = false } = {}) => {
+    if (!refresh && cachedUiSnapshot !== null) return cachedUiSnapshot
+    const { profileContext, uiPluginsDir, botHome } = resolveUiPaths()
     const pm = ctx.get?.('pluginManager') ?? null
     let bundles = []
     if (typeof pm?.listBundles === 'function') {
       try { bundles = await pm.listBundles() } catch { bundles = [] }
+    }
+    let profilePlugins = []
+    if (typeof pm?.listPlugins === 'function') {
+      try { profilePlugins = await pm.listPlugins() } catch { profilePlugins = [] }
     }
     const appBoot = profileContext?.installAnchor && profileContext?.dir ? await loadAppBoot() : null
     const resolveBundleDir = typeof appBoot?.resolveBundleDir === 'function' && profileContext?.installAnchor && profileContext?.dir
@@ -349,7 +366,14 @@ export function apply(ctx, config) {
         }
       }
       : null
-    cachedUiSnapshot = await discoverUiPlugins({ uiPluginsDir, bundles, resolveBundleDir })
+    cachedUiSnapshot = await discoverUiPlugins({
+      uiPluginsDir,
+      botHome,
+      bundles,
+      plugins: profilePlugins,
+      profileDir: typeof profileContext?.dir === 'string' && profileContext.dir.trim() !== '' ? profileContext.dir.trim() : null,
+      resolveBundleDir,
+    })
     return cachedUiSnapshot
   }
 
@@ -369,14 +393,61 @@ export function apply(ctx, config) {
     return undefined
   }
 
+  const grantConsent = async (id) => {
+    const { uiPluginsDir, botHome } = resolveUiPaths()
+    return await grantLocalUiPluginConsent({ uiPluginsDir, botHome, id })
+  }
   const uiPluginsResource = createUiPluginsResource({
     getSnapshot: getUiSnapshot,
     authorizeRequest: authorizeUiPlugins,
+    grantConsent,
+  })
+  const uiPluginConsentHandler = createUiPluginConsentHandler({
+    getSnapshot: getUiSnapshot,
+    grantConsent,
   })
   ctx.effect(
-    () => ctx.webServer.register({ kind: 'prefix', path: UI_PLUGINS_API_PREFIX, resource: uiPluginsResource }),
-    'dsbot-engine: ui plugins route',
+    () => ctx.webServer.register({ kind: 'exact', path: UI_PLUGINS_MANIFEST_PATH, resource: uiPluginsResource }),
+    'dsbot-engine: ui plugins manifest route',
   )
+  ctx.effect(
+    () => ctx.webServer.register({ kind: 'prefix', path: `${UI_PLUGINS_API_PREFIX}/files`, resource: uiPluginsResource }),
+    'dsbot-engine: ui plugins files route',
+  )
+  ctx.inject(['workspaceRegistry'], (scope) => {
+    scope.effect(() => ctx.webServer.register({
+      kind: 'exact',
+      path: `${UI_PLUGINS_API_PREFIX}/workspaces`,
+      resource: (request) => {
+        if (new URL(request.url).searchParams.has('token')) {
+          return new Response('unauthorized', { status: 401, headers: SECURITY_HEADERS })
+        }
+        const denied = authorizeUiPlugins(request)
+        if (denied) return denied
+        if (request.method !== 'GET') return new Response(null, { status: 405, headers: { ...SECURITY_HEADERS, allow: 'GET' } })
+        const registry = scope.workspaceRegistry
+        const items = registry.list().map(({ id, path, title, sessionIds, createdAt, updatedAt }) => ({
+          workspaceId: id, path, title, sessionIds: Array.from(sessionIds ?? []), createdAt, updatedAt,
+        }))
+        return Response.json({
+          items,
+          archivedSessionIds: Array.from(registry.archivedSessionIds ?? []),
+          pinnedSessionIds: Array.from(registry.pinnedSessionIds ?? []),
+        }, { headers: { ...SECURITY_HEADERS, 'cache-control': 'no-store' } })
+      },
+    }), 'dsbot-engine: ui plugins workspaces route')
+  })
+  if (typeof ctx.connection?.fetch?.register === 'function') {
+    ctx.effect(
+      () => ctx.connection.fetch.register({
+        path: UI_PLUGINS_CONSENT_PATH,
+        methods: ['POST'],
+        requestBody: 'buffered',
+        fetch: uiPluginConsentHandler,
+      }),
+      'dsbot-engine: ui plugins consent route',
+    )
+  }
   const resource = createUiResource({ distDir, authorizeIndex, uiPluginsResource })
   ctx.effect(() => ctx.webServer.registerFallback({ resource }), 'dsbot-engine: ui dist fallback')
 }

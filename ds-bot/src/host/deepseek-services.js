@@ -368,17 +368,54 @@ export function install(rt) {
   }
   scheduleAsrRefresh()
 
+  // DSH 0.3.0+ ships its own `@deepseek-ai/dsh-speech-to-text-deepseek` provider under
+  // the same `deepseek-asr` id (authenticated via `ctx.deepseekAuth`, supporting both
+  // DeepSeek account sign-in and API keys). Detect and adopt it rather than colliding.
+  const upstreamAsrEntry = (service) => {
+    const snap = typeof service?.snapshot === 'function' ? service.snapshot() : undefined
+    const providers = Array.isArray(snap?.providers)
+      ? snap.providers
+      : (typeof service?.listProviders === 'function' ? service.listProviders() : undefined)
+    if (!Array.isArray(providers)) return undefined
+    const match = providers.find(item => item?.id === ASR_PROVIDER_ID)
+    if (match === undefined || match.location !== 'cloud') return undefined
+    return match
+  }
+
   const mountAsr = (sub) => {
     sub.effect(() => {
       let unregister
-      try {
-        const service = serviceOf(ctx, 'speechToText')
-        if (typeof service?.register !== 'function') return
-        unregister = service.register(asrProvider)
-        asrRegistration = 'registered'
-        scheduleAsrRefresh()
-      } catch (error) {
-        asrRegistration = `another provider already answers as ${ASR_PROVIDER_ID}: ${error?.message ?? error}`
+      let disposed = false
+      const registerOrAdopt = () => {
+        if (disposed) return
+        try {
+          const service = serviceOf(ctx, 'speechToText')
+          if (typeof service?.register !== 'function') return
+          if (upstreamAsrEntry(service) !== undefined) {
+            asrRegistration = 'upstream'
+          } else {
+            unregister = service.register(asrProvider)
+            asrRegistration = 'registered'
+            scheduleAsrRefresh()
+          }
+        } catch (error) {
+          const service = serviceOf(ctx, 'speechToText')
+          if (upstreamAsrEntry(service) !== undefined) {
+            asrRegistration = 'upstream'
+          } else {
+            asrRegistration = `another provider already answers as ${ASR_PROVIDER_ID}: ${error?.message ?? error}`
+          }
+        }
+      }
+      const initialService = serviceOf(ctx, 'speechToText')
+      if (typeof initialService?.register !== 'function') return
+      // DSH 0.3.0 (`selection().mode` present) ships its own `dsh-speech-to-text-deepseek`
+      // alongside `speechToText`. Yield one microtask when no upstream entry is visible yet
+      // so sibling registration settles first instead of colliding by load order.
+      if (upstreamAsrEntry(initialService) === undefined && initialService.selection?.()?.mode !== undefined) {
+        queueMicrotask(registerOrAdopt)
+      } else {
+        registerOrAdopt()
       }
       // Readiness re-reads on key changes, on the route's settings document
       // (baseURL/apiKeyEnv may move the effective endpoint), and on the provider
@@ -389,6 +426,7 @@ export function install(rt) {
         ctx.on?.('llm/adapters-updated', scheduleAsrRefresh),
       ]
       return async () => {
+        disposed = true
         asrRegistration = 'pending'
         cancelAsrRefresh()
         for (const off of offs) off?.()
@@ -675,7 +713,58 @@ export function install(rt) {
   async function servicesStatus() {
     const key = await refreshAsrKey()
     const prefs = servicePrefs(rt)
-    const speechService = ctx.get?.('speechToText') !== undefined
+    const speech = serviceOf(ctx, 'speechToText')
+    const speechService = speech !== undefined
+    let speechStatus
+    if (asrRegistration === 'upstream') {
+      const upstream = upstreamAsrEntry(speech)
+      const phase = upstream?.preparation?.phase
+      const upstreamReady = upstream !== undefined && (phase === undefined || phase === 'ready' || phase === 'standby' || phase === 'waking')
+      const unavailableReason = typeof upstream?.preparation?.reason === 'string'
+        && upstream.preparation.reason !== ''
+        && upstream.preparation.reason !== 'sign-in-required'
+        ? upstream.preparation.reason
+        : 'Cloud recognition requires a DeepSeek account sign-in or a DeepSeek API key'
+      const upstreamReason = upstream === undefined
+        ? 'The upstream DeepSeek speech provider is no longer registered'
+        : upstreamReady
+          ? undefined
+          : (phase === 'failed' && typeof upstream?.preparation?.message === 'string' && upstream.preparation.message !== ''
+            ? upstream.preparation.message
+            : phase === 'unavailable'
+              ? unavailableReason
+              : (key.configured === true
+                ? 'The upstream DeepSeek speech provider is not ready'
+                : (key.reason ?? `The DeepSeek API key (${key.ref}) is not set`)))
+      speechStatus = {
+        registered: upstream !== undefined,
+        providerId: ASR_PROVIDER_ID,
+        source: 'upstream',
+        enabled: prefs.asr !== false,
+        configured: upstreamReady || key.configured === true,
+        // Keep `ready` reflecting upstream availability so Settings → DeepSeek Services
+        // lets users re-enable dictation after stopping it (`enabled: false` still gates
+        // transcription fail-closed via `isDeepseekAsrDisabled` and client `allowDeepseekAsr`).
+        ready: upstreamReady,
+        reason: upstreamReason,
+      }
+    } else {
+      speechStatus = {
+        registered: asrRegistration === 'registered',
+        providerId: ASR_PROVIDER_ID,
+        // Absent preference reads as enabled: dictation only ever runs after the
+        // user selects this recognizer, so nothing is silently on — and nothing
+        // an upgrade writes turns an existing selection off.
+        enabled: prefs.asr !== false,
+        configured: key.configured,
+        ready: asrRegistration === 'registered' && key.configured === true && asrReady === true,
+        reason: speechService === false ? 'This DSH has no speech-to-text service (voice input is not mounted)'
+          : asrRegistration === 'pending' ? 'The speech provider is registering'
+            : asrRegistration === 'registered'
+              ? (key.configured !== true ? (key.reason ?? `The DeepSeek API key (${key.ref}) is not set`) : undefined)
+              : asrRegistration,
+      }
+    }
     return {
       endpoint: OFFICIAL_ORIGIN,
       key,
@@ -692,21 +781,7 @@ export function install(rt) {
         voices: [...TTS_VOICES],
         reason: key.configured !== true ? (key.reason ?? `The DeepSeek API key (${key.ref}) is not set`) : undefined,
       },
-      speech: {
-        registered: asrRegistration === 'registered',
-        providerId: ASR_PROVIDER_ID,
-        // Absent preference reads as enabled: dictation only ever runs after the
-        // user selects this recognizer, so nothing is silently on — and nothing
-        // an upgrade writes turns an existing selection off.
-        enabled: prefs.asr !== false,
-        configured: key.configured,
-        ready: asrRegistration === 'registered' && key.configured === true && asrReady === true,
-        reason: speechService === false ? 'This DSH has no speech-to-text service (voice input is not mounted)'
-          : asrRegistration === 'pending' ? 'The speech provider is registering'
-            : asrRegistration === 'registered'
-              ? (key.configured !== true ? (key.reason ?? `The DeepSeek API key (${key.ref}) is not set`) : undefined)
-              : asrRegistration,
-      },
+      speech: speechStatus,
       preferences: prefs,
     }
   }
@@ -772,5 +847,6 @@ export function install(rt) {
     void Promise.resolve(rt.load?.()).then(() => { syncOcrTool() }).catch(() => {})
   })
 
-  Object.assign(rt, { servicesStatus, deepseekEndpoint, servicePrefs: () => servicePrefs(rt), syncDeepseekTools: syncOcrTool })
+  const isDeepseekAsrDisabled = () => asrRegistration === 'upstream' && servicePrefs(rt).asr === false
+  Object.assign(rt, { servicesStatus, deepseekEndpoint, servicePrefs: () => servicePrefs(rt), syncDeepseekTools: syncOcrTool, isDeepseekAsrDisabled })
 }

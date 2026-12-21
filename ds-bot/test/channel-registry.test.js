@@ -430,6 +430,37 @@ test('pilot diagnostics and telemetry routes dispatch through the registry with 
   }
 })
 
+test('local-agent account routes register outside the inline switch with accounts and login-status read-only', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'dsb-registry-la-accounts-'))
+  writeFileSync(join(home, 'state.json'), JSON.stringify(TEAM))
+  const { ctx, rt } = openRuntime(home)
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) })
+
+  const byName = new Map(rt.channelRoutes().map(entry => [entry.endpoint, entry]))
+  assert.deepEqual(byName.get('local-agent-accounts'), {
+    endpoint: 'local-agent-accounts', domain: 'local-agent-accounts', kind: 'registered', readOnly: true,
+  })
+  assert.deepEqual(byName.get('local-agent-login-status'), {
+    endpoint: 'local-agent-login-status', domain: 'local-agent-accounts', kind: 'registered', readOnly: true,
+  })
+  for (const ep of ['local-agent-login-begin', 'local-agent-login-submit', 'local-agent-login-cancel', 'local-agent-logout']) {
+    assert.deepEqual(byName.get(ep), {
+      endpoint: ep, domain: 'local-agent-accounts', kind: 'registered', readOnly: false,
+    }, ep)
+  }
+
+  rt.readOnly = () => 'The team is open elsewhere'
+  const read = await rt.channelCall('local-agent-accounts', {})
+  assert.equal(read.ok, true)
+  const status = await rt.channelCall('local-agent-login-status', { route: 'local-codex-cli' })
+  assert.equal(status.ok, true)
+  const begin = await rt.channelCall('local-agent-login-begin', { route: 'local-codex-cli' })
+  assert.deepEqual(begin, {
+    ok: false,
+    error: { code: 'bot/read-only', message: 'The team is open elsewhere', details: {} },
+  })
+})
+
 test('runtime rt.registerChannelRoutes enforces collisions, read-only policy, and errorCode mapping', async (t) => {
   const home = mkdtempSync(join(tmpdir(), 'dsb-registry-rt-'))
   const { ctx, rt, call } = openRuntime(home)

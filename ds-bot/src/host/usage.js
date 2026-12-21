@@ -18,7 +18,7 @@ import { join } from 'node:path'
 import { openSessions } from './threads.js'
 import { isLocalAgentRoute } from './local-agents/engines.js'
 import { serviceOf } from './services.js'
-import { noteSentRequest } from './cache-prefix.js'
+import { clearPendingSentRequests, clearPendingSentRequestsByOwner, noteSentRequest, releaseSentRequests, settleSentRequests } from './cache-prefix.js'
 
 const LEDGER_VERSION = 5
 const PAGE_MESSAGES = 2_000
@@ -261,6 +261,22 @@ function memoryLedger() {
       for (const row of calls.values()) addTo(groups, row)
       return [...groups.values()]
     },
+    groupsInSlots(startSlot, endSlot) {
+      const byKey = new Map()
+      for (const row of calls.values()) {
+        const slot = Math.floor(row.time / SLOT_MS)
+        if (slot < startSlot || slot >= endSlot) continue
+        const key = `${row.session}\n${row.provider}`
+        const acc = byKey.get(key) ?? { session: row.session, provider: row.provider, input: 0, cacheRead: 0, cacheWrite: 0, output: 0, calls: 0 }
+        acc.input += row.input
+        acc.cacheRead += row.cacheRead
+        acc.cacheWrite += row.cacheWrite
+        acc.output += row.output
+        acc.calls += row.calls ?? 1
+        byKey.set(key, acc)
+      }
+      return [...byKey.values()]
+    },
     checkpoint() { return undefined },
     close() {},
   }
@@ -348,6 +364,7 @@ export function sqliteLedger(DatabaseSync, path) {
     const allKinds = db.prepare('SELECT session, kind FROM kinds')
     const putKind = db.prepare('INSERT OR REPLACE INTO kinds (session, kind) VALUES (?, ?)')
     const grouped = db.prepare('SELECT session, provider, model, kind, slot, input, cache_read AS cacheRead, cache_write AS cacheWrite, output, calls FROM call_slots ORDER BY session, provider, model, kind, slot')
+    const groupedInSlots = db.prepare('SELECT session, provider, SUM(input) AS input, SUM(cache_read) AS cacheRead, SUM(cache_write) AS cacheWrite, SUM(output) AS output, SUM(calls) AS calls FROM call_slots WHERE slot >= ? AND slot < ? GROUP BY session, provider')
     const insert = (row, live) => put.run(row.key, row.session, row.time, row.provider, row.model, row.kind, live ? 1 : 0, row.input, row.cacheRead, row.cacheWrite, row.output, callCount(row.calls))
     const decodeMark = row => ({ through: row.through, fold: JSON.parse(row.fold), sealed: row.sealed === 1, listed: row.listed ?? null, revision: row.revision ?? null })
     const walPath = `${path}-wal`
@@ -416,6 +433,15 @@ export function sqliteLedger(DatabaseSync, path) {
       kinds: () => new Map(allKinds.all().map(row => [row.session, row.kind])),
       setKind: (session, kind) => putKind.run(session, kind),
       groups: () => grouped.all().map(row => ({ ...row, slot: Number(row.slot) })),
+      groupsInSlots: (startSlot, endSlot) => groupedInSlots.all(startSlot, endSlot).map(row => ({
+        session: row.session,
+        provider: row.provider,
+        input: Number(row.input) || 0,
+        cacheRead: Number(row.cacheRead) || 0,
+        cacheWrite: Number(row.cacheWrite) || 0,
+        output: Number(row.output) || 0,
+        calls: Number(row.calls) || 0,
+      })),
       checkpoint: opts => checkpointWal(db, { walPath, ...opts }),
       close: () => {
         checkpointWal(db, { closing: true })
@@ -544,6 +570,18 @@ export function install(rt) {
     })
     return job
   }
+  const TRACKED_SESSION_IDS_MAX = 512
+  const sendOwner = Symbol('ds-bot:usage-sends')
+  const idleUnloadedSessions = new Set()
+  const trackBounded = (set, id) => {
+    if (set.has(id)) return
+    if (set.size >= TRACKED_SESSION_IDS_MAX) {
+      const oldest = set.values().next().value
+      if (oldest !== undefined) set.delete(oldest)
+    }
+    set.add(id)
+  }
+
   ctx.effect(() => {
     const timer = setInterval(() => {
       if (!disposed && scanning === undefined && ledger !== undefined) ledger.checkpoint?.({ truncate: true })
@@ -573,6 +611,8 @@ export function install(rt) {
       journaled.clear()
       unreadable.clear()
       corruptRevisions.clear()
+      clearPendingSentRequestsByOwner(sendOwner)
+      idleUnloadedSessions.clear()
       return pending?.then(() => {
         ledger?.close()
         ledger = undefined
@@ -856,7 +896,9 @@ export function install(rt) {
             const id = header?.id
             if (typeof id !== 'string' || id === '') continue
             let cached
-            if (typeof projectionCache?.cachedSnapshot === 'function') {
+            if (typeof projectionRegistry?.getProjectionsFromCache === 'function') {
+              try { cached = projectionRegistry.getProjectionsFromCache(header, summaryKeys) } catch { /* ignore unready cache */ }
+            } else if (typeof projectionCache?.cachedSnapshot === 'function') {
               try { cached = projectionCache.cachedSnapshot(header, summaryKeys) } catch { /* ignore unready cache */ }
             }
             const metadata = cached?.values?.sessionListMetadata
@@ -1299,11 +1341,18 @@ export function install(rt) {
   // every hook's rewrite (only the adapter's own projection follows): its prompt
   // prefix is noted for cache-retention evidence.
   ctx.on('llm/stream', (options, next) => {
+    if (disposed) return next()
     const tag = tags.get(options.messages)
     const logicalSessionId = rt.originalSessionId?.(options) ?? options.sessionId
     if (tag === undefined && logicalSessionId !== undefined && options.purpose === undefined) {
       noteSession(logicalSessionId)
-      noteSentRequest(logicalSessionId, options)
+      idleUnloadedSessions.delete(logicalSessionId)
+      const liveSeq = serviceOf(ctx, 'sessions')?.get?.(logicalSessionId)?.seq
+      noteSentRequest(
+        logicalSessionId,
+        options,
+        liveSeq !== undefined ? { atSeq: liveSeq, owner: sendOwner } : { owner: sendOwner },
+      )
       return next()
     }
     return (async function* meter() {
@@ -1386,13 +1435,96 @@ export function install(rt) {
     turnSyncTimers.set(sessionId, timer)
   }
   ctx.on?.('session/event', (session, event) => {
-    if (event?.type !== 'turn/end' || typeof session?.id !== 'string' || session.id === '') return
+    if (typeof session?.id !== 'string' || session.id === '') return
+    // When a step or turn ends, every request it sent has either logged its answer
+    // (the answer consumed its noted send) or settled without one; reclaim the
+    // pending prefix digests of those failed requests at once instead of letting
+    // them sit in memory until some later answer happens to arrive. Settlement
+    // follows the causal step lifecycle, not the wall clock, so a stepped-back
+    // clock cannot strand a send stamped in the future.
+    if (event?.type === 'step/end' || event?.type === 'turn/end') {
+      settleSentRequests(session.id, event.time)
+    }
+    if (event?.type !== 'turn/end') return
     if (session.origin === 'subagent' || session.header?.origin === 'subagent') return
     scheduleTurnSync(session.id)
   })
 
+  // Pending request digests leave with a Session that no longer answers in memory.
+  // How much of the tiny evidence goes with it depends on why it left: only a
+  // recoverable idle unload (which fires `onSessionReleased('idle-unload')` before
+  // `handle.dispose()`) or an Agent restart under a still-live Session preserves the
+  // answered baseline across reload; ordinary `session/disposed`, archiving, deletion,
+  // retirement, and part replacement release the entire entry.
+  rt.onSessionReleased?.((sessionId, { reason } = {}) => {
+    if (reason === 'idle-unload') {
+      trackBounded(idleUnloadedSessions, sessionId)
+      clearPendingSentRequests(sessionId)
+    } else {
+      idleUnloadedSessions.delete(sessionId)
+      releaseSentRequests(sessionId)
+    }
+  })
+  ctx.on?.('session-manager/session-deleted', ({ sessionId } = {}) => {
+    idleUnloadedSessions.delete(sessionId)
+    releaseSentRequests(sessionId)
+  })
+  ctx.on?.('session/disposed', (session) => {
+    const id = session?.id
+    if (typeof id !== 'string' || id === '') return
+    if (idleUnloadedSessions.delete(id)) {
+      clearPendingSentRequests(id)
+    } else {
+      releaseSentRequests(id)
+    }
+  })
+  ctx.on?.('agent/disposed', ({ agent } = {}) => {
+    const id = agent?.id ?? agent?.session?.id
+    if (typeof id !== 'string' || id === '') return
+    const liveSession = serviceOf(ctx, 'sessions')?.get?.(id) !== undefined
+    if (idleUnloadedSessions.has(id) || liveSession) {
+      clearPendingSentRequests(id)
+    } else {
+      releaseSentRequests(id)
+    }
+  })
+
+  // Read-only per-session/provider totals for one UTC calendar day, omitting model
+  // names so anonymous telemetry can aggregate coarse provider traffic safely.
+  async function usageDayRows(dayUtc) {
+    if (disposed || typeof dayUtc !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(dayUtc)) return []
+    const startMs = Date.parse(`${dayUtc}T00:00:00Z`)
+    if (!Number.isFinite(startMs)) return []
+    const startSlot = Math.floor(startMs / SLOT_MS)
+    const endSlot = startSlot + Math.round(86_400_000 / SLOT_MS)
+    let book
+    try {
+      const opened = await openLedger()
+      if (disposed || opened !== ledger) return []
+      book = opened
+    } catch {
+      return []
+    }
+    const stored = book.owners()
+    const live = liveOwners(listed, stored)
+    const rows = book.groupsInSlots(startSlot, endSlot)
+    return rows.map((row) => {
+      const found = live.get(row.session) ?? stored.get(row.session)
+      return {
+        session: row.session,
+        owner: found?.owner ?? '',
+        provider: row.provider,
+        input: row.input,
+        cacheRead: row.cacheRead,
+        cacheWrite: row.cacheWrite,
+        output: row.output,
+        calls: row.calls,
+      }
+    })
+  }
+
   // A request DS Bot makes of a local agent CLI outside the model stream.
   const recordUsage = entry => record(entry)
   const checkpointUsageLedger = opts => (disposed ? undefined : ledger?.checkpoint?.(opts))
-  Object.assign(rt, { usageView, tagUsage, carryUsageTag, ownRequest, recordUsage, checkpointUsageLedger })
+  Object.assign(rt, { usageView, usageDayRows, tagUsage, carryUsageTag, ownRequest, recordUsage, checkpointUsageLedger })
 }

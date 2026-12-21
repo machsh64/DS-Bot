@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { readdirSync, readFileSync } from 'node:fs'
 import { test } from 'node:test'
-import { DICTIONARY, LANGUAGES, dateLocale, ensureLocale, hostText, installLocale, isLocaleLoaded, language, loadAllLocales, t } from '../src/client/i18n.js'
+import { DICTIONARY, LANGUAGES, dateLocale, ensureLocale, hostText, installLocale, isLocaleLoaded, language, loadAllLocales, localAgentHostText, t } from '../src/client/i18n.js'
 import * as i18nMod from '../src/client/i18n.js'
 import { DSH_JA, HOST_ERRORS_JA } from '../src/client/locales/ja.js'
 import { DSH_KO, HOST_ERRORS_KO } from '../src/client/locales/ko.js'
@@ -81,6 +81,7 @@ test('i18n starts English-only and loads non-English locales dynamically on dema
   for (const loc of ['zh', 'zh-TW', 'ja', 'ko', 'es', 'fr', 'de']) {
     assert.equal(isLocaleLoaded(loc), true)
     assert.ok(Object.hasOwn(DICTIONARY[loc] ?? {}, 'Reload window'), `${loc} must include Reload window translation`)
+    assert.ok(Object.hasOwn(DICTIONARY[loc] ?? {}, 'Start page'), `${loc} must include Start page translation`)
     assert.ok(Object.hasOwn(DICTIONARY[loc] ?? {}, 'Reload window?'), `${loc} must include Reload window? translation`)
     assert.ok(Object.hasOwn(DICTIONARY[loc] ?? {}, 'Unsent attachments will be removed.'), `${loc} must include Unsent attachments will be removed. translation`)
   }
@@ -203,6 +204,7 @@ test('the group task board heading has its own key, apart from the drawer Tasks 
 })
 
 test('copy follows the DSH language across all locales and stays English without a locale service', () => {
+  const delegationWait = 'Wait for the delegated work to finish before starting a new part'
   assert.equal(t('Message {name}', { name: 'Chief' }), 'Message Chief')
   assert.equal(language(), 'en')
   assert.equal(dateLocale(), 'en-US')
@@ -217,6 +219,7 @@ test('copy follows the DSH language across all locales and stays English without
     assert.equal(t('Model'), '模型')
     assert.equal(hostText('A Bot named Writer already exists'), '已经有叫 Writer 的 Bot 了')
     assert.equal(hostText('The team needs at least one Main Bot'), '团队至少要有一个主 Bot')
+    assert.equal(hostText(delegationWait), '请等已委派的任务完成后再换到新的一段')
     assert.equal(hostText('Something new'), 'Something new')
     // Whole memory messages, not only their first words, become Chinese.
     assert.equal(hostText('An entry holds at most 300 characters; this one has 301. Keep one fact per entry, or save the details as several entries in a topic.'), '一条记忆最多 300 个字符，这条有 301 个')
@@ -227,6 +230,7 @@ test('copy follows the DSH language across all locales and stays English without
     assert.equal(dateLocale(), 'zh-TW')
     assert.equal(t('Settings'), '設定')
     assert.equal(hostText('There is no entry 9.'), '沒有第 9 條')
+    assert.equal(hostText(delegationWait), '請等已委派的任務完成後再換到新的一段')
 
     for (const [loc, expectedDate] of [['ja', 'ja-JP'], ['ko', 'ko-KR'], ['es', 'es-ES'], ['fr', 'fr-FR'], ['de', 'de-DE']]) {
       mock.setActive(loc)
@@ -234,6 +238,7 @@ test('copy follows the DSH language across all locales and stays English without
       assert.notEqual(t('Settings'), 'Settings')
       assert.notEqual(hostText('A Bot named Writer already exists'), 'A Bot named Writer already exists')
       assert.notEqual(hostText('The team needs at least one Main Bot'), 'The team needs at least one Main Bot')
+      assert.notEqual(hostText(delegationWait), delegationWait)
     }
 
     // Async DSH plugins registering their own namespaces after installLocale must not collide,
@@ -287,6 +292,38 @@ test('HOST_ERRORS and DSH_LOCALE_PACKS stay aligned across all locales', () => {
         `DSH namespace ${ns} keys mismatch for ${loc}`,
       )
     }
+  }
+})
+
+test('an unverifiable shipped bundle asks for a restart or app update in every locale', async () => {
+  // Every locale must be resident on its own: the assertions below walk all of them,
+  // and a single-locale run must not depend on an earlier test's loading side effect.
+  await loadAllLocales()
+  const shipped = 'Plugin files cannot be verified (ENOENT: no such file or directory). It cannot run until its directory is safe to read. Restart DS Bot and try again; if the problem persists, update or reinstall the desktop app.'
+  const profile = 'Plugin files cannot be verified (ENOENT: no such file or directory). It cannot run until its directory is safe to read. Remove and reinstall the plugin if the problem persists.'
+  const mock = fakeLocale('zh')
+  const off = installLocale(mock)
+  try {
+    const zh = hostText(shipped)
+    assert.equal(zh, '插件文件无法验证（ENOENT: no such file or directory）。目录可安全读取前它不能运行；请重启 DS Bot 再试，问题依旧的话更新或重装桌面端。')
+    // The profile-installed copy keeps its own, still-executable sentence.
+    assert.equal(hostText(profile), '插件文件无法验证（ENOENT: no such file or directory）。目录可安全读取前它不能运行；问题依旧的话，移除后重新安装。')
+
+    mock.setActive('zh-TW')
+    const tw = hostText(shipped)
+    assert.notEqual(tw, zh)
+    assert.match(tw, /重啟 DS Bot/)
+    assert.doesNotMatch(tw, /Remove and reinstall the plugin/)
+
+    for (const loc of ['ja', 'ko', 'es', 'fr', 'de']) {
+      mock.setActive(loc)
+      const text = hostText(shipped)
+      assert.doesNotMatch(text, /Restart DS Bot and try again/, `${loc} fell back to English`)
+      assert.doesNotMatch(text, /Remove and reinstall the plugin/, `${loc} used the profile copy`)
+      assert.match(text, /DS Bot/, `${loc} dropped the product name`)
+    }
+  } finally {
+    off()
   }
 })
 
@@ -604,6 +641,65 @@ test('message jump notices are translated in every supported locale', async () =
       await ensureLocale(locale)
       for (const key of keys) assert.notEqual(t(key), key, `${locale}: ${key}`)
     }
+  } finally {
+    off()
+  }
+})
+
+test('localAgentHostText matches only local-agent rules in zh/zh-TW and leaves unmatched text raw', async () => {
+  await loadAllLocales()
+  const mock = fakeLocale('zh')
+  const off = installLocale(mock)
+  try {
+    assert.equal(
+      localAgentHostText('Antigravity exited (1): configuration is required'),
+      'Antigravity 意外退出（1）：configuration is required',
+    )
+    assert.equal(localAgentHostText('configuration is required'), 'configuration is required')
+    assert.equal(localAgentHostText('model must be text'), 'model must be text')
+    assert.equal(localAgentHostText('Timeout'), 'Timeout')
+    assert.equal(localAgentHostText('HTTP 502'), 'HTTP 502')
+    assert.equal(
+      localAgentHostText('the saved local agent session could not be resumed'),
+      '无法恢复已保存的本地 Agent 会话',
+    )
+    // Generic hostText still translates form-validation errors as before.
+    assert.equal(hostText('name is required'), '请填写 name')
+
+    mock.setActive('zh-TW')
+    assert.equal(
+      localAgentHostText('Antigravity exited (1): configuration is required'),
+      'Antigravity 意外退出（1）：configuration is required',
+    )
+    assert.equal(
+      localAgentHostText('the saved local agent session could not be resumed'),
+      '無法恢復已保存的本地 Agent 會話',
+    )
+    assert.equal(localAgentHostText('configuration is required'), 'configuration is required')
+
+    mock.setActive('en')
+    assert.equal(
+      localAgentHostText('Antigravity exited (1): configuration is required'),
+      'Antigravity exited (1): configuration is required',
+    )
+  } finally {
+    off()
+  }
+})
+
+test('localAgentHostText never prints a doubled period before the Traditional Chinese guidance', async () => {
+  await loadAllLocales()
+  const mock = fakeLocale('zh-TW')
+  const off = installLocale(mock)
+  try {
+    const text = localAgentHostText('Antigravity did not switch to the model gemini-4-neon: Model not supported.')
+    assert.match(text, /^Antigravity 無法切換模型 gemini-4-neon：Model not supported。請/)
+    assert.doesNotMatch(text, /[.。]{2}/)
+    mock.setActive('zh')
+    const simplified = localAgentHostText('Antigravity did not switch to the model gemini-4-neon: Model not supported.')
+    assert.equal(simplified, 'Antigravity 无法切换模型 gemini-4-neon：Model not supported。请在 Bot 设置中更换模型')
+    const innerPunct = localAgentHostText('Codex did not switch to the model m: 失败. 请重试')
+    assert.equal(innerPunct, 'Codex 无法切换模型 m：失败. 请重试。请在 Bot 设置中更换模型')
   } finally {
     off()
   }

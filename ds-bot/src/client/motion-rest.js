@@ -67,6 +67,13 @@ export function installMotionRest({ doc = document, win = window, restMs = REST_
         continue
       }
       if (record.type === 'childList') {
+        // Modals and .bt-scrim overlays mount on document.body / shell portals, never
+        // inside a scrolling chat transcript; skipping transcript mutations avoids deep
+        // synchronous querySelector scans on every streaming token or hydrated row.
+        const target = record.target
+        if (target?.nodeType === 1 && typeof target.closest === 'function' && target.closest('[data-bt-flow],[data-bt-scroll]') !== null) {
+          continue
+        }
         for (const node of record.addedNodes ?? []) if (isCoverNode(node)) return true
         for (const node of record.removedNodes ?? []) if (isCoverNode(node)) return true
       }

@@ -61,7 +61,100 @@ export function cleanEnv(extra = {}) {
   for (const [key, value] of Object.entries(extra)) {
     setCaseInsensitiveEnv(env, key, value)
   }
+  // An isolated Grok home (any spec carrying GROK_HOME) and the host's
+  // GROK_AUTH_PATH single-file override are mutually exclusive: if both reach
+  // the child, the CLI reads and writes the GLOBAL credential file while every
+  // probe watches the isolated one. The override never survives into such a
+  // child — login, logout, status probes and the ACP engine alike.
+  if (Object.keys(env).some(key => key.toUpperCase() === 'GROK_HOME')) {
+    for (const key of Object.keys(env)) {
+      if (key.toUpperCase() === 'GROK_AUTH_PATH') delete env[key]
+    }
+  }
   return env
+}
+
+// Loopback entries every NO_PROXY merge carries: the IPv6 loopback goes in both
+// spellings because Node's undici matches the unbracketed form while curl and
+// older Bun builds only match the bracketed literal `[::1]`. Team tools reach a
+// CLI over a loopback MCP server; unlike Node's fetch, some CLIs route even
+// 127.0.0.1 through HTTP_PROXY/HTTPS_PROXY (Bun does, #3347) unless loopback is
+// excluded.
+const LOOPBACK_NO_PROXY = ['127.0.0.1', 'localhost', '::1', '[::1]']
+
+// Merges the loopback exclusions into the NO_PROXY/no_proxy of a copy of `env`.
+// Existing entries keep their order and survive; the loopback entries are
+// appended when missing (matching entries compare case-insensitively, as every
+// NO_PROXY reader does) — except when the user already bypasses everything with
+// a standalone `*` wildcard: curl and undici honor `*` only as the whole list,
+// so rewriting it to `*,127.0.0.1,...` would silently re-enable proxying for
+// hosts the user excluded. `*` alone already covers loopback, so it survives
+// untouched. Odd casings (Windows `No_Proxy`) fold into the two canonical keys
+// instead of becoming case duplicates on a case-insensitive process environment.
+//
+// POSIX children get both canonical spellings (curl honors only lowercase
+// no_proxy while other readers honor only the uppercase form), each keeping its
+// own exclusion list. Windows is different: the environment block is
+// case-insensitive, so a child receives exactly one effective value even when
+// the block carries several case variants — and which one wins is the
+// unpredictable result of sorting and merging. If a narrow `no_proxy` and a
+// global `NO_PROXY=*` both reached the block, the `*` could silently swallow
+// the narrow exemptions, or vice versa. So on win32 this merges every variant
+// into a deterministic pick (the same preference order POSIX lowercase readers
+// use: lowercase, then uppercase, then odd casings) and writes exactly one
+// `NO_PROXY` key.
+export function withLoopbackNoProxy(env, { platform = process.platform } = {}) {
+  const next = { ...env }
+  // Only the literal empty string `''` counts as unset, matching curl's own
+  // `no_proxy[0] == '\0'` check (whitespace-only `' '` still takes precedence).
+  const nonEmpty = value => (typeof value === 'string' && value !== '' ? value : undefined)
+  let upperRaw
+  let lowerRaw
+  let oddRaw
+  for (const key of Object.keys(next)) {
+    if (key.toUpperCase() !== 'NO_PROXY') continue
+    const value = next[key]
+    delete next[key]
+    if (key === 'NO_PROXY') upperRaw = value
+    else if (key === 'no_proxy') lowerRaw = value
+    // An empty odd-cased duplicate must not shadow a real value the way a raw
+    // undefined check would: only the first NON-EMPTY odd casing counts.
+    else if (oddRaw === undefined && nonEmpty(value) !== undefined) oddRaw = value
+  }
+  const upper = nonEmpty(upperRaw)
+  const lower = nonEmpty(lowerRaw)
+  const odd = nonEmpty(oddRaw)
+  if (platform === 'win32') {
+    const base = lower ?? upper ?? odd
+    next.NO_PROXY = mergeLoopbackEntries(base)
+    return next
+  }
+  // Keep each canonical spelling's own non-empty exclusion list when both are
+  // set so an overridden uppercase `NO_PROXY=*` is never promoted into
+  // lowercase `no_proxy` (which curl prefers) and vice versa.
+  const baseUpper = upper ?? lower ?? odd
+  const baseLower = lower ?? upper ?? odd
+  next.NO_PROXY = mergeLoopbackEntries(baseUpper)
+  next.no_proxy = mergeLoopbackEntries(baseLower)
+  return next
+}
+
+function mergeLoopbackEntries(rawValue) {
+  // Only the exact literal `*` (before trimming or splitting) means global
+  // bypass in curl; values like `' * '`, `'*,*'`, or `'*,'` are not global
+  // wildcards in curl and must not be normalized into bare `*`.
+  if (rawValue === '*') return '*'
+  const values = []
+  if (typeof rawValue === 'string') {
+    for (const entry of rawValue.split(',')) {
+      const trimmed = entry.trim()
+      if (trimmed !== '' && !values.some(seen => seen.toLowerCase() === trimmed.toLowerCase())) values.push(trimmed)
+    }
+  }
+  for (const entry of LOOPBACK_NO_PROXY) {
+    if (!values.some(seen => seen.toLowerCase() === entry)) values.push(entry)
+  }
+  return values.join(',')
 }
 
 // Background probes disable mise auto-install/network metadata fetches unless the
@@ -79,6 +172,8 @@ export function probeEnv(extra = {}) {
   return withProbeEnv(cleanEnv(extra))
 }
 
+const ALLOWED_PROFILE_PROBE_ENV = new Set(['AGY_CLI_FORCE_FILE_TOKEN_STORAGE'])
+
 // Builds a probe environment from sanitized host env + explicit caller/profile
 // overrides (CLAUDE_CONFIG_DIR, CODEX_HOME, MISE_OFFLINE, etc.)
 // without leaking dropped host secrets or losing PATH when overrideEnv is sparse.
@@ -92,7 +187,7 @@ function probeEnvWithOverride(overrideEnv, extraEnv) {
   }
   if (extraEnv !== undefined && extraEnv !== null) {
     for (const [key, value] of Object.entries(extraEnv)) {
-      if (value === undefined || isDroppedEnvKey(key)) continue
+      if (value === undefined || (isDroppedEnvKey(key) && !ALLOWED_PROFILE_PROBE_ENV.has(key.toUpperCase()))) continue
       setCaseInsensitiveEnv(merged, key, String(value))
     }
   }
@@ -107,6 +202,33 @@ export function agentEnv(executable, env, { platform = process.platform, find = 
 
 function isChildAlive(child) {
   return child !== undefined && child.exitCode == null && child.signalCode == null
+}
+
+// Whether ANY process of the detached child's POSIX process group still lives.
+// `kill(-pid, 0)` answers for the whole group: a leader that exited first does
+// not prove its descendants are gone — they are exactly the processes that can
+// keep ignoring SIGTERM. EPERM means the group exists but belongs to another
+// user, which for liveness purposes is still alive.
+export function processGroupAlive(pid) {
+  if (!Number.isSafeInteger(pid) || pid <= 1) return false
+  try {
+    process.kill(-pid, 0)
+    return true
+  } catch (error) {
+    return error?.code === 'EPERM'
+  }
+}
+
+// Signals the whole process group of a detached child; false when there is no
+// such group left. Guarded against pgid 0/-1 exactly like signalChild.
+export function signalProcessGroup(pid, signal) {
+  if (!Number.isSafeInteger(pid) || pid <= 1) return false
+  try {
+    process.kill(-pid, signal)
+    return true
+  } catch {
+    return false
+  }
 }
 
 function killWindowsTree(child, spawnKiller = spawn) {
@@ -388,6 +510,7 @@ function searchDirs() {
   const dirs = (process.env.PATH ?? '').split(delimiter).filter(Boolean)
   for (const extra of [
     ...found.dirs,
+    join(home, '.grok', 'bin'),
     join(home, '.local', 'bin'),
     join(home, '.local', 'share', 'devin', 'cli', '_versions', 'current', 'bin'),
     join(home, '.opencode', 'bin'),
@@ -507,22 +630,42 @@ export function terminateChild(child, { forceKillAfterMs = DEFAULT_FORCE_KILL_AF
     return
   }
   signalChild(child, 'SIGTERM', { processGroup, platform, spawnKiller })
-  if (!isChildAlive(child)) return
-  const clear = () => {
+  const groupMode = processGroup === true
+  // Outside process-group mode the child itself is the whole target, so any of
+  // exit/close/error settles it: the escalation disarms even when the fake or
+  // the event ordering still answers isChildAlive. In process-group mode the
+  // escalation target is the group, not the leader: a leader that exits first
+  // must not disarm the SIGKILL while descendants still ignore the SIGTERM.
+  const targetGone = () => !isChildAlive(child) && (!groupMode || !processGroupAlive(child.pid))
+  if (targetGone()) return
+  let timer
+  const disarm = () => {
     clearTimeout(timer)
-    child.off?.('exit', clear)
-    child.off?.('close', clear)
-    child.off?.('error', clear)
+    child.off?.('exit', onEnd)
+    child.off?.('close', onEnd)
+    child.off?.('error', onEnd)
   }
-  const timer = setTimeout(() => {
-    clear()
-    if (isChildAlive(child)) signalChild(child, 'SIGKILL', { processGroup, platform, spawnKiller })
+  const onEnd = () => {
+    // In group mode only a dead target disarms the escalation; the listeners
+    // stay in place while the group still lives so a late descendant death
+    // shortens the wait.
+    if (!groupMode || targetGone()) disarm()
+  }
+  timer = setTimeout(() => {
+    disarm()
+    if (groupMode) {
+      if (processGroupAlive(child.pid) || isChildAlive(child)) {
+        signalChild(child, 'SIGKILL', { processGroup, platform, spawnKiller })
+      }
+    } else if (isChildAlive(child)) {
+      signalChild(child, 'SIGKILL', { processGroup, platform, spawnKiller })
+    }
   }, Math.max(0, forceKillAfterMs))
   timer.unref?.()
   if (typeof child.once === 'function') {
-    child.once('exit', clear)
-    child.once('close', clear)
-    child.once('error', clear)
+    child.on?.('exit', onEnd)
+    child.on?.('close', onEnd)
+    child.on?.('error', onEnd)
   }
 }
 
@@ -543,8 +686,18 @@ export async function probeVersion(executable, args, env, { timeoutMs = 10_000, 
       env: withProbeEnv(env ?? cleanEnv()),
       spawnOptions: launch.options,
     })
-    if (result.timedOut || result.aborted || result.overflowed) return { ok: false, version: undefined }
-    const text = `${result.stdout}${result.stderr}`.split('\n').map(line => line.trim()).find(Boolean)
+    if (!result.ok || result.timedOut || result.aborted || result.overflowed) return { ok: false, version: undefined }
+    // Strip ANSI escapes and skip leading warning/error lines (e.g. a keychain
+    // warning printed before the actual version string).
+    // eslint-disable-next-line no-control-regex
+    const clean = text => String(text ?? '').replace(/\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '')
+    const lines = `${clean(result.stdout)}\n${clean(result.stderr)}`
+      .split(/\r?\n/u)
+      .map(line => line.trim())
+      .filter(Boolean)
+    const text = lines.find(line => /\d+\.\d+/.test(line) && !/^(?:error|warn(?:ing)?):/iu.test(line))
+      ?? lines.find(line => !/^(?:error|warn(?:ing)?):/iu.test(line))
+      ?? lines[0]
     return { ok: result.ok, version: text }
   } catch {
     return { ok: false, version: undefined }
@@ -778,8 +931,513 @@ function rawEnvValue(env, name, platform) {
 
 const envValue = (env, name, platform) => rawEnvValue(env, name, platform).trim()
 
+const CODEX_CONFIG_MAX_BYTES = 256 * 1024
+const CODEX_BUILTIN_PROVIDERS = new Set(['oss', 'ollama', 'lmstudio'])
+
+function isTomlBareKeyChar(ch) {
+  return typeof ch === 'string' && /[A-Za-z0-9_-]/u.test(ch)
+}
+
+function decodeTomlEscape(text, index) {
+  const next = text[index + 1]
+  switch (next) {
+    case 'b': return { value: '\b', end: index + 2 }
+    case 't': return { value: '\t', end: index + 2 }
+    case 'n': return { value: '\n', end: index + 2 }
+    case 'f': return { value: '\f', end: index + 2 }
+    case 'r': return { value: '\r', end: index + 2 }
+    case 'e': return { value: '\x1b', end: index + 2 }
+    case '"': return { value: '"', end: index + 2 }
+    case '\\': return { value: '\\', end: index + 2 }
+    case 'x': {
+      const hex = text.slice(index + 2, index + 4)
+      if (hex.length !== 2 || !/^[0-9A-Fa-f]{2}$/u.test(hex)) return undefined
+      return { value: String.fromCodePoint(Number.parseInt(hex, 16)), end: index + 4 }
+    }
+    case 'u':
+    case 'U': {
+      const length = next === 'u' ? 4 : 8
+      const hex = text.slice(index + 2, index + 2 + length)
+      if (hex.length !== length || !/^[0-9A-Fa-f]+$/u.test(hex)) return undefined
+      const codePoint = Number.parseInt(hex, 16)
+      if (codePoint > 0x10FFFF || (codePoint >= 0xD800 && codePoint <= 0xDFFF)) return undefined
+      return { value: String.fromCodePoint(codePoint), end: index + 2 + length }
+    }
+    default: return undefined
+  }
+}
+
+// Parses a TOML basic/literal string (single-line or triple-quoted) starting at start.
+function parseTomlStringAt(text, start) {
+  const len = text.length
+  const quote = text[start]
+  if (quote === '"' && text.startsWith('"""', start)) {
+    let i = start + 3
+    if (text[i] === '\r' && text[i + 1] === '\n') i += 2
+    else if (text[i] === '\n') i += 1
+    let out = ''
+    while (i < len) {
+      if (text[i] === '"') {
+        let run = 0
+        while (text[i + run] === '"') run += 1
+        if (run >= 3) {
+          if (run > 5) return undefined
+          return { value: out + '"'.repeat(run - 3), end: i + run }
+        }
+        out += '"'.repeat(run)
+        i += run
+        continue
+      }
+      if (text[i] === '\\') {
+        if (text[i + 1] === undefined) return undefined
+        let look = i + 1
+        while (look < len && (text[look] === ' ' || text[look] === '\t')) look += 1
+        if (look < len && (text[look] === '\n' || (text[look] === '\r' && text[look + 1] === '\n'))) {
+          i = text[look] === '\r' ? look + 2 : look + 1
+          while (i < len) {
+            const ch = text[i]
+            if (ch === ' ' || ch === '\t' || ch === '\n') {
+              i += 1
+              continue
+            }
+            if (ch === '\r') {
+              if (text[i + 1] !== '\n') return undefined
+              i += 2
+              continue
+            }
+            break
+          }
+          continue
+        }
+        const decoded = decodeTomlEscape(text, i)
+        if (decoded === undefined) return undefined
+        out += decoded.value
+        i = decoded.end
+        continue
+      }
+      if (text[i] === '\r') {
+        if (text[i + 1] !== '\n') return undefined
+        out += '\n'
+        i += 2
+        continue
+      }
+      out += text[i]
+      i += 1
+    }
+    return undefined
+  }
+  if (quote === "'" && text.startsWith("'''", start)) {
+    let i = start + 3
+    if (text[i] === '\r' && text[i + 1] === '\n') i += 2
+    else if (text[i] === '\n') i += 1
+    let out = ''
+    while (i < len) {
+      if (text[i] === "'") {
+        let run = 0
+        while (text[i + run] === "'") run += 1
+        if (run >= 3) {
+          if (run > 5) return undefined
+          return { value: out + "'".repeat(run - 3), end: i + run }
+        }
+        out += "'".repeat(run)
+        i += run
+        continue
+      }
+      if (text[i] === '\r') {
+        if (text[i + 1] !== '\n') return undefined
+        out += '\n'
+        i += 2
+        continue
+      }
+      out += text[i]
+      i += 1
+    }
+    return undefined
+  }
+  if (quote === '"') {
+    let i = start + 1
+    let out = ''
+    while (i < len) {
+      const ch = text[i]
+      if (ch === '\n' || ch === '\r') return undefined
+      if (ch === '"') return { value: out, end: i + 1 }
+      if (ch === '\\') {
+        const decoded = decodeTomlEscape(text, i)
+        if (decoded === undefined) return undefined
+        out += decoded.value
+        i = decoded.end
+        continue
+      }
+      out += ch
+      i += 1
+    }
+    return undefined
+  }
+  if (quote === "'") {
+    const end = text.indexOf("'", start + 1)
+    if (end === -1) return undefined
+    const value = text.slice(start + 1, end)
+    if (value.includes('\n') || value.includes('\r')) return undefined
+    return { value, end: end + 1 }
+  }
+  return undefined
+}
+
+function parseTomlKeyPath(text, start) {
+  const len = text.length
+  let i = start
+  const path = []
+  while (true) {
+    while (i < len && (text[i] === ' ' || text[i] === '\t')) i += 1
+    if (i >= len) return undefined
+    if (text[i] === '"' || text[i] === "'") {
+      const parsed = parseTomlStringAt(text, i)
+      if (parsed === undefined) return undefined
+      path.push(parsed.value)
+      i = parsed.end
+    } else {
+      let end = i
+      while (end < len && isTomlBareKeyChar(text[end])) end += 1
+      if (end === i) return undefined
+      path.push(text.slice(i, end))
+      i = end
+    }
+    while (i < len && (text[i] === ' ' || text[i] === '\t')) i += 1
+    if (text[i] === '.') {
+      i += 1
+      continue
+    }
+    return { path, end: i }
+  }
+}
+
+function skipTomlInlineTrivia(text, start) {
+  const len = text.length
+  let i = start
+  while (i < len) {
+    const ch = text[i]
+    if (ch === ' ' || ch === '\t' || ch === '\n') {
+      i += 1
+      continue
+    }
+    if (ch === '\r') {
+      if (text[i + 1] !== '\n') return undefined
+      i += 2
+      continue
+    }
+    if (ch === '#') {
+      while (i < len && text[i] !== '\n' && text[i] !== '\r') i += 1
+      continue
+    }
+    break
+  }
+  return i
+}
+
+const TOML_INLINE_NUMBER = /^(?:[+-]?(?:\d[\d_]*(?:\.\d[\d_]*)?(?:[eE][+-]?\d+)?|inf|nan)|0x[0-9A-Fa-f_]+|0o[0-7_]+|0b[01_]+)$/u
+
+function parseTomlInlineScalarAt(text, start) {
+  const len = text.length
+  let i = start
+  if (text[i] === '"' || text[i] === "'") {
+    const parsed = parseTomlStringAt(text, i)
+    if (parsed === undefined) return undefined
+    return { value: parsed.value, end: parsed.end }
+  }
+  if (text[i] === '[') {
+    let depth = 0
+    while (i < len) {
+      const ch = text[i]
+      if (ch === '#') {
+        while (i < len && text[i] !== '\n' && text[i] !== '\r') i += 1
+        continue
+      }
+      if (ch === '"' || ch === "'") {
+        const parsed = parseTomlStringAt(text, i)
+        if (parsed === undefined) return undefined
+        i = parsed.end
+        continue
+      }
+      if (ch === '[') {
+        depth += 1
+        i += 1
+        continue
+      }
+      if (ch === ']') {
+        if (depth <= 0) return undefined
+        depth -= 1
+        i += 1
+        if (depth === 0) return { value: undefined, end: i }
+        continue
+      }
+      if (ch === '\r') {
+        if (text[i + 1] !== '\n') return undefined
+        i += 2
+        continue
+      }
+      i += 1
+    }
+    return undefined
+  }
+  for (const word of ['true', 'false']) {
+    if (text.startsWith(word, i) && !isTomlBareKeyChar(text[i + word.length])) {
+      return { value: word === 'true', end: i + word.length }
+    }
+  }
+  let end = i
+  while (end < len) {
+    const ch = text[end]
+    if (ch === ',' || ch === '}' || ch === '#' || ch === '\n' || ch === '\r') break
+    end += 1
+  }
+  const raw = text.slice(i, end).trimEnd()
+  if (raw === '' || !TOML_INLINE_NUMBER.test(raw)) return undefined
+  return { value: undefined, end: i + raw.length }
+}
+
+function parseTomlInlineTableAt(text, start) {
+  const len = text.length
+  let i = skipTomlInlineTrivia(text, start + 1)
+  if (i === undefined || i >= len) return undefined
+  const entries = []
+  if (text[i] === '}') return { entries, end: i + 1 }
+  while (true) {
+    if (i >= len) return undefined
+    const key = parseTomlKeyPath(text, i)
+    if (key === undefined) return undefined
+    i = skipTomlInlineTrivia(text, key.end)
+    if (i === undefined || i >= len || text[i] !== '=') return undefined
+    i = skipTomlInlineTrivia(text, i + 1)
+    if (i === undefined || i >= len) return undefined
+    if (text[i] === '{') {
+      const nested = parseTomlInlineTableAt(text, i)
+      if (nested === undefined) return undefined
+      entries.push({ path: [...key.path] })
+      for (const entry of nested.entries) entries.push({ path: [...key.path, ...entry.path], value: entry.value })
+      i = nested.end
+    } else {
+      const parsed = parseTomlInlineScalarAt(text, i)
+      if (parsed === undefined) return undefined
+      entries.push({ path: [...key.path], value: parsed.value })
+      i = parsed.end
+    }
+    i = skipTomlInlineTrivia(text, i)
+    if (i === undefined || i >= len) return undefined
+    if (text[i] === '}') return { entries, end: i + 1 }
+    if (text[i] !== ',') return undefined
+    i = skipTomlInlineTrivia(text, i + 1)
+    if (i === undefined || i >= len) return undefined
+    if (text[i] === '}') return { entries, end: i + 1 }
+  }
+}
+
+function parseTomlValue(text, start) {
+  const len = text.length
+  let i = start
+  while (i < len && (text[i] === ' ' || text[i] === '\t')) i += 1
+  if (i >= len) return undefined
+  if (text[i] === '{') {
+    const inline = parseTomlInlineTableAt(text, i)
+    if (inline === undefined) return undefined
+    return { value: undefined, end: inline.end, inlineEntries: inline.entries }
+  }
+  if (text[i] === '"' || text[i] === "'") {
+    const parsed = parseTomlStringAt(text, i)
+    if (parsed === undefined) return undefined
+    return { value: parsed.value, end: parsed.end }
+  }
+  for (const word of ['true', 'false']) {
+    if (text.startsWith(word, i) && !isTomlBareKeyChar(text[i + word.length])) {
+      return { value: word === 'true', end: i + word.length }
+    }
+  }
+  let depth = 0
+  let end = i
+  while (end < len) {
+    const ch = text[end]
+    if (ch === '#') {
+      while (end < len && text[end] !== '\n' && text[end] !== '\r') end += 1
+      continue
+    }
+    if (ch === '"' || ch === "'") {
+      const parsed = parseTomlStringAt(text, end)
+      if (parsed === undefined) return undefined
+      end = parsed.end
+      continue
+    }
+    if (ch === '[' || ch === '{') {
+      depth += 1
+      end += 1
+      continue
+    }
+    if (ch === ']' || ch === '}') {
+      if (depth <= 0) return undefined
+      depth -= 1
+      end += 1
+      continue
+    }
+    if ((ch === '\n' || ch === '\r') && depth === 0) break
+    end += 1
+  }
+  if (depth !== 0) return undefined
+  if (end === i && (i >= len || text[i] === '\n' || text[i] === '\r')) return undefined
+  return { value: undefined, end }
+}
+
+function skipTomlLineTail(text, start) {
+  const len = text.length
+  let i = start
+  while (i < len && (text[i] === ' ' || text[i] === '\t')) i += 1
+  if (text[i] === '#') {
+    while (i < len && text[i] !== '\n' && text[i] !== '\r') i += 1
+  }
+  if (i >= len) return i
+  if (text[i] === '\r') {
+    i += 1
+    if (text[i] === '\n') i += 1
+    return i
+  }
+  if (text[i] === '\n') return i + 1
+  return undefined
+}
+
+// Minimal TOML reader for Codex config: tracks table headers (including quoted
+// and dotted keys) and reads only the scalar values that decide the provider.
+// Returns undefined on malformed input so the probe fails closed.
+function parseTomlDocument(text) {
+  const len = text.length
+  let i = 0
+  let currentTable = []
+  const entries = []
+  while (i < len) {
+    while (i < len) {
+      const ch = text[i]
+      if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r') {
+        i += 1
+        continue
+      }
+      if (ch === '#') {
+        while (i < len && text[i] !== '\n' && text[i] !== '\r') i += 1
+        continue
+      }
+      break
+    }
+    if (i >= len) break
+    if (text[i] === '[') {
+      const arrayTable = text[i + 1] === '['
+      i += arrayTable ? 2 : 1
+      const key = parseTomlKeyPath(text, i)
+      if (key === undefined) return undefined
+      i = key.end
+      while (i < len && (text[i] === ' ' || text[i] === '\t')) i += 1
+      if (arrayTable) {
+        if (text[i] !== ']' || text[i + 1] !== ']') return undefined
+        i += 2
+      } else {
+        if (text[i] !== ']') return undefined
+        i += 1
+      }
+      const next = skipTomlLineTail(text, i)
+      if (next === undefined) return undefined
+      i = next
+      currentTable = key.path
+      entries.push({ table: key.path })
+      continue
+    }
+    const key = parseTomlKeyPath(text, i)
+    if (key === undefined) return undefined
+    i = key.end
+    while (i < len && (text[i] === ' ' || text[i] === '\t')) i += 1
+    if (text[i] !== '=') return undefined
+    i += 1
+    const parsed = parseTomlValue(text, i)
+    if (parsed === undefined) return undefined
+    const next = skipTomlLineTail(text, parsed.end)
+    if (next === undefined) return undefined
+    i = next
+    const basePath = [...currentTable, ...key.path]
+    if (parsed.inlineEntries !== undefined) {
+      entries.push({ path: basePath })
+      for (const entry of parsed.inlineEntries) {
+        entries.push({ path: [...basePath, ...entry.path], value: entry.value })
+      }
+    } else {
+      entries.push({ path: basePath, value: parsed.value })
+    }
+  }
+  return entries
+}
+
+function codexConfigSkipsOpenAiAuth(home, platform, fileEnv, isolated) {
+  const codexHome = envValue(fileEnv, 'CODEX_HOME', platform)
+  let dir
+  if (codexHome !== '') {
+    if (!isAbsoluteFor(codexHome, platform)) return false
+    dir = codexHome
+  } else {
+    if (isolated === true || typeof home !== 'string' || home === '') return false
+    dir = join(home, '.codex')
+  }
+  const file = join(dir, 'config.toml')
+  let stat
+  try {
+    stat = statSync(file)
+  } catch {
+    return false
+  }
+  if (!stat.isFile() || stat.size > CODEX_CONFIG_MAX_BYTES) return false
+  let text
+  try {
+    text = readFileSync(file, 'utf8')
+  } catch {
+    return false
+  }
+  if (text.charCodeAt(0) === 0xFEFF) text = text.slice(1)
+  const entries = parseTomlDocument(text)
+  if (entries === undefined) return false
+
+  let topProvider
+  let selectedProfile
+  const profileProviders = new Map()
+  const providerRequiresAuth = new Map()
+  const providerTables = new Set()
+  for (const entry of entries) {
+    if (entry.table !== undefined) {
+      if (entry.table[0] === 'model_providers' && entry.table.length >= 2) providerTables.add(entry.table[1])
+      continue
+    }
+    const path = entry.path
+    if (path[0] === 'model_providers' && path.length >= 2) providerTables.add(path[1])
+    if (path.length === 1 && path[0] === 'model_provider' && typeof entry.value === 'string') {
+      topProvider = entry.value
+    } else if (path.length === 1 && path[0] === 'profile' && typeof entry.value === 'string') {
+      selectedProfile = entry.value
+    } else if (path.length === 3 && path[0] === 'profiles' && path[2] === 'model_provider' && typeof entry.value === 'string') {
+      profileProviders.set(path[1], entry.value)
+    } else if (path.length === 3 && path[0] === 'model_providers' && path[2] === 'requires_openai_auth' && typeof entry.value === 'boolean') {
+      providerRequiresAuth.set(path[1], entry.value)
+    }
+  }
+
+  let provider = ''
+  if (typeof selectedProfile === 'string' && selectedProfile.trim() !== '') {
+    const profileProvider = profileProviders.get(selectedProfile)
+    if (typeof profileProvider === 'string' && profileProvider.trim() !== '') provider = profileProvider
+  }
+  if (provider === '' && typeof topProvider === 'string' && topProvider.trim() !== '') provider = topProvider
+  if (provider === '') provider = 'openai'
+  const requiresOpenAiAuth = providerRequiresAuth.get(provider)
+  if (provider === 'openai') return requiresOpenAiAuth === false
+  if (requiresOpenAiAuth === true) return false
+  if (CODEX_BUILTIN_PROVIDERS.has(provider)) return true
+  return providerTables.has(provider)
+}
+
 function probeGrokAuth(home, platform, env, isolated) {
-  let file = rawEnvValue(env, 'GROK_AUTH_PATH', platform)
+  // Inside an isolated profile GROK_HOME alone decides where auth.json lives:
+  // GROK_AUTH_PATH is a single-file escape hatch, and honoring it here would
+  // let two profiles share (or probe) one auth store.
+  let file = isolated === true ? '' : rawEnvValue(env, 'GROK_AUTH_PATH', platform)
   if (!file) {
     const root = rawEnvValue(env, 'GROK_HOME', platform) || (isolated ? '' : join(home, '.grok'))
     if (!root) return null
@@ -964,11 +1622,24 @@ function resolveSimpleFile(check, home, platform, env, { isolated = false } = {}
   return join(home, ...check.file)
 }
 
+const ANTIGRAVITY_PROFILE_TOKENS = {
+  stringGroups: [[['refresh_token']], [['token', 'refresh_token']], [['access_token']], [['token', 'access_token']]],
+}
+
+function probeAntigravityProfileAuth(profileDir) {
+  if (typeof profileDir !== 'string' || profileDir.trim() === '') return false
+  const appDir = join(profileDir, 'antigravity-acp')
+  for (const name of ['antigravity-oauth-token', 'acp_token.json']) {
+    if (probeFile(join(appDir, name), ANTIGRAVITY_PROFILE_TOKENS) === true) return true
+  }
+  return false
+}
+
 function hasIsolatedProfileEnv(env, extraEnv, isolated) {
   if (isolated === true) return true
   const checkKeys = (obj, keys) => obj !== undefined && obj !== null
     && Object.keys(obj).some(key => keys.includes(key.toUpperCase()) && String(obj[key] ?? '').trim() !== '')
-  if (checkKeys(extraEnv, ['CLAUDE_CONFIG_DIR', 'CODEX_HOME'])) return true
+  if (checkKeys(extraEnv, ['CLAUDE_CONFIG_DIR', 'CODEX_HOME', 'CURSOR_CONFIG_DIR', 'CURSOR_DATA_DIR', 'AGY_CLI_FORCE_FILE_TOKEN_STORAGE'])) return true
   if (env !== process.env && checkKeys(env, ['CLAUDE_CONFIG_DIR', 'CODEX_HOME'])) return true
   return false
 }
@@ -1005,6 +1676,7 @@ function probeOne(executable, check, { home, platform, env, extraEnv, isolated, 
   if (check.grokAuth === true) return Promise.resolve(probeGrokAuth(home, platform, fileEnv, isIsolated))
   if (check.kimiAuth === true) return Promise.resolve(probeKimiAuth(home, platform, fileEnv, isIsolated))
   if (check.openCodeAuth === true) return Promise.resolve(probeOpenCodeAuth(home, platform, fileEnv, isIsolated))
+  if (typeof check.antigravityProfileDir === 'string') return Promise.resolve(probeAntigravityProfileAuth(check.antigravityProfileDir))
   if (check.file !== undefined) {
     const file = resolveSimpleFile(check, home, platform, fileEnv, { isolated: isIsolated })
     return Promise.resolve(file === undefined ? null : probeFile(file, check))
@@ -1031,7 +1703,10 @@ function probeOne(executable, check, { home, platform, env, extraEnv, isolated, 
       spawnOptions: launch.options,
     }).then((result) => {
       if (result.timedOut || result.aborted || result.overflowed) return null
-      return classifySignIn(result.ok ? null : result.error, result.stdout, result.stderr, check)
+      const classified = classifySignIn(result.ok ? null : result.error, result.stdout, result.stderr, check)
+      if (classified === false && check.codexCustomProvider === true
+        && codexConfigSkipsOpenAiAuth(home, platform, fileEnv, isIsolated)) return null
+      return classified
     })
   } catch {
     return Promise.resolve(null)

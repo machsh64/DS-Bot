@@ -3,17 +3,22 @@ import { listComputers, readPrefs } from '../store.ts'
 import type { ChatTarget } from '../screens/TeamList.tsx'
 import { t } from '../ui/i18n.ts'
 import {
+  buildOpenChatUrl,
   formatNoticeNotification,
+  formatNoticePublicBody,
   notificationTagFor,
   readNotifyPrefsFromRecord,
   shouldPostSystemNotification,
   type NoticeEntry,
 } from './notifications.ts'
 import {
+  cancelIosLocalNotifications,
   cancelNotificationTag,
   ensureNotificationChannels,
   getBackgroundStatus,
   isAndroidNotificationsAvailable,
+  isIosNotificationsAvailable,
+  postIosLocalNotification,
   postNativeNotification,
   setBackgroundDeliveryConfig,
   updateBackgroundStatusText,
@@ -21,6 +26,7 @@ import {
 import { recordNoticeSeen } from './notice-cursor-store.ts'
 
 const onlineHosts = new Set<string>()
+const dialingHosts = new Set<string>()
 const hostPushStates = new Map<string, 'unknown' | 'synced' | 'failed'>()
 const pushSyncListeners = new Set<() => void>()
 const hostDeliveryQueues = new Map<string, Promise<unknown>>()
@@ -60,8 +66,14 @@ export function setForegroundLinkOnline(hostId: string, online: boolean): void {
   else onlineHosts.delete(hostId)
 }
 
+export function setForegroundLinkDialing(hostId: string, dialing: boolean): void {
+  if (!hostId) return
+  if (dialing) dialingHosts.add(hostId)
+  else dialingHosts.delete(hostId)
+}
+
 export function isForegroundLinkOnline(): boolean {
-  return onlineHosts.size > 0
+  return onlineHosts.size > 0 || dialingHosts.size > 0
 }
 
 export function getHostPushSyncState(hostId?: string): 'unknown' | 'synced' | 'failed' {
@@ -85,7 +97,9 @@ export async function deliverSystemNotice(
     dedupe?: boolean
   },
 ): Promise<boolean> {
-  if (Platform.OS !== 'android' || !isAndroidNotificationsAvailable()) return false
+  const isAndroid = Platform.OS === 'android' && isAndroidNotificationsAvailable()
+  const isIos = Platform.OS === 'ios' && isIosNotificationsAvailable()
+  if (!isAndroid && !isIos) return false
   return enqueueHostDelivery(options.hostId, async () => {
     const prefs = readNotifyPrefsFromRecord(await readPrefs())
     const appActive = options.appActive ?? (AppState.currentState === 'active')
@@ -113,6 +127,24 @@ export async function deliverSystemNotice(
       preview: prefs.preview,
       hostName: multiHost ? options.hostName : undefined,
     })
+    if (isIos) {
+      const targetKind = classified.target.kind === 'room' ? 'room' : 'bot'
+      const deepLink = buildOpenChatUrl({
+        kind: targetKind,
+        id: classified.target.id,
+        ...(options.hostId ? { hostId: options.hostId } : {}),
+      })
+      const publicBody = formatNoticePublicBody(notice)
+      const id = `${classified.tag}:${typeof notice.seq === 'number' ? notice.seq : Date.now()}`
+      return postIosLocalNotification({
+        id,
+        title: copy.title,
+        body: copy.body,
+        publicBody,
+        deepLink,
+        urgent: classified.channel === 'needs_you',
+      })
+    }
     return postNativeNotification({
       tag: classified.tag,
       title: copy.title,
@@ -126,8 +158,13 @@ export async function deliverSystemNotice(
 }
 
 export async function clearChatNotifications(hostId: string, target: ChatTarget | null | undefined): Promise<void> {
-  if (Platform.OS !== 'android' || !isAndroidNotificationsAvailable() || !target?.id) return
-  await cancelNotificationTag(notificationTagFor(hostId, target))
+  if (!target?.id) return
+  const tag = notificationTagFor(hostId, target)
+  if (Platform.OS === 'android' && isAndroidNotificationsAvailable()) {
+    await cancelNotificationTag(tag)
+  } else if (Platform.OS === 'ios' && isIosNotificationsAvailable()) {
+    await cancelIosLocalNotifications(tag)
+  }
 }
 
 export async function applyBackgroundDeliveryPrefs(computerName?: string): Promise<void> {
@@ -194,15 +231,28 @@ export async function syncPushEndpointWithHost(
 }
 
 export async function sendTestNotification(hostId: string): Promise<boolean> {
-  if (Platform.OS !== 'android' || !isAndroidNotificationsAvailable()) return false
-  await ensureNotificationChannels()
-  return postNativeNotification({
-    tag: `${hostId || 'default'}:test`,
-    title: 'DS Bot',
-    body: t('Notifications are working on this phone.'),
-    channel: 'needs_you',
-    targetKind: 'needs',
-    targetId: '',
-    hostId,
-  })
+  if (Platform.OS === 'android' && isAndroidNotificationsAvailable()) {
+    await ensureNotificationChannels()
+    return postNativeNotification({
+      tag: `${hostId || 'default'}:test`,
+      title: 'DS Bot',
+      body: t('Notifications are working on this phone.'),
+      channel: 'needs_you',
+      targetKind: 'needs',
+      targetId: '',
+      hostId,
+    })
+  }
+  if (Platform.OS === 'ios' && isIosNotificationsAvailable()) {
+    const body = t('Notifications are working on this phone.')
+    return postIosLocalNotification({
+      id: `${hostId || 'default'}:test`,
+      title: 'DS Bot',
+      body,
+      publicBody: body,
+      deepLink: buildOpenChatUrl({ kind: 'needs', ...(hostId ? { hostId } : {}) }),
+      urgent: true,
+    })
+  }
+  return false
 }

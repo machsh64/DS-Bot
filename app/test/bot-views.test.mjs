@@ -21,9 +21,12 @@ function fixture({ statePath, zoom = 1, ...extra } = {}) {
       this.url = 'about:blank'
       this.loadedUrls = []
       this.reloadCount = 0
+      this.zoomFactor = 1
+      this.zoomMode = null
       this.closedCount = 0
       this.closedOptions = []
       this.audioMuted = undefined
+      this.cdpCalls = []
       this.debugger = Object.assign(new EventEmitter(), {
         attached: false,
         attachCount: 0,
@@ -31,8 +34,9 @@ function fixture({ statePath, zoom = 1, ...extra } = {}) {
         isAttached() { return this.attached },
         attach() { this.attached = true; this.attachCount += 1 },
         detach() { this.attached = false; this.detachCount += 1 },
-        async sendCommand(method) {
-          if (!this.attached) throw new Error('Debugger is not attached')
+        sendCommand: async (method, params) => {
+          if (!this.debugger.attached) throw new Error('Debugger is not attached')
+          this.cdpCalls.push({ method, params })
           if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'frame-a', url: 'https://example.com/' } } }
           return { method }
         },
@@ -44,6 +48,8 @@ function fixture({ statePath, zoom = 1, ...extra } = {}) {
     canGoBack() { return false }
     canGoForward() { return false }
     isDestroyed() { return false }
+    setZoomFactor(factor) { this.zoomFactor = factor }
+    setZoomMode(mode) { this.zoomMode = mode }
     setAudioMuted(muted) { this.audioMuted = muted }
     async loadURL(url) { this.url = url; this.loadedUrls.push(url) }
     reload() { this.reloadCount += 1 }
@@ -1375,4 +1381,216 @@ test('forget closes old WebSockets immediately while hold is still awaiting nati
 
   releaseNative()
   await holdPromise
+})
+
+test('preview operation applies zoom, prefers-color-scheme CDP emulation, and console error collection/reset', async t => {
+  const { manager, views } = fixture()
+  t.after(() => manager.dispose())
+  manager.create('a', { tabId: 'P1', url: 'http://localhost:5173' })
+  const wc = views[0].webContents
+  assert.equal(wc.zoomMode, 'isolated')
+
+  // Collects console errors from both Electron legacy (5-arg) and object event signatures, ignoring warnings/info,
+  // and strips query/hash from http(s) error source URLs.
+  wc.emit('console-message', {}, 2, 'just a warning', 10, 'app.js')
+  wc.emit('console-message', {}, 3, 'Uncaught TypeError: boom', 42, 'http://localhost:5173/src/main.js?k=redact#top')
+  wc.emit('console-message', { level: 'error', message: 'Failed to fetch', lineNumber: 7, sourceId: 'api.js?v=1' })
+  const afterErrors = manager.sync('a')[0]
+  assert.equal(afterErrors.consoleErrors.length, 2)
+  assert.equal(afterErrors.consoleErrors[0].message, 'Uncaught TypeError: boom')
+  assert.equal(afterErrors.consoleErrors[0].source, 'http://localhost:5173/src/main.js')
+  assert.equal(afterErrors.consoleErrors[0].line, 42)
+  assert.equal(afterErrors.consoleErrors[1].message, 'Failed to fetch')
+  assert.equal(afterErrors.consoleErrors[1].source, 'api.js')
+
+  // Zoom and dark appearance emulation attach debugger and send Emulation.setEmulatedMedia.
+  await manager.operate('a', 'preview', { tabId: 'P1', options: { zoom: 1.5, appearance: 'dark' } })
+  assert.equal(wc.zoomFactor, 1.5)
+  assert.equal(wc.debugger.attached, true)
+  assert.deepEqual(wc.cdpCalls.at(-1), {
+    method: 'Emulation.setEmulatedMedia',
+    params: { features: [{ name: 'prefers-color-scheme', value: 'dark' }] },
+  })
+
+  // Returning appearance to system clears emulated media and detaches debugger when no Bot CDP session is active.
+  await manager.operate('a', 'preview', { tabId: 'P1', options: { appearance: 'system', clearErrors: true } })
+  assert.deepEqual(wc.cdpCalls.at(-1), {
+    method: 'Emulation.setEmulatedMedia',
+    params: { features: [] },
+  })
+  assert.equal(wc.debugger.attached, false)
+  assert.equal(manager.sync('a')[0].consoleErrors.length, 0)
+
+  // Cross-document main-frame navigation resets collected console errors.
+  wc.emit('console-message', { level: 'error', message: 'Old page error', lineNumber: 1, sourceId: 'old.js' })
+  assert.equal(manager.sync('a')[0].consoleErrors.length, 1)
+  wc.emit('did-start-navigation', { isMainFrame: true, isSameDocument: false })
+  assert.equal(manager.sync('a')[0].consoleErrors.length, 0)
+})
+
+test('preview emulation cleanly resets Bot CDP domains on hold() and absorbs debugger attach errors', async t => {
+  const { manager, views, changes } = fixture()
+  t.after(() => manager.dispose())
+  const entry = manager.create('a', { tabId: 'P2', url: 'http://localhost:5173' })
+  const wc = views[0].webContents
+
+  const socket = await openSocket(await manager.endpoint('a'))
+  t.after(() => socket.close())
+  await request(socket, 1, 'Target.attachToTarget', { targetId: entry.tabId, flatten: true })
+  await manager.operate('a', 'preview', { tabId: 'P2', options: { appearance: 'dark' } })
+  const detachesBefore = wc.debugger.detachCount
+  const cdpCallsBefore = wc.cdpCalls.length
+
+  // Holding the browser must detach to drop Bot CDP domains, then re-apply preview emulation cleanly.
+  await manager.hold('a', true)
+  await waitUntil(() => wc.cdpCalls.length > cdpCallsBefore, 'preview emulation was not re-applied after hold')
+  assert.ok(wc.debugger.detachCount > detachesBefore, 'hold must detach debugger to reset Bot CDP domains')
+  assert.deepEqual(wc.cdpCalls.at(-1), {
+    method: 'Emulation.setEmulatedMedia',
+    params: { features: [{ name: 'prefers-color-scheme', value: 'dark' }] },
+  })
+  assert.equal(manager.sync('a')[0].previewAppearance, 'dark')
+
+  // If debugger.attach throws (e.g. external DevTools open), preview degrades cleanly to system
+  // without unhandledRejection and still publishes authoritative state back to reconcile optimistic UI.
+  await manager.operate('a', 'preview', { tabId: 'P2', options: { appearance: 'system' } })
+  const changesBeforeFail = changes.length
+  wc.debugger.attach = () => { throw new Error('Debugger already attached') }
+  await assert.doesNotReject(() => manager.operate('a', 'preview', { tabId: 'P2', options: { appearance: 'light' } }))
+  assert.equal(manager.sync('a')[0].previewAppearance, 'system')
+  assert.equal(changes.slice(changesBeforeFail).at(-1)?.previewAppearance, 'system')
+
+  // When a Bot CDP session is attached and clearing emulated media fails, appearance stays truthful instead of reporting 'system'.
+  const wc2 = views[0].webContents
+  wc2.debugger.attach = () => { wc2.debugger.attached = true; wc2.debugger.attachCount += 1 }
+  await manager.hold('a', false)
+  const socket2 = await openSocket(await manager.endpoint('a'))
+  t.after(() => socket2.close())
+  await request(socket2, 1, 'Target.attachToTarget', { targetId: entry.tabId, flatten: true })
+  await manager.operate('a', 'preview', { tabId: 'P2', options: { appearance: 'dark' } })
+  const origSend = wc2.debugger.sendCommand
+  wc2.debugger.sendCommand = async (method, params) => {
+    if (method === 'Emulation.setEmulatedMedia' && params?.features?.length === 0) {
+      throw new Error('Emulation clear failed')
+    }
+    return origSend(method, params)
+  }
+  const changesBeforeClearFail = changes.length
+  await manager.operate('a', 'preview', { tabId: 'P2', options: { appearance: 'system' } })
+  assert.equal(manager.sync('a')[0].previewAppearance, 'dark')
+  assert.equal(changes.slice(changesBeforeClearFail).at(-1)?.previewAppearance, 'dark')
+
+  // Similarly, when Bot holds the CDP session and switching dark -> light fails, keep last confirmed 'dark'.
+  wc2.debugger.sendCommand = async (method, params) => {
+    if (method === 'Emulation.setEmulatedMedia' && params?.features?.[0]?.value === 'light') {
+      throw new Error('Emulation switch failed')
+    }
+    return origSend(method, params)
+  }
+  const changesBeforeSwitchFail = changes.length
+  await manager.operate('a', 'preview', { tabId: 'P2', options: { appearance: 'light' } })
+  assert.equal(manager.sync('a')[0].previewAppearance, 'dark')
+  assert.equal(changes.slice(changesBeforeSwitchFail).at(-1)?.previewAppearance, 'dark')
+
+  // While picking is active, before-input-event blocks page keyboard shortcuts at the Chromium host boundary,
+  // keeps blocking until the async cancel script settles, and swallows the Escape keyUp that followed Escape keyDown.
+  const executedScripts = []
+  let releaseCancel
+  wc2.executeJavaScript = async (script) => {
+    executedScripts.push(script)
+    await new Promise(resolve => { releaseCancel = resolve })
+    return true
+  }
+  await manager.operate('a', 'preview', { tabId: 'P2', options: { picking: true } })
+  let enterPrevented = false
+  wc2.emit('before-input-event', { preventDefault() { enterPrevented = true } }, { type: 'keyDown', key: 'Enter' })
+  assert.equal(enterPrevented, true)
+  let escPrevented = false
+  wc2.emit('before-input-event', { preventDefault() { escPrevented = true } }, { type: 'keyDown', key: 'Escape' })
+  assert.equal(escPrevented, true)
+  assert.ok(executedScripts.some(s => s.includes('__dsbPickerCancel')))
+  // Before cancel finishes, another key is still blocked.
+  let midCancelPrevented = false
+  wc2.emit('before-input-event', { preventDefault() { midCancelPrevented = true } }, { type: 'keyDown', key: ' ' })
+  assert.equal(midCancelPrevented, true)
+  releaseCancel()
+  await flushMicrotasks()
+  // The Escape keyUp paired with the cancelling keyDown is still swallowed.
+  let escUpPrevented = false
+  wc2.emit('before-input-event', { preventDefault() { escUpPrevented = true } }, { type: 'keyUp', key: 'Escape' })
+  assert.equal(escUpPrevented, true)
+  // After cancel settles and Escape keyUp is consumed, normal keys pass through untouched.
+  let normalPrevented = false
+  wc2.emit('before-input-event', { preventDefault() { normalPrevented = true } }, { type: 'keyDown', key: 'a' })
+  assert.equal(normalPrevented, false)
+
+  // Concurrent dark -> system appearance changes serialize so the trailing 'system' clears the dark override.
+  await manager.hold('a', true)
+  let releaseDark
+  const darkCalls = []
+  wc2.debugger.sendCommand = async (method, params) => {
+    darkCalls.push({ method, params })
+    if (method === 'Emulation.setEmulatedMedia' && params?.features?.[0]?.value === 'dark') {
+      await new Promise(resolve => { releaseDark = resolve })
+    }
+    return { method }
+  }
+  await manager.operate('a', 'preview', { tabId: 'P2', options: { appearance: 'system' } })
+  const pDark = manager.operate('a', 'preview', { tabId: 'P2', options: { appearance: 'dark' } })
+  await waitUntil(() => typeof releaseDark === 'function', 'dark emulation command did not start')
+  const pSys = manager.operate('a', 'preview', { tabId: 'P2', options: { appearance: 'system' } })
+  releaseDark()
+  await Promise.all([pDark, pSys])
+  assert.equal(manager.sync('a')[0].previewAppearance, 'system')
+  assert.deepEqual(darkCalls.at(-1), {
+    method: 'Emulation.setEmulatedMedia',
+    params: { features: [] },
+  })
+  assert.equal(wc2.debugger.attached, false)
+
+  // hold() interleaving with a newly queued switch back to 'system' must honor 'system' instead of restoring stale 'dark'.
+  await manager.hold('a', false)
+  const socket3 = await openSocket(await manager.endpoint('a'))
+  t.after(() => socket3.close())
+  await request(socket3, 1, 'Target.attachToTarget', { targetId: entry.tabId, flatten: true })
+  wc2.debugger.sendCommand = origSend
+  await manager.operate('a', 'preview', { tabId: 'P2', options: { appearance: 'dark' } })
+  let releaseSwitch
+  wc2.debugger.sendCommand = async (method, params) => {
+    if (method === 'Emulation.setEmulatedMedia' && params?.features?.[0]?.value === 'light') {
+      await new Promise(resolve => { releaseSwitch = resolve })
+    }
+    return origSend(method, params)
+  }
+  const pLight = manager.operate('a', 'preview', { tabId: 'P2', options: { appearance: 'light' } })
+  await waitUntil(() => typeof releaseSwitch === 'function', 'light command did not start')
+  const pBackSys = manager.operate('a', 'preview', { tabId: 'P2', options: { appearance: 'system' } })
+  const pHold = manager.hold('a', true)
+  releaseSwitch()
+  await Promise.all([pLight, pBackSys, pHold])
+  assert.equal(manager.sync('a')[0].previewAppearance, 'system')
+  assert.equal(wc2.debugger.attached, false)
+
+  // A stale failing light command must not wipe a newer queued dark intent before a subsequent hold().
+  await manager.hold('a', false)
+  const socket4 = await openSocket(await manager.endpoint('a'))
+  t.after(() => socket4.close())
+  await request(socket4, 1, 'Target.attachToTarget', { targetId: entry.tabId, flatten: true })
+  let rejectStaleLight
+  wc2.debugger.sendCommand = async (method, params) => {
+    if (method === 'Emulation.setEmulatedMedia' && params?.features?.[0]?.value === 'light') {
+      await new Promise((_resolve, reject) => { rejectStaleLight = reject })
+    }
+    return origSend(method, params)
+  }
+  const pStaleLight = manager.operate('a', 'preview', { tabId: 'P2', options: { appearance: 'light' } })
+  await waitUntil(() => typeof rejectStaleLight === 'function', 'stale light command did not start')
+  const pNewerDark = manager.operate('a', 'preview', { tabId: 'P2', options: { appearance: 'dark' } })
+  rejectStaleLight(new Error('stale light failed'))
+  await Promise.all([pStaleLight, pNewerDark])
+  assert.equal(manager.sync('a')[0].previewAppearance, 'dark')
+  const cdpBeforeHold4 = wc2.cdpCalls.length
+  await manager.hold('a', true)
+  await waitUntil(() => wc2.cdpCalls.length > cdpBeforeHold4, 'newer dark appearance was not restored after hold')
+  assert.equal(manager.sync('a')[0].previewAppearance, 'dark')
 })

@@ -108,7 +108,7 @@ function RiskConfirmDialog({ preset, busy, error, onConfirm, onCancel }) {
     portal: true,
     ariaLabelledBy: titleId,
     size: 'sm',
-    maskClassName: 'dsb-risk-layer',
+    variant: 'modal', layer: 'ALERT', scrim: 'dark',
     className: 'dsb-risk-dialog',
     closeOnBackdrop: !busy && !leaving,
     escapePriority: 30,

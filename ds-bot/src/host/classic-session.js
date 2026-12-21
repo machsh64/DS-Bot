@@ -170,7 +170,19 @@ async function traceFromEvents(rt, { sessionId, turn, step }, events) {
   }
   if (selected?.requestThroughSeq == null) return result
 
-  const { deriveEventMessage, foldSurface, foldRequestHeader } = await import('@deepseek-ai/dsh-session')
+  const sessionMod = await import('@deepseek-ai/dsh-session')
+  const { deriveEventMessage } = sessionMod
+  let foldSurface = sessionMod.foldSurface
+  let foldRequestHeader = sessionMod.foldRequestHeader
+  let canonicalHeader = sessionMod.canonicalHeader
+  if (typeof foldSurface !== 'function' || (typeof foldRequestHeader !== 'function' && typeof canonicalHeader !== 'function')) {
+    try {
+      const storeMod = await import('@deepseek-ai/dsh-session-store')
+      if (typeof foldSurface !== 'function') foldSurface = storeMod.foldSurface
+      if (typeof canonicalHeader !== 'function') canonicalHeader = storeMod.canonicalHeader
+    } catch {}
+  }
+  if (typeof foldSurface !== 'function') throw traceUnavailable()
   requireClassicSession(rt, sessionId)
   const prefix = events.slice(0, selected.requestThroughSeq + 1)
   let surface
@@ -178,17 +190,44 @@ async function traceFromEvents(rt, { sessionId, turn, step }, events) {
   try {
     const sessions = serviceOf(rt.ctx, 'sessions')
     surface = foldSurface(prefix, sessions?.messageProjections ?? [])
-    header = foldRequestHeader(prefix) ?? null
+    if (typeof foldRequestHeader === 'function') {
+      header = foldRequestHeader(prefix) ?? null
+    } else {
+      const request = prefix.findLast(event => event.type === 'request/header')
+      header = request === undefined ? null
+        : (typeof canonicalHeader === 'function' ? canonicalHeader(request.data.header) : (request.data?.header ?? null))
+    }
   } catch {
     throw traceUnavailable()
   }
   const messages = []
   let system = null
+  const activeSections = new Map()
   try {
     for (const seq of surface.nodes) {
       const event = prefix[seq]
       const message = deriveEventMessage(event, surface.projectedMessages)
-      if (event.type === 'system/message') system = message
+      if (event.type === 'system/message') {
+        const sections = message?.source?.sections
+        if (Array.isArray(sections) && Array.isArray(message?.content)) {
+          // DSH 0.3.0 emits incremental section updates and retirements (`contentIndex` omitted).
+          for (const sec of sections) {
+            if (typeof sec?.name !== 'string' || sec.name === '') continue
+            if (typeof sec.contentIndex === 'number') {
+              const block = message.content[sec.contentIndex]
+              if (block !== undefined) activeSections.set(sec.name, block)
+            } else {
+              activeSections.delete(sec.name)
+            }
+          }
+          system = activeSections.size > 0
+            ? { ...message, content: [...activeSections.values()] }
+            : null
+        } else {
+          activeSections.clear()
+          system = message
+        }
+      }
       if (message !== null) messages.push(message)
     }
   } catch {

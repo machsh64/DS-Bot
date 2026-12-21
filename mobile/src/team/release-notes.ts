@@ -15,10 +15,19 @@ export interface ReleaseNotesStorage {
   setItemAsync(key: string, value: string): Promise<void>
 }
 
+export interface MobileReleaseSponsorNote {
+  title: string
+  body: string
+  provider?: string
+  url?: string
+  ctaLabel?: string
+  setupLabel?: string
+}
+
 export interface MobileReleaseNotesEntry {
   version: string
   date?: string
-  notes: Record<string, { intro?: string; items: string[]; outro?: string } | string[] | undefined>
+  notes: Record<string, { intro?: string; items: string[]; outro?: string; sponsor?: MobileReleaseSponsorNote } | string[] | undefined>
 }
 
 export interface MobileReleaseNotesCheckResult {

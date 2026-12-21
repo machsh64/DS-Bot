@@ -769,10 +769,10 @@ test('BrowserView hides takeover bar in read-only mode, shows external-window no
   assert.match(textOf(roTree), /Import cookies/)
   roInst.unmount()
 
-  // 2. Sidebar-controlled built-in Playwright: shows takeover banner with Take over & Stop.
+  // 2. Sidebar-controlled built-in Bot Browser: shows takeover banner with Take over & Stop.
   const paneInst = h.mount(BrowserView, {
     bot, ownerId: bot.id, tabId: 'tab-1', leaving: false, landed: true, actions, useBrowserPages, hold: null,
-    browserSlot: { active: 'builtin:refs', activeName: 'Playwright (Refs)', controlsPane: true, windowMode: 'pane' },
+    browserSlot: { active: 'builtin:bot-browser', activeName: 'Bot Browser', controlsPane: true, windowMode: 'pane' },
   })
   const paneTree = paneInst.render()
   const paneBanner = allNodes(paneTree, n => n.props?.className === 'bt-browser-takeover')[0]
@@ -827,9 +827,11 @@ test('BrowserView hides takeover bar in read-only mode, shows external-window no
   assert.match(textOf(noSettingsTree), /My Ego opens in an external window, not this sidebar/)
   noSettingsInst.unmount()
 
-  // 6. browserPaneMode partial/missing fallbacks and custom controlsPane provider.
-  assert.equal(browserPaneMode(undefined).windowMode, 'readonly')
-  assert.equal(browserPaneMode(undefined).showTakeover, false)
+  // 6. browserPaneMode partial/missing fallbacks (defaults to built-in Bot Browser) and custom controlsPane provider.
+  assert.equal(browserPaneMode(undefined).active, 'builtin:bot-browser')
+  assert.equal(browserPaneMode(undefined).activeLabel, 'Bot Browser')
+  assert.equal(browserPaneMode(undefined).windowMode, 'pane')
+  assert.equal(browserPaneMode(undefined).showTakeover, true)
   assert.equal(browserPaneMode({ active: 'provider:custom-pane', controlsPane: true }).windowMode, 'pane')
   assert.equal(browserPaneMode({ active: 'provider:custom-pane', controlsPane: true }).isExternal, false)
   assert.equal(browserPaneMode({ active: 'dsh:dsh-ego-browser', activeName: 'My Ego', customName: true }).activeLabel, 'My Ego')

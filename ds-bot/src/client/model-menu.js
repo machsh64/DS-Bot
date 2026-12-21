@@ -3,15 +3,16 @@ import { createPortal } from 'react-dom'
 import { currentPart } from './text.js'
 import { CheckIcon, SlidersIcon, TerminalIcon } from './icons.js'
 import { BotMark } from './mark.js'
-import { KeyIcon, MaskedInput } from './secret-card.js'
-import { SPRING_POP, SPRING_SHAPE, SPRING_TAP, Segmented, spring, stepMenuFocus, useLinger } from './motion.js'
-import { hostText, t } from './i18n.js'
+import { KeyIcon } from './secret-card.js'
+import { SPRING_POP, SPRING_SHAPE, SPRING_SLIDE, SPRING_TAP, Segmented, spring, stepMenuFocus, useLinger } from './motion.js'
+import { t } from './i18n.js'
 import { botEngineOf, isEngineSwitch, isLocalRoute, modelsFor, routeOf } from './agent-routes.js'
 import { engineSwitchPatch } from './bot-draft.js'
 import { AgentLogo, EngineSwitchConfirm, LocalAgentMenuList, mergeLocalAgents, useLocalAgents } from './agent-cards.js'
 import { lruGet, lruSet } from './memo.js'
 import { Slider } from './ui/slider.js'
-import { ViewCard } from './ui/card.js'
+import { DeepView } from './ui/deep-view.js'
+import { DeepViewActions, DeepViewFields, DeepViewOptions, useCardAction } from './ui/deep-view-blocks.js'
 import { Collapse, useAnchoredMenu, useInlineMenu } from './ui/popover.js'
 
 export { Collapse, useAnchoredMenu, useInlineMenu }
@@ -607,9 +608,10 @@ function InlineModelMenu({ bot, roster, actions, run, wide = false, disabled = f
 
 // The card a Bot's chat opens on while the Bot has no model, or has one that is no
 // longer served. The first Main Bot greets the user only after a pick.
-export function ModelChoiceDock({ sessionId, useRoster, actions }) {
-  const roster = useRoster(value => value)
-  const bot = roster.byId[sessionId]
+export function ModelChoiceTail({ ctx }) {
+  const { sessionId, actions, use } = ctx
+  const roster = use.roster(value => value)
+  const bot = roster.byId?.[sessionId]
   const [busy, setBusy] = useState('')
   const [error, setError] = useState('')
   const shown = Boolean(bot) && currentPart(bot) === sessionId && roster.ready
@@ -633,7 +635,6 @@ export function ModelChoiceDock({ sessionId, useRoster, actions }) {
       .catch((failure) => { setError(failure?.message ?? String(failure)); void actions.refreshModels?.() })
       .finally(() => setBusy(''))
   }
-  // The pick reads as the Bot's own first message, with the choices as replies under it.
   const text = lost
     ? t('{model} is not available anymore. Pick another model for me.', { model: bot.model.split('/').slice(1).join('/') })
     : keyFor
@@ -641,63 +642,110 @@ export function ModelChoiceDock({ sessionId, useRoster, actions }) {
       : usable.length === 0
         ? t("Hi, I'm {name}. I don't have a model yet. How do you want to set one up?", { name: bot.name })
         : t("Hi, I'm {name}. Pick a model for me first. You can change it later in my details.", { name: bot.name })
-  const choices = usable.length === 0
-    ? setupChoices(actions).map(([label, run]) => h('button', { key: label, type: 'button', className: 'bt-model-chip', onClick: run }, label))
-    : [
-        ...groupModels(usable).map(([provider, list]) => h('div', { key: list[0].provider ?? provider, className: 'bt-model-choice-group', role: 'group', 'aria-label': provider },
-          h('div', { className: 'bt-model-choice-provider', 'aria-hidden': true }, provider),
-          h('div', { className: 'bt-model-choice-chips' }, list.map(model => h('button', {
-            key: model.ref, type: 'button', className: 'bt-model-chip', disabled: busy !== '', 'aria-busy': busy === model.ref || undefined,
-            'aria-label': `${model.name} · ${provider}`,
-            title: model.ref === roster.defaultModel ? `${model.ref} · ${t('Harness default')}` : model.ref,
-            onClick: () => pick(model.ref),
-          }, model.name, busy === model.ref ? h('span', { className: 'bt-model-spin', 'aria-label': t('Saving…') }) : null))))),
-        manage ? h('button', { key: 'manage', type: 'button', className: 'bt-model-chip bt-model-chip-quiet', onClick: manage }, h(SlidersIcon), t('Manage models')) : null,
-      ]
-  return h('div', { className: 'bt-model-dock' },
-    h('div', { className: 'bt-astack', 'data-lead': '' },
-      h('div', { className: 'bt-msg' },
-        h('div', { className: 'bt-msg-line' },
-          h(BotMark, { bot, size: 22 }),
-          h('div', { className: 'bt-bubble' }, text)))),
-    keyFor
-      ? h(ModelKeyCard, { key: keyFor.provider, model: keyFor, actions })
-      : h('div', { className: 'bt-model-chips', role: 'group', 'aria-label': t('Choose a model') }, choices),
-    error ? h('div', { className: 'bt-secret-error bt-model-error', role: 'alert' }, error) : null)
+
+  if (keyFor) {
+    return h('div', { className: 'bt-q-inline' },
+      h(ModelKeyCard, {
+        key: keyFor.provider,
+        model: keyFor,
+        actions,
+        icon: h(BotMark, { bot, size: 22 }),
+        detail: text,
+      }))
+  }
+
+  const body = usable.length === 0
+    ? h(DeepViewOptions, {
+        keys: false,
+        ariaLabel: t('Choose a model'),
+        options: setupChoices(actions).map(([label, run]) => ({ key: label, label, run })),
+        onPick: (_val, option) => option.run?.(),
+      })
+    : h('div', { className: 'bt-model-choice-groups' },
+        h(DeepViewOptions, {
+          keys: false,
+          ariaLabel: t('Choose a model'),
+          groups: groupModels(usable).map(([provider, list]) => ({
+            key: list[0].provider ?? provider,
+            label: provider,
+            options: list.map(model => ({
+              key: model.ref,
+              value: model.ref,
+              label: model.name,
+              ariaLabel: `${model.name} · ${provider}`,
+              title: model.ref === roster.defaultModel ? `${model.ref} · ${t('Harness default')}` : model.ref,
+              disabled: busy !== '',
+              busy: busy === model.ref,
+              trailing: busy === model.ref
+                ? h('span', { className: 'bt-model-spin', 'aria-label': t('Saving…') })
+                : model.ref === roster.defaultModel
+                  ? h('span', { className: 'bt-q-badge' }, t('Default'))
+                  : null,
+            })),
+          })),
+          onPick: ref => pick(ref),
+          trailingRow: manage
+            ? h('button', { type: 'button', className: 'bt-q-opt bt-model-manage-opt', onClick: manage },
+                h('span', { className: 'bt-q-opt-ico', 'aria-hidden': true }, h(SlidersIcon)),
+                h('span', { className: 'bt-q-body' }, h('span', { className: 'bt-q-label' }, t('Manage models'))))
+            : null,
+        }))
+
+  return h('div', { className: 'bt-q-inline' },
+    h(DeepView, {
+      wide: true,
+      className: 'bt-model-choice',
+      icon: h(BotMark, { bot, size: 22 }),
+      title: text,
+      busy: busy !== '',
+      error,
+    }, body))
 }
 
 const DEEPSEEK_KEYS_URL = 'https://platform.deepseek.com/api_keys'
 
 // The provider's API key, saved through the host; once it is set, the provider's
 // models become the choices. `onSaved` runs once the host took the key.
-export function ModelKeyCard({ model, actions, onSaved }) {
+export function ModelKeyCard({ model, actions, onSaved, icon = null, detail = null }) {
   const [value, setValue] = useState('')
-  const [busy, setBusy] = useState(false)
-  const [error, setError] = useState('')
   const label = t('{provider} API key', { provider: model.providerName ?? model.provider })
+  const { busy, error, run } = useCardAction(
+    () => actions.setProviderKey(model.provider, value),
+    { onSuccess: () => { setValue(''); onSaved?.() } },
+  )
   const ready = value.trim() !== '' && !busy
-  const save = () => {
-    if (!ready) return
-    setBusy(true)
-    setError('')
-    void Promise.resolve(actions.setProviderKey(model.provider, value))
-      .then(() => { setValue(''); onSaved?.() }, failure => setError(hostText(failure?.message ?? String(failure))))
-      .finally(() => setBusy(false))
-  }
+  const save = () => { if (ready) void run() }
   const official = model.provider === 'deepseek-official'
-  return h(ViewCard, {
-    wrap: false,
+  return h(DeepView, {
     className: 'bt-model-key',
     ariaLabel: label,
     busy,
-    icon: h(KeyIcon),
+    icon: icon ?? h(KeyIcon),
     title: label,
+    detail,
     error,
-    footer: h('div', { className: 'bt-q-foot' },
-      actions.openModels ? h('button', { type: 'button', className: 'bt-q-btn bt-model-key-other', onClick: actions.openModels }, t('Another provider')) : null,
-      h('button', { type: 'button', className: 'bt-q-submit', disabled: !ready, onClick: save }, busy ? t('Saving…') : t('Save'))),
+    footer: h(DeepViewActions, {
+      start: actions.openModels
+        ? h('button', { type: 'button', className: 'bt-q-btn', onClick: actions.openModels }, t('Another provider'))
+        : null,
+      actions: [
+        { key: 'save', label: busy ? t('Saving…') : t('Save'), variant: 'primary', disabled: !ready, onClick: save },
+      ],
+    }),
   },
-  h('label', { className: 'bt-q-field bt-secret-field' }, h(MaskedInput, { value, onChange: setValue, onEnter: save, label, autoFocus: true })),
+  h(DeepViewFields, {
+    busy,
+    onSubmit: save,
+    fields: [{
+      id: 'api-key',
+      kind: 'secret',
+      ariaLabel: label,
+      placeholder: label,
+      value,
+      autoFocus: true,
+      onChange: setValue,
+    }],
+  }),
   official ? h('div', { className: 'bt-model-key-help' },
     h('a', { className: 'bt-model-key-link', href: DEEPSEEK_KEYS_URL, target: '_blank', rel: 'noopener noreferrer' }, t('Create a key on the DeepSeek platform ↗')),
     h('span', { className: 'bt-model-key-note' }, t('The API is billed by usage; the account needs a balance first.'))) : null)
@@ -719,12 +767,12 @@ function setupChoices(actions) {
 
 // The shell's own DeepSeek sign-in dialog, borrowed from its account plugin: the
 // plugin's model sign-in entry renders here with the plugin's own operations.
-export function DeepSeekSignIn({ useUi, actions }) {
+export function DeepSeekSignIn({ useUi, actions, ...standardProps }) {
   const open = useUi(state => state.signIn)
   const [shown, leaving] = useLinger(open, 160)
   const entry = shown ? actions.signInEntry?.() : null
   if (!entry) return null
-  return h(SignInHost, { key: shown, entry, actions, leaving })
+  return h(SignInHost, { key: shown, entry, actions, leaving, standardProps })
 }
 
 function makeSourceHook(source) {
@@ -733,11 +781,21 @@ function makeSourceHook(source) {
   }
 }
 
-function SignInHost({ entry, actions, leaving = false }) {
+const useFallbackSignInTheme = (sel) => {
+  const id = typeof document !== 'undefined' && document.body?.hasAttribute?.('data-ds-dark-theme') ? 'dark' : 'light'
+  const snap = { active: { id, colorScheme: id }, preference: id }
+  return typeof sel === 'function' ? sel(snap) : snap
+}
+
+function SignInHost({ entry, actions, leaving = false, standardProps = {} }) {
   const [ops] = useState(() => entry.inject?.() ?? {})
   const close = () => actions.closeSignIn()
-  const [hooks] = useState(() => ({ useAccount: makeSourceHook(ops.hooks.account), useTheme: makeSourceHook(ops.hooks.theme) }))
+  const [hooks] = useState(() => ({
+    ...(ops.hooks?.account ? { useAccount: makeSourceHook(ops.hooks.account) } : {}),
+    useTheme: ops.hooks?.theme ? makeSourceHook(ops.hooks.theme) : (standardProps.useTheme ?? useFallbackSignInTheme),
+  }))
   return h(entry.component, {
+    ...standardProps,
     ...ops,
     ...hooks,
     leaving,
@@ -797,7 +855,7 @@ export const MODEL_CSS = `
 .bt-menu.bt-model-inline-menu{position:static;z-index:auto;min-width:0;margin-top:4px;background:var(--bt-card);-webkit-backdrop-filter:none;backdrop-filter:none;border:0;box-shadow:inset 0 0 0 1px var(--bt-line);animation:none}
 .bt-model-inline-menu .bt-model-scroll{max-height:min(280px,45vh)}
 .bt-model-confirm{padding-top:8px}
-.bt-collapse{display:grid;grid-template-rows:0fr;transition:${spring(SPRING_SHAPE, 'grid-template-rows')}}
+.bt-collapse{display:grid;grid-template-rows:0fr;transition:${spring(SPRING_SLIDE, 'grid-template-rows')}}
 .bt-collapse[data-open]{grid-template-rows:1fr}
 .bt-collapse:not([data-open]){pointer-events:none}
 .bt-collapse-in{min-height:0;overflow:hidden}
@@ -839,31 +897,16 @@ menus use, with the menu item's hover, focus ring and a caret that points at the
 .bt-model-tick{flex:none;width:16px;height:16px;display:inline-flex;color:var(--bt-ink-2)}
 .bt-model-tick svg{animation:bt-check-pop ${SPRING_POP.duration}ms ${SPRING_POP.easing} 60ms backwards}
 .bt-model-none{padding:8px;font-size:13px;line-height:18px;color:var(--bt-ink-2)}
-/* DSH centers the message column inside its scroll padding, which can sit a few px off this dock's center; the side shadows keep the band over the column's edges. */
-.bt-model-dock{width:100%;max-width:var(--bt-chat-w,748px);margin:0 auto;display:flex;flex-direction:column;align-items:flex-start;gap:8px;padding:0 0 10px;box-sizing:border-box;background:var(--bt-main);box-shadow:-12px 0 0 var(--bt-main),12px 0 0 var(--bt-main);animation:bt-model-in ${SPRING_POP.duration}ms ${SPRING_POP.easing} backwards}
-/* The scroll box clips at its padding edge, so 3px of padding keeps the chips' focus rings visible; the negative margins cancel it so the chips stay in place. */
-.bt-model-chips{display:flex;flex-wrap:wrap;gap:6px;box-sizing:border-box;padding:3px;margin:-3px 0 -3px 27px;max-width:min(566px,calc(100% - 27px));max-height:min(246px,calc(36vh + 6px));max-height:min(246px,calc(36dvh + 6px));overflow-y:auto;scrollbar-width:thin}
-.bt-model-choice-group{display:flex;flex-direction:column;gap:6px;width:100%;min-width:0}
-.bt-model-choice-provider{padding-top:4px;font-size:12px;line-height:16px;font-weight:500;color:var(--bt-ink-2);overflow-wrap:anywhere}
-.bt-model-choice-chips{display:flex;flex-wrap:wrap;gap:6px}
-.bt-model-chip{display:inline-flex;align-items:center;gap:6px;min-height:30px;padding:5px 12px;border:.5px solid var(--bt-line-2);border-radius:999px;background:var(--bt-card);color:var(--bt-ink);font:inherit;font-size:13px;line-height:18px;cursor:pointer;transition:background-color .12s ease,border-color .12s ease}
-.bt-model-chip:hover:not(:disabled){background:var(--bt-hover)}
-.bt-model-chip:focus-visible{outline:2px solid var(--bt-accent);outline-offset:1px}
-.bt-model-chip-quiet{color:var(--bt-ink-2)}
-.bt-model-chip svg{width:14px;height:14px}
-.bt-model-chip:disabled{cursor:default}
-.bt-model-chip:disabled:not([aria-busy]){opacity:.5}
-.bt-model-error{margin-left:30px}
-.bt-q.bt-model-key{margin:0 0 0 30px;width:min(480px,calc(100% - 30px));gap:10px}
+.bt-model-choice-groups{max-height:min(280px,38dvh);overflow-y:auto;scrollbar-width:thin;padding:0 8px;margin:0 -8px}
+.bt-model-manage-opt .bt-q-label{color:var(--bt-ink-2)}
+.bt-q.bt-model-key{gap:10px}
 .bt-model-key .bt-card-icon svg{width:16px;height:16px}
 .bt-model-key .bt-q-foot{margin-top:2px}
 .bt-model-key-help{display:flex;flex-direction:column;gap:2px;font-size:12px;line-height:17px;color:var(--bt-ink-2)}
 .bt-model-key-link{align-self:flex-start;color:var(--bt-ink);text-decoration:underline;text-decoration-color:var(--bt-line-2);text-underline-offset:2px}
 .bt-model-key-link:hover{text-decoration-color:currentColor}
 .bt-model-key-link:focus-visible{outline:2px solid var(--bt-accent);outline-offset:1px;border-radius:4px}
-.bt-model-key-other{margin-right:auto}
-@keyframes bt-model-in{from{opacity:0;transform:translateY(6px)}}
 .bt-model-spin{flex:none;width:14px;height:14px;border-radius:50%;border:1.5px solid var(--bt-line-2);border-top-color:var(--bt-ink-2);animation:bt-model-spin .7s linear infinite}
 @keyframes bt-model-spin{to{transform:rotate(360deg)}}
-@media (prefers-reduced-motion:reduce){.bt-collapse{transition:none}.bt-model-dock{animation:none}.bt-model-spin{animation-duration:2s}.bt-model-caret,.bt-effort-fill,.bt-effort-knob{transition:none}.bt-model-tick svg{animation:none}}
+@media (prefers-reduced-motion:reduce){.bt-collapse{transition:none}.bt-model-spin{animation-duration:2s}.bt-model-caret,.bt-effort-fill,.bt-effort-knob{transition:none}.bt-model-tick svg{animation:none}}
 `

@@ -274,7 +274,11 @@ test('DS Bot settings IA keeps common items promoted, technical diagnostics defa
   const shellSrc = readFileSync(join(REPO_ROOT, 'ds-bot/src/client/settings-shell.js'), 'utf8')
   const pluginsPageSrc = readFileSync(join(REPO_ROOT, 'ds-bot/src/client/plugins-page.js'), 'utf8')
   const bridgeSrc = readFileSync(join(REPO_ROOT, 'app/ui/src/engine-settings-bridge.js'), 'utf8')
-  const engineSrc = readFileSync(join(REPO_ROOT, 'app/ui/src/engine-settings.js'), 'utf8')
+  const engineDir = join(REPO_ROOT, 'app/ui/src/engine-settings')
+  const engineSrc = [
+    readFileSync(join(REPO_ROOT, 'app/ui/src/engine-settings.js'), 'utf8'),
+    ...readdirSync(engineDir).filter(name => name.endsWith('.js')).sort().map(name => readFileSync(join(engineDir, name), 'utf8')),
+  ].join('\n')
 
   // 1. Account is promoted to the main rail above General and excluded from the bottom Engine section.
   const accountIdx = settingsSrc.indexOf("id: 'account'")

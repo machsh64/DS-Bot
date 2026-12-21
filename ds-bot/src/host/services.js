@@ -48,3 +48,62 @@ export function unwrapService(service) {
     return service
   }
 }
+
+const sessionInboxFlushState = new WeakMap()
+
+export function markSessionInboxDirty(session) {
+  if (session === null || typeof session !== 'object') return false
+  const key = unwrapService(session)
+  let entry = sessionInboxFlushState.get(key)
+  if (entry === undefined) {
+    entry = { dirtyGen: 0, flushedGen: 0, inFlight: undefined }
+    sessionInboxFlushState.set(key, entry)
+  }
+  entry.dirtyGen += 1
+  return true
+}
+
+// Per-session durability barrier for in-memory inbox mutations (e.g., removing
+// cancelled relays or tool-job notices, or `agent.cancel` clearing the inbox,
+// before acknowledging stop). Tracks a monotonic dirty generation vs. durably
+// flushed generation so overlapping stop calls join an in-flight flush and
+// retries after a failed/false flush re-run `sessions.flush(session)` even
+// though the item is already gone from memory.
+export async function ensureSessionInboxFlushed(ctx, session, { markDirty = false, label = 'session inbox' } = {}) {
+  if (session === null || typeof session !== 'object') return false
+  const sessions = serviceOf(ctx, 'sessions')
+  if (typeof sessions?.flush !== 'function') return false
+  const key = unwrapService(session)
+  let entry = sessionInboxFlushState.get(key)
+  if (entry === undefined) {
+    if (!markDirty) return false
+    entry = { dirtyGen: 0, flushedGen: 0, inFlight: undefined }
+    sessionInboxFlushState.set(key, entry)
+  }
+  if (markDirty) entry.dirtyGen += 1
+  const neededGen = entry.dirtyGen
+  while (entry.flushedGen < neededGen) {
+    if (entry.inFlight !== undefined) {
+      await entry.inFlight
+      continue
+    }
+    const attemptGen = entry.dirtyGen
+    let settled = false
+    let run
+    run = (async () => {
+      try {
+        const flushed = await sessions.flush(session)
+        if (flushed === false) {
+          throw new Error(`flushing ${label} failed`)
+        }
+        if (attemptGen > entry.flushedGen) entry.flushedGen = attemptGen
+      } finally {
+        settled = true
+        if (run !== undefined && entry.inFlight === run) entry.inFlight = undefined
+      }
+    })()
+    if (!settled) entry.inFlight = run
+    await run
+  }
+  return true
+}

@@ -9,13 +9,26 @@
 //   - buildCompactDigest: deterministic fallback compaction digest for local CLIs
 //   - buildFallbackContext: non-forked background task recent-context summary
 //   - formatOwnChatBrief: private-chat brief injected into a fresh group session
-import { REPLY_KIND } from './constants.js'
+import { REPLY_KIND, VAULT_SHELL_TOOL } from './constants.js'
 import { isContextOnlyMessage } from './context-messages.js'
 import { utf8Bytes } from './handoff-budget.js'
 import { clip as clipText, estimateTokens as defaultEstimateTokens, textOf } from './text.js'
 
-const DEFAULT_TOOL_SKIP = new Set(['ask_user', 'show_view', 'request_secret', 'group_relay'])
+const DEFAULT_TOOL_SKIP = new Set(['ask_user', 'show_view', 'request_secret', 'group_relay', VAULT_SHELL_TOOL])
 const DEFAULT_TOOL_ARG_KEYS = ['path', 'file_path', 'file', 'target', 'command', 'cmd', 'query', 'pattern', 'url', 'to', 'task', 'topic', 'dir', 'cwd', 'title']
+
+// Preserves both the start (context/request) and end (final conclusions/user corrections)
+// of long messages so handoff and checkpoint packs never chop off critical tail instructions.
+export function clipHeadTail(text, max, note) {
+  const s = String(text ?? '')
+  if (s.length <= max) return s
+  if (max <= 120) return clipText(s, max, note)
+  const marker = note ? `\n[… middle omitted; ${note} …]\n` : '\n[… middle omitted …]\n'
+  const keep = Math.max(40, max - marker.length)
+  const head = Math.ceil(keep * 0.65)
+  const tail = keep - head
+  return `${s.slice(0, head)}${marker}${s.slice(s.length - tail)}`
+}
 
 export function normalizeSingleLine(text, maxChars = 1_000) {
   const flat = String(text ?? '').replace(/\s+/g, ' ').trim()
@@ -106,7 +119,7 @@ export async function buildHandoffPack({
   group = false,
   number = 1,
   clock = () => '',
-  clip = clipText,
+  clip = clipHeadTail,
   estimateTokens = defaultEstimateTokens,
 }) {
   const recent = []
@@ -153,7 +166,7 @@ export async function buildCheckpointPack({
   includeRecent = false,
   tailText = '',
   clock = () => '',
-  clip = clipText,
+  clip = clipHeadTail,
   estimateTokens = defaultEstimateTokens,
   read,
   onKept,

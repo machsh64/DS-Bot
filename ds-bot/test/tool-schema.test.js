@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { z } from 'zod'
-import { Request as CuaRequest, SystemPointerRequest as CuaSystemPointerRequest } from '@deepseek-ai/dsh-cua/protocol'
+import * as cuaProtocol from '@deepseek-ai/dsh-cua/protocol'
+const CuaRequest = cuaProtocol.Request
+const CuaSystemPointerRequest = cuaProtocol.SystemInputRequest ?? cuaProtocol.SystemPointerRequest
 import { inlineToolSchemaRefs, plainToolSchema } from '../src/host/tool-schema.js'
 
 // The schema public#1508 reported from an MCP connector: a union with no type of its

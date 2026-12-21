@@ -245,3 +245,82 @@ test('hasActiveTodos filters malformed entries and hides all-completed lists', (
   assert.equal(hasActiveTodos([{ content: 'Next', status: 'pending' }]), true)
   assert.equal(hasActiveTodos([{ content: 'Now', status: 'in_progress' }]), true)
 })
+
+test('HeaderPill member-work pod expands/collapses cleanly, yields immediately to approval/goal, and never flashes across sessionId changes', () => {
+  const { exports: { HeaderPill }, expand, findAll } = createRenderer()
+  const roster = {
+    byId: {
+      a: { id: 'a', name: 'Anvil', sessionId: 'a' },
+      b: { id: 'b', name: 'Flint', sessionId: 'b' },
+    },
+    roomsById: {
+      r1: { id: 'r1', name: 'Ops', members: ['a', 'b'] },
+      r2: { id: 'r2', name: 'Docs', members: ['a', 'b'] },
+    },
+    bots: [],
+    exchangeTurns: {},
+    questions: {},
+  }
+  const closedCalls = []
+  const baseProps = (sessionId, work, ui = {}) => ({
+    sessionId,
+    useRoster: hook(roster),
+    useSessions: hook({ byId: {} }),
+    useSessionStatus: hook(new Map()),
+    useSession: hook({}),
+    useActivity: hook({}),
+    useMemoryNews: hook({}),
+    useTurnClock: hook({}),
+    useUi: hook(ui),
+    useLive: hook({}),
+    useWork: hook(work),
+    useComputer: hook({ asks: {} }),
+    actions: {
+      beginVisit: () => {},
+      endVisit: () => {},
+      closeApproval: () => closedCalls.push('closeApproval'),
+      closeGoal: () => closedCalls.push('closeGoal'),
+      openSession: () => {},
+      openGroupActivity: () => {},
+      showDetails: () => {},
+    },
+  })
+  const twoWorkers = {
+    bots: {},
+    rooms: {
+      r1: [{ botId: 'a', since: 1, tool: 'write' }, { botId: 'b', since: 2, tool: 'pwsh' }],
+      r2: [{ botId: 'a', since: 3, tool: 'write' }, { botId: 'b', since: 4, tool: 'pwsh' }],
+    },
+    approvals: [{ id: 'ap1', botId: 'a', roomId: 'r1', tool: 'bash', answerable: true, at: 5 }],
+  }
+  const twoWorkersNoApv = { ...twoWorkers, approvals: [] }
+
+  // 1. Expand member-work pod in r1 (2 workers).
+  let tree = expand({ type: HeaderPill, props: baseProps('r1', twoWorkersNoApv), children: [] })
+  const bar = findAll(tree, n => String(n.props?.className ?? '').includes('bt-mw-island-bar'))[0]
+  assert.ok(bar)
+  assert.equal(bar.props['aria-expanded'], false)
+  bar.props.onClick()
+  tree = expand({ type: HeaderPill, props: baseProps('r1', twoWorkersNoApv), children: [] })
+  assert.equal(findAll(tree, n => String(n.props?.className ?? '').includes('bt-mw-island-panel')).length, 1)
+
+  // 2. Switching sessionId to r2 must NOT flash open on the first render before effects run.
+  tree = expand({ type: HeaderPill, props: baseProps('r2', twoWorkersNoApv), children: [] })
+  assert.equal(findAll(tree, n => String(n.props?.className ?? '').includes('bt-mw-island-panel')).length, 0)
+
+  // 3. Yield immediately on the same render when approvalOpen becomes true (no 1-frame double-morph).
+  tree = expand({ type: HeaderPill, props: baseProps('r1', twoWorkersNoApv, { approvalOpen: 'r1' }), children: [] })
+  assert.equal(findAll(tree, n => String(n.props?.className ?? '').includes('bt-mw-island-panel')).length, 0)
+
+  // 4. Clicking member-work while approvalOpen is true calls closeApproval cleanly outside render.
+  const barWhileApv = findAll(tree, n => String(n.props?.className ?? '').includes('bt-mw-island-bar'))[0]
+  barWhileApv.props.onClick()
+  assert.deepEqual(closedCalls, ['closeApproval'])
+
+  // 5. Dropping from 2 workers to 1 collapses panel and switches back to non-expandable direct click.
+  const oneWorker = { bots: {}, rooms: { r1: [{ botId: 'a', since: 1, tool: 'write' }] }, approvals: [] }
+  tree = expand({ type: HeaderPill, props: baseProps('r1', oneWorker), children: [] })
+  assert.equal(findAll(tree, n => String(n.props?.className ?? '').includes('bt-mw-island-panel')).length, 0)
+  const singleBar = findAll(tree, n => String(n.props?.className ?? '').includes('bt-mw-island-bar'))[0]
+  assert.equal(singleBar.props['aria-expanded'], undefined)
+})

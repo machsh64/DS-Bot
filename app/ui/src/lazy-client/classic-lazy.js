@@ -1,32 +1,149 @@
 // Desktop-only lazy wrappers for Classic Agent UI modules so Bot-mode cold start never
 // downloads or parses classic-sidebar, classic-controls, classic-questions, or tool views.
-import { createElement as h, Suspense, useRef } from 'react'
-import { createChunkLoader, createRetryableLazy } from '../retryable-lazy.js'
-export { FEEDBACK_CATEGORIES, feedbackErrorMessage, useSessionFeedback } from '../classic-feedback-state.js'
+import { createElement as h, Suspense, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
+import { probeClassicPlan, probeClassicQuestion } from '../../../../ds-bot/src/client/request-registry.js'
+import { createChunkLoader, createLazyGate, createLazyPass, createRetryableLazy } from '../retryable-lazy.js'
+
+const loadClassicFeedbackStateChunk = createChunkLoader(
+  () => import('../classic-feedback-state.js'),
+  'classic-feedback-state',
+)
+let cachedFeedbackState = null
+let inflightFeedbackState = null
+function loadClassicFeedbackState() {
+  if (cachedFeedbackState) return Promise.resolve(cachedFeedbackState)
+  if (!inflightFeedbackState) {
+    inflightFeedbackState = loadClassicFeedbackStateChunk(0)
+      .catch(() => loadClassicFeedbackStateChunk(1))
+      .then((mod) => { cachedFeedbackState = mod; return mod })
+      .finally(() => { inflightFeedbackState = null })
+  }
+  return inflightFeedbackState
+}
+
+export function useSessionFeedback(sessionId, enabled) {
+  const [available, setAvailable] = useState(false)
+  const [items, setItems] = useState(() => new Map())
+  const [pendingIds, setPendingIds] = useState(() => new Set())
+  const itemsRef = useRef(items)
+  itemsRef.current = items
+  const queuesRef = useRef(new Map())
+  const sessionRef = useRef(sessionId)
+  sessionRef.current = sessionId
+
+  useEffect(() => {
+    setItems(new Map())
+    setPendingIds(new Set())
+    queuesRef.current.clear()
+    if (!enabled || !sessionId) {
+      setAvailable(false)
+      return undefined
+    }
+    let alive = true
+    void loadClassicFeedbackState()
+      .then(mod => mod.listSessionFeedbackRpc(sessionId))
+      .then((res) => {
+        if (!alive) return
+        setAvailable(res.available)
+        setItems(res.items)
+      })
+      .catch(() => { if (alive) setAvailable(false) })
+    return () => { alive = false }
+  }, [sessionId, enabled])
+
+  const enqueue = useCallback((messageId, fn) => {
+    const prev = queuesRef.current.get(messageId) ?? Promise.resolve()
+    const run = prev.catch(() => {}).then(async () => {
+      setPendingIds(set => new Set(set).add(messageId))
+      try {
+        return await fn()
+      } finally {
+        if (sessionRef.current === sessionId) {
+          setPendingIds((set) => {
+            const next = new Set(set)
+            next.delete(messageId)
+            return next
+          })
+        }
+      }
+    })
+    queuesRef.current.set(messageId, run)
+    return run
+  }, [sessionId])
+
+  const submit = useCallback((messageId, payload) => enqueue(messageId, async () => {
+    const mod = await loadClassicFeedbackState()
+    const current = itemsRef.current.get(messageId) ?? null
+    const outcome = await mod.submitSessionFeedbackRpc(sessionId, messageId, payload, current)
+    if (sessionRef.current !== sessionId) return { ok: false, stale: true }
+    if (outcome.ok && outcome.item) {
+      setItems((prev) => { const next = new Map(prev); next.set(messageId, outcome.item); return next })
+    } else if (outcome.code === 'version-conflict') {
+      setItems((prev) => {
+        const next = new Map(prev)
+        if (outcome.current) next.set(messageId, outcome.current)
+        else next.delete(messageId)
+        return next
+      })
+    }
+    return outcome
+  }), [sessionId, enqueue])
+
+  const retract = useCallback((messageId) => enqueue(messageId, async () => {
+    const mod = await loadClassicFeedbackState()
+    const current = itemsRef.current.get(messageId) ?? null
+    const outcome = await mod.retractSessionFeedbackRpc(sessionId, messageId, current)
+    if (sessionRef.current !== sessionId) return { ok: false, stale: true }
+    if (outcome.ok && outcome.absent) {
+      setItems((prev) => { const next = new Map(prev); next.delete(messageId); return next })
+    } else if (outcome.code === 'version-conflict') {
+      setItems((prev) => {
+        const next = new Map(prev)
+        if (outcome.current) next.set(messageId, outcome.current)
+        else next.delete(messageId)
+        return next
+      })
+    }
+    return outcome
+  }), [sessionId, enqueue])
+
+  return useMemo(
+    () => ({ available, items, pendingIds, submit, retract }),
+    [available, items, pendingIds, submit, retract],
+  )
+}
 
 const loadClassicSidebar = createChunkLoader(
   () => import('../classic-sidebar.js'),
-  /\/classic-sidebar(?:-[^/?#]+)?\.js(?:$|[?#])/i,
+  'classic-sidebar',
 )
 const loadClassicControls = createChunkLoader(
   () => import('../classic-controls.js'),
-  /\/classic-controls(?:-[^/?#]+)?\.js(?:$|[?#])/i,
+  'classic-controls',
 )
 const loadClassicQuestions = createChunkLoader(
   () => import('../classic-questions.js'),
-  /\/classic-questions(?:-[^/?#]+)?\.js(?:$|[?#])/i,
+  'classic-questions',
 )
-const loadComputerToolView = createChunkLoader(
-  () => import('../browser-computer-tool-views.js'),
-  /\/browser-computer-tool-views(?:-[^/?#]+)?\.js(?:$|[?#])/i,
-)
-const loadClassicGoalIsland = createChunkLoader(
-  () => import('../classic-goal-island.js'),
-  /\/classic-goal-island(?:-[^/?#]+)?\.js(?:$|[?#])/i,
+const loadClassicSessionUi = createChunkLoader(
+  () => import('../classic-session-ui.js'),
+  'classic-session-ui',
 )
 const loadClassicFeedback = createChunkLoader(
   () => import('../classic-feedback.js'),
-  /\/classic-feedback(?:-[^/?#]+)?\.js(?:$|[?#])/i,
+  'classic-feedback',
+)
+const loadClassicGoalIsland = createChunkLoader(
+  () => import('../classic-goal-island.js'),
+  'classic-goal-island',
+)
+const loadSubagentViewer = createChunkLoader(
+  () => import('../subagent-viewer.js'),
+  'subagent-viewer',
+)
+const loadComputerToolView = createChunkLoader(
+  () => import('../browser-computer-tool-views.js'),
+  'browser-computer-tool-views',
 )
 
 const LazyClassicSidebar = createRetryableLazy(loadClassicSidebar, m => m.ClassicSidebar)
@@ -34,15 +151,16 @@ const LazyClassicHeader = createRetryableLazy(loadClassicSidebar, m => m.Classic
 const LazyAgentEmptyHero = createRetryableLazy(loadClassicSidebar, m => m.AgentEmptyHero)
 const LazyClassicControls = createRetryableLazy(loadClassicControls, m => m.ClassicControls)
 const LazyContextMeter = createRetryableLazy(loadClassicControls, m => m.ContextMeter)
-const LazyClassicPlanReviewDock = createRetryableLazy(loadClassicQuestions, m => m.ClassicPlanReviewDock)
-const LazyClassicQuestionDock = createRetryableLazy(loadClassicQuestions, m => m.ClassicQuestionDock)
-const LazyComputerToolView = createRetryableLazy(loadComputerToolView, m => m.ComputerToolView)
-const LazyClassicGoalIslandPod = createRetryableLazy(loadClassicGoalIsland, m => m.ClassicGoalIslandPod)
+const LazyClassicPlanReviewTail = createRetryableLazy(loadClassicQuestions, m => m.ClassicPlanReviewTail)
+const LazyClassicQuestionTail = createRetryableLazy(loadClassicQuestions, m => m.ClassicQuestionTail)
+const LazyClassicSessionBar = createRetryableLazy(loadClassicSessionUi, m => m.ClassicSessionBar)
+const LazyClassicPromptTrace = createRetryableLazy(loadClassicSessionUi, m => m.ClassicPromptTrace)
+const LazyClassicStatsFooter = createRetryableLazy(loadClassicSessionUi, m => m.ClassicStatsFooter)
 const LazyClassicFeedbackActions = createRetryableLazy(loadClassicFeedback, m => m.ClassicFeedbackActions)
-const LazyClassicFeedbackDialog = createRetryableLazy(loadClassicFeedback, m => m.ClassicFeedbackDialog)
-const LazyClassicSessionFeedbackDialog = createRetryableLazy(loadClassicFeedback, m => m.ClassicSessionFeedbackDialog)
+const LazyClassicGoalIslandPod = createRetryableLazy(loadClassicGoalIsland, m => m.ClassicGoalIslandPod)
+const LazySubagentLineageBar = createRetryableLazy(loadSubagentViewer, m => m.SubagentLineageBar)
 
-export const isComputerToolName = name => name === 'cua' || name === 'computer_handoff' || String(name ?? '').startsWith('cua_driver_native__')
+export const isComputerToolName = name => name === 'cua' || name === 'cua_run_code' || name === 'computer_handoff' || String(name ?? '').startsWith('cua_driver_native__')
 
 export function resolveSubagentCatalog(log) {
   const byId = new Map()
@@ -103,38 +221,50 @@ export function ContextMeter(props) {
   }
   return h(Suspense, { fallback: null }, h(LazyContextMeter, props))
 }
-export function ComputerToolView(props) {
-  return h(Suspense, { fallback: null }, h(LazyComputerToolView, props))
-}
+export const ComputerToolView = createLazyPass(loadComputerToolView, 'ComputerToolView')
 export function ClassicGoalIslandPod(props) {
+  if (!props?.goal || props.goal.phase === 'complete') return null
   return h(Suspense, { fallback: null }, h(LazyClassicGoalIslandPod, props))
 }
 export function ClassicFeedbackActions(props) {
+  if (!props?.messageId || props.readOnly) return null
   return h(Suspense, { fallback: null }, h(LazyClassicFeedbackActions, props))
 }
-export function ClassicFeedbackDialog(props) {
-  const everOpened = useRef(false)
-  if (props?.draft) everOpened.current = true
-  if (!everOpened.current) return null
-  return h(Suspense, { fallback: null }, h(LazyClassicFeedbackDialog, props))
+export const ClassicFeedbackDialog = createLazyGate(loadClassicFeedback, 'ClassicFeedbackDialog', props => Boolean(props?.draft))
+export const ClassicSessionFeedbackDialog = createLazyGate(loadClassicFeedback, 'ClassicSessionFeedbackDialog', props => Boolean(props?.open))
+
+export function ClassicPlanReviewTail(props) {
+  const { ctx } = props
+  const hasPlan = ctx.use.userQuestions(list => probeClassicPlan(list, ctx.sessionId))
+  if (!hasPlan) return null
+  return h(Suspense, { fallback: null }, h(LazyClassicPlanReviewTail, props))
 }
-export function ClassicSessionFeedbackDialog(props) {
-  const everOpened = useRef(false)
-  if (props?.open) everOpened.current = true
-  if (!everOpened.current) return null
-  return h(Suspense, { fallback: null }, h(LazyClassicSessionFeedbackDialog, props))
+export function ClassicQuestionTail(props) {
+  const { ctx } = props
+  const hasQuestion = ctx.use.userQuestions(list => probeClassicQuestion(list, ctx.sessionId))
+  if (!hasQuestion) return null
+  return h(Suspense, { fallback: null }, h(LazyClassicQuestionTail, props))
 }
 
-const NO_LIST = () => []
-export function ClassicPlanReviewDock(props) {
-  const useQuestions = props.useUserQuestions ?? NO_LIST
-  const hasPlan = useQuestions(list => Array.isArray(list) && list.some(q => q?.sessionId === props.sessionId && q?.kind === 'plan-review'))
-  if (!hasPlan) return null
-  return h(Suspense, { fallback: null }, h(LazyClassicPlanReviewDock, props))
+export function useClassicTab() {
+  const id = useId()
+  const [tab, setTab] = useState('conversation')
+  return {
+    id,
+    tab,
+    setTab,
+    panelProps: panel => ({
+      id: `${id}-panel-${panel}`,
+      role: 'tabpanel',
+      'aria-labelledby': `${id}-tab-${panel}`,
+    }),
+  }
 }
-export function ClassicQuestionDock(props) {
-  const useQuestions = props.useUserQuestions ?? NO_LIST
-  const hasQuestion = useQuestions(list => Array.isArray(list) && list.some(q => q?.sessionId === props.sessionId && q?.kind !== 'plan-review'))
-  if (!hasQuestion) return null
-  return h(Suspense, { fallback: null }, h(LazyClassicQuestionDock, props))
+export const ClassicSessionBar = createLazyPass(loadClassicSessionUi, 'ClassicSessionBar')
+export const ClassicPromptTrace = createLazyGate(loadClassicSessionUi, 'ClassicPromptTrace', props => Boolean(props?.active))
+export const ClassicStatsFooter = createLazyPass(loadClassicSessionUi, 'ClassicStatsFooter')
+export function SubagentLineageBar(props) {
+  if (!Array.isArray(props?.stack) || props.stack.length === 0) return null
+  return h(Suspense, { fallback: null }, h(LazySubagentLineageBar, props))
 }
+export const SubagentReadOnlyBar = createLazyPass(loadSubagentViewer, 'SubagentReadOnlyBar')

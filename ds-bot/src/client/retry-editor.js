@@ -8,6 +8,7 @@ import { t } from './i18n.js'
 
 const CODE_NAMES = {
   EMPTY_RESPONSE: 'Empty response',
+  INVALID_TOOL_ARGUMENTS: 'Invalid tool arguments',
   MALFORMED_RESPONSE: 'Malformed response',
   QUOTA: 'Quota exceeded',
   RATE_LIMIT: 'Rate limited',

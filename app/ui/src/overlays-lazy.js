@@ -3,7 +3,6 @@
 // linger animations, error boundaries, and lazy stylesheet installation.
 import { createElement as h, Fragment, Suspense, useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { NotificationWatcher } from '../../../ds-bot/src/client/notification-watcher.js'
 import { frameLayout, FALLBACK_SIDEBAR_WIDTH } from '../../../ds-bot/src/client/frame-layout.js'
 import { reducedMotion, useLinger } from '../../../ds-bot/src/client/motion.js'
 import { openingModel } from '../../../ds-bot/src/client/opening-model.js'
@@ -28,6 +27,12 @@ export const coversConversation = ui => Boolean(ui.newChat) || ui.inbox === true
 function lazyOverlay(load, exportName, chunkPattern) {
   return createRetryableLazy(createChunkLoader(load, chunkPattern), mod => mod[exportName])
 }
+
+const LazyNotificationWatcher = lazyOverlay(
+  () => import('../../../ds-bot/src/client/notification-watcher.js'),
+  'NotificationWatcher',
+  /\/notification-watcher(?:-[^/?#]+)?\.js(?:$|[?#])/i,
+)
 
 const LazyBotPanel = lazyOverlay(
   () => import('../../../ds-bot/src/client/browser-pane.js'),
@@ -103,7 +108,7 @@ const LazyOpeningCover = lazyOverlay(
   /\/opening(?:-[^/?#]+)?\.js(?:$|[?#])/i,
 )
 
-export function Overlays({ useRoster, useUi, useSessions, useSessionStatus, useActivity, useWork, useComputer, useRegistry, useBrowserPages, useBrowserTabs, useBrowserHolds, useBotCompletions, useUpdate, useFrame, useSidebarPref, useSettingsShellHeld, dsh, actions, workspace }) {
+export function Overlays({ useRoster, useUi, useSessions, useSessionStatus, useActivity, useWork, useComputer, useRegistry, useBrowserPages, useBrowserTabs, useBrowserHolds, useBotCompletions, useUpdate, useFrame, useSidebarPref, useSettingsShellHeld, dsh, dshBridgeProps, actions, workspace }) {
   const roster = useRoster(value => value)
   const ui = useUi(value => value)
   const groupActivity = ui.groupActivity
@@ -367,7 +372,7 @@ export function Overlays({ useRoster, useUi, useSessions, useSessionStatus, useA
   if (hasSideAppOpens) sideAppOpensMounted.current = true
   return h(Fragment, null,
     h(OverlayBoundary, { key: 'ds-bot:notifications', name: 'notifications', notify: false },
-      h(NotificationWatcher, { useSessions, useSessionStatus, useRoster, useWork, useBotCompletions, useRegistry, actions })),
+      wrap(h(LazyNotificationWatcher, { useSessions, useSessionStatus, useRoster, useWork, useBotCompletions, useRegistry, actions }))),
     sideAppOpensMounted.current ? h(OverlayBoundary, { key: 'ds-bot:side-app-opens', name: 'side-app-opens', notify: false },
       wrap(h(LazySideAppOpens, { useRoster, useSessions, actions }))) : null,
     opening ? h(OverlayBoundary, { name: 'opening', reset: opening.id, notify: false },
@@ -415,7 +420,7 @@ export function Overlays({ useRoster, useUi, useSessions, useSessionStatus, useA
       name: 'settings', active: !settingsLeaving, notify: !settingsLeaving,
       reset: `${settings.page}:${settings.id ?? ''}`,
       onDismiss: () => actions.closeSettings?.(), actions,
-    }, createPortal(h(SettingsDialog, { page: settings.page, id: settings.id, roster, actions, useUpdate, dsh, leaving: settingsLeaving }), document.body)) : null,
+    }, createPortal(h(SettingsDialog, { page: settings.page, id: settings.id, roster, actions, useUpdate, dsh, dshBridgeProps, leaving: settingsLeaving }), document.body)) : null,
     owner ? h(OverlayBoundary, {
       name: 'memory', active: !memoryLeaving, notify: !memoryLeaving,
       reset: owner.id,
@@ -434,6 +439,8 @@ export function Overlays({ useRoster, useUi, useSessions, useSessionStatus, useA
       current: releaseNotesOpen.current ?? rnCurrent,
       notesUrl: releaseNotesOpen.notesUrl ?? updateNotesUrl,
       leaving: releaseNotesLeaving,
+      readOnly: Boolean(roster.readOnly),
+      actions,
       onClose: closeReleaseNotes,
     })), document.body)) : null)
 }

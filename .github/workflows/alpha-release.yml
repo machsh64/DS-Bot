@@ -150,7 +150,7 @@ jobs:
                     fi
                   fi
                   changed="$(git -c core.quotepath=false diff --name-only "${apk_base}..${dev_sha}" | grep -Ev '^ds-bot/src/shared/release-notes(-generated\.js|\.json)$' || true)"
-                  if ! grep -qE '^(mobile/|link/|\.github/gradle/|ds-bot/src/shared/|ds-bot/src/client/(i18n|themes|sources|inks|characters|usage-data|lru|learning-card-model|mark-states|motion-rest|inbox-text|effects|provider-logo-data|agent-logos)\.js$|ds-bot/src/client/(avatar|locales)/)' <<< "$changed"; then
+                  if ! grep -qE '^(mobile/|link/|\.github/gradle/|ds-bot/src/shared/|ds-bot/src/deep-view/(core|lang)/|ds-bot/src/deep-view/(core-lite|answer-text|contracts|fence-languages|reply|tool-schema)\.js$|ds-bot/src/client/(i18n|themes|sources|inks|characters|usage-data|lru|learning-card-model|mark-states|motion-rest|inbox-text|effects|provider-logo-data|agent-logos)\.js$|ds-bot/src/client/(avatar|locales)/)' <<< "$changed"; then
                     build_android=false
                     android_fallback_version="$apk_ver"
                     android_fallback_size="$apk_size"
@@ -167,8 +167,8 @@ jobs:
             BUILD_ANDROID="$build_android" \
             node --input-type=module -e '
               import { execFileSync } from "node:child_process";
-              import { writeFileSync } from "node:fs";
-              import { formatAlphaSourceMarker } from "./scripts/alpha-version.mjs";
+              import { existsSync, readFileSync, writeFileSync } from "node:fs";
+              import { formatAlphaReleaseNotes } from "./scripts/alpha-version.mjs";
 
               const devSha = process.env.DEV_SHA;
               const shortSha = process.env.SHORT_SHA;
@@ -185,20 +185,29 @@ jobs:
                 if (raw) recentCommits = raw.split(/\r?\n/u);
               } catch {}
 
-              const lines = [
-                formatAlphaSourceMarker(devSha),
-                "",
-                `> **Alpha pre-release** built from \`dev\` @ \`${shortSha}\`. Enable **Alpha** in Settings → About → Update channel to receive automatic Alpha updates; stable users are unaffected.`,
-                "",
-                `- **Version**: \`v${version}\``,
-                `- **Source commit**: \`${devSha}\``,
-                `- **Base stable**: \`${mainTag}\`${prevAlphaTag ? ` · **Previous Alpha**: \`${prevAlphaTag}\`` : ""}`,
-                `- **Android APK**: ${buildAndroid ? "Rebuilt for this Alpha" : "Unchanged (reusing previous signed APK)"}`,
-                "",
-                `### Changes since ${prevAlphaTag || mainTag}`,
-                ...(recentCommits.length > 0 ? recentCommits : ["- Forced rebuild with no new commits."]),
-              ];
-              writeFileSync(`${process.env.RUNNER_TEMP}/notes/alpha-notes.md`, `${lines.join("\n")}\n`);
+              let releaseNotes = [];
+              try {
+                const pinned = execFileSync("git", ["show", `${devSha}:ds-bot/src/shared/release-notes.json`], { encoding: "utf8" });
+                releaseNotes = JSON.parse(pinned);
+              } catch {
+                try {
+                  if (existsSync("./ds-bot/src/shared/release-notes.json")) {
+                    releaseNotes = JSON.parse(readFileSync("./ds-bot/src/shared/release-notes.json", "utf8"));
+                  }
+                } catch {}
+              }
+
+              const body = formatAlphaReleaseNotes({
+                version,
+                devSha,
+                shortSha,
+                mainTag,
+                prevAlphaTag,
+                buildAndroid,
+                recentCommits,
+                releaseNotes,
+              });
+              writeFileSync(`${process.env.RUNNER_TEMP}/notes/alpha-notes.md`, body);
             '
           fi
 

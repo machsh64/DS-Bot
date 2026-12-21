@@ -6,7 +6,7 @@
 // The executable defaults to the one that `npm run pack` or `npm run dist` writes into dist-pack/.
 import { spawn, spawnSync } from 'node:child_process'
 import { connect, createServer } from 'node:net'
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
@@ -105,20 +105,135 @@ if (!existsSync(executable)) {
 }
 
 const work = realpathSync.native(mkdtempSync(join(realpathSync.native(tmpdir()), 'ds-bot-packed-')))
-mkdirSync(join(work, 'home'))
-mkdirSync(join(work, 'shell'))
-// CDP cannot answer the native first-close dialog. The notice has its own tests; this check
-// exercises hiding and reopening a window after the user has acknowledged it.
-writeFileSync(join(work, 'shell', 'tray-close-acknowledged'), '')
+function resetAppWorkDirs() {
+  rmSync(join(work, 'home'), { recursive: true, force: true, maxRetries: 10, retryDelay: 200 })
+  rmSync(join(work, 'shell'), { recursive: true, force: true, maxRetries: 10, retryDelay: 200 })
+  mkdirSync(join(work, 'home'), { recursive: true })
+  mkdirSync(join(work, 'shell'), { recursive: true })
+  // CDP cannot answer the native first-close dialog. The notice has its own tests; this check
+  // exercises hiding and reopening a window after the user has acknowledged it.
+  writeFileSync(join(work, 'shell', 'tray-close-acknowledged'), '')
+}
+resetAppWorkDirs()
 const children = []
+const detachedChildren = new Set()
+
+function stopChild(child, signal = 'SIGTERM') {
+  if (child === undefined || child === null || child.exitCode !== null || child.signalCode !== null) return
+  // On Windows a plain kill ends only the main process; /T takes the Host and Electron's helpers along.
+  if (process.platform === 'win32') {
+    if (Number.isInteger(child.pid) && child.pid > 0) {
+      spawnSync('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore' })
+    }
+    return
+  }
+  // Non-Windows app children are spawned detached so signaling -pid terminates the whole
+  // process group (Electron helpers + HostProcess), falling back to child.kill on ESRCH.
+  if (Number.isInteger(child.pid) && child.pid > 0) {
+    try {
+      process.kill(-child.pid, signal)
+      return
+    } catch {
+      // Child is not a process group leader (e.g. mock) or group already exited; fall back below.
+    }
+  }
+  try { child.kill(signal) } catch {}
+}
+
+function isProcessGroupAlive(pid) {
+  if (process.platform === 'win32' || !Number.isInteger(pid) || pid <= 0) return false
+  try {
+    process.kill(-pid, 0)
+    return true
+  } catch (error) {
+    return error?.code === 'EPERM'
+  }
+}
 
 function stopChildren() {
   for (const child of children) {
-    if (child.exitCode !== null || child.signalCode !== null) continue
-    // On Windows a plain kill ends only the main process; /T takes the Host and Electron's helpers along.
-    if (process.platform === 'win32') spawnSync('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore' })
-    else child.kill()
+    if (child === undefined || child === null) continue
+    if (child.exitCode === null && child.signalCode === null) {
+      stopChild(child)
+    }
+    if (
+      process.platform !== 'win32'
+      && detachedChildren.has(child)
+      && (child.exitCode !== null || child.signalCode !== null)
+      && isProcessGroupAlive(child.pid)
+    ) {
+      try { process.kill(-child.pid, 'SIGTERM') } catch {}
+    }
   }
+}
+
+async function drainProcessGroup(pid, graceMs = 2000, pollMs = 100) {
+  if (process.platform === 'win32' || !isProcessGroupAlive(pid)) return
+  try { process.kill(-pid, 'SIGTERM') } catch {}
+  const drainDeadline = Date.now() + graceMs
+  while (Date.now() < drainDeadline && isProcessGroupAlive(pid)) await sleep(pollMs)
+  if (isProcessGroupAlive(pid)) {
+    try { process.kill(-pid, 'SIGKILL') } catch {}
+    await sleep(200)
+  }
+}
+
+async function drainDetachedGroups(graceMs = 2000, pollMs = 100) {
+  if (process.platform === 'win32') return
+  await Promise.all([...detachedChildren].map(child => drainProcessGroup(child?.pid, graceMs, pollMs)))
+}
+
+const SIGNAL_EXIT_CODES = {
+  SIGHUP: 129,
+  SIGINT: 130,
+  SIGTERM: 143,
+}
+
+function installSignalCleanup({
+  target = process,
+  signals = Object.keys(SIGNAL_EXIT_CODES),
+  stop = stopChildren,
+  drain = drainDetachedGroups,
+  cleanupWork = () => {
+    try { rmSync(work, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }) } catch {}
+  },
+  exit = code => process.exit(code),
+  log = message => console.error(message),
+} = {}) {
+  let handling = false
+  const handlers = new Map()
+  const remove = () => {
+    for (const [signal, handler] of handlers) {
+      if (typeof target.off === 'function') target.off(signal, handler)
+      else target.removeListener?.(signal, handler)
+    }
+    handlers.clear()
+  }
+  const onSignal = (signal) => {
+    if (handling) return
+    handling = true
+    const exitCode = SIGNAL_EXIT_CODES[signal] ?? 1
+    log(`check-packed: caught ${signal}, cleaning up child processes`)
+    try {
+      stop()
+    } catch {}
+    const finish = () => {
+      try { cleanupWork() } catch {}
+      remove()
+      exit(exitCode)
+    }
+    Promise.resolve()
+      .then(() => drain())
+      .catch(() => {})
+      .finally(finish)
+  }
+  for (const signal of signals) {
+    if (target.platform === 'win32' && signal === 'SIGHUP') continue
+    const handler = () => onSignal(signal)
+    handlers.set(signal, handler)
+    target.on(signal, handler)
+  }
+  return remove
 }
 
 // An app that hangs, for example behind its error box, must not hold up CI.
@@ -313,6 +428,128 @@ function checkComputerUse(app) {
   `, 60_000)
 }
 
+const PRIMARY_RUNTIME_SEAL_IMPORTS = [
+  'import os, sys',
+  'expected_root = os.path.realpath(sys.argv[1])',
+  'actual_prefix = os.path.realpath(sys.prefix)',
+  'if not (actual_prefix == expected_root or actual_prefix.startswith(expected_root + os.sep)):',
+  '  raise RuntimeError(f"unexpected sys.prefix={actual_prefix} outside {expected_root}")',
+  'import json, csv, hashlib, docx, pptx, openpyxl, pandas, lxml, PIL, xlsxwriter, dateutil, six, et_xmlfile, typing_extensions',
+].join('\n')
+
+function snapshotPrimaryRuntime(rootDir) {
+  const entries = new Map()
+  const walk = (directory) => {
+    for (const entry of readdirSync(directory, { withFileTypes: true })) {
+      const full = join(directory, entry.name)
+      const stat = lstatSync(full, { bigint: true })
+      const kind = stat.isDirectory() ? 'd' : stat.isSymbolicLink() ? 'l' : 'f'
+      entries.set(relative(rootDir, full), `${kind}:${String(stat.size)}:${String(stat.mtimeNs)}:${String(stat.ino)}`)
+      if (stat.isDirectory()) walk(full)
+    }
+  }
+  walk(rootDir)
+  return entries
+}
+
+// Importing stdlib and Office packages with the bundled Python (without -B or
+// PYTHONDONTWRITEBYTECODE) must neither create nor modify anything inside primary-runtime,
+// otherwise macOS codesign reports "a sealed resource is missing or invalid" (#2352).
+function verifyPrimaryRuntimeSeal(app, options = {}) {
+  const {
+    platform = process.platform,
+    env = process.env,
+    cwd = tmpdir(),
+    imports = PRIMARY_RUNTIME_SEAL_IMPORTS,
+    allowMissing = false,
+    spawnSyncImpl = spawnSync,
+    log = console.log,
+  } = options
+  const resources = platform === 'darwin' ? resolve(app, '..', '..', 'Resources') : join(dirname(app), 'resources')
+  const runtimeRoot = join(resources, 'primary-runtime')
+  const pythonRel = join('dependencies', 'python', ...(platform === 'win32' ? ['python.exe'] : ['bin', 'python3']))
+  const pythonPath = join(runtimeRoot, pythonRel)
+  if (!existsSync(runtimeRoot) || !existsSync(pythonPath)) {
+    if (allowMissing) return { skipped: true, checkedEntries: 0, codesignVerified: false }
+    const missing = !existsSync(runtimeRoot) ? runtimeRoot : pythonPath
+    throw new Error(`primary-runtime seal check failed: missing ${missing}`)
+  }
+  if (lstatSync(runtimeRoot).isSymbolicLink()) {
+    throw new Error(`primary-runtime seal check failed: runtime root must not be a symlink (${runtimeRoot})`)
+  }
+  // Run the write-enabled Python probe against a disposable copy of primary-runtime
+  // so a failing check never mutates an installed signed app bundle in place.
+  const probeTmp = mkdtempSync(join(tmpdir(), 'ds-bot-runtime-seal-'))
+  const probeRoot = join(probeTmp, 'primary-runtime')
+  const probePython = join(probeRoot, pythonRel)
+  let checkedEntries = 0
+  try {
+    cpSync(runtimeRoot, probeRoot, { recursive: true, verbatimSymlinks: true })
+    // Verify BOTH the disposable root (inside probeTmp) and the probe interpreter
+    // (inside probeRoot) stay strictly contained so symlinks can never escape to
+    // mutate the signed bundle or probe host Python.
+    const realProbeTmp = realpathSync(probeTmp)
+    const realProbeRoot = realpathSync(probeRoot)
+    const relRoot = relative(realProbeTmp, realProbeRoot)
+    if (relRoot === '' || relRoot.startsWith('..') || isAbsolute(relRoot)) {
+      throw new Error(`primary-runtime seal check failed: disposable copy resolves outside temp dir (${realProbeRoot})`)
+    }
+    const realProbePython = realpathSync(probePython)
+    const relPython = relative(realProbeRoot, realProbePython)
+    if (relPython === '' || relPython.startsWith('..') || isAbsolute(relPython)) {
+      throw new Error(`primary-runtime seal check failed: bundled Python resolves outside disposable copy (${realProbePython})`)
+    }
+    const before = snapshotPrimaryRuntime(probeRoot)
+    checkedEntries = before.size
+    const cleanEnv = Object.fromEntries(
+      Object.entries(env).filter(([key]) => !/^(?:PYTHONDONTWRITEBYTECODE|PYTHONPYCACHEPREFIX|PYTHONHOME|PYTHONPATH)$/iu.test(key)),
+    )
+    // Pass `-I` (isolated mode: ignores user site-packages and PYTHON* env vars)
+    // WITHOUT `-B` across optimization levels 0, 1 (-O), and 2 (-OO), so Python
+    // still tries to write `.pyc` / `.opt-1.pyc` / `.opt-2.pyc` if any bundled
+    // bytecode is missing or stale and cannot be masked by host user-site packages.
+    for (const flags of [['-I'], ['-I', '-O'], ['-I', '-OO']]) {
+      const pythonResult = spawnSyncImpl(probePython, [...flags, '-c', imports, realProbeRoot], {
+        cwd,
+        env: cleanEnv,
+        encoding: 'utf8',
+        timeout: 120_000,
+      })
+      if (pythonResult.error || pythonResult.status !== 0) {
+        throw new Error(`bundled Python import check (${flags.join(' ')}) failed (exit ${String(pythonResult.status)}, signal ${String(pythonResult.signal)}): ${pythonResult.error?.message ?? ''}\n${pythonResult.stderr ?? ''}`)
+      }
+    }
+    const after = snapshotPrimaryRuntime(probeRoot)
+    const added = [...after.keys()].filter(path => !before.has(path)).sort()
+    const removed = [...before.keys()].filter(path => !after.has(path)).sort()
+    const modified = [...after.keys()].filter(path => before.has(path) && before.get(path) !== after.get(path)).sort()
+    if (added.length > 0 || removed.length > 0 || modified.length > 0) {
+      const sample = (label, list) => (list.length === 0 ? null : `${label} (${String(list.length)}): ${list.slice(0, 10).join(', ')}`)
+      const summary = [sample('added', added), sample('removed', removed), sample('modified', modified)].filter(Boolean).join('; ')
+      throw new Error(`primary-runtime mutated during bundled Python imports (ensure prepare-runtime precompiled .pyc on the target platform/arch): ${summary}`)
+    }
+  } finally {
+    rmSync(probeTmp, { recursive: true, force: true, maxRetries: 5 })
+  }
+  let codesignVerified = false
+  if (platform === 'darwin') {
+    const appPath = resolve(app, '..', '..', '..')
+    const codesignResult = spawnSyncImpl('codesign', ['--verify', '--deep', '--strict', appPath], {
+      encoding: 'utf8',
+      timeout: 120_000,
+    })
+    if (codesignResult.error?.code === 'ENOENT') {
+      codesignVerified = false
+    } else if (codesignResult.error || codesignResult.status !== 0) {
+      throw new Error(`macOS codesign verification failed after bundled Python imports (exit ${String(codesignResult.status)}): ${codesignResult.error?.message ?? codesignResult.stderr ?? ''}`)
+    } else {
+      codesignVerified = true
+    }
+  }
+  log(`check-packed: primary-runtime stayed immutable across ${String(checkedEntries)} entries after Python imports${codesignVerified ? ' and macOS codesign passed' : ''}`)
+  return { skipped: false, checkedEntries, codesignVerified }
+}
+
 function startMock() {
   const mock = spawn(process.execPath, [join(root, '..', 'ds-bot', 'dev', 'mock-llm.mjs')], {
     env: { ...process.env, MOCK_PORT: '0', MOCK_LOG: join(work, 'mock.log') }, stdio: ['ignore', 'pipe', 'inherit'],
@@ -330,28 +567,84 @@ function startMock() {
   })
 }
 
-// Let the OS avoid occupied and reserved ports instead of guessing a fixed range.
-async function freePort() {
-  const server = createServer()
-  await new Promise((done, reject) => {
-    server.once('error', reject)
-    server.listen(0, '127.0.0.1', done)
-  })
-  const { port } = server.address()
-  await new Promise((done, reject) => { server.close(error => error ? reject(error) : done()) })
-  return port
+// Hold every probe socket open until all ports are chosen so adjacent calls never collide.
+async function freePorts(count = 1) {
+  const servers = []
+  const ports = []
+  try {
+    for (let i = 0; i < count; i++) {
+      const server = createServer()
+      await new Promise((done, reject) => {
+        server.once('error', reject)
+        server.listen(0, '127.0.0.1', done)
+      })
+      servers.push(server)
+      ports.push(server.address().port)
+    }
+    return ports
+  } finally {
+    await Promise.all(servers.map(server => new Promise(done => { server.close(() => done()) })))
+  }
 }
 
-async function appPage(port, deadline, main = false) {
+async function freePort() {
+  return (await freePorts(1))[0]
+}
+
+const DEBUG_PORT_BIND_FAILURE = /Cannot start http server for devtools\.|Starting inspector on 127\.0\.0\.1:\d+ failed: address already in use/iu
+
+function createBindFailureWatcher() {
+  let tail = ''
+  let matched = null
+  let onFailure = null
+  const promise = new Promise((done) => { onFailure = done })
+  return {
+    promise,
+    matched: () => matched,
+    push(chunk) {
+      if (matched !== null) return
+      const text = tail + chunk
+      const hit = DEBUG_PORT_BIND_FAILURE.exec(text)
+      if (hit) {
+        matched = hit[0]
+        onFailure(matched)
+        return
+      }
+      tail = text.slice(-256)
+    },
+  }
+}
+
+const hasDebuggerUrl = target => typeof target?.webSocketDebuggerUrl === 'string' && target.webSocketDebuggerUrl.trim() !== ''
+
+async function appPage(port, deadline, main = false, signal = undefined) {
   while (Date.now() < deadline) {
+    if (signal?.aborted) throw signal.reason ?? new Error('aborted waiting for the app window')
     try {
-      const targets = await (await fetch(`http://127.0.0.1:${String(port)}/json/list`)).json()
-      const page = targets.find(target => main ? target.type === 'node' : target.type === 'page' && /^http:\/\/127\.0\.0\.1:\d+\//u.test(target.url))
-      if (page) return page
-    } catch {
+      const targets = await (await fetch(`http://127.0.0.1:${String(port)}/json/list`, { signal })).json()
+      if (Array.isArray(targets)) {
+        if (main) {
+          const nodeTargets = targets.filter(target => target?.type === 'node')
+          const page = nodeTargets.find(hasDebuggerUrl)
+          if (page) return page
+          if (nodeTargets.length > 0) {
+            throw createCollisionError('main inspector target is already attached by another client')
+          }
+        } else {
+          const page = targets.find(target => target?.type === 'page' && typeof target.url === 'string' && /^http:\/\/127\.0\.0\.1:\d+\//u.test(target.url) && hasDebuggerUrl(target))
+          if (page) return page
+        }
+      }
+    } catch (error) {
+      if (error?.retryableCollision === true) throw error
+      if (signal?.aborted) throw signal.reason ?? new Error('aborted waiting for the app window')
       // The debugging port is not listening yet.
     }
-    await sleep(500)
+    try {
+      await sleep(500, undefined, { signal })
+    } catch {
+      if (signal?.aborted) throw signal.reason ?? new Error('aborted waiting for the app window')
+    }
   }
   throw new Error('the app window did not appear')
 }
@@ -383,7 +676,13 @@ function devtools(url, problems) {
   const socket = new WebSocket(url)
   const pending = new Map()
   let next = 1
-  socket.addEventListener('message', (event) => {
+  let closed = false
+  const rejectPending = (reason) => {
+    for (const entry of pending.values()) entry.reject(reason)
+    pending.clear()
+  }
+  const onMessage = (event) => {
+    if (closed) return
     const message = JSON.parse(String(event.data))
     if (message.method === 'Runtime.exceptionThrown') problems.push(`exception: ${message.params.exceptionDetails.exception?.description ?? message.params.exceptionDetails.text}`)
     if (message.method === 'Runtime.consoleAPICalled' && message.params.type === 'error') problems.push(`console.error: ${message.params.args.map(arg => arg.value ?? arg.description).join(' ')}`)
@@ -393,12 +692,21 @@ function devtools(url, problems) {
     pending.delete(message.id)
     if (message.error) entry.reject(new Error(message.error.message))
     else entry.resolve(message.result)
-  })
+  }
+  socket.addEventListener('message', onMessage)
+  socket.addEventListener('close', () => {
+    closed = true
+    rejectPending(new Error('devtools socket closed'))
+  }, { once: true })
   const opened = new Promise((done, reject) => {
     socket.addEventListener('open', done, { once: true })
     socket.addEventListener('error', reject, { once: true })
   })
   const call = (method, params = {}) => new Promise((done, reject) => {
+    if (closed) {
+      reject(new Error(`devtools socket closed before ${method}`))
+      return
+    }
     const id = next++
     const timer = setTimeout(() => {
       pending.delete(id)
@@ -406,9 +714,179 @@ function devtools(url, problems) {
     }, 30_000)
     const settle = action => (value) => { clearTimeout(timer); action(value) }
     pending.set(id, { resolve: settle(done), reject: settle(reject) })
-    socket.send(JSON.stringify({ id, method, params }))
+    try {
+      socket.send(JSON.stringify({ id, method, params }))
+    } catch (error) {
+      const entry = pending.get(id)
+      if (entry !== undefined) {
+        pending.delete(id)
+        entry.reject(error)
+      }
+    }
   })
-  return { opened, call, close: () => { socket.close() } }
+  return {
+    opened,
+    call,
+    close: () => {
+      closed = true
+      socket.removeEventListener('message', onMessage)
+      rejectPending(new Error('devtools socket closed'))
+      socket.close()
+    },
+  }
+}
+
+function createCollisionError(message) {
+  const error = new Error(message)
+  error.retryableCollision = true
+  return error
+}
+
+async function classifyEarlyMainAttachError({
+  error,
+  getBindFailure,
+  bindFailurePromise,
+  closedPromise,
+  isChildAlive,
+  isChildClosed = () => !isChildAlive(),
+  graceMs = 1_500,
+}) {
+  if (error?.retryableCollision === true) return error
+  const existingBindFailure = getBindFailure?.() ?? null
+  if (existingBindFailure !== null) return createCollisionError(`debug port bind failed: ${existingBindFailure}`)
+  if (!isChildClosed()) {
+    let timer = null
+    try {
+      await Promise.race([
+        bindFailurePromise,
+        closedPromise,
+        new Promise((done) => { timer = setTimeout(done, graceMs) }),
+      ])
+    } finally {
+      if (timer !== null) clearTimeout(timer)
+    }
+  }
+  const lateBindFailure = getBindFailure?.() ?? null
+  if (lateBindFailure !== null) return createCollisionError(`debug port bind failed: ${lateBindFailure}`)
+  if (!isChildAlive()) return error
+  const detail = error instanceof Error ? error.message : (error?.message ?? error?.type ?? String(error))
+  return createCollisionError(`main inspector attach failed while app is running: ${detail}`)
+}
+
+function originOf(url) {
+  try {
+    return new URL(url).origin
+  } catch {
+    return null
+  }
+}
+
+function readHostPortFile(file) {
+  try {
+    const { port } = JSON.parse(readFileSync(file, 'utf8'))
+    return Number.isInteger(port) && port > 0 && port < 65536 ? port : null
+  } catch {
+    return null
+  }
+}
+
+async function evaluateInspectorPid(inspector) {
+  const answer = await inspector.call('Runtime.evaluate', {
+    expression: 'process.pid',
+    returnByValue: true,
+  })
+  if (answer?.exceptionDetails) {
+    throw new Error(answer.exceptionDetails.exception?.description ?? answer.exceptionDetails.text ?? 'failed to evaluate process.pid')
+  }
+  return answer?.result?.value
+}
+
+async function readMainWindowUrls(inspector) {
+  const answer = await inspector.call('Runtime.evaluate', {
+    expression: `(() => {
+      const { BrowserWindow } = process.getBuiltinModule('module').createRequire(process.execPath)('electron');
+      return BrowserWindow.getAllWindows()
+        .filter(win => !win.isDestroyed() && win.webContents && !win.webContents.isDestroyed())
+        .map(win => win.webContents.getURL());
+    })()`,
+    returnByValue: true,
+  })
+  if (answer?.exceptionDetails) {
+    throw new Error(answer.exceptionDetails.exception?.description ?? answer.exceptionDetails.text ?? 'failed to read BrowserWindow URLs')
+  }
+  return Array.isArray(answer?.result?.value) ? answer.result.value : []
+}
+
+async function verifyEndpointOwnership({
+  expectedPid,
+  pageUrl,
+  hostPortFile,
+  readPid,
+  readWindowUrls,
+  getBindFailure,
+  signal = undefined,
+  windowMatchTimeoutMs = 5_000,
+  pollIntervalMs = 100,
+}) {
+  const checkBindFailure = () => {
+    const bindFailure = getBindFailure?.() ?? null
+    if (bindFailure !== null) throw createCollisionError(`debug port bind failed: ${bindFailure}`)
+  }
+  let onAbort = null
+  const abortError = new Promise((_, reject) => {
+    if (signal?.aborted) {
+      reject(signal.reason ?? new Error('aborted verifying debug endpoint ownership'))
+      return
+    }
+    if (signal !== undefined) {
+      onAbort = () => { reject(signal.reason ?? new Error('aborted verifying debug endpoint ownership')) }
+      signal.addEventListener('abort', onAbort, { once: true })
+    }
+  })
+  abortError.catch(() => {})
+  const raceAbort = workPromise => (signal === undefined ? workPromise : Promise.race([workPromise, abortError]))
+
+  try {
+    checkBindFailure()
+    if (!Number.isInteger(expectedPid) || expectedPid <= 0) {
+      throw new Error(`invalid child pid: ${String(expectedPid)}`)
+    }
+    const remotePid = await raceAbort(readPid())
+    checkBindFailure()
+    if (remotePid !== expectedPid) {
+      throw createCollisionError(`main inspector pid mismatch (expected ${String(expectedPid)}, got ${String(remotePid)})`)
+    }
+
+    const pageOrigin = originOf(pageUrl)
+    const expectedHostPort = readHostPortFile(hostPortFile)
+    if (expectedHostPort === null) {
+      throw createCollisionError(`renderer target ${String(pageUrl)} appeared before this attempt wrote host-port.json`)
+    }
+    const expectedOrigin = `http://127.0.0.1:${String(expectedHostPort)}`
+    if (pageOrigin !== expectedOrigin) {
+      throw createCollisionError(`renderer target origin mismatch (expected ${expectedOrigin}, got ${String(pageOrigin ?? pageUrl)})`)
+    }
+
+    const deadline = Date.now() + windowMatchTimeoutMs
+    for (;;) {
+      checkBindFailure()
+      if (signal?.aborted) throw signal.reason ?? new Error('aborted verifying debug endpoint ownership')
+      const urls = await raceAbort(readWindowUrls())
+      checkBindFailure()
+      if (Array.isArray(urls) && urls.some(url => originOf(url) === expectedOrigin)) return
+      if (Date.now() >= deadline) {
+        throw createCollisionError(`main process windows (${JSON.stringify(urls)}) did not match renderer origin ${expectedOrigin}`)
+      }
+      try {
+        await sleep(pollIntervalMs, undefined, { signal })
+      } catch {
+        checkBindFailure()
+        if (signal?.aborted) throw signal.reason ?? new Error('aborted verifying debug endpoint ownership')
+      }
+    }
+  } finally {
+    if (signal !== undefined && onAbort !== null) signal.removeEventListener('abort', onAbort)
+  }
 }
 
 // material.css and macos.css style the app's own frame; every rule must still match an element
@@ -459,10 +937,11 @@ async function chat(cdp) {
   }
   const main = await evaluate("fetch('api/bot', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ endpoint: 'state', payload: {} }) }).then(r => r.json()).then(r => r.value.mainBotId)")
   await evaluate(`document.querySelector(${JSON.stringify(`[data-bot-id="${main}"]`)}).click()`)
-  await until("document.querySelector('.bt-model-chip[aria-label]')", 'the model choice')
-  // Wait for a real model chip: setup actions share the chip class while the catalog is
-  // still loading, but only model choices carry an aria-label. The chip is rebound while the
-  // first team state arrives, so retry while the unchosen chip is still there.
+  await until("document.querySelector('.bt-model-choice .bt-q-opt[aria-label]')", 'the model choice')
+  // Wait for a real model option inside the DeepView model-choice card: setup actions and
+  // Manage models share `.bt-q-opt` while the catalog is loading, but only real model options
+  // carry an aria-label. The card rebinds while the first team state arrives, so retry while
+  // the unchosen option is still there.
   const greeting = text('先让团队帮你做哪块')
   const greetingDeadline = Date.now() + 120_000
   let modelClicks = 0
@@ -470,7 +949,7 @@ async function chat(cdp) {
   for (;;) {
     if (await evaluate(`(async () => Boolean(await (${greeting})))()`)) break
     if (Date.now() >= greetingDeadline) throw new Error(`timed out waiting for the greeting after ${modelClicks} model-choice click(s)`)
-    if (Date.now() >= nextModelClick && await evaluate("(() => { const chip = document.querySelector('.bt-model-chip[aria-label]:not(:disabled)'); if (chip === null || chip.disabled) return false; chip.click(); return true })()")) {
+    if (Date.now() >= nextModelClick && await evaluate("(() => { const option = document.querySelector('.bt-model-choice .bt-q-opt[aria-label]:not(:disabled)'); if (option === null || option.disabled) return false; option.click(); return true })()")) {
       modelClicks += 1
       nextModelClick = Date.now() + 5_000
     }
@@ -656,18 +1135,18 @@ async function checkComputerHelper(evaluate, until) {
   await evaluate(call('computer-set-enabled', { enabled: false }))
 }
 
+const removeSignalCleanup = installSignalCleanup()
 let failed = false
-const problems = []
+let problems = []
 try {
   const packedApp = outsideCheckout(resolve(executable))
   checkAsarCopy(packedApp)
   checkSharp(packedApp)
   checkOffice(packedApp)
   checkPlaywright(packedApp)
+  verifyPrimaryRuntimeSeal(packedApp, { cwd: work })
   if (process.platform === 'win32') checkComputerUse(packedApp)
   const modelUrl = await startMock()
-  const port = await freePort()
-  const mainPort = await freePort()
   // A terminal inside an Electron-based editor may set ELECTRON_RUN_AS_NODE, which turns the app into plain Node.
   const { ELECTRON_RUN_AS_NODE: _runAsNode, ...env } = process.env
   Object.assign(env, {
@@ -677,13 +1156,113 @@ try {
   })
   // Never touch the host macOS login keychain with an ad-hoc temporary copy of DS Bot.app.
   const macArgs = mockKeychainArgs()
-  const app = spawn(packedApp, [...macArgs, `--remote-debugging-port=${String(port)}`, `--inspect=127.0.0.1:${String(mainPort)}`], { stdio: 'inherit', env })
-  children.push(app)
-  const exited = new Promise((done) => { app.once('exit', (code, signal) => { done({ code, signal }) }) })
-  const cdp = devtools((await appPage(port, Date.now() + 120_000)).webSocketDebuggerUrl, problems)
-  await cdp.opened
-  const main = devtools((await appPage(mainPort, Date.now() + 30_000, true)).webSocketDebuggerUrl, problems)
-  await main.opened
+  const MAX_LAUNCH_ATTEMPTS = 3
+  let port, mainPort, app, exited, cdp, main
+  for (let attempt = 1; attempt <= MAX_LAUNCH_ATTEMPTS; attempt++) {
+    ;[port, mainPort] = await freePorts(2)
+    const attemptProblems = []
+    const attachAbort = new AbortController()
+    const bindWatcher = createBindFailureWatcher()
+    let retryReason = null
+    let verified = false
+    const attachError = new Promise((_, reject) => {
+      attachAbort.signal.addEventListener('abort', () => {
+        reject(attachAbort.signal.reason ?? new Error('aborted waiting for debug port'))
+      }, { once: true })
+    })
+    attachError.catch(() => {})
+    bindWatcher.promise.then((reason) => {
+      retryReason = reason
+      if (!verified) attachAbort.abort(createCollisionError(`debug port bind failed: ${reason}`))
+    })
+    app = spawn(packedApp, [...macArgs, `--remote-debugging-port=${String(port)}`, `--inspect=127.0.0.1:${String(mainPort)}`], {
+      stdio: ['ignore', 'inherit', 'pipe'],
+      env,
+      detached: process.platform !== 'win32',
+    })
+    app.stderr.on('data', (chunk) => {
+      process.stderr.write(chunk)
+      bindWatcher.push(chunk.toString('utf8'))
+    })
+    app.once('error', (error) => {
+      if (!verified && !attachAbort.signal.aborted) attachAbort.abort(error)
+    })
+    let appClosed = false
+    const closed = new Promise((done) => {
+      app.once('close', (code, signal) => {
+        appClosed = true
+        done({ code, signal })
+        if (!verified && !attachAbort.signal.aborted) {
+          attachAbort.abort(new Error(`the app exited before attaching (code ${String(code)}, signal ${String(signal)})`))
+        }
+      })
+    })
+    children.push(app)
+    if (process.platform !== 'win32') detachedChildren.add(app)
+    exited = new Promise((done) => { app.once('exit', (code, signal) => { done({ code, signal }) }) })
+    try {
+      const launchDeadline = Date.now() + 120_000
+      const mainTarget = await appPage(mainPort, launchDeadline, true, attachAbort.signal)
+      let remotePid
+      try {
+        main = devtools(mainTarget.webSocketDebuggerUrl, attemptProblems)
+        main.opened.catch(() => {})
+        await Promise.race([main.opened, attachError])
+        remotePid = await Promise.race([evaluateInspectorPid(main), attachError])
+      } catch (error) {
+        throw await classifyEarlyMainAttachError({
+          error,
+          getBindFailure: () => retryReason ?? bindWatcher.matched(),
+          bindFailurePromise: bindWatcher.promise,
+          closedPromise: closed,
+          isChildAlive: () => app.exitCode === null && app.signalCode === null,
+          isChildClosed: () => appClosed,
+        })
+      }
+      const earlyBindFailure = retryReason ?? bindWatcher.matched()
+      if (earlyBindFailure !== null) throw createCollisionError(`debug port bind failed: ${earlyBindFailure}`)
+      if (!Number.isInteger(app.pid) || app.pid <= 0) {
+        throw new Error(`invalid app child pid: ${String(app.pid)}`)
+      }
+      if (remotePid !== app.pid) {
+        throw createCollisionError(`main inspector pid mismatch (expected ${String(app.pid)}, got ${String(remotePid)})`)
+      }
+      const pageTarget = await appPage(port, launchDeadline, false, attachAbort.signal)
+      await verifyEndpointOwnership({
+        expectedPid: app.pid,
+        pageUrl: pageTarget.url,
+        hostPortFile: join(work, 'shell', 'host-port.json'),
+        readPid: () => evaluateInspectorPid(main),
+        readWindowUrls: () => readMainWindowUrls(main),
+        getBindFailure: () => retryReason ?? bindWatcher.matched(),
+        signal: attachAbort.signal,
+      })
+      cdp = devtools(pageTarget.webSocketDebuggerUrl, attemptProblems)
+      cdp.opened.catch(() => {})
+      await Promise.race([cdp.opened, attachError])
+      const finalBindFailure = retryReason ?? bindWatcher.matched()
+      if (finalBindFailure !== null) throw createCollisionError(`debug port bind failed: ${finalBindFailure}`)
+      verified = true
+      problems = attemptProblems
+      break
+    } catch (error) {
+      try { cdp?.close() } catch {}
+      try { main?.close() } catch {}
+      cdp = undefined
+      main = undefined
+      const collision = retryReason ?? bindWatcher.matched() ?? (error?.retryableCollision === true ? error.message : null)
+      if (collision === null || attempt >= MAX_LAUNCH_ATTEMPTS) throw error
+      console.warn(`check-packed: retrying launch (${String(attempt)}/${String(MAX_LAUNCH_ATTEMPTS)}) after debug port collision: ${collision}`)
+      stopChild(app)
+      const stopped = await Promise.race([exited, sleep(5000).then(() => undefined)])
+      if (stopped === undefined && process.platform !== 'win32') {
+        stopChild(app, 'SIGKILL')
+        await Promise.race([exited, sleep(2000)])
+      }
+      await drainProcessGroup(app.pid)
+      resetAppWorkDirs()
+    }
+  }
   const windowState = async expression => {
     const answer = await main.call('Runtime.evaluate', {
       expression: `(() => { const { app, BrowserWindow } = process.getBuiltinModule('module').createRequire(process.execPath)('electron'); const win = BrowserWindow.getAllWindows()[0]; return ${expression} })()`,
@@ -725,8 +1304,13 @@ try {
   console.log('check-packed: the window is hidden and the Host goes on')
   // Starting the app again brings the window back; the second copy ends at once, because the
   // first one holds the lock.
-  const second = spawn(packedApp, [...macArgs, `--remote-debugging-port=${String(await freePort())}`], { stdio: 'ignore', env })
+  const second = spawn(packedApp, [...macArgs, `--remote-debugging-port=${String(await freePort())}`], {
+    stdio: 'ignore',
+    env,
+    detached: process.platform !== 'win32',
+  })
   children.push(second)
+  if (process.platform !== 'win32') detachedChildren.add(second)
   const secondExit = await Promise.race([new Promise((done) => { second.once('exit', (code) => { done(code) }) }), sleep(30_000).then(() => undefined)])
   if (secondExit === undefined) throw new Error('the second copy of the app did not end')
   if (app.exitCode !== null) throw new Error('the app ended when it was started again')
@@ -757,5 +1341,7 @@ try {
 }
 stopChildren()
 await sleep(500)
+await drainDetachedGroups()
 rmSync(work, { recursive: true, force: true, maxRetries: 10, retryDelay: 500 })
+removeSignalCleanup()
 process.exit(failed ? 1 : 0)

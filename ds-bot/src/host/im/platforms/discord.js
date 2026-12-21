@@ -15,6 +15,11 @@ const INTENTS = (1 << 0) | (1 << 9) | (1 << 12) | (1 << 15)
 const TEXT_LIMIT = 2000
 const CHANNEL_TITLES_MAX = 500
 const FATAL_CLOSE_CODES = new Set([4004, 4010, 4011, 4012, 4013, 4014])
+// Close codes the gateway answers a dead session with: not authenticated (4003),
+// invalid seq (4007) and session timed out (4009) are reconnectable, but the
+// session they came for can never be resumed — the next connection has to
+// identify fresh, so the session id, the resume address and the sequence all go.
+const NON_RESUMABLE_CLOSE_CODES = new Set([4003, 4007, 4009])
 // How long a fresh socket gets to deliver the gateway `hello` (op 10). Without
 // this deadline a server that accepts the upgrade but never speaks held the
 // connection in connecting forever: no close event, no heartbeat, no reconnect.
@@ -168,11 +173,37 @@ export default {
     // the race that let a fresh socket identify next to an in-flight fatal
     // close and then lose its generation to that close's teardown.
     let pendingDrop
+    // What each socket dialed and whether the gateway ever confirmed it. The
+    // reconnect policy is decided per socket: a close event can arrive for a
+    // detached socket generations after the attempt it belongs to, and only this
+    // record keeps its verdict scoped to the attempt that earned it.
+    // `resuming` is whether the socket dialed the resume address, `dialedUrl`
+    // the exact URL it was built with, `sessionAtDial` the session id the
+    // attempt belonged to, and `established` turns true only when the gateway
+    // answers this very socket with READY or RESUMED.
+    const socketAttempts = new WeakMap()
+    // A socket that dialed the resume address and died before the gateway ever
+    // confirmed it proves one thing only: this resume address is not working.
+    // A shard migration or an expired resume_gateway_url accepts no connection
+    // at all — the upgrade is refused, the TCP dial fails or the peer goes
+    // silent — and every one of those deaths is asynchronous, so the constructor
+    // never sees it. Without the forgetting the reconnect loop dials the dead
+    // address forever and never falls back to the main gateway. Only the exact
+    // URL this socket dialed is forgotten: a READY that landed in the meantime
+    // replaced it with a fresh one no dead socket's verdict may touch. The
+    // session itself — id and sequence — survives: a resume over the main
+    // gateway is still valid and costs nothing.
+    const forgetDeadResume = (target) => {
+      const attempt = socketAttempts.get(target)
+      if (attempt?.resuming !== true || attempt.established === true) return
+      if (resumeUrl === attempt.dialedUrl) resumeUrl = undefined
+    }
     const classifyDrop = (target) => {
       if (pendingDrop?.target !== target) return
       const { gen, attempt } = pendingDrop
       pendingDrop = undefined
       if (stopped) return
+      forgetDeadResume(target)
       clearTimeout(reconnectTimer)
       reconnectTimer = setTimeout(() => { if (!stopped && generation === gen) void open(sessionId !== undefined) }, retryDelay(attempt))
       reconnectTimer.unref?.()
@@ -231,7 +262,15 @@ export default {
       handlers.onStatus({ state: 'connecting' })
       if (typeof target.terminate !== 'function') {
         reconnectTimer = setTimeout(() => {
-          if (!stopped && generation === nextGen) void open(sessionId !== undefined)
+          if (!stopped && generation === nextGen) {
+            // The close event that would classify this drop is not guaranteed
+            // on a socket without terminate() — the fallback is what reclaims
+            // it, so the fallback has to carry the verdict the close never
+            // delivered: an unestablished resume attempt forgets its dead
+            // address here instead of being dialed again.
+            forgetDeadResume(target)
+            void open(sessionId !== undefined)
+          }
         }, CLOSE_GRACE_MS + retryDelay(attempt))
         reconnectTimer.unref?.()
       }
@@ -407,6 +446,7 @@ export default {
         if (stopped || generation !== gen) return
         next = new Socket(url)
         socket = next
+        socketAttempts.set(next, { resuming, dialedUrl: url, sessionAtDial: sessionId, established: false })
         // A peer-initiated close frame (fatal or not) must not wait out ws's
         // own 30-second close timer when the FIN never follows: the real
         // Discord heartbeat interval is ~41s, so even the first watchdog beat
@@ -456,6 +496,8 @@ export default {
         if (packet.op !== 0) return
         if (packet.t === 'READY') {
           reconnectAttempt = 0
+          const attempt = socketAttempts.get(next)
+          if (attempt !== undefined) attempt.established = true
           sessionId = packet.d?.session_id
           resumeUrl = gatewaySocket(packet.d?.resume_gateway_url)
           self.id = String(packet.d?.user?.id ?? '')
@@ -463,6 +505,8 @@ export default {
           handlers.onStatus({ state: 'ready', account: { id: self.id, name: self.name ? `@${self.name}` : self.id } })
         } else if (packet.t === 'RESUMED') {
           reconnectAttempt = 0
+          const attempt = socketAttempts.get(next)
+          if (attempt !== undefined) attempt.established = true
           handlers.onStatus({ state: 'ready' })
         } else if (packet.t === 'MESSAGE_CREATE') {
           void enqueueInbound(() => onMessageEvent(packet.d)).catch(error => env.log?.warn?.('ds-bot im: discord message failed: %s', error?.message ?? error))
@@ -487,6 +531,31 @@ export default {
             fatalClose(event)
             return
           }
+          if (NON_RESUMABLE_CLOSE_CODES.has(event?.code)) {
+            if (pendingDrop?.target === next) {
+              // The close whose verdict the reconnect is waiting for: no
+              // replacement exists yet, so the session state it invalidates
+              // can only be the one the next open() would try to resume.
+              sessionId = undefined
+              resumeUrl = undefined
+              sequence = undefined
+            } else {
+              // A late close from a long-dead socket, arriving after the
+              // reconnect already moved on. Its verdict is honored only while
+              // it still concerns the current session — the id the dead
+              // socket's own attempt belonged to — and only while no live
+              // socket has already proven that session alive by reaching
+              // READY or RESUMED. Otherwise the zombie would wipe a brand-new
+              // session that established itself generations later.
+              const attempt = socketAttempts.get(next)
+              const proven = socket !== undefined && socketAttempts.get(socket)?.established === true
+              if (attempt?.sessionAtDial === sessionId && proven !== true) {
+                sessionId = undefined
+                resumeUrl = undefined
+                sequence = undefined
+              }
+            }
+          }
           // The only non-fatal detached close allowed to act is the one whose
           // reconnect is still unclassified; a close that arrives after the
           // fallback already opened the replacement belongs to a dead
@@ -509,6 +578,12 @@ export default {
         if (FATAL_CLOSE_CODES.has(code)) {
           fatalClose(event)
           return
+        }
+        forgetDeadResume(next)
+        if (NON_RESUMABLE_CLOSE_CODES.has(code)) {
+          sessionId = undefined
+          resumeUrl = undefined
+          sequence = undefined
         }
         handlers.onStatus({ state: 'connecting' })
         scheduleReconnect(nextGen)

@@ -5,7 +5,7 @@
 import { createElement as h, Fragment, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import qrcode from 'qrcode-generator'
-import { IM_PLATFORMS } from '../shared/im-platforms.js'
+import { IM_PLATFORMS, editableOptionalFields } from '../shared/im-platforms.js'
 import { MARKS } from './connector-marks.js'
 import { MaskedInput } from './secret-card.js'
 import { Switch } from './bot-settings.js'
@@ -13,7 +13,7 @@ import { Segmented, stepMenuFocus } from './motion.js'
 import { BotAvatar } from './mark.js'
 import { Caret, useAnchoredMenu } from './model-menu.js'
 import { CheckIcon, ChatsIcon, ChevronLeftIcon, ChevronRightIcon } from './icons.js'
-import { hostText, t } from './i18n.js'
+import { dateLocale, hostText, t } from './i18n.js'
 
 // Brand marks where Simple Icons has one; the others get a plain monogram tile.
 const BRAND = { telegram: 'telegram', weixin: 'wechat', qq: 'qq', discord: 'discord', slack: 'slack' }
@@ -58,8 +58,10 @@ const GUIDES = {
     steps: [
       'Create an app and turn on Socket Mode.',
       'Make an app-level token with connections:write.',
-      'Add the scopes app_mentions:read, chat:write, im:history and files:read, and subscribe to app_mention and message.im.',
+      'Add the scopes app_mentions:read, chat:write, im:history, channels:history, groups:history, channels:read, groups:read, files:read and reactions:write (for the hourglass reaction), and subscribe to app_mention, message.im, message.groups (private channels) and message.channels (public channels).',
       'Install the app to the workspace and paste both tokens.',
+      'Wake names are optional: leave the field empty to answer only to @mentions, or give your own comma-separated names.',
+      'Reply mode: Auto answers in the channel, or in the thread when the message is already in one; Thread always replies in a thread; Flat always replies in the channel.',
     ],
   },
 }
@@ -229,6 +231,16 @@ function QrLogin({ actions, platform, botId, onDone }) {
     expired ? h('button', { type: 'button', className: 'bt-soft bt-soft-sm', onClick: () => setRound(value => value + 1) }, t('Get a new code')) : null)
 }
 
+// Placeholder for a plain field: its example shape (when it has one), that it is
+// optional, and — for fields that carry an `emptyNote` (Slack's wake names and
+// history limits) — what leaving it empty means.
+function fieldPlaceholder(field, label) {
+  const parts = [field.hint ?? label]
+  if (field.optional === true) parts.push(t('Optional'))
+  if (field.optional === true && field.secret !== true && field.options === undefined && typeof field.emptyNote === 'string') parts.push(t(field.emptyNote))
+  return parts.join(' · ')
+}
+
 function AddView({ platform, roster, actions, onBack }) {
   const shown = platformOf(platform)
   const [fields, setFields] = useState({})
@@ -236,7 +248,7 @@ function AddView({ platform, roster, actions, onBack }) {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState(null)
   const set = (key, value) => setFields(current => ({ ...current, [key]: value }))
-  const missing = shown.fields.some(field => !field.options && String(fields[field.key] ?? '').trim() === '')
+  const missing = shown.fields.some(field => !field.options && field.optional !== true && String(fields[field.key] ?? '').trim() === '')
   const add = () => {
     if (busy || botId === '' || missing) return
     setBusy(true); setError(null)
@@ -253,10 +265,13 @@ function AddView({ platform, roster, actions, onBack }) {
           field.options.map(([id, label]) => h('button', { key: id, type: 'button', 'aria-pressed': value === id, onClick: () => set(field.key, id) }, t(label)))))
     }
     const label = t(field.label)
+    // A field with a hint shows the expected shape as its placeholder, and an
+    // optional one says so there, so an empty box never looks like a mistake.
+    const placeholder = fieldPlaceholder(field, label)
     return h(Row, { key: field.key, label, className: 'bt-im-field' },
       field.secret
         ? h('span', { className: 'bt-q-field bt-secret-field bt-im-secret' }, h(MaskedInput, { value: fields[field.key] ?? '', onChange: value => set(field.key, value), onEnter: add, label: field.hint ? `${field.hint}…` : label }))
-        : h('input', { className: 'bt-input', 'aria-label': label, placeholder: label, spellCheck: false, autoComplete: 'off', value: fields[field.key] ?? '', onChange: event => set(field.key, event.target.value), onKeyDown: (event) => { if (event.key === 'Enter' && !event.nativeEvent.isComposing) add() } }))
+        : h('input', { className: 'bt-input', 'aria-label': `${label}${field.optional === true ? ` (${t('Optional')})` : ''}`, placeholder, title: field.optional === true ? t('Optional') : undefined, spellCheck: false, autoComplete: 'off', value: fields[field.key] ?? '', onChange: event => set(field.key, event.target.value), onKeyDown: (event) => { if (event.key === 'Enter' && !event.nativeEvent.isComposing) add() } }))
   }
   return h(Subview, { title: t(shown.name), onBack },
     h('div', { className: 'bt-im-hero' }, h(ImMark, { id: platform, size: 44 }), h(Guide, { platform, domain: fields.domain })),
@@ -299,6 +314,34 @@ function useRun() {
   return { busy, error, run }
 }
 
+// Optional non-secret fields (Slack's wake names and reply mode) can be changed
+// on an existing connection without re-entering its credentials. A plain field
+// gets a text box, a choice field the same Segmented control the add form uses;
+// the draft resets whenever the saved value changes, so a saved edit clears the
+// pending state and the Save button only appears while there is a change.
+function OptionalFieldEditor({ conn, field, busy, readOnly, run, actions }) {
+  const options = field.options
+  const stored = conn.settings?.[field.key]
+  const saved = options === undefined
+    ? String(stored ?? '')
+    : (options.some(([id]) => id === stored) ? String(stored) : String(options[0][0]))
+  const [draft, setDraft] = useState(saved)
+  useEffect(() => { setDraft(saved) }, [saved])
+  const changed = options === undefined ? draft.trim() !== saved.trim() : draft !== saved
+  const label = t(field.label)
+  const placeholder = fieldPlaceholder(field, label)
+  const save = () => {
+    if (busy || readOnly || !changed) return
+    void Promise.resolve(run(actions.imUpdate(conn.id, { fields: { [field.key]: options === undefined ? draft.trim() : draft } })))
+  }
+  const control = options !== undefined
+    ? h(Segmented, { label, value: draft },
+      options.map(([id, text]) => h('button', { key: id, type: 'button', 'aria-pressed': draft === id, disabled: busy || readOnly, onClick: () => setDraft(id) }, t(text))))
+    : h('input', { className: 'bt-input', 'aria-label': `${label} (${t('Optional')})`, placeholder, title: t('Optional'), spellCheck: false, autoComplete: 'off', value: draft, disabled: busy || readOnly, onChange: event => setDraft(event.target.value), onKeyDown: (event) => { if (event.key === 'Enter' && !event.nativeEvent.isComposing) save() } })
+  return h(Row, { label, className: 'bt-im-field' }, control,
+    changed ? h('button', { type: 'button', className: 'bt-send bt-soft-sm', disabled: busy || readOnly, onClick: save }, t('Save')) : null)
+}
+
 function DetailView({ conn, status, roster, actions, onBack }) {
   const readOnly = Boolean(roster?.readOnly)
   const shown = platformOf(conn.platform)
@@ -312,6 +355,11 @@ function DetailView({ conn, status, roster, actions, onBack }) {
     void run(task())
   }
   const chats = Object.entries(conn.chats ?? {})
+  const failedSend = conn.lastSendFailure
+  const failedAt = failedSend === undefined || failedSend === null ? '' : (() => {
+    const date = new Date(failedSend.at)
+    return Number.isFinite(date.getTime()) ? date.toLocaleString(dateLocale(), { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : ''
+  })()
   return h(Subview, { title: t(conn.account?.name ?? shown.name), onBack },
     error ? h('div', { className: 'bt-im-banner', role: 'alert' }, hostText(error)) : null,
     h('div', { className: 'bt-set-card' },
@@ -323,7 +371,10 @@ function DetailView({ conn, status, roster, actions, onBack }) {
         h('span', { className: 'bt-set-control' },
           state === 'error' ? h('button', { type: 'button', className: 'bt-soft bt-soft-sm', disabled: busy || readOnly, onClick: () => run(actions.imRetry(conn.id)) }, t('Try again')) : null,
           h(Switch, { on: conn.enabled, label: t('Enabled'), disabled: busy || readOnly, onChange: on => run(actions.imUpdate(conn.id, { enabled: on })) }))),
-      h(Row, { label: t('Talks to') }, h(TargetMenu, { value: conn.botId ? { botId: conn.botId } : null, roster, label: t('Talks to'), disabled: busy || readOnly, onPick: next => next?.botId && run(actions.imUpdate(conn.id, { botId: next.botId })) }))),
+      h(Row, { label: t('Talks to') }, h(TargetMenu, { value: conn.botId ? { botId: conn.botId } : null, roster, label: t('Talks to'), disabled: busy || readOnly, onPick: next => next?.botId && run(actions.imUpdate(conn.id, { botId: next.botId })) })),
+      editableOptionalFields(shown).map(field => h(OptionalFieldEditor, { key: field.key, conn, field, busy, readOnly, run, actions })),
+      failedSend ? h(Row, { label: t('Last send failure') },
+        h('span', { className: 'bt-im-send-failure', role: 'status' }, `${failedSend.error}${failedSend.status !== undefined ? ` (HTTP ${failedSend.status})` : ''}${failedAt !== '' ? ` · ${failedAt}` : ''}`)) : null),
     conn.requests.length > 0 ? h('section', { className: 'bt-set-section' },
       h('h3', null, t('Waiting for approval')),
       h('div', { className: 'bt-set-card bt-im-attn' }, h(Requests, { conn, run, busy, actions, readOnly }))) : null,
@@ -445,6 +496,8 @@ export const IM_CSS = `
 .bt-im-form .bt-set-row{min-height:56px}
 .bt-im-control{flex:0 1 60%;min-width:0;justify-content:flex-end}
 .bt-im-field .bt-im-control>.bt-input,.bt-im-field .bt-im-control>.bt-im-secret{flex:1;min-width:0;max-width:360px}
+.bt-im-field .bt-im-control>.bt-send{flex:none}
+.bt-im-send-failure{font-size:12px;line-height:16px;color:var(--bt-danger);overflow-wrap:anywhere}
 .bt-im-secret{margin:0}
 .bt-im-target{max-width:240px}
 .bt-im-target .bt-model-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}

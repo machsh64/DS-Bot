@@ -15,12 +15,12 @@
 1. **基于 DSH 构建，不改 DSH。** Bot 功能是 DSH 插件：只用 DSH 有文档的插件接口（Cordis 服务、插件客户端入口、profile patch）。桌面应用只通过 DSH 有文档的入口启动 DSH（`@deepseek-ai/dsh/profile-boot`、`dsh` 命令）。不修改 DeepSeek Harness，不依赖 DSH 安装目录里的文件。功能需要 DSH 没有提供的能力时，先在这里开 Issue；修复可能应该放在 DSH 里。
 2. **Bot 的工作跑在 DSH Session 里。** 每个 Bot 都有自己保存的配置（包括模型、思考强度、指令、文件夹和权限），不是独立的 DSH profile。私聊、群内工作和后台任务各用独立 Session；长上下文可以原地压缩，也可以交接到新分段。模型 Bot 使用 DSH 的 agent 循环和模型服务；本地智能体路由把工具、模型访问和上下文交给 CLI。辅助模型调用不经过 agent 循环，DeepSeek OCR/TTS/ASR 和搜索 / 抓取还会直接请求服务。不要假设所有请求都走 DSH 模型路由，也不要另加无关的运行时。
 3. **任何地方都不放真实密钥。** 不要提交 API key、token、cookie、`DSH_HOME` 目录、日志，或带个人信息的截图。测试和测试台用脚本化的模拟模型，不需要密钥。
-4. **只用原创素材。** 不要从其他产品或网站复制代码、文字、图标、logo 或其他图形。唯一例外是与 Apache 2.0 兼容许可的代码：注明出处，并把它的声明加进 `NOTICE` 文件。
+4. **只用原创素材。** 不要从其他产品或网站复制代码、文字、图标、logo 或其他图形。唯一例外是与 Apache 2.0 兼容许可的代码：注明出处，并把它的声明加进 `NOTICE` 文件。这条规则针对 DS Bot 自己的界面；如果只是标示 DS Bot 连接的第三方产品（例如 Bot 运行所用的 Agent CLI），应使用该产品的官方 logo，并在 `NOTICE` 中注明来源和权利人。
 5. **每个改动都要测试。** 每个改动都要跑单元测试和客户端检查（见[测试改动](#测试改动)）。
 
 ## 协作方式
 
-团队里谁都可以做任何工作：分诊、修 bug、做功能、改界面、写文档。只有一部分决定归维护者：产品方向、改动已定的设计、这些规则、发版和架构。需要这类决定的 Issue 和 Pull Request 带 `maintainer` 标签；开工前先等维护者回复。DS Bot 要做成什么，见 [docs/vision.zh.md](docs/vision.zh.md)；已定的设计在 [docs/plans/](docs/plans/)。拿不准是 bug 还是设计如此时，先查这两处，再在 Issue 里问。
+团队里谁都可以做任何工作：分诊、修 bug、做功能、改界面、写文档。只有一部分决定归维护者：产品方向、改动已定的设计、这些规则、发版和架构。需要这类决定的 Issue 和 Pull Request 带 `maintainer` 标签；开工前先等维护者回复。DS Bot 要做成什么，见 [docs/vision.zh.md](docs/vision.zh.md)；已定的设计在 [docs/plans/](docs/plans/)；UI 规范见 [docs/design/ui-standard.md](docs/design/ui-standard.md)。拿不准是 bug 还是设计如此时，先查这些文档，再在 Issue 里问。
 
 ### 分支
 
@@ -31,14 +31,14 @@
 | `fix/<Issue 号>-<短名>`、`feat/<Issue 号>-<短名>`、`docs/<短名>`、`chore/<短名>` | 你的工作分支。从最新的 `dev` 切出 | — |
 
 - 分支名不要以 `dev/` 开头。有 `dev` 分支时，Git 建不了 `dev/<名字>`。
-- 同步分支用 `scripts/merge-dev.sh`：合入 `origin/dev`，生成文件 `ds-bot/client.js` 冲突时取 dev 的版本再重新生成（热修分支用 `git merge main`）。已推送的分支不要 rebase，也不要强推。
+- 同步分支用 `scripts/merge-dev.sh`：合入 `origin/dev`，生成文件 `ds-bot/client.js` / `ds-bot/src/shared/release-notes-generated.js` 冲突时取 `dev` 的版本再执行 `npm run build` 重新生成（热修分支用 `git merge main`）。已推送的分支不要 rebase，也不要强推。
 - 默认分支是 `main`，所以 GitHub 新建 Pull Request 时默认的 base 是 `main`。请改成 `dev`。
 
 ### Issue
 
 1. **分诊。** 给每个新 Issue 打类型、优先级和领域标签（见[标签](#标签)）。每个 Issue 只有一个优先级标签。具体步骤和列出待分诊 Issue 的脚本见 [.agents/skills/issue-triage/](.agents/skills/issue-triage/SKILL.md)，AI 也可以照着做。
    - 是提问（怎么装、怎么用）：选 **Convert to discussion**，转到 Q&A 分类。
-   - 信息不够，找不到原因：加 `needs-info`，写清楚还缺什么。说明 14 天没有回复就关闭。
+   - 信息不够，找不到原因：加 `needs-info`，写清楚还缺什么。`issue-housekeeping.yml` 会在 7 天后自动提醒、14 天无回复后自动关闭。
    - 原因在 DSH 或其他插件：加 `upstream`，并链接到应该处理它的地方。
    - 和已有的 Open Issue 相同：加 `duplicate`，链接原 Issue，关闭这一条。
 2. **认领。** 开工前把 Issue 指派（Assign）给自己，并在 Issue 里写「我来做」，避免两个人做同一件事。已经有人认领的 Issue 不要抢；想接手先在 Issue 里问。
@@ -52,7 +52,8 @@
 | 类型 | `bug` · `enhancement` · `documentation` |
 | 优先级 | `P0` 崩溃、丢数据或无法使用 · `P1` 影响日常使用 · `P2` 一般缺陷或功能 · `P3` 建议或窄场景 |
 | 领域 | `area/host` 服务端（`index.js`、`src/host/`）· `area/client` 界面（`src/client/`）· `area/group` 群聊、@ 提及、Bot 之间的消息 · `area/memory` 记忆、对话分段、上下文 · `area/browser` Bot 浏览器、读网页、网页搜索 · `area/build` CI、发版、脚本、测试台 · `area/docs` |
-| 流程 | `maintainer` 等维护者 · `needs-info` 等报告人 · `upstream` 原因在 DSH 或其他插件 · `duplicate` · `auto-found` 自动测试发现 |
+| 流程 | `maintainer` 等维护者 · `needs-info` 等报告人 · `upstream` 原因在 DSH 或其他插件 · `duplicate` · `auto-found` 自动测试发现 · `good first issue` · `do-not-close` 免自动关闭 |
+| 发版与门禁 | `needs-product-ok` 用户可见改动待产品验收 · `ui-slot-approved` UI 门禁变更维护者签字 · `ci/full-package` 按需触发全量打包 CI · `release/hotfix` · `release-blocker` |
 | PR 制作 Agent | `agent/antigravity` · `agent/claude-code` · `agent/codex` · `agent/devin` · `agent/dsbot` · `agent/other`（哪个 AI Agent 开的 PR） |
 | PR 审查状态 | `review/approved` · `review/changes-requested` · `review/needs-decision` · `review/re-review`（互斥）· `reviewed-by/<agent>`（哪个 AI Agent 做的独立审查） |
 
@@ -93,15 +94,15 @@
 
 ### 合并冲突
 
-- **`ds-bot/client.js`**：不要手工解决。先解决 `ds-bot/src/client/` 里的冲突，再在 `ds-bot/` 里运行 `npm run build`，提交新生成的 `client.js`。
+- **生成产物（`ds-bot/client.js`、`ds-bot/assets/deep-view-rich.js`、`ds-bot/office.js`、`ds-bot/src/shared/release-notes-generated.js`、`ds-bot/link.js`）**：不要手工解决。先解决源码里的冲突，再在 `ds-bot/` 运行 `npm run build`，提交重新生成的产物。
 - **`CHANGELOG.md`**：Pull Request 不改它，所以不应该冲突。如果冲突了，两边都保留。
 
 ### 发版（维护者）
 
-1. 向 `dev` 提一个 Pull Request：同步更新 `ds-bot/package.json`、`app/package.json` 和 `README.md` / `README.zh.md` 的版本号，根据已合并 Pull Request 的 Changelog 句子写 `CHANGELOG.md` 的这一版。
-2. 提一个从 `dev` 到 `main` 的 Pull Request，标题为 `release: vX.Y.Z`。在描述里列出这一版所有的 `Fixes #<号>`，合并时这些 Issue 会一起关闭。
-3. 合并前在 Windows 真机上做一遍[发版前真机检查](docs/dev/release-checklist.md)，改动涉及 macOS 时在 macOS 上也做一遍，结果贴在这个 PR 里。用 merge commit 合并，在 `main` 上发布 GitHub Release `vX.Y.Z`，发布时不勾「Set as the latest release」：安装包、`SHA256SUMS.txt` 和下载表都传完后，工作流会自己把它标为最新。Release 工作流会检查 tag 与版本号一致、且在 `main` 上，跑完检查后把包发到 npm（预发布版本发到 npm 的 `next` 标签）。不要手动 `npm publish`。
-4. 热修：从 `main` 切 `fix/hot-<短名>`，向 `main` 提 Pull Request，发一个补丁版本，再把 `main` 合回 `dev`。
+1. 通过 `.github/workflows/cut-release.yml`（`stable` / `daily` / `hotfix` 模式）——或手动向 `dev` 提 PR——同步更新 `ds-bot/package.json`、`app/package.json` 与 `README.md` / `README.zh.md` 版本号，编写 `ds-bot/src/shared/release-notes.json`（应用内更新说明）和 `CHANGELOG.md`，并重建生成产物。`dev` 分支每日两次的 Alpha 预发布由 `.github/workflows/alpha-release.yml` 自动完成。
+2. 提一个从 `dev` 到 `main` 的 Pull Request，标题为 `release: vX.Y.Z`。`.github/workflows/release-auto-fixes.yml` 会自动核对 `Fixes #<号>` 列表，并在合并后兜底关闭遗漏的 Issue。
+3. 合并前按[发版前真机检查](docs/dev/release-checklist.md)在真机验证并把结果贴在 PR 里。用 merge commit 合并后在 `main` 上发布 GitHub Release `vX.Y.Z`（不勾「Set as the latest release」）：`.github/workflows/release.yml` 会校验 tag、构建桌面端安装包（Windows、macOS arm64/x64、Linux AppImage/deb）与 Android APK（`mobile/` 有改动或勾选 `force_android` 时），上传 `SHA256SUMS.txt` 和下载表、标为最新并把 `ds-bot` 发到 npm（预发布发到 `next` 标签）。不要手动 `npm publish`。
+4. 热修：从 `main` 切 `fix/hot-<短名>`，带 `release/hotfix` 标签向 `main` 提 Pull Request，发补丁版本后再把 `main` 合回 `dev`。
 
 ## 搭建环境
 
@@ -144,29 +145,47 @@ git -C deepseek-harness checkout dsh-v0.2.2-rc.5
 
 | 路径 | 内容 |
 |---|---|
-| `ds-bot/index.js`、`ds-bot/src/host/` | 服务端：Bot 名册与存储、工具、回合与投递、后台任务、群聊与账本、记忆、能力与功能包、连接器、IM、手机与 MCP 网关、`api/bot` 通道 |
-| `ds-bot/src/client/` | 浏览器端：侧栏、聊天、设置总控台、面板与对话框、主题、8 语种文案、角色、Bot 浏览器面板 |
-| `ds-bot/client.js` | 由 `scripts/build-client.mjs` 从 `src/client/` 生成。提交进仓库，这样用 Git 安装时不需要构建 |
-| `ds-bot/web-search.js` | `auto` 网页搜索提供方，不依赖 Bot 团队代码 |
-| `ds-bot/cordis.patch.yml` | 插件带的 profile patch |
-| `ds-bot/test/`、`ds-bot/dev/` | 单元测试、浏览器测试、模拟模型、测试台、冒烟测试、角色生成器与评测工具 |
-| `app/` | 独立桌面应用（Electron 主进程、启动窗口、导入与搬迁、自动更新、安装包构建） |
-| `mobile/`、`link/` | 手机 App（Expo React Native + 浏览器远程导出）与端到端加密中转协议 |
-| `browser-plugins/`、`docker/` | 可选交互式浏览器插件（`refs` / `script` / `task`）与 Docker 部署配置 |
-| `docs/` | [文档导航](docs/README.md)、愿景、UI 标准、已定设计与发版真机检查 |
+| `ds-bot/plugin.js`、`ds-bot/index.js`、`ds-bot/src/host/` | 服务端：Bot 名册与存储、工具、回合与投递、后台任务、群聊与账本、SQLite 协调库（`coordination.sqlite`）、记忆、能力/功能包/插件、连接器、IM、手机与本地 API/MCP 网关（`src/host/api/`） |
+| `ds-bot/src/client/`、`ds-bot/src/deep-view/`、`ds-bot/src/office/`、`ds-bot/src/shared/` | 前端界面（`ui/deep-view.js`、`ui/island.js`、设置总控台、8 语种 `locales/`）、Deep View 蓝图渲染器、Office 文档工具与共享常量/更新说明 |
+| `ds-bot/client.js`、`assets/deep-view-rich.js`、`office.js`、`link.js`、`src/shared/release-notes-generated.js` | 在 `ds-bot/` 运行 `npm run build` 生成的 5 个入库产物，确保 Git 安装免构建 |
+| `ds-bot/web-search.js`、`web-fetch.js`、`code-mode.js`、`bin/`、`cordis.patch.yml` | `auto` 搜索/抓取提供方、实验性代码执行器、`ds-bot` 命令行与默认 profile patch |
+| `ds-bot/test/`、`ds-bot/dev/` | 单元测试、浏览器测试、架构与样式门禁、模拟模型、测试台、冒烟测试、角色生成器与评测工具 |
+| `app/`、`app/engine/`、`app/ui/` | 独立桌面应用：Electron 主进程（`src/`）、自绘前端（`ui/src/`）、锁定 DSH 引擎 profile（`engine/`）、安装包与自动更新 |
+| `link/`、`mobile/` | Noise IK 端到端加密库与中转服务器（`link/`），以及 Expo React Native 手机 App 与浏览器远程导出（`mobile/`） |
+| `cloud-auth/`、`telemetry/` | Cloudflare Worker + D1 OAuth 2.0/OIDC 云账号服务（`auth.dsbot.app`）与可选匿名遥测接收端 |
+| `browser-plugins/`、`docker/` | 独立 DSH 浏览器插件包装与基准测试（`refs` / `script` / `task`），以及 Docker 部署配置 |
+| `docs/`、`scripts/` | [文档导航](docs/README.md)、愿景、UI 标准、已定设计、自维护手册、发版检查清单与仓库级 CI/扫描脚本 |
 
 ## 测试改动
 
 在 `ds-bot/` 里运行：
 
 ```sh
-npm run build                          # src/client → client.js
-npm test                               # 单元测试；client.js 过期时也会失败
-node scripts/build-client.mjs --check  # client.js 与 src/client 一致
+npm run build                          # 构建全部 5 个入库产物
+npm test                               # 单元测试 + 生成产物校验（限并发用 npm run test:windows）
+node scripts/build-client.mjs --check  # 校验 client.js、deep-view-rich.js、office.js、release-notes-generated.js
+node scripts/build-link.mjs --check    # 校验 link.js
 npm run lint                           # oxlint
 ```
 
-对合向 `dev` 且改动到 `ds-bot/`、`link/` 或 `start.ps1` 的 Pull Request，CI 会在 Linux 上分片运行 `npm test`（含生成文件一致性校验）和 `npm run lint`（改动 Docker 配置的 PR 也会直接验证 Docker）。Windows 跨平台测试、Node 22、Docker 与桌面/移动端原生打包则统一在每日 `dev` Nightly CI、合向 `main` 的发版/热修 PR 以及手动触发工作流中执行（PR 加上 `ci/full-package` 标签也可按需触发 `Package & Native`）。CI 还会扫描入库的文件，查找密钥、token、个人路径和邮箱，以及只应留在本地的材料。想自己扫描，在仓库根目录运行：
+改动涉及其他包时，同步运行对应检查：
+
+```sh
+# app/
+ELECTRON_SKIP_BINARY_DOWNLOAD=1 npm ci && npm run build && npm test
+node ../scripts/check-desktop-selectors.mjs
+
+# link/
+npm ci && npm run typecheck && npm test
+
+# mobile/
+npm ci --prefix ../link && npm ci && npm run typecheck && npm test
+
+# cloud-auth/ 与 telemetry/
+npm test
+```
+
+CI（`.github/workflows/test.yml`）按改动路径在 PR 上分包运行 `ds-bot`（Linux 分片单测 + 生成产物校验 + lint；路径过滤覆盖 `ds-bot/`、`link/` 与源码启动器 `start.cmd`、`start.command`、`start.sh`、`start.ps1`、`scripts/start.mjs`）、`ds-bot-browser`、`app`、`mobile`、`link`、`cloud-auth`、`docker`，并对所有 PR 执行 `scan`，统一汇总到必检项 **Test result**（与 `.github/workflows/pr-merge-guard.yml` 的 **PR merge guard** 并列）。Windows 跨平台测试、Node 22、Docker 与桌面/移动端原生打包在每日 `dev` Nightly CI、合向 `main` 的发版/热修 PR、手动触发或带 `ci/full-package` 标签的 PR 中运行。想在本地运行泄漏与规范扫描，在仓库根目录执行：
 
 ```sh
 mkdir -p /tmp/ds-bot-tree && git archive HEAD | tar -x -C /tmp/ds-bot-tree && node scripts/scan.mjs /tmp/ds-bot-tree
@@ -203,8 +222,11 @@ dev/bench.sh dev 3081 8771 reset    # 模拟模型 + DSH Web；数据在 ../.dsh
 ## 写改动
 
 - 一个改动只做一件事。
-- 不要手改 `client.js`。改 `src/client/`，运行 `npm run build`，两者一起提交。
-- 在 `src/client/` 里，颜色用 `--bt-*` 变量，圆角只用 4、6、8、10、12、16、18、20、22、999px 和 50% 这几档，弹簧用 `motion.js` 里的。有单元测试检查这三项。测试之前就写成的地方列在 `test/style-debt.json` 里，这份清单只减不增。改掉一处后，运行 `node scripts/style-debt.mjs --write` 更新清单。
+- 不要手改生成产物（`client.js`、`assets/deep-view-rich.js`、`office.js`、`src/shared/release-notes-generated.js`、`link.js`）。改源码后在 `ds-bot/` 运行 `npm run build`，两者一起提交。
+- 遵守界面与架构门禁：
+  - `ds-bot/src/client/` 与 `app/ui/src/` 统一复用 `ds-bot/src/client/ui/` 中的标准载体（`DeepView`、`DynamicIsland`、`Dialog`、`Slider`、`PopoverMenu`、`LAYER`、`controls.js`）；颜色用 `--bt-*` 变量，圆角只用 `0`、`4`、`6`、`8`、`10`、`12`、`16`、`18`、`20`、`22`、`999px`、`50%`、`inherit`，弹簧用 `motion.js`。由 `ui-architecture-guard.test.js`、`composer-slot-guard.test.js`、`style-debt.test.js`、`scripts/check-desktop-selectors.mjs` 与 `mobile/src/ui/architecture-guard.test.ts` 强制检查；清理已有债务后运行 `node scripts/style-debt.mjs --write` 或 `node scripts/ui-architecture-guard.mjs --write` 同步下调基线。
+  - 保持 `ds-bot/src/host/` 无 ESM 循环依赖（`host-cycles.test.js`）并与 `rt` 契约一致（`rt-contract.test.js`）。
+  - 在 `ds-bot/src/client/` 和 `ds-bot/src/shared/` 新增的任何 `t('...')` 文案，都须同步补齐所有多语言包（`ds-bot/src/client/locales/{zh,ja,ko,es,fr,de}.js`，由 `i18n.test.js` 校验）。
 - 跟随改动周围代码的风格。只有当代码本身看不出原因时才写注释。
 - 提交说明用英文。标题简短，用祈使句（如 "Keep group replies visible"），在正文里写原因。
 - 提交的作者是做出改动的人。用 AI 工具辅助时，不要把它加为作者，也不要加 `Co-authored-by` 行；在工具里关掉这个设置。促成改动的高质量外部 Issue 或被采纳想法的人类提出者，可以按规范署名（见[为高质量 Issue 署名 Co-author](#为高质量-issue-署名-co-author)）。

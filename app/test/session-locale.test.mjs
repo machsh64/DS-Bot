@@ -407,9 +407,24 @@ test('Bot DM mode hides compaction checkpoints and non-Bot/MCP tool cards while 
     assert.doesNotMatch(container.textContent, /mcp__github__search_issues|mcp__github__get_me|run_code|compacted/)
     // Visible Bot tool nested inside PTC run_code renders its real MemoryEvent cleanly.
     assert.match(container.textContent, /Memory updated/, 'PTC nested bot_remember renders via real ToolCell')
-    // Both persisted (session `image` endpoint) and live (`actions.computerShot` fallback) cua screenshots render.
+    // Consecutive cua calls coalesce into a single collapsed disclosure row with zero raw "Cua" text.
+    const cruns = [...container.querySelectorAll('.bt-crun')]
+    assert.equal(cruns.length, 1, 'consecutive cua calls collapse into one ComputerRunRow')
+    assert.equal(Boolean(cruns[0].open), false, 'ComputerRunRow stays collapsed by default')
+    assert.match(cruns[0].querySelector('summary')?.textContent ?? '', /Used the computer\s*·\s*2 steps/)
+    assert.match(cruns[0].querySelector('summary')?.textContent ?? '', /2 screenshots/)
+    assert.doesNotMatch(container.textContent, /\bCua\b/, 'never leaks raw tool name "Cua" in Bot DM transcript')
+
+    // Expanding the disclosure reveals parsed actions and loads both persisted and live screenshots.
+    await act(async () => {
+      cruns[0].open = true
+      cruns[0].dispatchEvent(new window.Event('toggle'))
+      await new Promise(resolve => setTimeout(resolve, 25))
+    })
+    const stepLabels = [...container.querySelectorAll('.bt-crun-step-act')].map(el => el.textContent)
+    assert.deepEqual(stepLabels, ['Screenshot', 'Screenshot'], 'real PartialArguments cua calls display their parsed action instead of raw "Cua"')
     const shotImgs = [...container.querySelectorAll('.bt-cstep-shot')].map(btn => btn.querySelector('img')).filter(Boolean)
-    assert.equal(shotImgs.length, 2, 'both persisted and live cua screenshots rendered in ComputerCallRow')
+    assert.equal(shotImgs.length, 2, 'both persisted and live cua screenshots rendered in expanded ComputerRunRow')
     assert.ok(shotImgs.some(img => img.getAttribute('src') === 'data:image/png;base64,iVBORw0KGgo='), 'persisted cua screenshot loaded via session image endpoint after restart')
     assert.ok(shotImgs.some(img => img.getAttribute('src') === 'data:image/png;base64,LIVE'), 'live cua screenshot fell back to actions.computerShot')
     assert.ok(imageRequests.some(req => req.attachmentId === 'shot-persisted-1'), 'session image endpoint called for persisted cua screenshot')
@@ -425,6 +440,40 @@ test('Bot DM mode hides compaction checkpoints and non-Bot/MCP tool cards while 
     const afterBashWrap = [...container.querySelectorAll('.dsb-tool-wrap')].find(el => el.getAttribute('data-bt-call-id') === 'bash-live')
     assert.equal(afterBashWrap, undefined, 'settled non-Bot tool leaves zero wrapper nodes in Bot DM')
     assert.deepEqual(liveNotes.at(-1), [sessionId, 'tool:bash-live', null], 'unmounting settled non-Bot tool clears live note')
+
+    // Interleaved PTC computer steps + visible bot_remember preserve chronological DOM order,
+    // a running cua_run_code parent keeps data-running="true" even after its child step settles,
+    // and a failed cua_run_code parent after a successful child step still reports the failure.
+    log = applyFrame(log, ev(25, T0 + 25, 'turn/start', { turn: 5 })).log
+    log = applyFrame(log, ev(26, T0 + 26, 'tool/call', { turn: 5, step: 1, callId: 'cua-script-mixed', name: 'cua_run_code', arguments: '{"code":"..."}' })).log
+    log = applyFrame(log, ev(27, T0 + 27, 'tool/ptc-dispatch-start', { turn: 5, parentCallId: 'cua-script-mixed', rootCallId: 'cua-script-mixed', subCallId: 'sub-cua-1', name: 'cua', arguments: '{"method":"getCapabilities"}' })).log
+    log = applyFrame(log, ev(28, T0 + 28, 'tool/ptc-dispatch', { turn: 5, parentCallId: 'cua-script-mixed', rootCallId: 'cua-script-mixed', subCallId: 'sub-cua-1', name: 'cua', isError: false, content: [] })).log
+    render(log)
+    const runningWrap = [...container.querySelectorAll('.dsb-tool-wrap')].find(el => el.getAttribute('data-bt-call-id') === 'cua-script-mixed')
+    assert.equal(runningWrap?.querySelector('.bt-crun')?.getAttribute('data-running'), 'true', 'unsettled cua_run_code parent keeps ComputerRunRow running after child settles')
+    log = applyFrame(log, ev(29, T0 + 29, 'tool/ptc-dispatch-start', { turn: 5, parentCallId: 'cua-script-mixed', rootCallId: 'cua-script-mixed', subCallId: 'sub-mem-mid', name: 'bot_remember', arguments: '{"scope":"self","text":"midpoint note"}' })).log
+    log = applyFrame(log, ev(30, T0 + 30, 'tool/ptc-dispatch', { turn: 5, parentCallId: 'cua-script-mixed', rootCallId: 'cua-script-mixed', subCallId: 'sub-mem-mid', name: 'bot_remember', isError: false, content: [{ type: 'text', text: 'Saved to memory.' }] })).log
+    log = applyFrame(log, ev(31, T0 + 31, 'tool/ptc-dispatch-start', { turn: 5, parentCallId: 'cua-script-mixed', rootCallId: 'cua-script-mixed', subCallId: 'sub-cua-2', name: 'cua', arguments: '{"method":"screenshot"}' })).log
+    log = applyFrame(log, ev(32, T0 + 32, 'tool/ptc-dispatch', { turn: 5, parentCallId: 'cua-script-mixed', rootCallId: 'cua-script-mixed', subCallId: 'sub-cua-2', name: 'cua', isError: false, content: [] })).log
+    log = applyFrame(log, ev(33, T0 + 33, 'tool/result', { turn: 5, step: 1, message: { toolCallId: 'cua-script-mixed', isError: true, content: [{ type: 'text', text: 'script crashed after screenshot' }] } })).log
+    render(log)
+    const mixedWrap = [...container.querySelectorAll('.dsb-tool-wrap')].find(el => el.getAttribute('data-bt-call-id') === 'cua-script-mixed')
+    assert.ok(mixedWrap, 'mixed cua_run_code renders inside its own tool wrapper')
+    const orderedKinds = [...mixedWrap.querySelectorAll('.bt-crun, .bt-event')].map(el => (el.classList.contains('bt-crun') ? 'crun' : 'event'))
+    assert.deepEqual(orderedKinds, ['crun', 'event', 'crun'], 'interleaved computer calls stay split around visible Bot events in chronological order')
+    const errorCruns = [...mixedWrap.querySelectorAll('.bt-crun')].filter(el => el.getAttribute('data-error') === 'true')
+    assert.equal(errorCruns.length, 1, 'failed cua_run_code parent stays visible as an error even when child computer steps succeeded')
+
+    // Unsettled cua_run_code whose first child is a non-computer Bot event still marks the subsequent settled cua run as running.
+    log = applyFrame(log, ev(34, T0 + 34, 'turn/start', { turn: 6 })).log
+    log = applyFrame(log, ev(35, T0 + 35, 'tool/call', { turn: 6, step: 1, callId: 'cua-script-lead-event', name: 'cua_run_code', arguments: '{"code":"..."}' })).log
+    log = applyFrame(log, ev(36, T0 + 36, 'tool/ptc-dispatch-start', { turn: 6, parentCallId: 'cua-script-lead-event', rootCallId: 'cua-script-lead-event', subCallId: 'sub-mem-first', name: 'bot_remember', arguments: '{"scope":"self","text":"lead note"}' })).log
+    log = applyFrame(log, ev(37, T0 + 37, 'tool/ptc-dispatch', { turn: 6, parentCallId: 'cua-script-lead-event', rootCallId: 'cua-script-lead-event', subCallId: 'sub-mem-first', name: 'bot_remember', isError: false, content: [{ type: 'text', text: 'Saved to memory.' }] })).log
+    log = applyFrame(log, ev(38, T0 + 38, 'tool/ptc-dispatch-start', { turn: 6, parentCallId: 'cua-script-lead-event', rootCallId: 'cua-script-lead-event', subCallId: 'sub-cua-after', name: 'cua', arguments: '{"method":"screenshot"}' })).log
+    log = applyFrame(log, ev(39, T0 + 39, 'tool/ptc-dispatch', { turn: 6, parentCallId: 'cua-script-lead-event', rootCallId: 'cua-script-lead-event', subCallId: 'sub-cua-after', name: 'cua', isError: false, content: [] })).log
+    render(log)
+    const leadEventWrap = [...container.querySelectorAll('.dsb-tool-wrap')].find(el => el.getAttribute('data-bt-call-id') === 'cua-script-lead-event')
+    assert.equal(leadEventWrap?.querySelector('.bt-crun')?.getAttribute('data-running'), 'true', 'unsettled parent script running state survives a leading non-computer Bot event')
   } finally {
     globalThis.fetch = prevFetch
     act(() => root.unmount())

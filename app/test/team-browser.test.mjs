@@ -935,12 +935,13 @@ test('sidebar toggles cleanly between shown and 0px hidden, persists width, and 
   // full 0px Classic collapse, narrow Classic drawer keeps its close button, material.css still
   // matches live Bot DOM (.bt-leftcol), and macOS rail toggle rules live in app.css.
   const appSrc = readFileSync(fileURLToPath(new URL('../ui/src/app.js', import.meta.url)), 'utf8')
+  const teamSrc = readFileSync(fileURLToPath(new URL('../ui/src/team.js', import.meta.url)), 'utf8')
   const appCss = readFileSync(fileURLToPath(new URL('../ui/src/app.css', import.meta.url)), 'utf8')
   const macosCss = readFileSync(fileURLToPath(new URL('../src/macos.css', import.meta.url)), 'utf8')
   const materialCss = readFileSync(fileURLToPath(new URL('../src/material.css', import.meta.url)), 'utf8')
   assert.doesNotMatch(appSrc, /\bdsb-side-host\b/)
   assert.doesNotMatch(appSrc, /\bdata-mac-titlebar\b/)
-  assert.match(appSrc, /sidebarWidth:\s*effectiveSideW,\s*collapsedWidth:\s*0/)
+  assert.match(teamSrc, /sidebarWidth:\s*effectiveSideW,\s*collapsedWidth:\s*0/)
   assert.match(appSrc, /document\.body\.dataset\.btOs\s*=\s*'macos'/)
   assert.match(appCss, /\.dsb-frame\[data-surface=bot\],\.dsb-frame\[data-surface=agent\]\[data-collapsed\]\{grid-template-columns:minmax\(0,1fr\)\}/)
   assert.match(appCss, /@media \(min-width:769px\)\{html\[data-windows-titlebar\] \.dsb-classic-collapse\{display:none\}\}/)
@@ -1021,7 +1022,7 @@ test('App unmounts .dsb-mobile-menu while narrow drawer is open and restores foc
     'classic-sidebar.js': 'export const AgentEmptyHero = () => null; export const ClassicHeader = () => null; export const ClassicSidebar = (props) => ({ type: "classic-sidebar", props })',
     'engine-settings-bridge.js': 'export const useDshSettingsBridge = () => ({})',
     'locale.js': 'export const getAppLocale = () => ({ subscribe: () => () => {} })',
-    'plugin-runtime.js': 'export const pluginRuntime = {}; export const usePluginPage = () => {}',
+    'plugin-runtime.js': 'export const pluginRuntime = { provide: () => () => {} }; export const usePluginPage = () => {}',
     'right-panel.js': 'export const WorkspacePaneBody = () => null; export const buildWorkspaceTabs = () => []; export const buildWorkspacePluginMenuItems = () => []',
     'right-panel-tabs.js': 'export const buildWorkspaceTabs = () => []; export const buildWorkspacePluginMenuItems = () => []',
     'retryable-lazy.js': 'export const createChunkLoader = fn => fn; export const createRetryableLazy = () => () => null',
@@ -1029,7 +1030,7 @@ test('App unmounts .dsb-mobile-menu while narrow drawer is open and restores foc
     'shortcuts-dialog.js': 'export const ShortcutsDialog = () => null',
     'shortcuts-model.js': 'export const MOUSE_BACK_CODE = "MouseBack"; export const MOUSE_FORWARD_CODE = "MouseForward"; export const SHORTCUT_BY_ID = {}; export const dispatchShortcutMouseRecord = () => false; export const isCommandAvailable = () => false; export const isShortcutRecording = () => false; export const mouseButtonCodeOfEvent = () => ""; export const resolveMouseShortcutEvent = () => ({ id: null, matchedId: null, bound: false, binding: null }); export const shortcutsStore = { getSnapshot: () => ({}), subscribe: () => () => {} }; export const visibleClassicSessions = () => []; export const visibleSidebarTargets = () => globalThis.__testSidebarTargets ?? []',
     'sidebar-slots.js': 'export const useSidebarPanel = (_registry, id) => globalThis.__testSidebarPanels?.get(id); export const SidebarFooterActions = () => null; export const SidebarMainPanel = () => null; export const SidebarSlotRows = () => null',
-    'slots.js': 'export const RIGHT_PANE_TAB_SLOT = "rp"; export const ShellOverlayHost = () => null; export const slots = {}; export const useSlotEntries = () => []',
+    'slots.js': 'export const RIGHT_PANE_TAB_SLOT = "rp"; export const SIDEBAR_SETTINGS_SLOT = "sidebar.settings"; export const ShellOverlayHost = () => null; export const slots = { register: () => () => {} }; export const useSlotEntries = () => []',
     'team.js': 'export const createTeam = () => globalThis.__testTeam',
     'window-title.js': 'export const conversationTitleOf = () => ""; export const useWindowTitle = () => {}',
   }
@@ -1121,6 +1122,8 @@ test('App unmounts .dsb-mobile-menu while narrow drawer is open and restores foc
     },
     hooks: {
       useLayout: selector => selector({ pref: 'open', width: 280 }),
+      useFrame: selector => selector({ viewport: 600, sidebarWidth: 280, collapsedWidth: 0 }),
+      useSidebarPref: selector => selector('open'),
       useSurface: selector => selector({ mode: surfaceMode }),
       useShown: selector => selector(shownId),
       useUi: selector => selector({}),

@@ -24,7 +24,9 @@ object DsBotNotifyHelper {
   const val CHANNEL_NEEDS_YOU = "dsbot_needs_you"
   const val CHANNEL_REPLIES = "dsbot_replies"
   const val CHANNEL_BACKGROUND = "dsbot_background"
+  const val CHANNEL_LIVE = "dsbot_live"
   const val BG_NOTIFICATION_ID = 4100
+  const val LIVE_NOTIFICATION_ID = 4101
   const val SYNC_JOB_ID = 4201
   private const val PUSH_JOB_ID_START = 4300
   private const val PUSH_JOB_SLOTS = 32
@@ -33,6 +35,8 @@ object DsBotNotifyHelper {
   const val KEY_BG_MODE = "bg_mode" // "off" | "periodic" | "instant"
   const val KEY_BG_TITLE = "bg_title"
   const val KEY_BG_SUBTITLE = "bg_subtitle"
+  const val KEY_LIVE_ENABLED = "live_enabled"
+  const val KEY_LOCALE = "locale"
   const val KEY_UP_DISTRIBUTOR = "up_distributor"
   const val KEY_UP_TOKEN = "up_token"
   const val KEY_UP_ENDPOINT = "up_endpoint"
@@ -48,10 +52,25 @@ object DsBotNotifyHelper {
 
   fun smallIconRes(): Int = R.drawable.ic_dsbot_notification
 
-  fun ensureChannels(context: Context) {
+  fun ensureChannels(context: Context, localeOverride: String? = null) {
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
     val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
-    val zh = Locale.getDefault().language.startsWith("zh")
+    val p = prefs(context)
+    val normalizedOverride = localeOverride?.trim()?.lowercase(Locale.US)?.takeIf { it.isNotEmpty() }
+    if (normalizedOverride != null) {
+      val stored = if (normalizedOverride.startsWith("zh")) "zh" else if (normalizedOverride.startsWith("en")) "en" else ""
+      if (stored.isNotEmpty()) {
+        p.edit().putString(KEY_LOCALE, stored).apply()
+      } else {
+        p.edit().remove(KEY_LOCALE).apply()
+      }
+    }
+    val effectiveLocale = p.getString(KEY_LOCALE, null)
+    val zh = when (effectiveLocale) {
+      "zh" -> true
+      "en" -> false
+      else -> Locale.getDefault().language.startsWith("zh")
+    }
 
     val needsYou = NotificationChannel(
       CHANNEL_NEEDS_YOU,
@@ -83,9 +102,22 @@ object DsBotNotifyHelper {
       enableVibration(false)
     }
 
+    val live = NotificationChannel(
+      CHANNEL_LIVE,
+      if (zh) "实时活动" else "Live activity",
+      NotificationManager.IMPORTANCE_DEFAULT,
+    ).apply {
+      description = if (zh) "在状态栏、锁屏与灵动岛显示 Bot 实时进度" else "Shows live Bot progress in the status bar, lock screen, and Dynamic Island"
+      setShowBadge(false)
+      setSound(null, null)
+      enableVibration(false)
+      lockscreenVisibility = Notification.VISIBILITY_PRIVATE
+    }
+
     manager.createNotificationChannel(needsYou)
     manager.createNotificationChannel(replies)
     manager.createNotificationChannel(background)
+    manager.createNotificationChannel(live)
   }
 
   fun buildBackgroundNotification(context: Context, title: String, subtitle: String): Notification {

@@ -10,6 +10,7 @@ import { defineTool } from '@deepseek-ai/dsh-tools'
 import { PRESETS, presetOf, mailSecretName } from './presets.js'
 import { connectImap, connectGmail } from './transport.js'
 import { output } from '../../tools.js'
+import { preferredCallbackLang, sendOAuthCallbackPage } from '../../oauth-callback-page.js'
 import { matchSecretRefs } from '../../secret-refs.js'
 import { refreshTokens, invalidGrant, discover, rediscover, beginBrowser, exchange } from '../oauth.js'
 
@@ -668,6 +669,7 @@ export function install(rt, host) {
         const request = {
           id: randomUUID(),
           ...(exec.callId ? { callId: exec.callId } : {}),
+          ...(typeof exec.rootCallId === 'string' && exec.rootCallId !== '' && exec.rootCallId !== exec.callId ? { rootCallId: exec.rootCallId } : {}),
           sessionId: exec.agent?.id,
           account: account.id,
           to: String(args.to ?? ''), cc: String(args.cc ?? ''), bcc: String(args.bcc ?? ''),
@@ -739,9 +741,9 @@ export function install(rt, host) {
     }
   }
 
-  const tell = async (botId, text) => {
+  const tell = async (botId, text, callId, rootCallId) => {
     if (rt.botOf(botId) === undefined) return
-    await rt.deliver({ toId: botId, role: 'mail', text }).catch(error => rt.warn('ds-bot: mail note to %s failed: %s', botId, error))
+    await rt.deliver({ toId: botId, role: 'mail', text, ...(callId ? { callId } : {}), ...(rootCallId ? { rootCallId } : {}) }).catch(error => rt.warn('ds-bot: mail note to %s failed: %s', botId, error))
   }
 
   const applyRules = (patch) => {
@@ -1266,7 +1268,7 @@ export function install(rt, host) {
               request.settledAt = settledAt
             },
           })
-          if (!disposed) await tell(botId, `The user canceled sending "${snapshot.subject}". Nothing was sent.`)
+          if (!disposed) await tell(botId, `The user canceled sending "${snapshot.subject}". Nothing was sent.`, request.callId, request.rootCallId)
           return true
         }
 
@@ -1282,7 +1284,7 @@ export function install(rt, host) {
               request.settledAt = settledAt
             },
           })
-          if (!disposed) await tell(botId, `The account for "${snapshot.subject}" is gone, so nothing was sent.`)
+          if (!disposed) await tell(botId, `The account for "${snapshot.subject}" is gone, so nothing was sent.`, request.callId, request.rootCallId)
           return true
         }
 
@@ -1323,7 +1325,7 @@ export function install(rt, host) {
             },
           })
           if (!disposed) {
-            await tell(botId, `Sending "${snapshot.subject}" failed before dispatch: ${reasonText}. Nothing was sent. You can try mail_send again.`)
+            await tell(botId, `Sending "${snapshot.subject}" failed before dispatch: ${reasonText}. Nothing was sent. You can try mail_send again.`, request.callId, request.rootCallId)
           }
           return true
         }
@@ -1356,7 +1358,7 @@ export function install(rt, host) {
               request.settledAt = settledAt
             },
           })
-          if (!disposed) await tell(botId, `The account for "${snapshot.subject}" is gone, so nothing was sent.`)
+          if (!disposed) await tell(botId, `The account for "${snapshot.subject}" is gone, so nothing was sent.`, request.callId, request.rootCallId)
           return true
         }
 
@@ -1469,6 +1471,8 @@ export function install(rt, host) {
             await tell(
               botId,
               `Sending "${snapshot.subject}" failed after dispatch started: ${reasonText}. Delivery cannot be confirmed — check the Sent folder or ask the user before attempting to send again.`,
+              request.callId,
+              request.rootCallId,
             )
           }
           return true
@@ -1533,7 +1537,7 @@ export function install(rt, host) {
           else if (current === attemptedTarget) applySentTo(current)
         }
         if (!disposed) {
-          await tell(botId, `The user sent "${snapshot.subject}" to ${snapshot.to} from ${liveAccount.address}.`)
+          await tell(botId, `The user sent "${snapshot.subject}" to ${snapshot.to} from ${liveAccount.address}.`, request.callId, request.rootCallId)
         }
         return true
       } finally {
@@ -1628,13 +1632,27 @@ export function install(rt, host) {
         let url
         try { url = new URL(req.url ?? '/', 'http://127.0.0.1') } catch { res.writeHead(400); res.end(); return }
         if (url.pathname !== '/callback') { res.writeHead(404); res.end(); return }
-        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', connection: 'close' })
+        const lang = preferredCallbackLang(req.headers['accept-language'])
         if (!url.searchParams.get('code')) {
-          res.end('<p style="font-family:sans-serif">Google sign-in did not finish — go back to DS Bot and try again.</p>')
+          sendOAuthCallbackPage(res, {
+            status: 200,
+            ok: false,
+            title: lang === 'zh' ? 'Google 登录未完成' : 'Google sign-in not completed',
+            body: lang === 'zh' ? '请返回 DS Bot 重试。' : 'Go back to DS Bot and try again.',
+            lang,
+            closeConnection: true,
+          })
           rt.warn('ds-bot: mail Google sign-in failed: %s', url.searchParams.get('error') ?? 'no code')
           return
         }
-        res.end('<p style="font-family:sans-serif">Signed in — you can close this tab.</p>')
+        sendOAuthCallbackPage(res, {
+          status: 200,
+          ok: true,
+          title: lang === 'zh' ? '已登录 Google' : 'Signed in',
+          body: lang === 'zh' ? '你可以关闭此标签页并返回 DS Bot。' : 'You can close this tab and return to DS Bot.',
+          lang,
+          closeConnection: true,
+        })
         void googleCode({ address, input: url.toString() }, { response: res }).catch(error => rt.warn('ds-bot: mail Google sign-in failed: %s', host.reason(error)))
       })
       activeGoogleListeners.add(listener)

@@ -49,18 +49,19 @@ export function PrivacyPage({ actions, run, Section, Row, readOnly = false }) {
   const disabled = state?.envDisabled === true
   const recent = state?.recentSent ?? []
   const logText = recent.length === 0
-    ? t('No telemetry data has been sent yet.')
+    ? t('No data has been sent yet.')
     : JSON.stringify(recent, null, 2)
 
   return [
     disabled
       ? h('div', { key: 'env', className: 'bt-note bt-priv-banner', role: 'status' },
-          t('Telemetry is disabled by {env}.', { env: state.envReason }))
+          t('Data sharing is disabled by {env}.', { env: state.envReason }))
       : null,
-    h(Section, { key: 'dsbot', title: t('DS Bot telemetry') },
+    h(Section, { key: 'dsbot', title: t('DS Bot data') },
       h(Row, {
         label: t('Anonymous usage statistics'),
-        hint: t('Daily active count, versions, OS, and built-in feature overview. Sent at most once per day.'),
+        hint: t('Daily active count, versions, OS, built-in features, and rough token totals.'),
+        settingId: 'privacy-usage',
       }, h(Switch, {
         label: t('Anonymous usage statistics'),
         on: !disabled && state?.usage === true && state?.noticeAccepted === true,
@@ -70,6 +71,7 @@ export function PrivacyPage({ actions, run, Section, Row, readOnly = false }) {
       h(Row, {
         label: t('Anonymous error reports'),
         hint: t('Error codes and DS Bot source frames only. No messages, file paths, or chats.'),
+        settingId: 'privacy-errors',
       }, h(Switch, {
         label: t('Anonymous error reports'),
         on: !disabled && state?.errors === true && state?.noticeAccepted === true,
@@ -91,7 +93,7 @@ export function PrivacyPage({ actions, run, Section, Row, readOnly = false }) {
         ? h(Row, { label: t('Privacy policy') }, h('a', linkProps(state.privacyUrl), t('Open')))
         : null),
     note ? h('div', { key: 'note', className: 'bt-note bt-fb-note', role: 'status' }, note) : null,
-    h(Section, { key: 'dsh', title: t('DeepSeek Harness (Engine)') },
+    h(Section, { key: 'dsh', title: t('DeepSeek Harness') },
       state?.dshSessionLogWritable === false
         ? h('div', { className: 'bt-set-row', role: 'status' },
           h('span', { className: 'bt-set-hint' }, t('Engine settings are read-only in this profile.')))
@@ -99,6 +101,7 @@ export function PrivacyPage({ actions, run, Section, Row, readOnly = false }) {
       h(Row, {
         label: t('Upload Session Log to DeepSeek API'),
         hint: t('Sends incremental session logs to DeepSeek when using the official DeepSeek API. Private Bots are always excluded.'),
+        settingId: 'privacy-session-log',
       },
       state?.dshSessionLogOverridden === true
         ? h('button', {
@@ -117,6 +120,7 @@ export function PrivacyPage({ actions, run, Section, Row, readOnly = false }) {
       h(Row, {
         label: t('Send feedback sessions to DeepSeek'),
         hint: t('Only used when submitting feedback in Classic Agent mode. Private Bots and secrets are excluded. Restart to apply fully.'),
+        settingId: 'privacy-feedback-sessions',
       }, h(Switch, {
         label: t('Send feedback sessions to DeepSeek'),
         on: state?.dshFeedbackTelemetry === true,
@@ -150,8 +154,7 @@ export function TelemetryNotice({ actions, leaving = false, onDone }) {
     ariaLabelledBy: 'bt-priv-title',
     closeOnBackdrop: false,
     onClose: () => { if (!leaving) finish(false, false) },
-    maskClassName: 'bt-priv-layer',
-    scrimClassName: 'bt-scrim',
+    variant: 'modal', scrim: 'blur',
     className: 'bt-priv-dialog',
   },
   h('div', { className: 'bt-priv-head' },
@@ -163,7 +166,7 @@ export function TelemetryNotice({ actions, leaving = false, onDone }) {
     h('div', { className: 'bt-set-row bt-priv-row' },
       h('div', { className: 'bt-set-copy' },
         h('span', null, t('Anonymous usage statistics')),
-        h('span', { className: 'bt-set-hint' }, t('Daily active count, versions, OS, and built-in feature toggles. Random ID rotates monthly.'))),
+        h('span', { className: 'bt-set-hint' }, t('Daily active count, versions, OS, built-in features, and rough token totals. Random ID rotates monthly.'))),
       h('div', { className: 'bt-set-control' },
         h(Switch, { label: t('Anonymous usage statistics'), on: usage, disabled: busy, onChange: setUsage }))),
     h('div', { className: 'bt-set-row bt-priv-row' },
@@ -183,9 +186,7 @@ export function TelemetryNotice({ actions, leaving = false, onDone }) {
 
 export const PRIVACY_CSS = `
 .bt-priv-banner{margin:0 4px 12px;color:var(--bt-warn)}
-.bt-priv-layer{position:fixed;inset:0;z-index:65;display:flex;align-items:center;justify-content:center;padding:16px}
-.bt-priv-layer[data-leaving] .bt-scrim{opacity:0;transition:opacity .16s ease-out}
-.bt-priv-layer[data-leaving] .bt-priv-dialog{animation:bt-dialog-sink .16s ease-in forwards}
+.bt-ui-dialog-mask[data-leaving]>.bt-priv-dialog{animation:bt-dialog-sink .16s ease forwards}
 .bt-priv-dialog{position:relative;z-index:1;width:min(460px,100%);background:var(--bt-main);color:var(--bt-ink);border:.5px solid var(--bt-line-2);border-radius:16px;box-shadow:0 24px 80px rgba(0,0,0,.24);padding:20px;display:flex;flex-direction:column;gap:14px;animation:bt-dialog-rise ${SPRING_SHAPE.duration}ms ${SPRING_SHAPE.easing}}
 .bt-priv-head{display:flex;align-items:flex-start;gap:12px}
 .bt-priv-icon{flex:none;width:36px;height:36px;border-radius:10px;background:var(--bt-hover);color:var(--bt-accent);display:inline-flex;align-items:center;justify-content:center}

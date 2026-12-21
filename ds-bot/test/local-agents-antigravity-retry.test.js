@@ -12,6 +12,8 @@ import { test } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { LocalAgentAdapter } from '../src/host/local-agents/adapter.js'
 import { AcpEngine } from '../src/host/local-agents/acp.js'
+import { ClaudeEngine } from '../src/host/local-agents/claude.js'
+import { CodexEngine } from '../src/host/local-agents/codex.js'
 
 const FIXTURE = name => fileURLToPath(new URL(`./fixtures/${name}`, import.meta.url))
 const FAKE_ACP = FIXTURE('fake-acp.mjs')
@@ -20,10 +22,11 @@ const user = (id, text) => ({ id, role: 'user', content: [{ type: 'text', text }
 
 // An adapter wired to the fake ACP CLI, minimal edition of the one in
 // local-agents.test.js: every engine route spawns `node fake-acp.mjs`.
-function makeAdapter({ idleCloseMs, activeToolCloseMs, turnIdleGraceMs, acpArgs = [], cwdFor, setTimeout, clearTimeout } = {}) {
+function makeAdapter({ idleCloseMs, idleSessionCloseMs, activeToolCloseMs, turnIdleGraceMs, acpArgs = [], cwdFor, setTimeout, clearTimeout } = {}) {
   const adapter = new LocalAgentAdapter({
     rt: { warn: () => {} },
     idleCloseMs,
+    idleSessionCloseMs,
     activeToolCloseMs,
     turnIdleGraceMs,
     setTimeout,
@@ -136,16 +139,17 @@ const options = (sessionId, messages, extra = {}) => ({ provider: 'local-antigra
 const MIN = 60_000
 // The production deadlines the adapter falls back to when no test injects them.
 const IDLE_CLOSE_MS = 10 * MIN
+const IDLE_SESSION_CLOSE_MS = 45 * MIN
 const GRACE_MS = 2 * MIN
 
 // Start a turn whose CLI goes silent ('hang' never answers the prompt until
 // session/cancel) and wait until its session/prompt is recorded as dispatched.
-async function startHangingTurn(adapter, { provider = 'local-antigravity', dir } = {}) {
+async function startHangingTurn(adapter, { provider = 'local-antigravity', dir, signal } = {}) {
   const recordPath = join(dir, 'requests.jsonl')
   writeFileSync(recordPath, '')
   const prompts = () => readFileSync(recordPath, 'utf8').split('\n').filter(Boolean)
     .map(JSON.parse).filter(entry => entry.method === 'session/prompt')
-  const pending = collect(adapter.stream(options('s1', [user('m1', 'hang')], { provider }))).catch(error => ({ error }))
+  const pending = collect(adapter.stream(options('s1', [user('m1', 'hang')], { provider, ...(signal ? { signal } : {}) }))).catch(error => ({ error }))
   for (let attempt = 0; !prompts().length && attempt < 300; attempt++) await delay(10)
   assert.equal(prompts().length, 1, 'exactly one session/prompt is dispatched')
   return { pending, prompts }
@@ -188,12 +192,15 @@ for (const recovers of [true, false]) {
       const outcome = await pending
       assert.equal(outcome.text, 'recovered')
       assert.equal(outcome.finish?.kind, 'stop')
-      // The session is idle again: it closes at the plain idle deadline,
-      // not at idle deadline + grace.
-      clock.advance(IDLE_CLOSE_MS - 1)
+      // The session is idle again: it stays warm past the 10m running-turn
+      // stall deadline (and grace) and closes at the 45m idle-session deadline,
+      // not at idle-session deadline + grace.
+      clock.advance(IDLE_CLOSE_MS + GRACE_MS)
+      assert.equal(live.dead, false, 'a finished idle session must stay warm past the 10m running-turn stall deadline')
+      clock.advance(IDLE_SESSION_CLOSE_MS - IDLE_CLOSE_MS - GRACE_MS - 1)
       assert.equal(live.dead, false, 'an idle session must not close early')
       clock.advance(1)
-      assert.equal(live.dead, true, 'a finished session still closes at the usual idle deadline')
+      assert.equal(live.dead, true, 'a finished session closes at the 45m idle-session deadline')
     } else {
       // The retry never speaks: the remaining grace runs out and the turn fails.
       clock.advance(GRACE_MS - 20_000 - 1)
@@ -327,4 +334,190 @@ test('an injected turnIdleGraceMs of zero disables the grace at the production i
   const outcome = await pending
   assert.equal(outcome.error?.code, 'LOCAL_AGENT_EXIT')
   assert.match(outcome.error?.message ?? '', /stalled/)
+})
+
+test('idle warm session survives past 10 minutes and re-arms the 10m stall deadline on the next turn', async (t) => {
+  const { clock, dir, adapter } = wireAdapter(t)
+  const { pending: turn1 } = await startHangingTurn(adapter, { dir })
+  const live = adapter.live.get('s1')
+  const { _peer: peer, acpSessionId } = live.engineSession
+  const prompt1Id = peer.nextId
+  peer.handleLine(JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: acpSessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'first' } } } }))
+  peer.handleLine(JSON.stringify({ jsonrpc: '2.0', id: prompt1Id, result: { stopReason: 'end_turn' } }))
+  const firstOutcome = await turn1
+  assert.equal(firstOutcome.text, 'first')
+
+  // Twenty-five minutes between turns: past 10m stall deadline, well under 45m
+  // idle-session keepalive. The warm ACP process stays alive and is reused.
+  assert.equal(adapter.hasWarmSession('s1'), true)
+  clock.advance(25 * MIN)
+  assert.equal(live.dead, false)
+  assert.equal(adapter.hasWarmSession('s1'), true)
+  assert.equal(adapter.live.get('s1'), live)
+  const recordPath = join(dir, 'requests.jsonl')
+  const prompts = () => readFileSync(recordPath, 'utf8').split('\n').filter(Boolean)
+    .map(JSON.parse).filter(entry => entry.method === 'session/prompt')
+  const turn2 = collect(adapter.stream(options('s1', [user('m1', 'hang'), user('m2', 'hang')]))).catch(error => ({ error }))
+  for (let attempt = 0; prompts().length < 2 && attempt < 300; attempt++) await delay(10)
+  assert.equal(prompts().length, 2, 'the second turn reuses the warm session without restarting')
+  assert.equal(adapter.live.get('s1')?.engineSession?.acpSessionId, acpSessionId)
+
+  // Starting the next turn must restore the shorter running-turn stall deadline
+  // (10m + 2m grace for Antigravity), not keep the 45m idle keepalive.
+  clock.advance(IDLE_CLOSE_MS + GRACE_MS - 1)
+  assert.equal(live.dead, false)
+  clock.advance(1)
+  const secondOutcome = await turn2
+  assert.equal(secondOutcome.error?.code, 'LOCAL_AGENT_EXIT')
+  assert.match(secondOutcome.error?.message ?? '', /stalled/)
+})
+
+test('injected idleSessionCloseMs controls idle keepalive independently of running-turn idleCloseMs', async (t) => {
+  const clock = makeFakeClock()
+  const dir = mkdtempSync(join(tmpdir(), 'dsb-stream-retry-'))
+  const adapter = makeAdapter({
+    idleCloseMs: 400,
+    idleSessionCloseMs: 2_000,
+    activeToolCloseMs: 3_000,
+    setTimeout: clock.setTimeout,
+    clearTimeout: clock.clearTimeout,
+    acpArgs: ['--record', join(dir, 'requests.jsonl')],
+    cwdFor: async () => dir,
+  })
+  t.after(() => teardown(() => adapter.dispose(), dir))
+
+  const { pending } = await startHangingTurn(adapter, { dir })
+  const live = adapter.live.get('s1')
+  const { _peer: peer } = live.engineSession
+  const promptId = peer.nextId
+  peer.handleLine(JSON.stringify({ jsonrpc: '2.0', id: promptId, error: { code: -32000, message: 'temporary turn failure' } }))
+  const outcome = await pending
+  assert.ok(outcome.error)
+  assert.equal(live.state, 'idle')
+
+  // Even after a failed turn, the idle session obeys idleSessionCloseMs (2000ms),
+  // not the shorter running-turn stall deadline (400ms), and stray idle telemetry
+  // must not keep extending the deadline.
+  clock.advance(400)
+  assert.equal(live.dead, false)
+  live.push({ type: 'context', size: 1234 })
+  clock.advance(1_599)
+  assert.equal(live.dead, false)
+  assert.equal(adapter.hasWarmSession('s1'), true)
+  clock.advance(1)
+  assert.equal(live.dead, true)
+  assert.equal(adapter.hasWarmSession('s1'), false)
+})
+
+test('an unacknowledged ACP Stop does not get 45m warm keepalive or SessionPool warm exemption', async (t) => {
+  const clock = makeFakeClock()
+  const dir = mkdtempSync(join(tmpdir(), 'dsb-unacked-stop-'))
+  const adapter = makeAdapter({
+    idleCloseMs: 400,
+    idleSessionCloseMs: 2_000,
+    activeToolCloseMs: 3_000,
+    setTimeout: clock.setTimeout,
+    clearTimeout: clock.clearTimeout,
+    acpArgs: ['--no-cancel-ack', '--record', join(dir, 'requests.jsonl')],
+    cwdFor: async () => dir,
+  })
+  t.after(() => teardown(() => adapter.dispose(), dir))
+
+  const stop = new AbortController()
+  const { pending } = await startHangingTurn(adapter, { dir, signal: stop.signal })
+  const live = adapter.live.get('s1')
+  stop.abort(new Error('user clicked stop'))
+  await pending
+
+  assert.equal(live.state, 'idle')
+  assert.equal(live.dead, false)
+  assert.equal(adapter.hasWarmSession('s1'), false, 'unacknowledged cancel must not report warm to SessionPool')
+
+  // Must close at the shorter idleCloseMs (400ms), NOT idleSessionCloseMs (2000ms).
+  clock.advance(399)
+  assert.equal(live.dead, false)
+  clock.advance(1)
+  assert.equal(live.dead, true)
+})
+
+test('unacknowledged Stop on Claude Code and Codex also withholds 45m keepalive and warm exemption', async (t) => {
+  const claudeEngine = new ClaudeEngine('local-claude', { name: 'Claude Code', kind: 'claude' })
+  const codexEngine = new CodexEngine('local-codex', { name: 'Codex', kind: 'codex' })
+  t.after(async () => {
+    await claudeEngine.close()
+    await codexEngine.close()
+  })
+
+  for (const { route, spec, engine, makePendingSession, settleCancel } of [
+    {
+      route: 'local-claude',
+      spec: { name: 'Claude Code', kind: 'claude' },
+      engine: claudeEngine,
+      makePendingSession: () => ({ dead: false, pendingCancel: Promise.withResolvers(), cancelledPrompts: 1 }),
+      settleCancel: (session) => { session.pendingCancel = undefined; session.cancelledPrompts = 0 },
+    },
+    {
+      route: 'local-codex',
+      spec: { name: 'Codex', kind: 'codex' },
+      engine: codexEngine,
+      makePendingSession: () => ({ dead: false, interruptFailed: true, pendingInterrupt: undefined }),
+      settleCancel: (session) => { session.interruptFailed = false },
+    },
+  ]) {
+    const clock = makeFakeClock()
+    const adapter = new LocalAgentAdapter({
+      rt: { warn: () => {} },
+      idleCloseMs: 400,
+      idleSessionCloseMs: 2_000,
+      setTimeout: clock.setTimeout,
+      clearTimeout: clock.clearTimeout,
+      spawnEngine: () => engine,
+    })
+    t.after(() => adapter.dispose())
+
+    const session = makePendingSession()
+    const live = adapter.createLive({
+      sessionId: `s-${spec.kind}`,
+      route,
+      spec,
+      engine,
+      model: 'default',
+      effectivePreset: 'workspace-write',
+    })
+    live.engineSession = session
+    live.state = 'idle'
+    adapter.live.set(live.sessionId, live)
+    live.scheduleIdle()
+
+    assert.equal(engine.hasPendingCancel(session), true, `${spec.name} reports pending cancel`)
+    assert.equal(adapter.hasWarmSession(live.sessionId), false, `${spec.name} with unacked cancel must not report warm`)
+
+    clock.advance(399)
+    assert.equal(live.dead, false)
+    clock.advance(1)
+    assert.equal(live.dead, true, `${spec.name} with unacked cancel must close at idleCloseMs (400ms), not 2000ms`)
+
+    // Control: once cancel settles, the idle session gets full idleSessionCloseMs and reports warm.
+    const cleanSession = makePendingSession()
+    settleCancel(cleanSession)
+    const cleanLive = adapter.createLive({
+      sessionId: `s-${spec.kind}-clean`,
+      route,
+      spec,
+      engine,
+      model: 'default',
+      effectivePreset: 'workspace-write',
+    })
+    cleanLive.engineSession = cleanSession
+    cleanLive.state = 'idle'
+    adapter.live.set(cleanLive.sessionId, cleanLive)
+    cleanLive.scheduleIdle()
+
+    assert.equal(engine.hasPendingCancel(cleanSession), false)
+    assert.equal(adapter.hasWarmSession(cleanLive.sessionId), true)
+    clock.advance(400)
+    assert.equal(cleanLive.dead, false)
+    clock.advance(1_600)
+    assert.equal(cleanLive.dead, true)
+  }
 })

@@ -51,6 +51,28 @@ const cleanLocalPath = raw => cleanLocalTarget(raw, {
 
 const realOf = async (rt, path) => (rt.realBeyond?.(path) ?? rt.real(path))
 
+const validFolder = dir => (typeof dir === 'string' && dir.trim() !== '' && isAbsolute(dir) ? dir : undefined)
+
+// A Session's working folder without waking or resuming the Agent: live memory
+// first, then cold on-disk state, so archived segments keep resolving to the
+// folder they actually ran in. `resolveAgent` resumes dormant Agents and
+// refuses archived segments outright, so it is only the compatibility fallback
+// for minimal test stubs that omit `readSessionFolder`; when `readSessionFolder`
+// exists its answer (including `undefined`, invalid values, or errors) is final
+// and never falls back.
+const readFolderForSession = async (rt, sessionId) => {
+  if (typeof rt.readSessionFolder === 'function') {
+    try { return validFolder(await rt.readSessionFolder(sessionId)) } catch { return undefined }
+  }
+  if (typeof rt.resolveAgent !== 'function') return undefined
+  try {
+    const agent = await rt.resolveAgent(sessionId)
+    return validFolder(rt.sessionFolder?.(agent?.session))
+  } catch {
+    return undefined
+  }
+}
+
 const readBoundedFile = async (root, path, maxBytes) => {
   try {
     return await readFileWithinRoot(root, path, maxBytes)
@@ -79,8 +101,8 @@ export async function resolveOutboundFile(rt, { sessionId, path, trustedAuthorId
     : (sessionId === botId && pastOwner === undefined && !rt.chatOwners?.has(sessionId)
       ? rt.chatOf?.(botId) ?? sessionId
       : sessionId)
-  const agent = await rt.resolveAgent?.(targetSessionId).catch(() => undefined)
-  const baseDir = rt.sessionFolder?.(agent?.session) ?? rt.workDirOf?.({ botId, roomId: room?.id }) ?? rt.teamFolder?.() ?? rt.defaultTeamFolder?.()
+  const baseDir = await readFolderForSession(rt, targetSessionId)
+    ?? rt.workDirOf?.({ botId, roomId: room?.id }) ?? rt.teamFolder?.() ?? rt.defaultTeamFolder?.()
   if (!baseDir) throw new Error('Workspace unavailable')
   const realBase = await realOf(rt, baseDir)
   const baseOpenPath = await rootedAccessPath(cleanPath, baseDir, realBase)
@@ -167,8 +189,7 @@ export async function resolveOutboundFile(rt, { sessionId, path, trustedAuthorId
         ]),
       ])
       for (const partSessionId of partIds) {
-        const partAgent = await rt.resolveAgent?.(partSessionId).catch(() => undefined)
-        const partDir = rt.sessionFolder?.(partAgent?.session)
+        const partDir = await readFolderForSession(rt, partSessionId)
         if (partDir) {
           const realPartDir = await rt.real(partDir)
           const candidate = await rootedAccessPath(cleanPath, partDir, realPartDir)
@@ -183,9 +204,22 @@ export async function resolveOutboundFile(rt, { sessionId, path, trustedAuthorId
     }
   }
 
-  const privateOwner = typeof rt.privateOwnerOf === 'function'
-    ? await rt.privateOwnerOf(realPath, { self: authorId ?? botId, base: realBase })
-    : undefined
+  // Same private-Bot fence as mobile.js markdown images: a shared workspace can
+  // still hold a nested folder of a private Bot, and its files must not reach
+  // other readers. In a group chat the file is read on behalf of every reader,
+  // not of its author, so no Bot is `self` there. A symlink or a case-only
+  // spelling can make the opened chain diverge from the real target, so both
+  // spellings are checked.
+  const isGroup = room !== undefined
+    || groupOwner?.roomId !== undefined
+    || pastOwner?.roomId !== undefined
+    || rt.taskOwners?.get(sessionId)?.roomId !== undefined
+  const self = isGroup ? undefined : authorId ?? botId
+  const privateOwnerOf = typeof rt.privateOwnerOf === 'function'
+    ? async (target, base) => rt.privateOwnerOf(target, { self, base })
+    : async () => undefined
+  const privateOwner = (await privateOwnerOf(realPath, realBase))
+    ?? (openPath !== undefined && openPath !== realPath ? await privateOwnerOf(openPath, realBase) : undefined)
   const home = await realOf(rt, homedir()).catch(() => resolve(homedir()))
   const team = rt.teamFolder?.()
   const realTeam = team === undefined ? undefined : await realOf(rt, team)

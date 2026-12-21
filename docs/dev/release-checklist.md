@@ -10,7 +10,7 @@ CI 按改动范围运行单元测试、浏览器测试、桌面打包与更新�
 - 官方的 DSH Desktop，版本和 README 里写的一致（现在是 `0.2.2-rc.5`）。只从 DeepSeek Harness 官方渠道下载。
 - 要发的包：在 `ds-bot/` 里运行 `npm pack`，得到 `ds-bot-<版本>.tgz`。
 - 桌面应用的安装包：在 `app/` 里运行 `npm run dist`，得到 `app/dist-pack/DS-Bot-<版本>-win-x64.exe`。`app/package.json` 和 `ds-bot/package.json` 的版本号要一样。
-- 也可以用发版工作流的试运行：在 GitHub 的 Actions 里选 Release → Run workflow，勾着 dry run 运行。跑完后在这次运行的页面下载 Windows 安装包和两个 Mac 的 zip（保留 7 天）。它们和 Release 里的文件在同样的 runner 上、用同样的方法打包，不发布任何东西。
+- 也可以用发版工作流的试运行：在 GitHub 的 Actions 里选 Release → Run workflow，勾着 dry run 运行。跑完后在这次运行的页面下载 Windows 安装包、两个 Mac zip 与 Linux AppImage/deb（保留 7 天）。它们和 Release 里的文件在同样的 runner 上、用同样的方法打包，不发布任何东西。
 - 一个能用的模型（DeepSeek API key 或账号）。测试里要填的密钥都用**假值**。
 - 想保留现有数据，先备份数据目录：Windows 是 `C:\Users\<用户名>\.dsh\`，macOS 是 `~/.dsh/`。最好用一台没有自己团队数据的机器或账户来测。
 
@@ -61,7 +61,7 @@ CI 按改动范围运行单元测试、浏览器测试、桌面打包与更新�
 | 4.3 | 中文输入法打字时按 `Enter` 选字 | 只选字，不发送 | |
 | 4.4 | `Esc` | 关掉对话框、菜单、抽屉 | |
 | 4.5 | 复制粘贴（`Ctrl` / `⌘` + `C` / `V`） | 在对话和输入框里都能用 | |
-| 4.6 | Bot 提问时（问题卡片在输入框上方）按字母键 | 选中对应字母的选项 | |
+| 4.6 | Bot 提问时（对话尾部出现 `DeepView` 问题卡片）按字母键 | 选中对应字母的选项 | |
 | 4.7 | 应用菜单里列出的 DSH 自带快捷键 | 在团队界面里也能用；被插件挡住的记下来 | |
 
 ## 5. 团队
@@ -142,7 +142,7 @@ DSH Desktop 和桌面应用各做一遍。
 
 ## 12. 桌面应用（Windows）
 
-发布 Release 时不勾「Set as the latest release」。工作流的最后一个任务「Download table, checksums and Latest」等所有安装包都传完，最后一步才把它标为 Latest。工作流跑完后确认：Release 里有 `SHA256SUMS.txt` 和不带版本号的文件（如 `DS-Bot-win-x64.exe`），说明开头是「下载 / Download」表，Release 标着「Latest」。有任务失败时，在这次运行里重跑失败的任务（Re-run failed jobs）；不要手动标为 Latest，那样 Release 就没有校验和和下载表。
+发布 Release 时不勾「Set as the latest release」。工作流中的 `Download table, checksums and Latest` 任务在 Windows、macOS arm64、Linux（及适用时的 Android）传完后生成 `SHA256SUMS.txt`、无版本号副本与「下载 / Download」表并标为 Latest；Intel Mac 包（`app-macos-x64`）随后异步完成并由 `downloads-macos-x64` 补挂 zip 及刷新校验和与下载表。有任务失败时，在这次运行里重跑失败的任务（Re-run failed jobs）；不要手动标为 Latest，那样 Release 就没有校验和和下载表。
 
 12.7 和 12.8 要等整个 Release 工作流跑完、Release 页上显示「Latest」之后再做：Windows 的自动更新只看标为 Latest 的 Release，在那之前它会一直说没有新版本。Release 里还要有安装包、它的 `.blockmap` 和 `latest.yml`。上一个发布版本没有安装包时，跳过这两项。
 
@@ -152,7 +152,7 @@ DSH Desktop 和桌面应用各做一遍。
 | 12.2 | 第一次打开：启动窗口出现（盘够时没有位置行）；有 DSH 团队时选复制 | 团队、对话、模型设置都在；DSH 里原来的团队不变 | |
 | 12.3 | 给一个 Bot 发消息；再打开设置 → 关于 DS Bot | 收到回复；DS Bot 一行写「随 DS Bot 应用一起更新。」 | |
 | 12.4 | 看窗口：拖标题栏，双击标题栏，点最小化、最大化、关闭；切换浅色和深色 | 没有系统边框；拖得动，双击会最大化，最大化后顶部没有缝；三个按钮都能用，底色和下面的界面一样；Windows 11 上侧栏透出 Mica，Windows 10 上标题栏和侧栏同色 | |
-| 12.5 | 按 `Ctrl+Alt+B` | 侧栏收起，再按一次展开 | |
+| 12.5 | 按 `Ctrl+\`（macOS 为 `⌘\`） | 侧栏收起，再按一次展开 | |
 | 12.6 | 设置 → 通用 →「位置」：把总工作区换到另一个文件夹，给 Bot 发消息；再把数据位置换到一个空文件夹 | 总工作区换完，Bot 的下一轮在新文件夹里；数据复制完 App 自己重启，团队和对话都在，「位置」里是新的数据位置，旧文件夹还在 | |
 | 12.7 | 装上一个发布版本的 App，打开它，等它提示新版本已经下载好，选「立即重启」 | App 关掉后自己装好新版并重新打开；关于页里是新版本号；团队都在 | |
 | 12.8 | 再装一次上一个版本，等下载好的提示，选「先不重启」，从托盘退出 App，等半分钟再打开 | 打开的是新版 | |
@@ -168,16 +168,26 @@ DSH Desktop 和桌面应用各做一遍。
 | 13.3 | 第一次打开：启动窗口出现（盘够时没有位置行）；有 DSH 团队时选复制；给一个 Bot 发消息 | 团队、对话、模型设置都在；收到回复；关于页写「随 DS Bot 应用一起更新。」 | |
 | 13.4 | 设置 → 通用 →「位置」：把总工作区换到另一个文件夹，给 Bot 发消息；再把数据位置换到一个空文件夹 | 总工作区换完，Bot 的下一轮在新文件夹里；数据复制完 App 自己重启，团队和对话都在，「位置」里是新的数据位置，旧文件夹还在 | |
 | 13.5 | 关闭窗口，再从托盘或 Dock 重新打开；最后从托盘选「退出 DS Bot」 | 第一次关窗提示留在托盘继续运行，确认后窗口隐藏、引擎照常；点 Dock 图标或托盘「打开 DS Bot」窗口回来；托盘「退出 DS Bot」才完全退出 | |
-| 13.6 | 装上一个发布版本的 App 并打开，等新版提示后点「下载」 | 打开这次 Release 的发布页；应用不自己安装新版 | |
+| 13.6 | 装上一个发布版本的 App（放入可写的「应用程序」目录）并打开，等新版下载好提示后选「立即重启」（另可在只读卷/App Translocation 下核对回退路径） | 可写 `.app` 自动校验 `SHA256SUMS.txt` 与签名并原地替换重启为新版，团队数据不变；只读/隔离态回退打开 Release 页面 | |
 
-## 14. 手机 App（Android）
+## 14. 桌面应用（Linux）
 
-APK 用上传密钥签名，密钥放在仓库的 `ANDROID_KEYSTORE_BASE64`、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_ALIAS` 三个 secret 里。以后的每个 APK 都要用同一把密钥，否则 Android 不让覆盖安装。缺 secret 时 Release 的「Phone app (Android)」任务会失败。
+仅在改动涉及 Linux 打包、托盘或更新逻辑时做一遍。
 
 | # | 步骤 | 期望 | 结果 |
 |---|---|---|---|
-| 14.1 | 发布 Release，等工作流传完文件 | Release 里有 `DS-Bot-<版本>-android.apk`，下载表里有 Android 一行 | |
-| 14.2 | 在电脑的 DS Bot 里打开 设置 → Connect → Phone，打开「手机访问」 | 服务器是 `wss://relay.dsbot.app/v1/link`，状态变成已开 | |
-| 14.3 | 在一台没装过 DS Bot 的 Android 手机上，从 Release 页下载 APK 并安装，打开后用相机扫电脑上的二维码 | 能装上；扫码后配对成功，进入团队 | |
-| 14.4 | 关掉 Wi-Fi，用移动数据给一个 Bot 发消息；打开一张聊天里的照片 | 收到回复；照片先显示预览，点开后显示原图 | |
-| 14.5 | 装着上一个发布版本的 APK 时，装这一版 | 直接覆盖安装，配对还在 | |
+| 14.1 | 下载 `DS-Bot-<版本>-linux-x86_64.AppImage`，赋予执行权限并启动 | 正常打开（无 FUSE 2 时 `--appimage-extract-and-run` 可启动）；团队对话正常 | |
+| 14.2 | 装上一个版本的 AppImage，等 `latest-linux.yml` 检查并下载新版后重启 | 原地更新为新版 | |
+| 14.3 | 在 Debian / Ubuntu 上安装 `DS-Bot-<版本>-linux-amd64.deb` 并启动 `dsbot` | 安装到 `/opt/DS Bot`，Chromium 沙箱正常；检查更新时检测到新版并打开 Release 页 | |
+
+## 15. 手机 App（Android）
+
+APK 用上传密钥签名，密钥放在仓库的 `ANDROID_KEYSTORE_BASE64`、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_ALIAS` 三个 secret 里。以后的每个 APK 都要用同一把密钥，否则 Android 不让覆盖安装。注意：若本版未改动 `mobile/` 且未勾选 `force_android`，`release.yml` 会跳过 `app-android` 并复用上一版 APK。
+
+| # | 步骤 | 期望 | 结果 |
+|---|---|---|---|
+| 15.1 | 发布 Release，等工作流传完文件（本版构建了 Android APK 时） | Release 里有 `DS-Bot-<版本>-android.apk`，下载表里有 Android 一行 | |
+| 15.2 | 在电脑的 DS Bot 里打开 设置 → Connect → Phone，打开「手机访问」 | 服务器是 `wss://relay.dsbot.app/v1/link`，状态变成已开 | |
+| 15.3 | 在一台没装过 DS Bot 的 Android 手机上，从 Release 页下载 APK 并安装，打开后用相机扫电脑上的二维码 | 能装上；扫码后配对成功，进入团队 | |
+| 15.4 | 关掉 Wi-Fi，用移动数据给一个 Bot 发消息；打开一张聊天里的照片 | 收到回复；照片先显示预览，点开后显示原图 | |
+| 15.5 | 装着上一个发布版本的 APK 时，装这一版 | 直接覆盖安装，配对还在 | |

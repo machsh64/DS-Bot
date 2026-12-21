@@ -5,10 +5,11 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { createRuntime } from '../index.js'
-import slack from '../src/host/im/platforms/slack.js'
+import slack, { mentionsWake, parseHistoryLimit, parseHistoryMessageLimit, parseWakeNames } from '../src/host/im/platforms/slack.js'
 import { fakeContext } from './fake-ctx.js'
 import { fakeWsServer, rawWsServer } from './fake-ws.js'
 import { clearProxyEnv } from './proxy-fixture.js'
+import { loadClientBundle, makeStatefulReact } from './stateful-react.js'
 
 clearProxyEnv()
 
@@ -23,8 +24,16 @@ async function fakeSlack() {
     let body = ''
     req.on('data', chunk => { body += chunk })
     req.on('end', () => {
-      const method = req.url.slice(1)
-      const params = JSON.parse(body || '{}')
+      const url = new URL(req.url, 'http://fixture')
+      const method = url.pathname.slice(1)
+      // Slack's read methods (conversations.info, conversations.history) take
+      // their arguments as query parameters; write methods send a JSON body.
+      let params = {}
+      if (body !== '') {
+        try { params = JSON.parse(body) } catch { params = Object.fromEntries(new URLSearchParams(body)) }
+      } else if ([...url.searchParams.keys()].length > 0) {
+        params = Object.fromEntries(url.searchParams)
+      }
       calls.push({ method, params, auth: req.headers.authorization })
       let answer = replies[method]
       if (answer === undefined && method === 'auth.test') answer = { result: { ok: true, user_id: 'U81', user: 'fakebot' } }
@@ -75,7 +84,9 @@ const env = (fake, runtime = {}) => ({
   runtime: { get: () => runtime, set: patch => Object.assign(runtime, patch) },
   log: { warn: (...args) => console.error('[im-slack]', ...args) },
 })
-const FIELDS = { appToken: 'xapp-a', botToken: 'xoxb-b' }
+// Most tests exercise the wake-name channel, so the names are explicit here.
+// Missing and empty wake names (wake names off) have their own tests below.
+const FIELDS = { appToken: 'xapp-a', botToken: 'xoxb-b', wakeNames: 'renpc, renpc-Cheif' }
 
 const until = async (fn, tries = 80) => {
   for (let at = 0; at < tries; at += 1) {
@@ -175,6 +186,108 @@ test('a disconnect frame and a dropped socket both reconnect', async (t) => {
   fake.push(ws, { type: 'disconnect', reason: 'link_disabled' })
   await until(() => fake.sockets.length === 2)
   assert.ok(statuses.some(status => status.state === 'ready'))
+})
+
+test('a half-open socket that stops sending frames is terminated and reconnected', async (t) => {
+  const fake = await fakeSlack()
+  const statuses = []
+  const fastEnv = { ...env(fake), config: { api: fake.api, socketIdleTimeoutMs: 80, socketHealthIntervalMs: 20 } }
+  const handle = slack.connect(FIELDS, fastEnv, { onMessage: () => {}, onAction: () => {}, onStatus: status => statuses.push(status) })
+  t.after(() => { handle.stop(); fake.close() })
+  await until(() => fake.sockets[0])
+  await until(() => statuses.some(status => status.state === 'ready'))
+  assert.equal(fake.sockets.length, 1)
+  // The server never closes the TCP connection and sends no frame at all after hello.
+  const replacement = await until(() => fake.sockets[1])
+  assert.ok(replacement, 'the silent (half-open) socket was replaced by a new connection')
+  assert.ok(statuses.some(status => status.state === 'connecting'), 'status moved back to connecting while reconnecting')
+  assert.equal(statuses.some(status => status.state === 'error' && /hello timed out/.test(status.error ?? '')), false, 'the idle check is not the hello timeout')
+})
+
+test('a socket that keeps receiving frames is not treated as half-open', async (t) => {
+  const fake = await fakeSlack()
+  const statuses = []
+  const fastEnv = { ...env(fake), config: { api: fake.api, socketIdleTimeoutMs: 80, socketHealthIntervalMs: 20 } }
+  const handle = slack.connect(FIELDS, fastEnv, { onMessage: () => {}, onAction: () => {}, onStatus: status => statuses.push(status) })
+  t.after(() => { handle.stop(); fake.close() })
+  const ws = await until(() => fake.sockets[0])
+  await until(() => statuses.some(status => status.state === 'ready'))
+  const readyAt = statuses.findIndex(status => status.state === 'ready')
+  // Keep sending frames across more than the idle threshold.
+  for (let index = 0; index < 8; index += 1) {
+    fake.push(ws, { type: 'events_api', payload: { type: 'noop' } })
+    await new Promise(done => setTimeout(done, 25))
+  }
+  assert.equal(fake.sockets.length, 1, 'frames kept the original socket alive')
+  assert.deepEqual(statuses.slice(readyAt + 1), [], 'no reconnect or status change happened while frames kept arriving')
+})
+
+test('a triggered message gets an hourglass reaction and loses it after the reply is sent', async (t) => {
+  const fake = await fakeSlack()
+  fake.replies['conversations.info'] = { result: { ok: true, channel: { name: 'crew' } } }
+  fake.replies['files.getUploadURLExternal'] = { result: { ok: true, file_id: 'F30', upload_url: `${fake.api}/upload` } }
+  const messages = []
+  const handle = slack.connect(FIELDS, env(fake), { onMessage: msg => { messages.push(msg) }, onAction() {}, onStatus() {} })
+  t.after(() => { handle.stop(); fake.close() })
+  const ws = await until(() => fake.sockets[0])
+
+  fake.push(ws, envelope({ type: 'app_mention', channel_type: 'channel', channel: 'C30', user: 'U2', text: '<@U81> status?', ts: '300.1' }))
+  await until(() => messages.length === 1)
+  await until(() => fake.calls.some(call => call.method === 'reactions.add'))
+  const added = fake.calls.find(call => call.method === 'reactions.add')
+  assert.deepEqual(added.params, { channel: 'C30', timestamp: '300.1', name: 'hourglass_flowing_sand' })
+  assert.equal(fake.calls.some(call => call.method === 'reactions.remove'), false, 'the hourglass stays while the Bot works')
+
+  await handle.send(messages[0].chat, { text: 'working on it' })
+  await until(() => fake.calls.some(call => call.method === 'reactions.remove'))
+  const removed = fake.calls.filter(call => call.method === 'reactions.remove').at(-1)
+  assert.deepEqual(removed.params, { channel: 'C30', timestamp: '300.1', name: 'hourglass_flowing_sand' })
+
+  // The image path removes its own pending hourglass too.
+  fake.push(ws, envelope({ type: 'app_mention', channel_type: 'channel', channel: 'C30', user: 'U2', text: '<@U81> draw this', ts: '300.3' }))
+  await until(() => messages.length === 2)
+  await until(() => fake.calls.filter(call => call.method === 'reactions.add').length === 2)
+  assert.deepEqual(fake.calls.filter(call => call.method === 'reactions.add').at(-1).params, { channel: 'C30', timestamp: '300.3', name: 'hourglass_flowing_sand' })
+  await handle.sendImage(messages[1].chat, { data: Buffer.from('png'), mediaType: 'image/png', name: 'a.png' })
+  await until(() => fake.calls.filter(call => call.method === 'reactions.remove').length === 2)
+  assert.deepEqual(fake.calls.filter(call => call.method === 'reactions.remove').at(-1).params, { channel: 'C30', timestamp: '300.3', name: 'hourglass_flowing_sand' })
+
+  // A message that does not trigger gets no reaction.
+  fake.push(ws, envelope({ type: 'message', channel_type: 'channel', channel: 'C30', user: 'U2', text: 'just chatter', ts: '300.2' }))
+  await new Promise(done => setTimeout(done, 150))
+  assert.equal(fake.calls.filter(call => call.method === 'reactions.add').length, 2)
+})
+
+test('failing reactions.add and reactions.remove never block the message or its reply', async (t) => {
+  const fake = await fakeSlack()
+  fake.replies['reactions.add'] = { error: 'missing_scope' }
+  const warnings = []
+  const messages = []
+  const logEnv = { ...env(fake), log: { warn: (...args) => warnings.push(args.map(String).join(' ')) } }
+  const handle = slack.connect(FIELDS, logEnv, { onMessage: msg => { messages.push(msg) }, onAction() {}, onStatus() {} })
+  t.after(() => { handle.stop(); fake.close() })
+  const ws = await until(() => fake.sockets[0])
+
+  // reactions.add fails: the message is still delivered and the reply is still sent.
+  fake.push(ws, envelope({ type: 'app_mention', channel_type: 'channel', channel: 'C31', user: 'U2', text: '<@U81> hello', ts: '310.1' }))
+  await until(() => messages.length === 1)
+  await until(() => warnings.some(line => line.includes('reactions.add')))
+  assert.equal(messages[0].text, 'hello')
+  const first = await handle.send(messages[0].chat, { text: 'still replies' })
+  assert.ok(first.messageId)
+  assert.equal(fake.calls.some(call => call.method === 'chat.postMessage' && call.params.text === 'still replies'), true)
+  assert.equal(fake.calls.some(call => call.method === 'reactions.remove'), false, 'no remove is attempted when the add failed')
+
+  // reactions.remove fails: the reply is still sent and the failure is only a warning.
+  delete fake.replies['reactions.add']
+  fake.replies['reactions.remove'] = { error: 'missing_scope' }
+  fake.push(ws, envelope({ type: 'app_mention', channel_type: 'channel', channel: 'C31', user: 'U2', text: '<@U81> second', ts: '310.2' }))
+  await until(() => messages.length === 2)
+  await until(() => fake.calls.filter(call => call.method === 'reactions.add').length === 2)
+  const second = await handle.send(messages[1].chat, { text: 'second reply' })
+  assert.ok(second.messageId)
+  await until(() => warnings.some(line => line.includes('reactions.remove')))
+  assert.equal(fake.calls.some(call => call.method === 'chat.postMessage' && call.params.text === 'second reply'), true)
 })
 
 test('bold Markdown reaches Slack as bold, not as italic', async (t) => {
@@ -631,6 +744,310 @@ test('a rate limit without a Retry-After header is still retryable', async (t) =
   assert.equal(error.retryAfter, undefined, 'no hint without the header')
 })
 
+// -------------------------------------------------------- stalled error bodies
+// A response that carries any HTTP status at all is a definite answer: Slack
+// refused the request and nothing was delivered. When the error body itself
+// stalls (or the stream resets) and the read aborts or times out, the verdict
+// must be rebuilt from the status and headers — permanent 4xx stays permanent,
+// 429 keeps its Retry-After, 503/408 stay retryable — instead of surfacing as
+// a bare transport error that retries a 401 forever, or worse, being wrapped
+// as `unknown` so the send queue drops an image reply Slack never accepted.
+
+// A fake Slack whose paths answer from `respond`: `{ stall: status, headers }`
+// flushes headers (and a partial body) but never finishes; `{ reset: status }`
+// destroys the socket mid-body; anything else is the usual JSON body. Connects
+// and uploads are answered normally so sends reach the endpoint under test.
+async function stalledSlack(respond) {
+  const wss = await fakeWsServer({ onSocket(ws) { ws.send(JSON.stringify({ type: 'hello' })) } })
+  const http = createServer((req, res) => {
+    let body = ''
+    req.on('data', chunk => { body += chunk })
+    req.on('end', () => {
+      const method = req.url?.slice(1) ?? ''
+      const instruction = respond(method)
+      if (instruction?.stall !== undefined) {
+        res.writeHead(instruction.stall, { 'content-type': 'application/json', ...instruction.headers })
+        res.write('{"ok":false,')
+        res.flushHeaders()
+        return
+      }
+      if (instruction?.reset !== undefined) {
+        res.writeHead(instruction.reset, { 'content-type': 'application/json', ...instruction.headers })
+        res.write('{"ok":false,')
+        res.flushHeaders()
+        setImmediate(() => { try { res.socket.destroy() } catch { /* down */ } })
+        return
+      }
+      const fallback = method === 'auth.test'
+        ? { ok: true, user_id: 'U81', user: 'fakebot' }
+        : method === 'apps.connections.open'
+          ? { ok: true, url: wss.url }
+          : { ok: true, ts: '1700.1' }
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify(instruction?.body ?? fallback))
+    })
+  })
+  await new Promise(resolve => http.listen(0, '127.0.0.1', resolve))
+  return {
+    api: `http://127.0.0.1:${http.address().port}`,
+    wsUrl: wss.url,
+    sockets: wss.sockets,
+    close: () => { wss.close(); http.closeAllConnections?.(); http.close() },
+  }
+}
+
+const TIMEOUT_ENV = (fake) => ({
+  fetch: globalThis.fetch,
+  WebSocket: globalThis.WebSocket,
+  config: { api: fake.api, fetchTimeoutMs: 250 },
+  log: { warn() {} },
+})
+const NOOP_HANDLERS = { onMessage() {}, onAction() {}, onStatus() {} }
+
+// Connects an adapter over the stalled fixture, runs `act`, and stops it.
+const captureStalled = async (t, fake, act) => {
+  const handle = slack.connect({ appToken: 'xapp-1', botToken: 'xoxb-1' }, TIMEOUT_ENV(fake), NOOP_HANDLERS)
+  t.after(() => handle.stop())
+  try {
+    await act(handle)
+    return undefined
+  } catch (error) {
+    return error
+  }
+}
+
+test('a non-2xx error page whose body stalls keeps its status and verdict instead of degrading to a bare transport error', async (t) => {
+  for (const [label, instruction, check] of [
+    ['a stalled 429 keeps its Retry-After and stays retryable', { stall: 429, headers: { 'retry-after': '3' } }, (error) => {
+      assert.equal(error.permanent, false, 'a 429 is retryable')
+      assert.equal(error.unknown, undefined, 'a definite refusal is never unknown')
+      assert.equal(error.status, 429, 'the status survives the stalled error body')
+      assert.equal(error.retryAfter, 3, 'the Retry-After hint survives the stalled error body')
+      assert.equal(error.cause?.name, 'TimeoutError', 'the transport error is kept as the cause')
+    }],
+    ['a stalled 503 stays retryable with its status', { stall: 503 }, (error) => {
+      assert.equal(error.permanent, false, 'a 503 is retryable')
+      assert.equal(error.unknown, undefined, 'a definite refusal is never unknown')
+      assert.equal(error.status, 503, 'the status survives the stalled error body')
+    }],
+    ['a stalled 403 is permanent instead of retrying forever', { stall: 403 }, (error) => {
+      assert.equal(error.permanent, true, 'a definite 403 refusal is permanent even when its body never finishes')
+      assert.equal(error.unknown, undefined, 'a definite refusal is never unknown')
+      assert.equal(error.status, 403, 'the status survives the stalled error body')
+    }],
+    ['a reset 401 stream is permanent instead of retrying forever', { reset: 401 }, (error) => {
+      assert.equal(error.permanent, true, 'a definite 401 refusal is permanent even when its body resets')
+      assert.equal(error.status, 401, 'the status survives the reset error body')
+    }],
+  ]) {
+    for (const [method, act] of [
+      ['chat.postMessage', handle => handle.send({ key: 'D1', kind: 'direct' }, { text: 'hello' })],
+      ['chat.update', handle => handle.edit({ key: 'D1', kind: 'direct' }, '9.9', { text: 'done' })],
+    ]) {
+      const fake = await stalledSlack(() => instruction)
+      t.after(() => fake.close())
+      const error = await captureStalled(t, fake, act)
+      assert.ok(error instanceof Error, `${label} on ${method} throws`)
+      check(error)
+    }
+  }
+})
+
+test('a non-2xx stalled body on files.completeUploadExternal keeps its verdict instead of dropping the image as unknown', async (t) => {
+  const img = { data: Buffer.from([0x89, 0x50, 0x4e, 0x47]), mediaType: 'image/png', name: 'a.png' }
+  for (const [label, instruction, check] of [
+    ['a stalled 503 stays retryable and never unknown', { stall: 503 }, (error) => {
+      assert.equal(error.permanent, false, 'a 503 is retryable')
+      assert.equal(error.unknown, undefined, 'a refused image must not be dropped as unknown')
+      assert.equal(error.status, 503, 'the status survives the stalled error body')
+    }],
+    ['a stalled 429 keeps its Retry-After', { stall: 429, headers: { 'retry-after': '2' } }, (error) => {
+      assert.equal(error.permanent, false, 'a 429 is retryable')
+      assert.equal(error.unknown, undefined, 'a refused image must not be dropped as unknown')
+      assert.equal(error.retryAfter, 2, 'the Retry-After hint survives the stalled error body')
+    }],
+    ['a stalled 400 is permanent instead of retrying a refused image', { stall: 400 }, (error) => {
+      assert.equal(error.permanent, true, 'a definite 400 refusal is permanent even when its body never finishes')
+      assert.equal(error.unknown, undefined, 'a refused image must not be dropped as unknown')
+      assert.equal(error.status, 400, 'the status survives the stalled error body')
+    }],
+  ]) {
+    const fake = await stalledSlack((method) => {
+      if (method === 'files.getUploadURLExternal') return { body: { ok: true, file_id: 'F1', upload_url: `${fake.api}/upload` } }
+      if (method === 'upload') return { body: { ok: true } }
+      if (method === 'files.completeUploadExternal') return instruction
+      return undefined
+    })
+    t.after(() => fake.close())
+    // The fixture needs its own api URL before respond() can use it, so the
+    // closure above reads `fake` lazily — the connect below happens after.
+    const error = await captureStalled(t, fake, handle => handle.sendImage({ key: 'C1', kind: 'group' }, img))
+    assert.ok(error instanceof Error, `${label} throws`)
+    check(error)
+  }
+})
+
+test('a stalled permanent refusal on files.completeUploadExternal keeps its verdict even when stop() races the error body', async (t) => {
+  const fake = await stalledSlack((method) => {
+    if (method === 'files.getUploadURLExternal') return { body: { ok: true, file_id: 'F1', upload_url: `${fake.api}/upload` } }
+    if (method === 'upload') return { body: { ok: true } }
+    if (method === 'files.completeUploadExternal') return { stall: 400 }
+    return undefined
+  })
+  t.after(() => fake.close())
+  let completeHeadArrived
+  const completeHead = new Promise(resolve => { completeHeadArrived = resolve })
+  const observingFetch = async (url, init) => {
+    const response = await globalThis.fetch(url, init)
+    if (String(url).endsWith('/files.completeUploadExternal')) completeHeadArrived()
+    return response
+  }
+  const handle = slack.connect(
+    { appToken: 'xapp-1', botToken: 'xoxb-1' },
+    { ...TIMEOUT_ENV(fake), fetch: observingFetch },
+    NOOP_HANDLERS,
+  )
+  t.after(() => handle.stop())
+  const img = { data: Buffer.from([0x89, 0x50, 0x4e, 0x47]), mediaType: 'image/png', name: 'a.png' }
+  const sending = handle.sendImage({ key: 'C1', kind: 'group' }, img)
+  await completeHead
+  handle.stop()
+  // There is no point handing the restarted connection an image Slack already
+  // refused: the permanent verdict survives the race with stop().
+  await assert.rejects(sending, error => error?.permanent === true && error?.status === 400 && error?.unknown !== true && error?.stopped !== true)
+})
+
+test('stop() during a stalled transient non-2xx error body on files.completeUploadExternal stays a retryable interruption', async (t) => {
+  const fake = await stalledSlack((method) => {
+    if (method === 'files.getUploadURLExternal') return { body: { ok: true, file_id: 'F1', upload_url: `${fake.api}/upload` } }
+    if (method === 'upload') return { body: { ok: true } }
+    if (method === 'files.completeUploadExternal') return { stall: 503 }
+    return undefined
+  })
+  t.after(() => fake.close())
+  let completeHeadArrived
+  const completeHead = new Promise(resolve => { completeHeadArrived = resolve })
+  const observingFetch = async (url, init) => {
+    const response = await globalThis.fetch(url, init)
+    if (String(url).endsWith('/files.completeUploadExternal')) completeHeadArrived()
+    return response
+  }
+  const handle = slack.connect(
+    { appToken: 'xapp-1', botToken: 'xoxb-1' },
+    { ...TIMEOUT_ENV(fake), fetch: observingFetch },
+    NOOP_HANDLERS,
+  )
+  t.after(() => handle.stop())
+  const img = { data: Buffer.from([0x89, 0x50, 0x4e, 0x47]), mediaType: 'image/png', name: 'a.png' }
+  const sending = handle.sendImage({ key: 'C1', kind: 'group' }, img)
+  await completeHead
+  handle.stop()
+  // A transient 503 interrupted by stop() stays retryable WITHOUT stopped/unknown:
+  // the restarted connection preserves the image reply instead of dropping it.
+  await assert.rejects(sending, error => /stopped before delivery/i.test(error?.message ?? '') && error?.stopped !== true && error?.permanent !== true && error?.unknown !== true)
+})
+
+test('a stalled 401 on files.getUploadURLExternal is permanent instead of retrying forever', async (t) => {
+  const fake = await stalledSlack((method) => {
+    if (method === 'files.getUploadURLExternal') return { stall: 401 }
+    return undefined
+  })
+  t.after(() => fake.close())
+  const img = { data: Buffer.from([0x89, 0x50, 0x4e, 0x47]), mediaType: 'image/png', name: 'a.png' }
+  const error = await captureStalled(t, fake, handle => handle.sendImage({ key: 'C1', kind: 'group' }, img))
+  assert.ok(error instanceof Error, 'the image send throws')
+  assert.equal(error.permanent, true, 'a definite 401 refusal is permanent even when its body never finishes')
+  assert.equal(error.status, 401, 'the status survives the stalled error body')
+  assert.equal(error.unknown, undefined, 'a definite refusal is never unknown')
+})
+
+test('a stalled 403 error page on apps.connections.open is permanent and never reconnects', async (t) => {
+  let opened = 0
+  const fake = await stalledSlack((method) => {
+    if (method === 'apps.connections.open') {
+      opened += 1
+      return { stall: 403 }
+    }
+    return undefined
+  })
+  t.after(() => fake.close())
+  const statuses = []
+  const handle = slack.connect({ appToken: 'xapp-1', botToken: 'xoxb-1' }, TIMEOUT_ENV(fake), { onMessage() {}, onAction() {}, onStatus: status => statuses.push(status) })
+  t.after(() => handle.stop())
+  await until(() => statuses.some(status => status.state === 'error'))
+  // A bare transport error carried no verdict and reconnected forever; the
+  // definite 403 is permanent even though its error page never finished, so
+  // apps.connections.open is never retried and no socket is opened.
+  await new Promise(done => setTimeout(done, 900))
+  assert.equal(opened, 1, 'apps.connections.open is not retried for a permanent failure')
+  assert.equal(fake.sockets.length, 0, 'no socket is opened')
+})
+
+test('a stalled 429 error page on apps.connections.open still recovers through its retry', async (t) => {
+  let opened = 0
+  const fake = await stalledSlack((method) => {
+    if (method === 'apps.connections.open') {
+      opened += 1
+      if (opened === 1) return { stall: 429, headers: { 'retry-after': '1' } }
+    }
+    return undefined
+  })
+  t.after(() => fake.close())
+  const statuses = []
+  const handle = slack.connect({ appToken: 'xapp-1', botToken: 'xoxb-1' }, TIMEOUT_ENV(fake), { onMessage() {}, onAction() {}, onStatus: status => statuses.push(status) })
+  t.after(() => handle.stop())
+  const ws = await until(() => fake.sockets[0])
+  assert.ok(ws !== undefined, 'the socket connects once the rate limit lifts')
+  assert.ok(opened >= 2, 'apps.connections.open was retried')
+  await until(() => statuses.some(status => status.state === 'ready'))
+})
+
+test('a non-2xx answer carrying a success body is a refusal, never a phantom delivery', async (t) => {
+  // An edge proxy can replay a cached success page with a failing status. The
+  // HTTP status is part of the verdict, so neither chat.postMessage nor
+  // files.completeUploadExternal may treat it as delivered.
+  for (const [method, answer] of [
+    ['chat.postMessage', { raw: '{"ok":true,"ts":"1700.9"}', status: 500, headers: { 'content-type': 'application/json' } }],
+    ['chat.update', { raw: '{"ok":true}', status: 502, headers: { 'content-type': 'application/json' } }],
+  ]) {
+    const fake = await fakeSlack()
+    t.after(() => fake.close())
+    const handle = slack.connect(FIELDS, env(fake), { onMessage: () => {}, onAction: () => {}, onStatus: () => {} })
+    t.after(() => handle.stop())
+    await until(() => fake.sockets[0])
+    fake.replies[method] = answer
+    const act = method === 'chat.postMessage'
+      ? () => handle.send({ key: 'D1', kind: 'direct' }, { text: 'hello' })
+      : () => handle.edit({ key: 'D1', kind: 'direct' }, '9.9', { text: 'done' })
+    await assert.rejects(act, error => error?.permanent === false && error?.status === answer.status)
+    delete fake.replies[method]
+  }
+})
+
+test('Retry-After as an HTTP-date converts to seconds, while zero, past, and garbage stay no hint', async (t) => {
+  const fake = await fakeSlack()
+  const handle = slack.connect(FIELDS, env(fake), { onMessage: () => {}, onAction: () => {}, onStatus: () => {} })
+  t.after(() => { handle.stop(); fake.close() })
+  await until(() => fake.sockets[0])
+  const send = () => handle.send({ key: 'D1', kind: 'direct' }, { text: 'hello' })
+  const rateLimited = headers => ({ status: 429, raw: '{"ok":false,"error":"ratelimited"}', headers: { 'retry-after': '1', ...headers, 'content-type': 'application/json' } })
+
+  const dated = await captureFailure(fake, 'chat.postMessage',
+    rateLimited({ 'retry-after': new Date(Date.now() + 10_000).toUTCString() }), send)
+  assert.equal(dated.permanent, false, 'a 429 stays retryable')
+  assert.ok(dated.retryAfter >= 7 && dated.retryAfter <= 11, `an HTTP-date ten seconds out converts to about ten seconds, got ${dated.retryAfter}`)
+
+  const past = await captureFailure(fake, 'chat.postMessage',
+    rateLimited({ 'retry-after': new Date(Date.now() - 10_000).toUTCString() }), send)
+  assert.equal(past.retryAfter, undefined, 'a past HTTP-date is no hint')
+
+  const zero = await captureFailure(fake, 'chat.postMessage', rateLimited({ 'retry-after': '0' }), send)
+  assert.equal(zero.retryAfter, undefined, 'zero seconds is no hint')
+
+  const garbage = await captureFailure(fake, 'chat.postMessage', rateLimited({ 'retry-after': 'soon' }), send)
+  assert.equal(garbage.retryAfter, undefined, 'an unreadable value is no hint')
+})
+
 test('stop() aborts an in-flight chat.postMessage (headers or stalled body) and never reports success', async (t) => {
   const stalledSockets = new Set()
   let postEntered
@@ -727,7 +1144,7 @@ test('saving settings (im-update) while Slack send stalls on a 503 body preserve
           return
         }
         const params = JSON.parse(body || '{}')
-        delivered.push({ auth: req.headers.authorization, text: params.text, channel: params.channel })
+        delivered.push({ auth: req.headers.authorization, text: params.text, channel: params.channel, params })
         res.writeHead(200, { 'content-type': 'application/json' })
         res.end(JSON.stringify({ ok: true, ts: `1700.${delivered.length}` }))
         return
@@ -834,6 +1251,35 @@ test('saving settings (im-update) while Slack send stalls on a 503 body preserve
   assert.equal(delivered.length, 1)
   assert.equal(delivered[0].auth, 'Bearer xoxb-2', 'preserved reply delivered by the restarted Slack connection')
   assert.ok(Date.now() - handoffStarted < 3_000, 'settings-save handoff completed promptly without waiting on the old 503 body')
+
+  // The im_send_message tool posts as the configured Slack connection without
+  // any token or connection id from the caller: flat, mention kept verbatim.
+  const sendTool = rt.teamTools.find(tool => tool.name === 'im_send_message')
+  assert.ok(sendTool, 'im_send_message is registered as a Bot tool')
+  const toolBefore = delivered.length
+  const sent = await sendTool.execute(
+    { chat: 'C0CS3F0E77V', text: '<@U0CRUKLNF8F> 每日运维日报\n第二行' },
+    { agent: { id: 'a' } },
+  )
+  assert.equal(sent, `Sent to slack chat C0CS3F0E77V (message ts 1700.${toolBefore + 1}).`)
+  assert.equal(delivered.length, toolBefore + 1)
+  const proactive = delivered.at(-1)
+  assert.equal(proactive.channel, 'C0CS3F0E77V', 'chat.postMessage targets the explicit Slack channel id')
+  assert.equal(proactive.text, '<@U0CRUKLNF8F> 每日运维日报\n第二行', 'the text and native mention are sent verbatim')
+  assert.equal(Object.hasOwn(proactive.params, 'thread_ts'), false, 'the proactive send is flat: no thread_ts')
+  assert.equal(proactive.auth, 'Bearer xoxb-2', 'the tool uses the connection\'s current bot token')
+  // Only a Main Bot may call it.
+  assert.match(await sendTool.execute({ chat: 'C0CS3F0E77V', text: 'nope' }, { agent: { id: 'nobody' } }), /Only a Main Bot/)
+  // Unknown raw ids are refused before touching Slack.
+  assert.match(await sendTool.execute({ chat: 'random-channel', text: 'nope' }, { agent: { id: 'a' } }), /Unknown chat/)
+  assert.equal(delivered.length, toolBefore + 1)
+  // Long text is split by the existing Slack adapter chunking (each post <= 4000 chars).
+  const longText = 'x'.repeat(4_300)
+  const longSent = await sendTool.execute({ chat: 'C0CS3F0E77V', text: longText }, { agent: { id: 'a' } })
+  const chunks = delivered.slice(toolBefore + 1)
+  assert.equal(chunks.length, 2, 'a 4300-character report is split into two chat.postMessage calls')
+  assert.ok(chunks.every(item => item.channel === 'C0CS3F0E77V' && item.text.length <= 4000 && Object.hasOwn(item.params, 'thread_ts') === false))
+  assert.match(longSent, new RegExp(`message ts 1700\\.${delivered.length}\\)`), 'the returned ts is the final chunk')
 })
 
 test('stop() during a stalled HTTP 200 body on chat.postMessage or files.completeUploadExternal marks unknown to prevent duplicates', async (t) => {
@@ -950,4 +1396,637 @@ test('a disconnect frame over a blackholed close handshake reconnects in seconds
   const second = await until(() => raw.connections[1], 120)
   assert.ok(second, 'the bounded terminate() delivers the close event and the reconnect lands in seconds')
   assert.equal(await until(() => statuses.filter(status => status.state === 'ready').length >= 2, 120), true, 'the replacement socket reaches ready')
+})
+
+test('parseWakeNames splits on commas and spaces, dedupes case-insensitively and keeps an empty value empty', () => {
+  assert.deepEqual(parseWakeNames(undefined), [], 'no saved value means no wake names, never a built-in default')
+  assert.deepEqual(parseWakeNames(''), [])
+  assert.deepEqual(parseWakeNames('  ,，  '), [])
+  assert.deepEqual(parseWakeNames('Alpha, beta  ALPHA  alpha，Gamma'), ['Alpha', 'beta', 'Gamma'])
+  assert.equal(mentionsWake('> renpc said\n```\nrenpc --help\n```\njust a note', ['renpc']), false)
+  assert.equal(mentionsWake('please ask RENPC-Cheif now', ['renpc', 'renpc-Cheif']), true)
+  assert.equal(mentionsWake('sftc 在吗', []), false, 'an empty wake-name list never matches')
+})
+
+test('a channel message with a wake name triggers, a plain one stays ignored', async (t) => {
+  const fake = await fakeSlack()
+  const messages = []
+  const handle = slack.connect(FIELDS, env(fake), { onMessage: msg => { messages.push(msg) }, onAction() {}, onStatus() {} })
+  t.after(() => { handle.stop(); fake.close() })
+  const ws = await until(() => fake.sockets[0])
+  fake.push(ws, envelope({ type: 'message', channel_type: 'channel', channel: 'C1', user: 'U2', text: 'just chatting here', ts: '20.1' }))
+  fake.push(ws, envelope({ type: 'message', channel_type: 'channel', channel: 'C1', user: 'U2', text: 'hey renpc can you check the deploy', ts: '20.2' }))
+  fake.push(ws, envelope({ type: 'message', channel_type: 'group', channel: 'G1', user: 'U3', text: 'RENPC-CHEIF status?', ts: '20.3' }))
+  await until(() => messages.length === 2)
+  await new Promise(done => setTimeout(done, 120))
+  assert.equal(messages.length, 2, 'a plain channel message is not delivered')
+  assert.equal(messages[0].text, 'hey renpc can you check the deploy')
+  assert.equal(messages[0].mentioned, true, 'a wake name counts as addressing the Bot')
+  assert.equal(messages[0].chat.kind, 'group')
+  assert.equal(messages[0].chat.threadTs, undefined, 'default auto reply mode keeps a top-level trigger out of any thread')
+  assert.equal(messages[1].chat.key, 'G1')
+  assert.equal(messages[1].mentioned, true)
+})
+
+test('a wake name inside a quote or a code block does not trigger', async (t) => {
+  const fake = await fakeSlack()
+  const messages = []
+  const handle = slack.connect(FIELDS, env(fake), { onMessage: msg => { messages.push(msg) }, onAction() {}, onStatus() {} })
+  t.after(() => { handle.stop(); fake.close() })
+  const ws = await until(() => fake.sockets[0])
+  fake.push(ws, envelope({
+    type: 'message', channel_type: 'channel', channel: 'C1', user: 'U2', ts: '21.1',
+    text: '> renpc said hi earlier\n```\nrenpc --help\n```\njust a normal note',
+  }))
+  await new Promise(done => setTimeout(done, 150))
+  assert.equal(messages.length, 0, 'quoted lines and code blocks are not the sender’s words')
+  fake.push(ws, envelope({ type: 'message', channel_type: 'channel', channel: 'C1', user: 'U2', text: 'renpc please look', ts: '21.2' }))
+  await until(() => messages.length === 1)
+  assert.equal(messages[0].text, 'renpc please look')
+})
+
+test('custom wakeNames replace the other names, case-insensitively', async (t) => {
+  const fake = await fakeSlack()
+  const messages = []
+  const fields = { ...FIELDS, wakeNames: 'Alpha, beta  ALPHA' }
+  const handle = slack.connect(fields, env(fake), { onMessage: msg => { messages.push(msg) }, onAction() {}, onStatus() {} })
+  t.after(() => { handle.stop(); fake.close() })
+  const ws = await until(() => fake.sockets[0])
+  fake.push(ws, envelope({ type: 'message', channel_type: 'channel', channel: 'C1', user: 'U2', text: 'renpc still there?', ts: '22.1' }))
+  await new Promise(done => setTimeout(done, 120))
+  assert.equal(messages.length, 0, 'names not in wakeNames do not trigger')
+  fake.push(ws, envelope({ type: 'message', channel_type: 'channel', channel: 'C1', user: 'U2', text: 'hey BETA, are you up?', ts: '22.2' }))
+  await until(() => messages.length === 1)
+  assert.equal(messages[0].mentioned, true)
+})
+
+test('a bot author triggers on a wake name, its own echo is ignored, and bot triggers are limited to two a minute per channel', async (t) => {
+  const fake = await fakeSlack()
+  fake.replies['auth.test'] = { result: { ok: true, user_id: 'U81', user: 'fakebot', bot_id: 'B81' } }
+  const messages = []
+  const handle = slack.connect(FIELDS, env(fake), { onMessage: msg => { messages.push(msg) }, onAction() {}, onStatus() {} })
+  t.after(() => { handle.stop(); fake.close() })
+  const ws = await until(() => fake.sockets[0])
+  // Our own user id, our own bot id, and a bot without a wake name or mention: none of these count.
+  fake.push(ws, envelope({ type: 'message', channel_type: 'channel', channel: 'C2', user: 'U81', text: 'renpc echo by user id', ts: '30.1' }))
+  fake.push(ws, envelope({ type: 'message', channel_type: 'channel', channel: 'C2', user: 'U777', bot_id: 'B81', text: 'renpc echo by bot id', ts: '30.2' }))
+  fake.push(ws, envelope({ type: 'message', channel_type: 'channel', channel: 'C2', user: 'U9', bot_id: 'B9', text: 'plain bot line', ts: '30.3' }))
+  // A bot DM is only answered when it carries a wake name.
+  fake.push(ws, envelope({ type: 'message', channel_type: 'im', channel: 'D9', user: 'U9', bot_id: 'B9', text: 'plain dm', ts: '30.4' }))
+  await new Promise(done => setTimeout(done, 150))
+  assert.equal(messages.length, 0)
+  // Three bot-authored triggers in one channel inside a minute: only the first two land.
+  fake.push(ws, envelope({ type: 'message', channel_type: 'channel', channel: 'C2', user: 'U9', bot_id: 'B9', text: 'renpc ping 1', ts: '30.5' }))
+  fake.push(ws, envelope({ type: 'message', channel_type: 'channel', channel: 'C2', user: 'U9', bot_id: 'B9', text: 'renpc ping 2', ts: '30.6' }))
+  fake.push(ws, envelope({ type: 'message', channel_type: 'channel', channel: 'C2', user: 'U9', bot_id: 'B9', text: 'renpc ping 3', ts: '30.7' }))
+  // A person is never rate limited.
+  fake.push(ws, envelope({ type: 'message', channel_type: 'channel', channel: 'C2', user: 'U2', text: 'renpc human here', ts: '30.8' }))
+  await until(() => messages.length === 3)
+  await new Promise(done => setTimeout(done, 120))
+  assert.equal(messages.length, 3, 'the third bot trigger in a minute is refused, the human one is not')
+  assert.deepEqual(messages.map(msg => msg.text), ['renpc ping 1', 'renpc ping 2', 'renpc human here'])
+  assert.equal(messages[0].sender.bot, true)
+  assert.equal(messages[0].sender.id, 'U9')
+  assert.equal(messages[2].sender.bot, undefined)
+})
+
+test('a bot thread stops after three in a row, and a human message resets the streak', async (t) => {
+  const realNow = Date.now
+  let now = realNow()
+  Date.now = () => now
+  t.after(() => { Date.now = realNow })
+  const fake = await fakeSlack()
+  const messages = []
+  const handle = slack.connect(FIELDS, env(fake), { onMessage: msg => { messages.push(msg) }, onAction() {}, onStatus() {} })
+  t.after(() => { handle.stop(); fake.close() })
+  const ws = await until(() => fake.sockets[0])
+  const botLine = ts => envelope({ type: 'message', channel_type: 'channel', channel: 'C3', user: 'U9', bot_id: 'B9', text: `renpc thread ${ts}`, ts, thread_ts: 'T3' })
+  fake.push(ws, botLine('40.1'))
+  fake.push(ws, botLine('40.2'))
+  await until(() => messages.length === 2)
+  now += 61_000
+  fake.push(ws, botLine('40.3'))
+  fake.push(ws, botLine('40.4'))
+  await until(() => messages.length === 3)
+  await new Promise(done => setTimeout(done, 120))
+  assert.equal(messages.length, 3, 'a fourth bot turn in a row in the same thread is refused')
+  // A person speaking in the thread (no wake name, so it is not a trigger) resets the streak.
+  fake.push(ws, envelope({ type: 'message', channel_type: 'channel', channel: 'C3', user: 'U2', text: 'thanks, carry on', ts: '40.5', thread_ts: 'T3' }))
+  await new Promise(done => setTimeout(done, 120))
+  fake.push(ws, botLine('40.6'))
+  await until(() => messages.length === 4)
+  assert.equal(messages.at(-1).text, 'renpc thread 40.6')
+})
+
+test('a reply in a thread the Bot has spoken in triggers without a mention, and sends carry thread_ts', async (t) => {
+  const fake = await fakeSlack()
+  fake.replies['conversations.info'] = { result: { ok: true, channel: { name: 'crew' } } }
+  fake.replies['files.getUploadURLExternal'] = { result: { ok: true, file_id: 'F1', upload_url: `${fake.api}/upload` } }
+  const messages = []
+  const handle = slack.connect(FIELDS, env(fake), { onMessage: msg => { messages.push(msg) }, onAction() {}, onStatus() {} })
+  t.after(() => { handle.stop(); fake.close() })
+  const ws = await until(() => fake.sockets[0])
+  await handle.send({ key: 'C4', kind: 'group', title: 'crew', threadTs: 'T4' }, { text: 'noted' })
+  assert.equal(fake.calls.find(call => call.method === 'chat.postMessage').params.thread_ts, 'T4')
+  await handle.sendImage({ key: 'C4', kind: 'group', title: 'crew', threadTs: 'T4' }, { data: Buffer.from('png'), mediaType: 'image/png', name: 'a.png' })
+  assert.equal(fake.calls.find(call => call.method === 'files.completeUploadExternal').params.thread_ts, 'T4')
+  // No @ and no wake name: the Bot has spoken in T4, so this reply addresses it.
+  fake.push(ws, envelope({ type: 'message', channel_type: 'channel', channel: 'C4', user: 'U2', text: 'sure, go ahead', ts: '50.2', thread_ts: 'T4' }))
+  // A thread the Bot never joined stays quiet even though it is in the same channel.
+  fake.push(ws, envelope({ type: 'message', channel_type: 'channel', channel: 'C4', user: 'U2', text: 'unrelated thread', ts: '50.3', thread_ts: 'T-other' }))
+  await until(() => messages.length === 1)
+  await new Promise(done => setTimeout(done, 120))
+  assert.equal(messages.length, 1)
+  assert.equal(messages[0].text, 'sure, go ahead')
+  assert.equal(messages[0].mentioned, true)
+  assert.equal(messages[0].chat.threadTs, 'T4')
+  assert.equal(messages[0].chat.title, 'crew')
+})
+
+test('a wake-up carries recent channel history as context and history never triggers', async (t) => {
+  const fake = await fakeSlack()
+  fake.replies['conversations.history'] = {
+    result: {
+      ok: true,
+      messages: [
+        { ts: '60.6', user: 'U3', text: 'a later message that must not leak in' },
+        { ts: '60.5', user: 'U2', text: 'the current trigger' },
+        { ts: '60.4', user: 'U3', text: 'latest note' },
+        { ts: '60.3', user: 'U9', bot_id: 'B9', username: 'otherbot', text: 'renpc old bot line' },
+        { ts: '60.2', user: 'U2', text: 'renpc old human line' },
+      ],
+    },
+  }
+  const messages = []
+  const handle = slack.connect(FIELDS, env(fake), { onMessage: msg => { messages.push(msg) }, onAction() {}, onStatus() {} })
+  t.after(() => { handle.stop(); fake.close() })
+  const ws = await until(() => fake.sockets[0])
+  // A plain message whose channel history happens to contain the wake name must stay ignored.
+  fake.push(ws, envelope({ type: 'message', channel_type: 'channel', channel: 'C6', user: 'U2', text: 'just a status update', ts: '60.1' }))
+  await new Promise(done => setTimeout(done, 150))
+  assert.equal(messages.length, 0, 'history is never a trigger source')
+  assert.equal(fake.calls.some(call => call.method === 'conversations.history'), false, 'no history is read for an ignored message')
+  fake.push(ws, envelope({ type: 'message', channel_type: 'channel', channel: 'C6', user: 'U2', text: 'renpc status?', ts: '60.5' }))
+  await until(() => messages.length === 1)
+  const call = fake.calls.find(item => item.method === 'conversations.history')
+  assert.equal(call.params.channel, 'C6')
+  assert.equal(call.params.limit, '15', 'the default history limit is 15')
+  assert.equal(call.params.latest, '60.5', 'the page stops at the triggering message')
+  const context = messages[0].historyContext
+  assert.ok(context.includes('[2026-') || /\[\d{4}-\d{2}-\d{2} \d{2}:\d{2} UTC\]/.test(context), 'each line carries a time')
+  assert.ok(context.includes('user U2: renpc old human line'))
+  assert.ok(context.includes('bot otherbot: renpc old bot line'))
+  assert.ok(context.indexOf('old human line') < context.indexOf('old bot line') && context.indexOf('old bot line') < context.indexOf('latest note'), 'history reads oldest first')
+  assert.equal(context.includes('the current trigger'), false, 'the triggering message is left out')
+  assert.equal(context.includes('must not leak in'), false, 'nothing at or after the triggering ts is included')
+  // A failing history call never blocks the message.
+  fake.replies['conversations.history'] = { error: 'missing_scope' }
+  fake.push(ws, envelope({ type: 'message', channel_type: 'channel', channel: 'C6', user: 'U2', text: 'renpc again?', ts: '60.7' }))
+  await until(() => messages.length === 2)
+  assert.equal(messages[1].historyContext, undefined)
+  assert.equal(messages[1].text, 'renpc again?')
+})
+
+test('the app_mention and message events of one ts are handled once, in either order', async (t) => {
+  const fake = await fakeSlack()
+  const messages = []
+  const handle = slack.connect(FIELDS, env(fake), { onMessage: msg => { messages.push(msg) }, onAction() {}, onStatus() {} })
+  t.after(() => { handle.stop(); fake.close() })
+  const ws = await until(() => fake.sockets[0])
+  // Order 1: app_mention first, then the channel message with the same ts.
+  fake.push(ws, envelope({ type: 'app_mention', channel_type: 'channel', channel: 'C7', user: 'U2', text: '<@U81> ping one', ts: '70.1' }))
+  fake.push(ws, envelope({ type: 'message', channel_type: 'channel', channel: 'C7', user: 'U2', text: '<@U81> ping one', ts: '70.1' }))
+  await until(() => messages.length === 1)
+  await new Promise(done => setTimeout(done, 150))
+  assert.equal(messages.length, 1, 'app_mention then message: one delivery')
+  assert.equal(messages[0].text, 'ping one')
+  // Order 2: the channel message (wake name) first, then the app_mention with the same ts.
+  fake.push(ws, envelope({ type: 'message', channel_type: 'channel', channel: 'C7', user: 'U2', text: 'renpc ping two', ts: '70.2' }))
+  fake.push(ws, envelope({ type: 'app_mention', channel_type: 'channel', channel: 'C7', user: 'U2', text: '<@U81> renpc ping two', ts: '70.2' }))
+  await until(() => messages.length === 2)
+  await new Promise(done => setTimeout(done, 150))
+  assert.equal(messages.length, 2, 'message then app_mention: one delivery')
+  assert.equal(messages[1].text, 'renpc ping two')
+})
+
+test('a bot-authored app_mention counts as a bot trigger and is rate limited like any bot', async (t) => {
+  const fake = await fakeSlack()
+  const messages = []
+  const handle = slack.connect(FIELDS, env(fake), { onMessage: msg => { messages.push(msg) }, onAction() {}, onStatus() {} })
+  t.after(() => { handle.stop(); fake.close() })
+  const ws = await until(() => fake.sockets[0])
+  const mention = (ts, text) => envelope({ type: 'app_mention', channel_type: 'channel', channel: 'C8', user: 'U9', bot_id: 'B9', username: 'otherbot', text: `<@U81> ${text}`, ts })
+  fake.push(ws, mention('80.1', 'deploy one'))
+  fake.push(ws, mention('80.2', 'deploy two'))
+  fake.push(ws, mention('80.3', 'deploy three'))
+  await until(() => messages.length === 2)
+  await new Promise(done => setTimeout(done, 150))
+  assert.equal(messages.length, 2, 'the third bot app_mention inside a minute is refused')
+  assert.deepEqual(messages.map(msg => msg.text), ['deploy one', 'deploy two'])
+  for (const msg of messages) assert.equal(msg.sender.bot, true, 'a bot-authored app_mention is still a bot')
+  assert.equal(messages[0].sender.id, 'U9')
+  assert.equal(messages[0].mentioned, true)
+})
+
+test('no wake names leave only @mentions as the channel trigger, and thread replies still work in thread mode', async (t) => {
+  const fake = await fakeSlack()
+  t.after(() => fake.close())
+  const cases = [
+    ['missing', { appToken: 'xapp-a', botToken: 'xoxb-b' }],
+    ['empty', { appToken: 'xapp-a', botToken: 'xoxb-b', wakeNames: '' }],
+  ]
+  for (const [label, fields] of cases) {
+    const messages = []
+    const before = fake.sockets.length
+    const handle = slack.connect(fields, env(fake), { onMessage: msg => { messages.push(msg) }, onAction() {}, onStatus() {} })
+    t.after(() => { handle.stop() })
+    const ws = await until(() => fake.sockets.length > before && fake.sockets[fake.sockets.length - 1])
+    fake.push(ws, envelope({ type: 'message', channel_type: 'channel', channel: `C20-${label}`, user: 'U2', text: 'sftc 在吗', ts: '200.1' }))
+    fake.push(ws, envelope({ type: 'message', channel_type: 'channel', channel: `C20-${label}`, user: 'U2', text: 'renpc 在吗', ts: '200.2' }))
+    await new Promise(done => setTimeout(done, 150))
+    assert.equal(messages.length, 0, `${label}: neither sftc nor the old default renpc wakes the Bot without wakeNames`)
+    fake.push(ws, envelope({ type: 'app_mention', channel_type: 'channel', channel: `C20-${label}`, user: 'U2', text: '<@U81> 在吗', ts: '200.3' }))
+    await until(() => messages.length === 1)
+    assert.equal(messages[0].text, '在吗')
+    assert.equal(messages[0].mentioned, true)
+    // Thread participation is a separate trigger and still works in thread mode.
+    await handle.send({ key: `C20-${label}`, kind: 'group', title: 'room', threadTs: 'T20' }, { text: 'noted' })
+    fake.push(ws, envelope({ type: 'message', channel_type: 'channel', channel: `C20-${label}`, user: 'U2', text: 'follow-up in the thread', ts: '200.4', thread_ts: 'T20' }))
+    await until(() => messages.length === 2)
+    assert.equal(messages[1].chat.threadTs, 'T20')
+    handle.stop()
+  }
+})
+
+test('flat reply mode keeps sends in the channel and disables thread triggers', async (t) => {
+  const fake = await fakeSlack()
+  fake.replies['files.getUploadURLExternal'] = { result: { ok: true, file_id: 'F11', upload_url: `${fake.api}/upload` } }
+  const messages = []
+  const actions = []
+  const handle = slack.connect({ ...FIELDS, replyMode: 'flat' }, env(fake), { onMessage: msg => { messages.push(msg) }, onAction: action => { actions.push(action) }, onStatus() {} })
+  t.after(() => { handle.stop(); fake.close() })
+  const ws = await until(() => fake.sockets[0])
+
+  await handle.send({ key: 'C11', kind: 'group', title: 'crew', threadTs: 'T11' }, { text: 'flat text' })
+  const post = fake.calls.find(call => call.method === 'chat.postMessage')
+  assert.equal(post.params.channel, 'C11')
+  assert.equal(Object.hasOwn(post.params, 'thread_ts'), false, 'flat chat.postMessage never carries thread_ts')
+
+  await handle.sendImage({ key: 'C11', kind: 'group', title: 'crew', threadTs: 'T11' }, { data: Buffer.from('png'), mediaType: 'image/png', name: 'a.png' })
+  const uploaded = fake.calls.find(call => call.method === 'files.completeUploadExternal')
+  assert.equal(uploaded.params.channel_id, 'C11')
+  assert.equal(Object.hasOwn(uploaded.params, 'thread_ts'), false, 'flat files.completeUploadExternal never carries thread_ts')
+
+  // Sending flat never marks T11 as a participated thread.
+  fake.push(ws, envelope({ type: 'message', channel_type: 'channel', channel: 'C11', user: 'U2', text: 'no mention here', ts: '110.1', thread_ts: 'T11' }))
+  await new Promise(done => setTimeout(done, 150))
+  assert.equal(messages.length, 0, 'flat mode turns off the participated-thread trigger')
+
+  // An @mention inside a thread still triggers, but hands the core no thread.
+  fake.push(ws, envelope({ type: 'app_mention', channel_type: 'channel', channel: 'C11', user: 'U2', text: '<@U81> in a thread', ts: '110.2', thread_ts: 'T11' }))
+  await until(() => messages.length === 1)
+  assert.equal(messages[0].text, 'in a thread')
+  assert.equal(messages[0].chat.threadTs, undefined, 'a flat trigger does not set chat.threadTs')
+
+  // Wake names still trigger in flat mode, still with no thread.
+  fake.push(ws, envelope({ type: 'message', channel_type: 'channel', channel: 'C11', user: 'U2', text: 'renpc flat wake', ts: '110.3' }))
+  await until(() => messages.length === 2)
+  assert.equal(messages[1].chat.threadTs, undefined)
+
+  // A card button pressed in a thread keeps its action flat too.
+  fake.push(ws, { envelope_id: 'e-act', type: 'interactive', payload: { type: 'block_actions', channel: { id: 'C11', name: 'crew' }, user: { id: 'U2', name: 'U2' }, message: { ts: '110.4', thread_ts: 'T11' }, actions: [{ action_id: 'b0', value: 'q:q1:0' }] } })
+  await until(() => actions.length === 1)
+  assert.equal(actions[0].chat.threadTs, undefined, 'flat mode does not carry a thread on card actions')
+})
+
+test('replyMode auto is the default: top-level stays flat, a thread message keeps its thread, explicit thread starts one', async (t) => {
+  const fake = await fakeSlack()
+  t.after(() => fake.close())
+  for (const [label, fields] of [['missing', FIELDS], ['auto', { ...FIELDS, replyMode: 'auto' }]]) {
+    const messages = []
+    const before = fake.sockets.length
+    const handle = slack.connect(fields, env(fake), { onMessage: msg => { messages.push(msg) }, onAction() {}, onStatus() {} })
+    t.after(() => { handle.stop() })
+    const ws = await until(() => fake.sockets.length > before && fake.sockets[fake.sockets.length - 1])
+    // Top-level trigger: auto sets no chat.threadTs, and send() carries no thread_ts.
+    await handle.send({ key: `C12-${label}`, kind: 'group', title: 'crew' }, { text: 'flat answer' })
+    const flatPost = fake.calls.filter(call => call.method === 'chat.postMessage' && call.params.channel === `C12-${label}`).at(-1)
+    assert.equal(Object.hasOwn(flatPost.params, 'thread_ts'), false, `${label}: no thread_ts without a thread`)
+    fake.push(ws, envelope({ type: 'message', channel_type: 'channel', channel: `C12-${label}`, user: 'U2', text: 'renpc top level', ts: '120.1' }))
+    await until(() => messages.length === 1)
+    assert.equal(messages[0].chat.threadTs, undefined, `${label}: a top-level message does not start a thread`)
+    // A message already inside a thread keeps that thread; its answer goes back there.
+    fake.push(ws, envelope({ type: 'app_mention', channel_type: 'channel', channel: `C12-${label}`, user: 'U2', text: '<@U81> inside a thread', ts: '120.2', thread_ts: 'T12' }))
+    await until(() => messages.length === 2)
+    assert.equal(messages[1].chat.threadTs, 'T12', `${label}: a thread message keeps its thread`)
+    await handle.send(messages[1].chat, { text: 'threaded answer' })
+    const threadedPost = fake.calls.filter(call => call.method === 'chat.postMessage' && call.params.channel === `C12-${label}`).at(-1)
+    assert.equal(threadedPost.params.thread_ts, 'T12', `${label}: thread_ts is sent for a thread message`)
+    handle.stop()
+  }
+
+  // Explicit thread mode keeps adding event.ts threads for top-level messages.
+  const messages = []
+  const handle = slack.connect({ ...FIELDS, replyMode: 'thread' }, env(fake), { onMessage: msg => { messages.push(msg) }, onAction() {}, onStatus() {} })
+  t.after(() => { handle.stop() })
+  const before = fake.sockets.length
+  const ws = await until(() => fake.sockets.length > before && fake.sockets[fake.sockets.length - 1])
+  fake.push(ws, envelope({ type: 'message', channel_type: 'channel', channel: 'C12-thread', user: 'U2', text: 'renpc start a thread', ts: '120.9' }))
+  await until(() => messages.length === 1)
+  assert.equal(messages[0].chat.threadTs, '120.9', 'explicit thread mode starts a thread for a top-level message')
+  await handle.send(messages[0].chat, { text: 'in the new thread' })
+  const post = fake.calls.filter(call => call.method === 'chat.postMessage' && call.params.channel === 'C12-thread').at(-1)
+  assert.equal(post.params.thread_ts, '120.9')
+})
+
+test('auto reply mode keeps card actions flat on a top-level card and threaded on a card already in a thread', async (t) => {
+  const fake = await fakeSlack()
+  const actions = []
+  const handle = slack.connect({ ...FIELDS, replyMode: 'auto' }, env(fake), { onMessage: () => {}, onAction: action => { actions.push(action) }, onStatus() {} })
+  t.after(() => { handle.stop(); fake.close() })
+  const ws = await until(() => fake.sockets[0])
+  const press = (ts, message) => fake.push(ws, { envelope_id: `e-${ts}`, type: 'interactive', payload: { type: 'block_actions', channel: { id: 'C13', name: 'crew' }, user: { id: 'U2', name: 'U2' }, message, actions: [{ action_id: 'b0', value: 'q:q1:0' }] } })
+  // Top-level card: message.ts exists but no thread_ts, and auto must not treat ts as a thread root.
+  press('130.1', { ts: '130.1' })
+  await until(() => actions.length === 1)
+  assert.equal(actions[0].chat.threadTs, undefined, 'auto does not fall back to the card message ts')
+  press('130.2', { ts: '130.2', thread_ts: 'T13' })
+  await until(() => actions.length === 2)
+  assert.equal(actions[1].chat.threadTs, 'T13', 'a card already in a thread answers there')
+})
+
+test('parseHistoryLimit and parseHistoryMessageLimit fall back, clamp and accept 0 as history off', () => {
+  assert.equal(parseHistoryLimit(undefined), 15)
+  assert.equal(parseHistoryLimit(''), 15)
+  assert.equal(parseHistoryLimit('  '), 15)
+  assert.equal(parseHistoryLimit('abc'), 15)
+  assert.equal(parseHistoryLimit('-3'), 15)
+  assert.equal(parseHistoryLimit('2.5'), 15)
+  assert.equal(parseHistoryLimit('0'), 0, '0 turns the history context off')
+  assert.equal(parseHistoryLimit('8'), 8)
+  assert.equal(parseHistoryLimit('500'), 50, 'values above the cap clamp to 50')
+  assert.equal(parseHistoryMessageLimit(undefined), 500)
+  assert.equal(parseHistoryMessageLimit(''), 500)
+  assert.equal(parseHistoryMessageLimit('abc'), 500)
+  assert.equal(parseHistoryMessageLimit('0'), 500)
+  assert.equal(parseHistoryMessageLimit('-10'), 500)
+  assert.equal(parseHistoryMessageLimit('10'), 50, 'short caps clamp to 50')
+  assert.equal(parseHistoryMessageLimit('800'), 800)
+  assert.equal(parseHistoryMessageLimit('9000'), 2000, 'long caps clamp to 2000')
+})
+
+test('history defaults to 15 messages and honours historyLimit / historyMessageLimit', async (t) => {
+  const fake = await fakeSlack()
+  const many = Array.from({ length: 20 }, (_, index) => {
+    const ts = `${59 + index * 0.01}`
+    return { ts, user: 'U2', text: `line ${index} ${'x'.repeat(60)}` }
+  })
+  fake.replies['conversations.history'] = { result: { ok: true, messages: [...many].reverse() } }
+  const messages = []
+  const handle = slack.connect(FIELDS, env(fake), { onMessage: msg => { messages.push(msg) }, onAction() {}, onStatus() {} })
+  t.after(() => { handle.stop(); fake.close() })
+  const ws = await until(() => fake.sockets[0])
+  fake.push(ws, envelope({ type: 'message', channel_type: 'channel', channel: 'C14', user: 'U2', text: 'renpc default history', ts: '60.9' }))
+  await until(() => messages.length === 1)
+  let call = fake.calls.filter(item => item.method === 'conversations.history').at(-1)
+  assert.equal(call.params.limit, '15')
+  const lines = messages[0].historyContext.split('\n')
+  assert.equal(lines.length, 15, 'at most 15 history lines are injected even if Slack returns more')
+  assert.ok(lines.at(-1).includes('line 19'), 'the most recent 15 messages are kept')
+  assert.ok(!lines.some(line => line.includes('line 0 ')), 'the oldest messages are dropped')
+
+  // Custom limit and per-message length; the trigger itself stays excluded.
+  const custom = slack.connect({ ...FIELDS, historyLimit: '5', historyMessageLimit: '50' }, env(fake), { onMessage: msg => { messages.push(msg) }, onAction() {}, onStatus() {} })
+  t.after(() => { custom.stop() })
+  const before = fake.sockets.length
+  const ws2 = await until(() => fake.sockets.length > before && fake.sockets[fake.sockets.length - 1])
+  fake.push(ws2, envelope({ type: 'message', channel_type: 'channel', channel: 'C14', user: 'U2', text: 'renpc custom history', ts: '61.5' }))
+  await until(() => messages.length === 2)
+  call = fake.calls.filter(item => item.method === 'conversations.history').at(-1)
+  assert.equal(call.params.limit, '5')
+  const customLines = messages[1].historyContext.split('\n')
+  assert.equal(customLines.length, 5)
+  assert.ok(customLines.every(line => !line.includes('renpc custom history')), 'the triggering message is excluded')
+  assert.ok(customLines.every(line => line.match(/user U2: .*…$/)), 'each history line is clipped to 50 characters with an ellipsis')
+  for (const line of customLines) assert.ok(line.split('user U2: ')[1].length <= 51, '50 characters plus the ellipsis at most')
+
+  // 0 turns history off completely: no API call and no context part.
+  const callsBefore = fake.calls.filter(item => item.method === 'conversations.history').length
+  const off = slack.connect({ ...FIELDS, historyLimit: '0' }, env(fake), { onMessage: msg => { messages.push(msg) }, onAction() {}, onStatus() {} })
+  t.after(() => { off.stop() })
+  const beforeOff = fake.sockets.length
+  const ws3 = await until(() => fake.sockets.length > beforeOff && fake.sockets[fake.sockets.length - 1])
+  fake.push(ws3, envelope({ type: 'message', channel_type: 'channel', channel: 'C14', user: 'U2', text: 'renpc no history', ts: '62.5' }))
+  await until(() => messages.length === 3)
+  assert.equal(messages[2].historyContext, undefined)
+  assert.equal(fake.calls.filter(item => item.method === 'conversations.history').length, callsBefore, 'historyLimit 0 makes no history call')
+
+  // Invalid values fall back to 15 / 500 instead of asking Slack for nonsense.
+  const bogus = slack.connect({ ...FIELDS, historyLimit: 'lots', historyMessageLimit: '-1' }, env(fake), { onMessage: msg => { messages.push(msg) }, onAction() {}, onStatus() {} })
+  t.after(() => { bogus.stop() })
+  const beforeBogus = fake.sockets.length
+  const ws4 = await until(() => fake.sockets.length > beforeBogus && fake.sockets[fake.sockets.length - 1])
+  fake.push(ws4, envelope({ type: 'message', channel_type: 'channel', channel: 'C14', user: 'U2', text: 'renpc bogus history', ts: '63.5' }))
+  await until(() => messages.length === 4)
+  call = fake.calls.filter(item => item.method === 'conversations.history').at(-1)
+  assert.equal(call.params.limit, '15')
+  assert.ok(messages[3].historyContext.split('\n').every(line => line.split('user U2: ')[1].length <= 501), 'invalid message limits fall back to 500')
+})
+
+test('a failed delivery releases the Slack ts for a backed-off retry, and a success stays deduplicated', async (t) => {
+  const realNow = Date.now
+  let now = realNow()
+  Date.now = () => now
+  t.after(() => { Date.now = realNow })
+  const fake = await fakeSlack()
+  const seen = []
+  let fail = true
+  const handle = slack.connect(FIELDS, env(fake), {
+    onMessage: async (msg) => {
+      seen.push(msg.messageId)
+      if (fail) { fail = false; throw new Error('host rejected the first attempt') }
+    },
+    onAction() {}, onStatus() {},
+  })
+  t.after(() => { handle.stop(); fake.close() })
+  const ws = await until(() => fake.sockets[0])
+  const event = () => envelope({ type: 'message', channel_type: 'channel', channel: 'C15', user: 'U2', text: 'renpc retry me', ts: '150.1' })
+  fake.push(ws, event())
+  await until(() => seen.length === 1)
+  await new Promise(done => setTimeout(done, 80))
+  assert.deepEqual(seen, ['150.1'], 'the failed attempt reached the host once')
+  // Immediate redelivery is held back by the adapter's 5s backoff.
+  fake.push(ws, event())
+  await new Promise(done => setTimeout(done, 120))
+  assert.deepEqual(seen, ['150.1'], 'a redelivery inside the backoff window is not forwarded')
+  now += 5_001
+  fake.push(ws, event())
+  await until(() => seen.length === 2)
+  assert.equal(seen[1], '150.1')
+  // After success the same ts is deduplicated again: neither the duplicate event
+  // nor a later redelivery reaches the host.
+  fake.push(ws, event())
+  await new Promise(done => setTimeout(done, 120))
+  assert.deepEqual(seen, ['150.1', '150.1'])
+})
+
+// ---- Settings → IM client views (rendered with the stateful React harness) ----
+
+async function loadImPage() {
+  const code = await loadClientBundle(`export { ImPage } from './src/client/im-page.js'`)
+  const harness = makeStatefulReact()
+  const mod = { exports: {} }
+  const require = (id) => {
+    if (id === 'react') return harness.React
+    if (id === 'react-dom') return { createPortal: el => el }
+    return harness.React
+  }
+  new Function('module', 'exports', 'require', code)(mod, mod.exports, require)
+  return { harness, ...mod.exports }
+}
+
+function findAll(tree, match, out = []) {
+  if (Array.isArray(tree)) {
+    for (const child of tree) findAll(child, match, out)
+    return out
+  }
+  if (!tree || typeof tree !== 'object') return out
+  if (match(tree)) out.push(tree)
+  for (const child of tree.children ?? []) findAll(child, match, out)
+  return out
+}
+const findNode = (tree, match) => findAll(tree, match)[0]
+function textOf(node) {
+  if (node === null || node === undefined || node === false || node === true) return ''
+  if (typeof node === 'string' || typeof node === 'number') return String(node)
+  if (Array.isArray(node)) return node.map(textOf).join('')
+  return (node.children ?? []).map(textOf).join('')
+}
+const buttonWithText = (tree, label) => findNode(tree, node => node.type === 'button' && textOf(node).includes(label))
+const fieldRow = (tree, label) => findNode(tree, node => node.type === 'div' && /bt-im-field/.test(node.props?.className ?? '') && textOf(node.children?.[0]) === label)
+const flushRendered = async (rounds = 4) => { for (let i = 0; i < rounds; i += 1) await Promise.resolve() }
+
+const SLACK_ROSTER = (settings, connExtra = {}) => ({
+  readOnly: false,
+  bots: [{ id: 'a', name: 'Chief' }],
+  rooms: [],
+  im: {
+    platforms: ['slack'],
+    connections: [{
+      id: 'im-1', platform: 'slack', botId: 'a', account: { id: 'U81', name: '@sftc' },
+      settings: { wakeNames: 'sftc, sftc-D', ...settings },
+      secrets: ['appToken', 'botToken'], enabled: true, paired: [], requests: [], chats: {},
+      ...connExtra,
+    }],
+  },
+  imStatus: { 'im-1': { state: 'ready' } },
+})
+
+test('the IM detail page edits wake names and reply mode, and the add form explains an empty wake-name field', async (t) => {
+  const previousWindow = globalThis.window
+  globalThis.window = {
+    visualViewport: undefined, innerWidth: 1000, innerHeight: 800,
+    addEventListener() {}, removeEventListener() {}, matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+  }
+  t.after(() => { globalThis.window = previousWindow })
+  const { harness, ImPage } = await loadImPage()
+  t.after(() => harness.unmount())
+  const updates = []
+  const actions = {
+    imUpdate: async (id, patch) => { updates.push({ id, patch }); return {} },
+    imAdd: async () => ({}), imRetry: async () => {}, imPair: async () => {}, imUnpair: async () => {}, imChat: async () => {}, imRemove: async () => {},
+  }
+  const render = roster => harness.render(harness.React.createElement(ImPage, { roster, actions }))
+
+  // Open the existing Slack connection from the list.
+  let tree = render(SLACK_ROSTER({ replyMode: 'auto' }))
+  findNode(tree, node => node.type === 'button' && /bt-im-bot/.test(node.props?.className ?? '')).props.onClick()
+  tree = render(SLACK_ROSTER({ replyMode: 'auto' }))
+
+  // The detail page shows the last outbound failure (short code + time) without
+  // hiding the connection status error the header already reports.
+  const failing = SLACK_ROSTER(
+    { replyMode: 'auto' },
+    { lastSendFailure: { at: Date.UTC(2026, 11, 21, 8, 0), error: 'channel_not_found', status: 200, channel: 'C1' } },
+  )
+  failing.imStatus['im-1'] = { state: 'error', error: 'Slack socket failed' }
+  tree = render(failing)
+  assert.match(textOf(tree), /Last send failure/)
+  assert.match(textOf(tree), /channel_not_found \(HTTP 200\)/, 'the last send failure shows its error code and HTTP status, not a whole response')
+  assert.match(textOf(tree), /Could not connect: Slack socket failed/, 'the connection status error is still shown alongside it')
+  tree = render(SLACK_ROSTER({ replyMode: 'auto' }))
+
+  const wakeInput = findNode(tree, node => node.type === 'input' && node.props?.['aria-label'] === 'Wake names (Optional)')
+  assert.ok(wakeInput, 'an existing connection has a Wake names input')
+  assert.equal(wakeInput.props.value, 'sftc, sftc-D')
+  assert.match(wakeInput.props.placeholder, /Leave empty: wake names off, @mentions still work/, 'the placeholder says an empty field turns wake names off')
+  assert.match(wakeInput.props.placeholder, /Optional/)
+
+  const replyRow = fieldRow(tree, 'Reply mode')
+  assert.ok(replyRow, 'an existing connection has a Reply mode row')
+  const replyGroup = findAll(replyRow, node => node.props?.role === 'group' && node.props?.['aria-label'] === 'Reply mode')[0]
+  assert.ok(replyGroup, 'Reply mode uses the Segmented control')
+  const autoButton = findAll(replyGroup, node => node.type === 'button' && textOf(node) === 'Auto')[0]
+  const threadButton = findAll(replyGroup, node => node.type === 'button' && textOf(node) === 'Thread')[0]
+  const flatButton = findAll(replyGroup, node => node.type === 'button' && textOf(node) === 'Flat')[0]
+  assert.ok(autoButton && threadButton && flatButton, 'Reply mode offers Auto, Thread and Flat')
+  assert.equal(autoButton.props['aria-pressed'], true, 'the saved auto mode is selected')
+  assert.equal(threadButton.props['aria-pressed'], false)
+  assert.equal(flatButton.props['aria-pressed'], false)
+  assert.equal(buttonWithText(tree, 'Save'), undefined, 'nothing to save before a change')
+
+  // Pick Flat: Save appears only on the changed row; saving sends only replyMode.
+  flatButton.props.onClick()
+  tree = render(SLACK_ROSTER({ replyMode: 'auto' }))
+  const saveIn = label => findAll(fieldRow(tree, label), node => node.type === 'button' && textOf(node) === 'Save')
+  assert.equal(saveIn('Reply mode').length, 1, 'the changed Reply mode row offers Save')
+  assert.equal(saveIn('Wake names').length, 0, 'an unchanged row has no Save')
+  saveIn('Reply mode')[0].props.onClick()
+  await flushRendered()
+  assert.deepEqual(updates.at(-1), { id: 'im-1', patch: { fields: { replyMode: 'flat' } } })
+
+  // The host refreshes the connection: the saved choice clears the draft and Save.
+  tree = render(SLACK_ROSTER({ replyMode: 'flat' }))
+  assert.equal(buttonWithText(tree, 'Save'), undefined, 'a saved change clears the pending state')
+  const freshReplyGroup = findAll(fieldRow(tree, 'Reply mode'), node => node.props?.role === 'group')[0]
+  assert.equal(findAll(freshReplyGroup, node => node.type === 'button' && textOf(node) === 'Thread')[0].props['aria-pressed'], false)
+  assert.equal(findAll(freshReplyGroup, node => node.type === 'button' && textOf(node) === 'Flat')[0].props['aria-pressed'], true)
+
+  // Edit wake names: only that field is sent, never a secret.
+  findNode(tree, node => node.type === 'input' && node.props?.['aria-label'] === 'Wake names (Optional)').props.onChange({ target: { value: 'renpc, renpc-Cheif' } })
+  tree = render(SLACK_ROSTER({ replyMode: 'flat' }))
+  saveIn('Wake names')[0].props.onClick()
+  await flushRendered()
+  assert.deepEqual(updates.at(-1), { id: 'im-1', patch: { fields: { wakeNames: 'renpc, renpc-Cheif' } } })
+  tree = render(SLACK_ROSTER({ replyMode: 'flat', wakeNames: 'renpc, renpc-Cheif' }))
+  assert.equal(buttonWithText(tree, 'Save'), undefined)
+
+  // History limits are editable on the existing connection too.
+  const historyInput = findNode(tree, node => node.type === 'input' && node.props?.['aria-label'] === 'History limit (Optional)')
+  assert.ok(historyInput, 'an existing connection has a History limit input')
+  assert.match(historyInput.props.placeholder, /Leave empty for 15; 0 turns history off; at most 50/)
+  historyInput.props.onChange({ target: { value: '8' } })
+  tree = render(SLACK_ROSTER({ replyMode: 'flat', wakeNames: 'renpc, renpc-Cheif' }))
+  saveIn('History limit')[0].props.onClick()
+  await flushRendered()
+  assert.deepEqual(updates.at(-1), { id: 'im-1', patch: { fields: { historyLimit: '8' } } })
+  tree = render(SLACK_ROSTER({ replyMode: 'flat', wakeNames: 'renpc, renpc-Cheif', historyLimit: '8' }))
+  assert.equal(buttonWithText(tree, 'Save'), undefined)
+  const messageInput = findNode(tree, node => node.type === 'input' && node.props?.['aria-label'] === 'History message length (Optional)')
+  assert.ok(messageInput, 'an existing connection has a History message length input')
+  assert.match(messageInput.props.placeholder, /Leave empty for 500; 50-2000 characters/)
+
+  // The add form shows the same empty-field meaning and the Reply mode control.
+  harness.unmount()
+  tree = render(SLACK_ROSTER({ replyMode: 'auto' }))
+  findNode(tree, node => node.type === 'button' && /bt-app-btn/.test(node.props?.className ?? '')).props.onClick()
+  tree = render(SLACK_ROSTER({ replyMode: 'auto' }))
+  const guideText = textOf(tree)
+  assert.match(guideText, /leave the field empty to answer only to @mentions/)
+  assert.match(guideText, /Reply mode: Auto answers in the channel, or in the thread when the message is already in one; Thread always replies in a thread; Flat always replies in the channel\./)
+  const addWake = findNode(tree, node => node.type === 'input' && node.props?.['aria-label'] === 'Wake names (Optional)')
+  assert.match(addWake.props.placeholder, /Leave empty: wake names off, @mentions still work/, 'the add form placeholder says an empty field turns wake names off')
+  const addReplyGroup = findNode(tree, node => node.props?.role === 'group' && node.props?.['aria-label'] === 'Reply mode')
+  assert.ok(addReplyGroup, 'the add form offers Reply mode')
+  assert.deepEqual(findAll(addReplyGroup, node => node.type === 'button').map(textOf), ['Auto', 'Thread', 'Flat'])
 })

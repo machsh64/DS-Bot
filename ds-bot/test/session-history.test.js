@@ -2,12 +2,14 @@ import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import {
   attachMouseNavigation,
-  canonicalNavigationTarget,
   createMouseNavDispatcher,
+  mouseSideButtonDirection,
+} from '../src/client/mouse-navigation.js'
+import {
+  canonicalNavigationTarget,
   createSessionHistory,
   isNavigationTargetReachable,
   isSessionNavigationBlocked,
-  mouseSideButtonDirection,
 } from '../src/client/session-history.js'
 import { setShortcutRecording } from '../src/client/shortcuts-model.js'
 import { indexRoster } from '../src/client/sources.js'

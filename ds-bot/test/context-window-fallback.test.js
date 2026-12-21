@@ -278,8 +278,8 @@ test('bare HTTP 413 / byte-payload errors never poison learned token-window ceil
 })
 
 test('learned ceilings reset cleanly on provider endpoint/metadata updates without wiping unrelated pi-ai providers', async () => {
-  let providerUrl = 'http://old-gateway.local:8000/v1'
-  let otherUrl = 'http://other.local:8000/v1'
+  let providerUrl = 'http://old-gateway.example:8000/v1'
+  let otherUrl = 'http://other.example:8000/v1'
   let revision = 1
   const fullCompat = { supportsDeveloperRole: false, supportsStore: false, maxTokensField: 'max_tokens', requiresReasoningContentOnAssistantMessages: true }
   const settings = {
@@ -346,7 +346,7 @@ test('learned ceilings reset cleanly on provider endpoint/metadata updates witho
 
   // 1) Saving gateway (which fires shared-namespace settings/document-updated('llm-pi-ai') AND
   // llm/adapters-updated) clears gateway's learned ceiling without wiping unchanged `other`.
-  await rt.saveProvider({ provider: 'gateway', revision, patch: { baseURL: 'http://new-gateway.local:8000/v1' } })
+  await rt.saveProvider({ provider: 'gateway', revision, patch: { baseURL: 'http://new-gateway.example:8000/v1' } })
   const gwAfterSave = await cr.resolveWindow(gwSession)
   assert.equal(gwAfterSave.window, 128_000)
   assert.equal(gwAfterSave.source, 'model-declared')
@@ -369,7 +369,7 @@ test('learned ceilings reset cleanly on provider endpoint/metadata updates witho
   // preserving `other`'s learned ceiling.
   cr.learnWindowCeiling({ provider: 'gateway', model: 'qwen-32k' }, { message: 'maximum context length is 32768 tokens' })
   cr.learnWindowCeiling({ provider: 'other', model: 'llama-32k' }, { message: 'maximum context length is 16384 tokens' })
-  providerUrl = 'http://external-edit-gateway.local:8000/v1'
+  providerUrl = 'http://external-edit-gateway.example:8000/v1'
   for (const fn of ctx.listeners.get('settings/document-updated') ?? []) fn('llm-pi-ai', revision + 1)
   assert.equal((await cr.resolveWindow(gwSession)).window, 65_536, 'modified gateway clears on settings/document-updated')
   assert.equal((await cr.resolveWindow(otherSession)).window, 16_384, 'unchanged sibling provider survives shared-namespace settings update')
@@ -625,7 +625,7 @@ test('real DSH pi-ai adapter HTTP 413 (mapped to CONTEXT_WINDOW_EXCEEDED) and by
 })
 
 test('stale in-flight request from old endpoint is discarded after provider switch and never re-poisons the new endpoint', async () => {
-  let providerUrl = 'http://old-32k.local:8000/v1'
+  let providerUrl = 'http://old-gateway.example:8000/v1'
   let revision = 1
   const fullCompat = { supportsDeveloperRole: false, supportsStore: false, maxTokensField: 'max_tokens', requiresReasoningContentOnAssistantMessages: true }
   const settings = {
@@ -636,13 +636,13 @@ test('stale in-flight request from old endpoint is discarded after provider swit
         value: {
           providers: {
             gateway: { api: 'openai-completions', baseURL: providerUrl, compat: fullCompat, models: [{ id: 'qwen' }] },
-            other: { api: 'openai-completions', baseURL: 'http://other.local:8000/v1', compat: fullCompat, models: [{ id: 'llama' }] },
+            other: { api: 'openai-completions', baseURL: 'http://other.example:8000/v1', compat: fullCompat, models: [{ id: 'llama' }] },
           },
         },
         user: {
           providers: {
             gateway: { api: 'openai-completions', baseURL: providerUrl, compat: fullCompat, models: [{ id: 'qwen' }] },
-            other: { api: 'openai-completions', baseURL: 'http://other.local:8000/v1', compat: fullCompat, models: [{ id: 'llama' }] },
+            other: { api: 'openai-completions', baseURL: 'http://other.example:8000/v1', compat: fullCompat, models: [{ id: 'llama' }] },
           },
         },
         base: {},
@@ -742,7 +742,7 @@ test('stale in-flight request from old endpoint is discarded after provider swit
 
   // 2) While request is in flight, user switches `gateway` to a new 128k endpoint via saveProvider.
   const detail = await rt.providerDetail('gateway')
-  await rt.saveProvider({ provider: 'gateway', revision: detail.revision, patch: { baseURL: 'http://new-128k.local:8000/v1' } })
+  await rt.saveProvider({ provider: 'gateway', revision: detail.revision, patch: { baseURL: 'http://new-128k.example:8000/v1' } })
 
   // 3) Late overflow error from the old endpoint arrives on agent/request-error.
   const reqErrListeners = ctx.listeners.get('agent/request-error') ?? []
@@ -771,7 +771,7 @@ test('stale in-flight request from old endpoint is discarded after provider swit
   )
 
   const staleEpoch = rt.contextRuntime.captureRouteEpoch({ provider: 'gateway', model: 'qwen' })
-  providerUrl = 'http://even-newer-gateway.local:8000/v1'
+  providerUrl = 'http://even-newer-gateway.example:8000/v1'
   for (const fn of ctx.listeners.get('settings/document-updated') ?? []) fn('llm-pi-ai', revision + 1)
   assert.equal(
     rt.contextRuntime.learnWindowCeiling({ provider: 'gateway', model: 'qwen' }, {

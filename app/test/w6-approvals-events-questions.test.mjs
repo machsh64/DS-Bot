@@ -13,14 +13,15 @@ const { outputFiles } = await build({
   stdin: {
     contents: `
       export { HeaderPill } from './ds-bot/src/client/header.js'
-      export { ApprovalDock, foregroundApprovalsOf } from './app/ui/src/approval-dock.js'
+      export { ApprovalTail, foregroundApprovalsOf } from './app/ui/src/approval-tail.js'
+      export { makeTailContext } from './ds-bot/src/client/request-registry.js'
       export { buildSessionRows } from './app/ui/src/session-transcript.js'
       export { SessionTranscript } from './app/ui/src/session-chat.js'
       export { adaptRoomItem } from './app/ui/src/chat-transcript.js'
       export { ChatRows, EarlierParts } from './ds-bot/src/client/cells.js'
       export { migrateReactionKeys } from './ds-bot/src/client/reaction-key.js'
       export { toggleReaction } from './ds-bot/src/client/shared-map.js'
-      export { ClassicQuestionDock, clearClassicQuestionProgress } from './app/ui/src/classic-questions.js'
+      export { ClassicQuestionTail, clearClassicQuestionProgress } from './app/ui/src/classic-questions.js'
       export { ClassicPlanCard } from './app/ui/src/classic-plan-view.js'
       export { Composer } from './app/ui/src/composer-area.js'
     `,
@@ -157,14 +158,15 @@ runInNewContext(outputFiles[0].text, sandbox)
 
 const {
   HeaderPill,
-  ApprovalDock,
+  ApprovalTail,
+  makeTailContext,
   buildSessionRows,
   SessionTranscript,
   adaptRoomItem,
   ChatRows,
   migrateReactionKeys,
   toggleReaction,
-  ClassicQuestionDock,
+  ClassicQuestionTail,
   clearClassicQuestionProgress,
   ClassicPlanCard,
   Composer,
@@ -268,8 +270,10 @@ test('W6 PR D: Bot DM foreground approvals belong only to ApprovalDock when dock
   assert.equal(all(desktopTree, n => String(n.props?.className ?? '').includes('bt-approval-pod')).length, 0,
     'Desktop HeaderPill must NOT claim Bot DM foreground approvals owned by ApprovalDock')
 
-  // ApprovalDock claims fg-1.
-  const dock = mount(ApprovalDock, { botId: 'b1', sessionId: 'b1', useWork: s => s(work), actions: {}, readOnly: false })
+  // ApprovalTail claims fg-1.
+  const dock = mount(ApprovalTail, {
+    ctx: makeTailContext({ botId: 'b1', sessionId: 'b1', hooks: { useWork: s => s(work) }, actions: {}, readOnly: false }),
+  })
   assert.match(textOf(dock.render()), /Run build/)
 
   // Desktop HeaderPill still renders background-task approval and group approval.
@@ -297,9 +301,11 @@ test('W6 PR D: Bot DM foreground approvals belong only to ApprovalDock when dock
   })
   assert.match(textOf(pluginDm.render()), /waiting for your approval/i)
 
-  // Unified null/undefined predicate: roomId: null, taskId: null, omitted answerable still match in HeaderPill & ApprovalDock.
+  // Unified null/undefined predicate: roomId: null, taskId: null, omitted answerable still match in HeaderPill & ApprovalTail.
   const nullishApproval = { id: 'fg-null', botId: 'b1', sessionId: 'b1', roomId: null, taskId: null, tool: 'bash', reason: 'Nullish fields' }
-  const dockNullish = mount(ApprovalDock, { botId: 'b1', sessionId: 'b1', useWork: s => s({ bots: {}, approvals: [nullishApproval] }), actions: {}, readOnly: false })
+  const dockNullish = mount(ApprovalTail, {
+    ctx: makeTailContext({ botId: 'b1', sessionId: 'b1', hooks: { useWork: s => s({ bots: {}, approvals: [nullishApproval] }) }, actions: {}, readOnly: false }),
+  })
   assert.match(textOf(dockNullish.render()), /Nullish fields/)
   const headerNullish = mount(HeaderPill, {
     ...baseHeaderProps,
@@ -346,6 +352,9 @@ test('W6 PR D: current segment renders ask_back & answer, hides silent/note/canc
     useUi: s => s({}),
     useRoster: s => s(roster),
   })
+  const txTree = tx.render()
+  const groupToggle = all(txTree, n => n.type === 'button' && String(n.props?.className ?? '').includes('bt-event-group-toggle'))[0]
+  if (groupToggle) groupToggle.props.onClick()
   const txText = textOf(tx.render())
   assert.match(txText, /Question from/)
   assert.match(txText, /Answer from/)
@@ -482,11 +491,15 @@ test('W6 PR D: Classic question card persists progress across chat switches, ren
     }],
   }
   const roster = { prefs: {} }
-  const makeDock = sessionId => mount(ClassicQuestionDock, {
-    sessionId,
-    useUserQuestions: s => s([entry]),
-    useRoster: s => s(roster),
-    actions,
+  const makeDock = sessionId => mount(ClassicQuestionTail, {
+    ctx: makeTailContext({
+      sessionId,
+      hooks: {
+        useUserQuestions: s => s([entry]),
+        useRoster: s => s(roster),
+      },
+      actions,
+    }),
   })
 
   // Mount in s1: Recommended option is pre-selected, detail renders via MarkdownText.
@@ -535,12 +548,16 @@ test('W6 PR D: Classic question card persists progress across chat switches, ren
   // Real desktop `connection` source shape from `app/ui/src/team.js:112` (`status: 'connected'|'reconnecting'|'error'`).
   let connSnapshot = { status: 'connected', error: null, code: null }
   let qList = [multiEntry]
-  const multiDock = mount(ClassicQuestionDock, {
-    sessionId: 's1',
-    useUserQuestions: s => s(qList),
-    useRoster: s => s(roster),
-    useConnection: s => s(connSnapshot),
-    actions,
+  const multiDock = mount(ClassicQuestionTail, {
+    ctx: makeTailContext({
+      sessionId: 's1',
+      hooks: {
+        useUserQuestions: s => s(qList),
+        useRoster: s => s(roster),
+        useConnection: s => s(connSnapshot),
+      },
+      actions,
+    }),
   })
   let mTree = multiDock.render()
   const submitBtnQ1 = all(mTree, n => n.type === 'button' && n.props?.className === 'bt-q-submit')[0]
@@ -569,12 +586,16 @@ test('W6 PR D: Classic question card persists progress across chat switches, ren
   qList = []
   multiDock.render()
   qList = [multiEntry]
-  const freshMultiDock = mount(ClassicQuestionDock, {
-    sessionId: 's1',
-    useUserQuestions: s => s(qList),
-    useRoster: s => s(roster),
-    useConnection: s => s(connSnapshot),
-    actions,
+  const freshMultiDock = mount(ClassicQuestionTail, {
+    ctx: makeTailContext({
+      sessionId: 's1',
+      hooks: {
+        useUserQuestions: s => s(qList),
+        useRoster: s => s(roster),
+        useConnection: s => s(connSnapshot),
+      },
+      actions,
+    }),
   })
   mTree = freshMultiDock.render()
   assert.equal(textOf(all(mTree, n => n.type === 'button' && n.props?.className === 'bt-q-submit')[0]), 'Next question',
@@ -618,12 +639,16 @@ test('W6 PR D regression: Classic question drafts stay isolated across sessions 
     }],
   }
   let qList = [entryA, entryB]
-  const mountDock = sessionId => mount(ClassicQuestionDock, {
-    sessionId,
-    useUserQuestions: s => s(qList),
-    useRoster: s => s(roster),
-    useConnection: s => s(connSnapshot),
-    actions,
+  const mountDock = sessionId => mount(ClassicQuestionTail, {
+    ctx: makeTailContext({
+      sessionId,
+      hooks: {
+        useUserQuestions: s => s(qList),
+        useRoster: s => s(roster),
+        useConnection: s => s(connSnapshot),
+      },
+      actions,
+    }),
   })
 
   // Select Beta in sess-a.
@@ -694,28 +719,21 @@ test('W6 PR D regression: Classic question drafts stay isolated across sessions 
   all(tDa, n => n.type === 'button' && n.props?.className === 'bt-q-opt')[1].props.onClick()
   tDa = sharedDock.render()
   // Switch session on the SAME dock instance (reused card without unmount) -> must not leak or clobber.
-  sharedDock.render({
-    sessionId: 'sess-db',
-    useUserQuestions: s => s(qList),
-    useRoster: s => s(roster),
-    useConnection: s => s(connSnapshot),
-    actions,
+  const sessDbCtx = () => ({
+    ctx: makeTailContext({
+      sessionId: 'sess-db',
+      hooks: {
+        useUserQuestions: s => s(qList),
+        useRoster: s => s(roster),
+        useConnection: s => s(connSnapshot),
+      },
+      actions,
+    }),
   })
-  let tDb = sharedDock.render({
-    sessionId: 'sess-db',
-    useUserQuestions: s => s(qList),
-    useRoster: s => s(roster),
-    useConnection: s => s(connSnapshot),
-    actions,
-  })
+  sharedDock.render(sessDbCtx())
+  let tDb = sharedDock.render(sessDbCtx())
   all(tDb, n => n.type === 'button' && n.props?.className === 'bt-q-opt')[0].props.onClick()
-  tDb = sharedDock.render({
-    sessionId: 'sess-db',
-    useUserQuestions: s => s(qList),
-    useRoster: s => s(roster),
-    useConnection: s => s(connSnapshot),
-    actions,
-  })
+  tDb = sharedDock.render(sessDbCtx())
   assert.equal(all(tDb, n => n.type === 'button' && n.props?.className === 'bt-q-opt')[0].props['aria-pressed'], true)
 
   // Dismiss sess-da and remove it from list -> sess-db's selection must remain intact.
@@ -743,7 +761,7 @@ test('W6 PR D: ClassicPlanCard open state updates when status transitions, and C
     block: { phase: 'start', args: { text: () => '# Rollout\n\nStep 1' } },
   })
   let tree = planView.render()
-  assert.equal(all(tree, n => n.props?.className === 'dsb-plan-card')[0].props['data-open'], '')
+  assert.equal(all(tree, n => n.props?.['data-plan-card'] === '')[0].props['data-open'], '')
 
   // Transition pending -> dismissed (muted) collapses automatically.
   tree = planView.render({
@@ -752,14 +770,14 @@ test('W6 PR D: ClassicPlanCard open state updates when status transitions, and C
   tree = planView.render({
     block: { phase: 'result', isError: false, args: { text: () => '# Rollout\n\nStep 1' }, content: [{ type: 'text', text: 'The user dismissed the plan review' }] },
   })
-  assert.equal(all(tree, n => n.props?.className === 'dsb-plan-card')[0].props['data-open'], undefined)
+  assert.equal(all(tree, n => n.props?.['data-plan-card'] === '')[0].props['data-open'], undefined)
 
   // User manually opens it -> subsequent tone transition respects user's manual toggle.
-  all(tree, n => n.type === 'button' && n.props?.className === 'dsb-plan-card-head')[0].props.onClick()
+  all(tree, n => n.type === 'button' && String(n.props?.className ?? '').includes('dsb-tool-head'))[0].props.onClick()
   tree = planView.render({
     block: { phase: 'result', isError: false, args: { text: () => '# Rollout\n\nStep 1' }, content: [{ type: 'text', text: 'The user dismissed the plan review' }] },
   })
-  assert.equal(all(tree, n => n.props?.className === 'dsb-plan-card')[0].props['data-open'], '')
+  assert.equal(all(tree, n => n.props?.['data-plan-card'] === '')[0].props['data-open'], '')
 
   // 2. Classic command race: switching sessions while runSessionCommand is pending ignores late error/notice.
   let rejectCmd

@@ -222,7 +222,7 @@ test('resolveOutboundFile rejects an approved extra folder replaced by a symlink
   const redirected = join(root, 'redirected')
   for (const dir of [home, workspace, approved, redirected]) mkdirSync(dir, { recursive: true })
   writeFileSync(join(redirected, 'report.pdf'), 'redirected secret')
-  const approvedReal = realpathSync(approved)
+  const approvedReal = realpathSync.native(approved)
   rmSync(approvedReal, { recursive: true, force: true })
   try {
     symlinkSync(redirected, approvedReal, 'dir')
@@ -255,6 +255,193 @@ test('resolveOutboundFile rejects an intermediate symlink inside an authorized w
   const rt = makeRt({ home, workspace })
   await assert.rejects(
     () => resolveOutboundFile(rt, { sessionId: 's', path: './link/report.pdf', trustedAuthorId: 'a' }),
+    /File outside workspace/,
+  )
+})
+
+test('resolveOutboundFile reads archived part folders through readSessionFolder without waking agents', async (t) => {
+  const root = fixture(t, 'archived-part')
+  const home = join(root, 'home')
+  const workspace = join(root, 'workspace')
+  const archivedDir = join(root, 'archived-part-dir')
+  const currentDir = join(root, 'current-part-dir')
+  for (const dir of [home, workspace, archivedDir, currentDir]) mkdirSync(dir, { recursive: true })
+  writeFileSync(join(archivedDir, 'deliverable.pdf'), 'archived part file')
+  const rt = makeRt({ home, workspace, sessionDir: currentDir })
+  const archivedError = Object.assign(new Error('session "part-archived" is no longer resumable'), { code: 'session/not-found', archived: true })
+  let resolveAgentCalls = 0
+  rt.resolveAgent = async (id) => {
+    resolveAgentCalls += 1
+    if (id === 'part-archived') throw archivedError
+    return { session: { id } }
+  }
+  rt.readSessionFolder = async (id) => ({ 'part-archived': archivedDir, s: currentDir })[id]
+  rt.partsOf = (botId, roomId) => (botId === 'a' && roomId === undefined ? [{ sessionId: 'part-archived' }] : [])
+
+  const got = await resolveOutboundFile(rt, { sessionId: 's', path: join(archivedDir, 'deliverable.pdf'), trustedAuthorId: 'a' })
+  assert.equal(got.bytes.toString(), 'archived part file')
+  assert.equal(resolveAgentCalls, 0)
+})
+
+test('resolveOutboundFile never falls back to resolveAgent when readSessionFolder exists but returns undefined', async (t) => {
+  const root = fixture(t, 'no-wake-undefined')
+  const home = join(root, 'home')
+  const workspace = join(root, 'workspace')
+  mkdirSync(workspace, { recursive: true })
+  mkdirSync(home, { recursive: true })
+  writeFileSync(join(workspace, 'report.pdf'), 'workspace file')
+  const rt = makeRt({ home, workspace })
+  let resolveAgentCalls = 0
+  rt.resolveAgent = async (id) => {
+    resolveAgentCalls += 1
+    return { session: { id } }
+  }
+  rt.readSessionFolder = async () => undefined
+
+  const got = await resolveOutboundFile(rt, { sessionId: 's', path: './report.pdf', trustedAuthorId: 'a' })
+  assert.equal(got.bytes.toString(), 'workspace file')
+  assert.equal(resolveAgentCalls, 0)
+
+  // Empty strings, whitespace, relative paths, non-strings, and sync/async errors from
+  // readSessionFolder must also fall back to the Bot/team workspace without waking agents
+  // or authorizing process.cwd().
+  for (const stub of [
+    async () => '',
+    async () => '   ',
+    async () => '.',
+    async () => 'relative/sub',
+    async () => 42,
+    () => { throw new Error('sync readSessionFolder failure') },
+    async () => { throw new Error('async readSessionFolder failure') },
+  ]) {
+    rt.readSessionFolder = stub
+    const res = await resolveOutboundFile(rt, { sessionId: 's', path: './report.pdf', trustedAuthorId: 'a' })
+    assert.equal(res.bytes.toString(), 'workspace file')
+    assert.equal(resolveAgentCalls, 0)
+  }
+
+  // A relative path from readSessionFolder must never turn process.cwd() into an allowed root.
+  const cwdFile = join(process.cwd(), 'package.json')
+  rt.readSessionFolder = async () => '.'
+  rt.partsOf = () => [{ sessionId: 'part-rel' }]
+  await assert.rejects(
+    () => resolveOutboundFile(rt, { sessionId: 's', path: cwdFile, trustedAuthorId: 'a' }),
+    /File outside workspace/,
+  )
+  assert.equal(resolveAgentCalls, 0)
+})
+
+test('resolveOutboundFile keeps working for legacy stubs without readSessionFolder', async (t) => {
+  const root = fixture(t, 'legacy-stub')
+  const home = join(root, 'home')
+  const workspace = join(root, 'workspace')
+  const partDir = join(root, 'live-part-dir')
+  const currentDir = join(root, 'current-part-dir')
+  for (const dir of [home, workspace, partDir, currentDir]) mkdirSync(dir, { recursive: true })
+  writeFileSync(join(partDir, 'deliverable.pdf'), 'live part file')
+  const rt = makeRt({ home, workspace, sessionDir: currentDir })
+  const archivedError = Object.assign(new Error('session "part-archived" is no longer resumable'), { code: 'session/not-found', archived: true })
+  let resolveAgentCalls = 0
+  rt.resolveAgent = async (id) => {
+    resolveAgentCalls += 1
+    if (id === 'part-archived') throw archivedError
+    return { session: { id } }
+  }
+  rt.sessionFolder = (session) => ({ 'part-live': partDir, s: currentDir })[session?.id]
+  rt.partsOf = (botId, roomId) => (botId === 'a' && roomId === undefined ? [{ sessionId: 'part-archived' }, { sessionId: 'part-live' }] : [])
+
+  const got = await resolveOutboundFile(rt, { sessionId: 's', path: join(partDir, 'deliverable.pdf'), trustedAuthorId: 'a' })
+  assert.equal(got.bytes.toString(), 'live part file')
+  assert.ok(resolveAgentCalls > 0, 'legacy stub must resolve through resolveAgent')
+})
+
+test('resolveOutboundFile treats no Bot as self when checking private ownership in a group', async (t) => {
+  const root = fixture(t, 'group-self')
+  const home = join(root, 'home')
+  const workspace = join(root, 'workspace')
+  const groupDir = join(root, 'group')
+  const privateDir = join(root, 'private')
+  for (const dir of [home, workspace, groupDir, privateDir]) mkdirSync(dir, { recursive: true })
+  writeFileSync(join(privateDir, 'report.pdf'), 'private file')
+  const room = { id: 'r1', members: ['a'], parts: [] }
+  const rt = makeRt({ home, workspace, sessionDir: groupDir, workDirs: { a: privateDir }, room })
+  const realPrivate = realpathSync.native(privateDir)
+  const seen = []
+  rt.privateOwnerOf = async (target, options = {}) => {
+    seen.push(options.self)
+    if (options.self !== 'a' && within(target, realPrivate)) return { id: 'a' }
+    return undefined
+  }
+
+  await assert.rejects(
+    () => resolveOutboundFile(rt, { sessionId: 'grp-r1', path: join(privateDir, 'report.pdf'), trustedAuthorId: 'a' }),
+    /File outside workspace/,
+  )
+  assert.ok(seen.length > 0, 'privateOwnerOf must be consulted')
+  assert.ok(seen.every(self => self === undefined), `group reads must not pass a self, got ${JSON.stringify(seen)}`)
+
+  // Archived/deleted group sessions (`pastOwners`) and group task sessions (`taskOwners`)
+  // also treat no Bot as self even when the room is no longer present in `rt.roomOf`.
+  for (const [label, extra] of [
+    ['pastOwner', { pastOwners: new Map([['old-grp-sess', { roomId: 'deleted-r', botId: 'a' }]]) }],
+    ['taskOwner', { taskOwners: new Map([['task-grp-sess', { roomId: 'r-task' }]]), chatOwners: new Map([['task-grp-sess', 'a']]) }],
+  ]) {
+    const staleRt = makeRt({ home, workspace, sessionDir: groupDir, workDirs: { a: privateDir } })
+    Object.assign(staleRt, extra)
+    const staleSeen = []
+    staleRt.privateOwnerOf = async (target, options = {}) => {
+      staleSeen.push(options.self)
+      if (options.self !== 'a' && within(target, realPrivate)) return { id: 'a' }
+      return undefined
+    }
+    const sid = label === 'pastOwner' ? 'old-grp-sess' : 'task-grp-sess'
+    await assert.rejects(
+      () => resolveOutboundFile(staleRt, { sessionId: sid, path: join(privateDir, 'report.pdf'), trustedAuthorId: 'a' }),
+      /File outside workspace/,
+    )
+    assert.ok(staleSeen.length > 0, `${label}: privateOwnerOf must be consulted`)
+    assert.ok(staleSeen.every(self => self === undefined), `${label}: must pass self=undefined, got ${JSON.stringify(staleSeen)}`)
+  }
+})
+
+test('resolveOutboundFile still lets a Bot serve its own private folder in a DM', async (t) => {
+  const root = fixture(t, 'dm-self')
+  const home = join(root, 'home')
+  const workspace = join(root, 'workspace')
+  const privateDir = join(root, 'private')
+  for (const dir of [home, workspace, privateDir]) mkdirSync(dir, { recursive: true })
+  writeFileSync(join(privateDir, 'report.pdf'), 'own private file')
+  const rt = makeRt({ home, workspace, sessionDir: privateDir, workDirs: { a: privateDir } })
+  const realPrivate = realpathSync.native(privateDir)
+  const seen = []
+  rt.privateOwnerOf = async (target, options = {}) => {
+    seen.push(options.self)
+    if (options.self !== 'a' && within(target, realPrivate)) return { id: 'a' }
+    return undefined
+  }
+
+  const got = await resolveOutboundFile(rt, { sessionId: 's', path: './report.pdf', trustedAuthorId: 'a' })
+  assert.equal(got.bytes.toString(), 'own private file')
+  assert.ok(seen.length > 0 && seen.every(self => self === 'a'), `DM reads must pass the Bot as self, got ${JSON.stringify(seen)}`)
+})
+
+test('resolveOutboundFile checks private ownership against the open path when it diverges from the real path', async (t) => {
+  const root = fixture(t, 'divergent-open-path')
+  const home = join(root, 'home')
+  const workspace = join(root, 'workspace')
+  const nestedPrivate = join(workspace, 'nested-b')
+  for (const dir of [home, workspace, nestedPrivate]) mkdirSync(dir, { recursive: true })
+  writeFileSync(join(nestedPrivate, 'report.pdf'), 'nested private file')
+  const rt = makeRt({ home, workspace })
+  const realWorkspace = realpathSync.native(workspace)
+  const lexicalTarget = resolve(realWorkspace, 'nested-b', 'report.pdf')
+  // Model a symlink or case-only spelling divergence: the real target sits
+  // outside the private spelling while the opened chain stays inside it.
+  rt.realBeyond = async (path) => (path === lexicalTarget ? resolve(realWorkspace, 'elsewhere', 'report.pdf') : real(path))
+  rt.privateOwnerOf = async (target) => (within(target, realpathSync.native(nestedPrivate)) ? { id: 'b' } : undefined)
+
+  await assert.rejects(
+    () => resolveOutboundFile(rt, { sessionId: 's', path: './nested-b/report.pdf', trustedAuthorId: 'a' }),
     /File outside workspace/,
   )
 })

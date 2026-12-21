@@ -237,3 +237,24 @@ test('mergeTeamState projects live botTails onto bots[] on unchanged-revision po
   assert.equal(merged.bots[0].preview, 'Fixed.')
   assert.equal(botMarkState(merged, merged.bots[0], { replied: hasUnreadBotReply(merged.bots[0], true) }), 'replied')
 })
+
+test('group-origin secret requests do not mark the member private avatar as alert', () => {
+  const bot = { id: 'coder', name: 'Coder', sessionId: 's-coder' }
+  const groupOnly: TeamState = {
+    revision: 1,
+    bots: [bot],
+    secretRequests: {
+      coder: [{ id: 'sec-grp', name: 'DEPLOY_KEY', roomId: 'r-launch', status: 'pending' }],
+    },
+  }
+  assert.equal(botMarkState(groupOnly, bot), 'idle')
+
+  const direct: TeamState = {
+    revision: 1,
+    bots: [bot],
+    secretRequests: {
+      coder: [{ id: 'sec-dm', name: 'NPM_TOKEN', status: 'pending' }],
+    },
+  }
+  assert.equal(botMarkState(direct, bot), 'alert')
+})

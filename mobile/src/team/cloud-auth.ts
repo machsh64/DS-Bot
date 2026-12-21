@@ -14,6 +14,8 @@ import {
   takeWebAuthCallbackParams,
   type CloudAuthProviderId,
   type CloudAuthUser,
+  type CompleteCloudSignInResult,
+  type PendingCloudSignIn,
   type RelayAuthInfo,
   type StoredCloudSession,
 } from './cloud-auth-core.ts'
@@ -32,6 +34,8 @@ export {
   takeWebAuthCallbackParams,
   type CloudAuthProviderId,
   type CloudAuthUser,
+  type CompleteCloudSignInResult,
+  type PendingCloudSignIn,
   type RelayAuthInfo,
   type StoredCloudSession,
 }
@@ -58,14 +62,20 @@ const defaultClient = createCloudAuthClient({
 
 export const {
   onCloudAuthChange,
+  onCloudAuthUiChange,
+  getLastCloudAuthError,
+  clearCloudAuthError,
   invalidateRelayAuthInfo,
   fetchRelayAuthInfo,
   resolveRelayTokenIssuer,
   fetchCloudAuthProviders,
   loadCloudSession,
   clearCloudSession,
+  loadPendingCloudSignIn,
+  cancelCloudSignIn,
   beginCloudSignIn,
   completeCloudSignIn,
+  completeCloudSignInFromUrl,
   getCloudAccessToken,
   signOutCloudAuth,
 } = defaultClient

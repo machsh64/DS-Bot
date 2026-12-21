@@ -1,30 +1,25 @@
-# Bot 浏览器插件
+# DS Bot browser plugins (standalone wrappers & benchmarks)
 
-团队只选一个后端，每个 Bot 一份 Chromium profile。不配时，桌面里的 `read_browser` 保持只读。
+Standalone DSH browser plugin wrappers and benchmark harness built on the shared browser implementation in `ds-bot/src/host/browser/`.
 
-| 目录 | 插件 | Bot 怎么用 |
+> **Note:** DS Bot ships **Bot Browser** (`builtin:bot-browser`, backed by `refs`) built in and **enabled by default**. Toggle it in **Settings → Plugins** or set `config.browserPlugin: bot-browser | readonly` in `cordis.patch.yml` (`refs`, `script`, and `task` remain accepted only as legacy aliases mapped to `builtin:bot-browser`).
+
+| Directory | Package | Interaction model |
 |---|---|---|
-| `refs/` | `ds-bot-browser-refs` | 快照、按编号点击和填写、截图 |
-| `script/` | `ds-bot-browser-script` | 一次提交一段脚本 |
-| `task/` | `ds-bot-browser-task` | 一个目标，交回答案和步骤 |
+| `refs/` | `ds-bot-browser-refs` | DOM snapshots with numbered element refs, click/fill actions, screenshots |
+| `script/` | `ds-bot-browser-script` | Single-call multi-step Playwright script execution |
+| `task/` | `ds-bot-browser-task` | Goal-oriented browser sub-task returning answer and steps |
 
-DS Bot 里设置 `browserPlugin` 为 `refs`、`script` 或 `task`。三个不会一起挂上。profile 在 `bot/browser-profiles/<botId>/`，群会话用同一个 Bot 的那一份。Bot 之间不复制 cookie。
+Each Bot keeps an isolated Chromium profile under `bot/browser-profiles/<botId>/` (reused in group chats; cookies are never shared across Bots). Logins, payments, and CAPTCHAs hand control to the user via `browser_handoff` / `browser_resume`.
 
-登录、付款、验证码调用 `browser_handoff`，用户做完再 `browser_resume`。
+## Benchmark & tests
 
 ```sh
 npm install
 npx playwright install chromium
-node bench/run.mjs
-node bench/render-report.mjs
+BENCH_BASE_URL=... BENCH_MODEL=... BENCH_API_KEY=... npm run bench
+npm run report
 ```
 
-三个插件共用 `ds-bot/src/host/browser/` 里的实现，它的测试在 `ds-bot/test/browser/`（在 `ds-bot/` 里跑 `npm run test:browser`）。
-
-`browser_task` 使用调用它的 Bot 在 DSH 中配置的模型。跑基准测试前设置 `BENCH_BASE_URL`、`BENCH_MODEL` 和 `BENCH_API_KEY`。
-
-```sh
-BENCH_BASE_URL=... BENCH_MODEL=... BENCH_API_KEY=... node bench/run.mjs
-```
-
-设计说明在 `docs/plans/2026-10-21-browser-plugins.md`。
+- Shared browser implementation tests run inside `ds-bot/` via `npm run test:browser` (`ds-bot/test/browser/`).
+- Design notes and consolidation history: [docs/plans/2026-10-21-browser-plugins.md](../docs/plans/2026-10-21-browser-plugins.md).

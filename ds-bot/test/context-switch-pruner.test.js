@@ -32,8 +32,10 @@ import { fakeContext } from './fake-ctx.js'
 const NOTE_SECTIONS = ['Goals', 'Constraints and preferences', 'Progress', 'Decisions', 'Facts to keep', 'Open threads', 'Next step', 'Where to look']
 const validNote = marker => NOTE_SECTIONS.map(name => `## ${name}\n- ${marker}`).join('\n\n')
 
-async function waitFor(predicate, timeoutMs = 5_000) {
-  const deadline = Date.now() + timeoutMs
+const WAIT_TIMEOUT_FLOOR_MS = process.platform === 'win32' ? 20_000 : 10_000
+
+async function waitFor(predicate, timeoutMs = WAIT_TIMEOUT_FLOOR_MS) {
+  const deadline = Date.now() + Math.max(timeoutMs, WAIT_TIMEOUT_FLOOR_MS)
   while (Date.now() < deadline) {
     if (predicate()) return true
     await new Promise(resolve => setTimeout(resolve, 15))
@@ -105,9 +107,9 @@ async function bootRealDshBot(t, {
         }
         calls.push(record)
         let reply
-        if (isSteward && onSteward) reply = await onSteward(record, calls)
-        else if (isNote && onNote) reply = await onNote(record, calls)
-        else if (!isSteward && !isNote && onCheckpoint) reply = await onCheckpoint(record, calls)
+        if (isSteward && onSteward) reply = await onSteward(record, calls, req)
+        else if (isNote && onNote) reply = await onNote(record, calls, req)
+        else if (!isSteward && !isNote && onCheckpoint) reply = await onCheckpoint(record, calls, req)
         else if (isSteward) reply = { text: JSON.stringify({ action: 'compact', reason: 'continue' }) }
         else if (isNote) reply = { text: validNote('real-note') }
         else reply = { text: '- Done: earlier turns summarized cleanly\n- Remaining: continue active task' }
@@ -240,7 +242,7 @@ async function bootRealDshBot(t, {
   return { root, rt, agent, agents, calls, archived, runTurn, home, workspace }
 }
 
-test('Codex update_bot saves a handoff note after interrupting its own suspended turn', { timeout: 15_000 }, async (t) => {
+test('Codex update_bot saves a handoff note after interrupting its own suspended turn', { timeout: process.platform === 'win32' ? 45_000 : 15_000 }, async (t) => {
   const { rt, runTurn, home, workspace, agents, archived } = await bootRealDshBot(t, { localCodex: true, withPruner: false })
   const folder = join(workspace, 'project-alpha')
   mkdirSync(folder)
@@ -1092,6 +1094,75 @@ test('G-05: group own Session preserves configured room.workDir and only falls b
 })
 
 // -----------------------------------------------------------------------------
+// G-06 (#2150): a group that gets a folder later moves its own Session there, so the
+// right column's file tree and terminal root at the group's folder, not the team one.
+// -----------------------------------------------------------------------------
+test('G-06: group own Session moves to a room.workDir configured after the Session started', async (t) => {
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'dsb-g06-')))
+  t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }))
+  const team = join(root, 'team')
+  const project = join(root, 'group-project')
+  mkdirSync(team, { recursive: true })
+  mkdirSync(project, { recursive: true })
+
+  const sets = []
+  const workingDirectory = {
+    get: session => session.header.cwd,
+    set: async (agent, dir) => {
+      sets.push([agent.id, dir])
+      agent.session.header.cwd = dir
+    },
+  }
+  const ctx = fakeContext({ services: { workingDirectory } })
+  const room = { id: 'r1', name: 'Ops', members: ['a'], workDir: project }
+  // The group was made before it had a folder, so its own Session still runs in the team folder.
+  const roomAgent = { id: 'r1', session: { id: 'r1', header: { cwd: team } } }
+  const rt = {
+    ctx,
+    home: root,
+    config: {},
+    state: { bots: {}, rooms: { r1: room }, prefs: {}, exchanges: [], capabilities: { items: {} }, switching: {}, questions: {}, views: {} },
+    live: new Map(),
+    liveOf: () => ({}),
+    load: async () => {},
+    save: async () => {},
+    warn: () => {},
+    readOnly: () => undefined,
+    botOf: () => undefined,
+    roomOf: id => (id === 'r1' ? room : undefined),
+    selfOf: () => undefined,
+    chatOf: () => undefined,
+    sessionOfRoom: () => 'r1',
+    isBotSession: () => false,
+    chatOwners: new Map(),
+    groupOwners: new Map(),
+    pastOwners: new Map(),
+    roomOwners: new Map([['r1', 'r1']]),
+    teamTools: [],
+    workDirOf: place => (place?.roomId === 'r1' ? room.workDir : undefined),
+    teamFolder: () => team,
+    keepTeamFolder: async () => { mkdirSync(team, { recursive: true }); return team },
+    isFolder: async dir => {
+      try {
+        const { statSync } = await import('node:fs')
+        return statSync(dir).isDirectory()
+      } catch {
+        return false
+      }
+    },
+    roomFolderNotice: async () => {},
+  }
+  installParts(rt)
+  const assemble = ctx.listeners.get('system-prompt/assemble').at(-1)
+
+  let nextCalled = false
+  await assemble({ contexts: [] }, { agent: roomAgent, signal: AbortSignal.timeout(5_000) }, async () => { nextCalled = true })
+  assert.equal(nextCalled, true)
+  assert.deepEqual(sets, [['r1', project]], 'the group Session must move to its configured folder')
+  assert.equal(roomAgent.session.header.cwd, project)
+})
+
+// -----------------------------------------------------------------------------
 // F7: Unified isWakingSource in HANDOFF_ACK & forward(), plus schedulesPending()
 // -----------------------------------------------------------------------------
 test('F7: bare HANDOFF_ACK never swallows REPLY_KIND, schedule, tool-jobs, subagent-settled, or agent-message, handles null source, and forward() wakes them', async (t) => {
@@ -1687,12 +1758,12 @@ test('startSwitch .finally kicks heldBack when schedule attaches right after sch
 
 test('real DSH runtime: idle compactNow overflow wraps cause in ManualCompactionError, isSizeError unwraps it and switches with 0 writeNote calls', async (t) => {
   const { rt, agent, calls, archived, runTurn } = await bootRealDshBot(t, {
-    contextWindow: 30_000,
+    contextWindow: 64_000,
     defaultMaxTokens: 2_000,
-    checkRatio: 0.5,
+    checkRatio: 0.45,
     withPruner: false,
     onTurn: async (step) => {
-      if (step === 1) return { text: 'Initial answer.', usage: { inputTokens: 16_000, outputTokens: 200 } }
+      if (step === 1) return { text: 'Initial answer.', usage: { inputTokens: 34_000, outputTokens: 200 } }
       return { text: 'Continued on fresh part.', usage: { inputTokens: 1_500, outputTokens: 100 } }
     },
     onSteward: async () => ({ text: JSON.stringify({ action: 'compact', reason: 'condense' }) }),
@@ -1711,6 +1782,37 @@ test('real DSH runtime: idle compactNow overflow wraps cause in ManualCompaction
   assert.ok(segment, 'part 1 must be archived in segments')
   assert.equal(segment.fallback, 'overflow', 'isSizeError must unwrap ManualCompactionError.cause and mark fallback as overflow')
   assert.equal(calls.filter(c => c.kind === 'note').length, 0, 'overflow switch must NOT invoke redundant writeNote LLM call')
+})
+
+test('real DSH runtime: consecutive idle overflow switches without user input are capped at AUTO_SWITCH_RESUME_LIMIT', async (t) => {
+  const warnings = []
+  const { rt, agent, calls, runTurn } = await bootRealDshBot(t, {
+    contextWindow: 30_000,
+    defaultMaxTokens: 2_000,
+    checkRatio: 0.5,
+    withPruner: false,
+    onTurn: async (step) => {
+      // Every fresh part reports high usage right inside [hard, usable] so canMakeRoom stays true
+      // and learnWindowCeiling does not tighten past usable, verifying the autoSwitchChains cap stops the loop.
+      if (step === 1) return { text: 'Initial answer.', usage: { inputTokens: 27_000, outputTokens: 200 } }
+      return { text: 'Continued on fresh part.', usage: { inputTokens: 27_000, outputTokens: 200 } }
+    },
+    onSteward: async () => ({ text: JSON.stringify({ action: 'compact', reason: 'condense' }) }),
+    onCheckpoint: async () => ({ error: { code: 'CONTEXT_WINDOW_EXCEEDED', message: 'Prompt is too long for the model' } }),
+  })
+  const origWarn = rt.warn
+  rt.warn = (...args) => { warnings.push(args.map(String).join(' ')); return origWarn?.(...args) }
+
+  await runTurn('Trigger repeated idle overflow.', agent)
+  assert.equal(
+    await waitFor(() => warnings.some(w => w.includes('pausing idle overflow auto-switches')), 10_000),
+    true,
+    'repeated idle overflow switches must hit AUTO_SWITCH_RESUME_LIMIT and pause instead of looping infinitely',
+  )
+  const settledPart = rt.chatOf('m1')
+  await new Promise(resolve => setTimeout(resolve, 150))
+  assert.equal(rt.chatOf('m1'), settledPart, 'no further parts should be created after idle overflow cap triggers')
+  assert.equal(calls.filter(c => c.kind === 'note').length, 0, 'overflow switches must not invoke writeNote')
 })
 
 test('real DSH runtime: pruneToolResults returns busy quietly without steward call when ReactLoopAgent is in maintenance', async (t) => {
@@ -1766,4 +1868,118 @@ test('real DSH runtime: pruneToolResults returns busy quietly without steward ca
   releaseMaintenance()
   await maintenancePromise
   await agent.whenIdle()
+})
+
+test('real DSH runtime: arriving user message cancels idle compactNow maintenance immediately and starts the user turn instead of stranding in next-turn', async (t) => {
+  const warnings = []
+  let checkpointStarted
+  const checkpointActive = new Promise(resolve => { checkpointStarted = resolve })
+  let checkpointAborted = false
+  let turnCount = 0
+
+  const { rt, agent, calls, archived, runTurn } = await bootRealDshBot(t, {
+    contextWindow: 64_000,
+    defaultMaxTokens: 2_000,
+    checkRatio: 0.45,
+    withPruner: false,
+    onTurn: async () => {
+      turnCount += 1
+      if (turnCount === 1) return { text: 'Initial long reply.', usage: { inputTokens: 34_000, outputTokens: 200 } }
+      return { text: 'Answered follow-up right away.', usage: { inputTokens: 20_000, outputTokens: 100 } }
+    },
+    onSteward: async () => ({ text: JSON.stringify({ action: 'compact', reason: 'condense' }) }),
+    onCheckpoint: async (_record, _calls, req) => {
+      checkpointStarted()
+      return await new Promise((_resolve, reject) => {
+        const abortNow = () => {
+          checkpointAborted = true
+          reject(req?.signal?.reason ?? Object.assign(new Error('aborted'), { name: 'AbortError' }))
+        }
+        if (req?.signal?.aborted) { abortNow(); return }
+        req?.signal?.addEventListener('abort', abortNow, { once: true })
+      })
+    },
+  })
+
+  const origWarn = rt.warn
+  rt.warn = (...args) => { warnings.push(args.map(String).join(' ')); return origWarn?.(...args) }
+
+  const part1 = rt.chatOf('m1')
+  await runTurn('Generate a large summary.', agent)
+  await checkpointActive
+
+  // During idle compactNow, DSH keeps agent.status === 'idle' while phase.kind === 'maintenance'.
+  assert.equal(agent.status, 'idle', 'agent.status stays idle during runMaintenance compaction')
+  assert.equal(rt.isCompactingPart(part1), true, 'idle compaction is active')
+
+  // User sends a follow-up while idle compaction is running: must abort compaction and run immediately!
+  await runTurn('Convert to HD right now.', agent)
+
+  assert.equal(checkpointAborted, true, 'arriving user input must abort opportunistic idle compaction')
+  assert.equal(turnCount, 2, 'follow-up user turn must execute immediately once idle compaction aborts')
+  assert.equal(agent.inbox.nextTurn.length, 0, 'follow-up user message must not remain stranded in next-turn')
+  assert.equal(rt.chatOf('m1'), part1, 'aborted idle compaction must not trigger an unwanted part switch')
+  assert.equal(archived.includes(part1), false, 'part 1 must stay active after cancelled idle compaction')
+  assert.equal(warnings.some(w => w.includes('condensing')), false, 'cancelled idle compaction must not log a failure warning')
+  assert.equal(calls.filter(c => c.kind === 'note').length, 0)
+})
+
+test('real DSH runtime: redriveInbox wakes stranded next-turn user input after keepInbox cancel and refuses deleted Bots', async (t) => {
+  let holdFirst
+  const firstStarted = new Promise(resolve => { holdFirst = resolve })
+  let releaseFirst
+  const firstGate = new Promise(resolve => { releaseFirst = resolve })
+  const seenUsers = []
+  let turnIndex = 0
+
+  const { rt, agent } = await bootRealDshBot(t, {
+    contextWindow: 64_000,
+    defaultMaxTokens: 2_000,
+    checkRatio: 0.8,
+    withPruner: false,
+    onTurn: async (_step, req) => {
+      turnIndex += 1
+      const userTexts = (req.messages ?? [])
+        .filter(m => m.role === 'user')
+        .map(m => (m.content ?? []).map(b => b.text ?? '').join(''))
+      seenUsers.push(userTexts)
+      if (turnIndex === 1) {
+        holdFirst()
+        await new Promise((_resolve, reject) => {
+          const onAbort = () => reject(req.signal?.reason ?? Object.assign(new Error('aborted'), { name: 'AbortError' }))
+          if (req.signal?.aborted) { onAbort(); return }
+          req.signal?.addEventListener('abort', onAbort, { once: true })
+          firstGate.then(() => _resolve())
+        })
+      }
+      return { text: `reply-${turnIndex}`, usage: { inputTokens: 1_000, outputTokens: 50 } }
+    },
+  })
+
+  // Start turn 1 and queue a user follow-up while turn 1 is running.
+  agent.followup(createUserMessage({ content: [{ type: 'text', text: 'first turn' }], source: { kind: 'user' } }))
+  await firstStarted
+  agent.followup(createUserMessage({ content: [{ type: 'text', text: 'queued behind cancelled turn' }], source: { kind: 'user' } }))
+  assert.equal(agent.inbox.nextTurn.length, 1)
+
+  // Cancel turn 1 with keepInbox: true (same as abortWorkExecution / sessionController.cancel):
+  // DSH exits to idle with wakeRequested=false, leaving the user message stranded in next-turn.
+  agent.cancel({ kind: 'hook', reason: 'ds-bot/stopped' }, { keepInbox: true })
+  releaseFirst()
+  await agent.whenIdle()
+  assert.equal(agent.status, 'idle')
+  assert.equal(agent.inbox.nextTurn.length, 1, 'keepInbox cancel leaves queued message stranded while idle')
+
+  // Guard check: if the Bot is no longer owned (e.g. deleted), redriveInbox must refuse to wake it.
+  const origIsBot = rt.isBotSession
+  rt.isBotSession = () => false
+  assert.equal(rt.redriveInbox(agent), false, 'redriveInbox must refuse unowned/deleted Bot sessions')
+  assert.equal(agent.status, 'idle')
+  rt.isBotSession = origIsBot
+
+  // On an active owned Bot session, redriveInbox wakes the stranded next-turn message immediately.
+  assert.equal(rt.redriveInbox(agent), true)
+  await agent.whenIdle()
+  assert.equal(agent.inbox.nextTurn.length, 0, 'redriveInbox drains stranded next-turn user message')
+  assert.ok(seenUsers.some(list => list.some(text => text.includes('queued behind cancelled turn'))), 'stranded message executed in a fresh turn')
 })

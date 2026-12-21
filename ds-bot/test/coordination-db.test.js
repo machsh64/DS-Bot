@@ -8,6 +8,7 @@ import { after, test } from 'node:test'
 import {
   CoordinationError,
   SCHEMA_VERSION,
+  canonicalizeWorkspaceDir,
   computeProgressSignature,
   install,
   openCoordinationDb,
@@ -2488,4 +2489,1187 @@ test('importLegacyState and addWait remain idempotent after deterministic legacy
   })
   assert.equal(crossWorkSecretRes.imported.waits, 0)
   assert.equal(db2.listWaits({ kind: 'secret', targetId: 'secret:sec_cross_work', status: 'open' }).length, 1)
+})
+
+// #3965: when a report-back tracker (`post_to_group` with `report_back`) settles while its
+// caller parent work is already terminal (stopped / done / failed), the result archives on
+// the terminal work — correct history — AND is re-anchored onto the caller's live foreground
+// work in the same transaction, so the caller chat wakes and consumes it. Report-back is a
+// promise to the caller Bot (its foreground chat is permanent), unlike delegate_work results
+// which belong to the parent work alone and correctly stay archived.
+function setupReportCall(db, { reportBacked = true } = {}) {
+  const fg = db.ensureForegroundWork({ botId: 'botA', sessionId: 'sess-a' }).work
+  const parent = db.createWork({ botId: 'botA', kind: 'task', logicalAddress: 'bot:botA:delegated', title: 'delegated turn' }).work
+  const child = db.createWork({
+    botId: 'botA',
+    kind: 'room_work',
+    logicalAddress: 'room-report:r1:rep-1',
+    originKind: 'group_report',
+    status: 'waiting',
+    title: 'Group report',
+    meta: { kind: 'room_report' },
+  }).work
+  db.createCall({
+    callId: 'call-rep-1',
+    parentWorkId: parent.workId,
+    childWorkId: child.workId,
+    callerBotId: 'botA',
+    calleeBotId: 'botA',
+    ...(reportBacked ? { meta: { kind: 'room_report', reportId: 'rep-1', roomId: 'r1', role: 'report' } } : {}),
+  })
+  return { fg, parent, child }
+}
+
+for (const terminalOutcome of ['stopped', 'done', 'failed']) {
+  test(`#3965: a report-back result re-anchors onto the caller foreground work when the parent is terminal (${terminalOutcome})`, (t) => {
+    const { db } = makeDb(t)
+    const { fg, parent, child } = setupReportCall(db)
+    db.settleWork({ workId: parent.workId, outcome: terminalOutcome, force: true, summary: `parent ${terminalOutcome}` })
+
+    const settled = db.settleWork({
+      workId: child.workId,
+      outcome: 'done',
+      force: true,
+      summary: 'Group replies arrived',
+      resultMeta: { role: 'report', renderedText: '[Group chat "Ops" · replies to your post]\nWriter: 文档没问题。' },
+      reparentReportToForeground: true,
+    })
+    assert.equal(settled.settled, true)
+
+    // The terminal parent keeps correct archived history and is never re-queued or re-run.
+    const parentRows = db.listInbox(parent.workId)
+    assert.equal(parentRows.length, 1)
+    assert.equal(parentRows[0].kind, 'result')
+    assert.equal(parentRows[0].archived, true)
+    assert.equal(db.getWork(parent.workId).status, terminalOutcome)
+    assert.equal(db.peekReady({}).some(row => row.workId === parent.workId), false)
+
+    // The caller's foreground work holds a LIVE unread copy and is woken to consume it.
+    const fgRows = db.listInbox(fg.workId)
+    assert.equal(fgRows.length, 1)
+    assert.equal(fgRows[0].kind, 'result')
+    assert.equal(fgRows[0].archived, false)
+    assert.equal(fgRows[0].readAt, null)
+    assert.equal(fgRows[0].payload.renderedText, '[Group chat "Ops" · replies to your post]\nWriter: 文档没问题。')
+    assert.equal(fgRows[0].payload.reparentedFrom, parent.workId)
+    assert.equal(db.getWork(fg.workId).status, 'queued')
+    assert.equal(db.peekReady({}).some(row => row.workId === fg.workId), true)
+    assert.ok(settled.wokenParents.includes(fg.workId), 'settleWork reports the foreground wake so the caller can kick the scheduler')
+
+    const call = db.listCalls({ childWorkId: child.workId })[0]
+    assert.equal(call.deliveryStatus, 'archived', 'the terminal-parent call edge stays honestly archived')
+  })
+}
+
+test('#3965: a live report-back parent keeps the original delivery untouched (no foreground copy)', (t) => {
+  const { db } = makeDb(t)
+  const { fg, parent, child } = setupReportCall(db)
+
+  const settled = db.settleWork({
+    workId: child.workId,
+    outcome: 'done',
+    force: true,
+    summary: 'Group replies arrived',
+    resultMeta: { role: 'report', renderedText: '[Group chat "Ops" · replies to your post]\nWriter: 文档没问题。' },
+    reparentReportToForeground: true,
+  })
+  assert.equal(settled.settled, true)
+
+  const parentRows = db.listInbox(parent.workId)
+  assert.equal(parentRows.length, 1)
+  assert.equal(parentRows[0].archived, false, 'a live parent receives the live unread result as before')
+  assert.equal(db.listInbox(fg.workId).length, 0, 'no foreground copy exists while the parent consumes the result')
+  assert.equal(db.getWork(parent.workId).status, 'queued')
+  assert.ok(settled.wokenParents.includes(parent.workId))
+
+  const call = db.listCalls({ childWorkId: child.workId })[0]
+  assert.equal(call.deliveryStatus, 'delivered')
+})
+
+test('#3965: delegate_work results stay archived on a terminal parent with no foreground copy (scoped to report-back)', (t) => {
+  const { db } = makeDb(t)
+  const { fg, parent, child } = setupReportCall(db, { reportBacked: false })
+  db.settleWork({ workId: parent.workId, outcome: 'stopped', force: true, summary: 'caller cancelled' })
+
+  const settled = db.settleWork({ workId: child.workId, outcome: 'done', force: true, summary: 'worker finished', reparentReportToForeground: true })
+  assert.equal(settled.settled, true)
+  assert.equal(db.listInbox(parent.workId).length, 1)
+  assert.equal(db.listInbox(parent.workId)[0].archived, true)
+  assert.equal(db.listInbox(fg.workId).length, 0, 'a plain delegated result NEVER re-anchors: it belongs to the parent work alone')
+})
+
+test('#3965: a report-back result never re-anchors twice and a terminal caller bot re-anchors nowhere', (t) => {
+  const { db } = makeDb(t)
+  const { fg, parent, child } = setupReportCall(db)
+  db.settleWork({ workId: parent.workId, outcome: 'stopped', force: true, summary: 'caller cancelled' })
+
+  db.settleWork({ workId: child.workId, outcome: 'done', force: true, summary: 'Group replies arrived', reparentReportToForeground: true })
+  // A replayed settlement attempt is alreadyTerminal, so nothing re-inserts.
+  const replay = db.settleWork({ workId: child.workId, outcome: 'done', force: true, summary: 'Group replies arrived' })
+  assert.equal(replay.alreadyTerminal, true)
+  assert.equal(db.listInbox(fg.workId).length, 1, 'exactly one foreground copy ever exists')
+  // And a manual re-delivery dedups on the same call key.
+  db.receiveMessage({
+    workId: fg.workId,
+    kind: 'result',
+    dedupKey: 'call:call-rep-1:result',
+    senderAddress: 'room-report:r1:rep-1',
+    senderBotId: 'botA',
+    callId: 'call-rep-1',
+    bodyPreview: 'duplicate',
+    wake: true,
+  })
+  assert.equal(db.listInbox(fg.workId).length, 1, 'receiveMessage dedups the same result copy')
+})
+
+test('#3965: a report-back result re-anchors even when the terminal parent holds no open wait row', (t) => {
+  const { db } = makeDb(t)
+  const { fg, parent, child } = setupReportCall(db)
+  db.settleWork({ workId: parent.workId, outcome: 'failed', force: true, summary: 'model failure' })
+  // Resolve/remove every wait the parent may hold so no wait row exists at delivery.
+  for (const wait of db.listWaits({ workId: parent.workId, status: 'open' })) {
+    db.resolveWait({ waitId: wait.waitId, status: 'cancelled', resolution: { reason: 'test cleanup' } })
+  }
+
+  const settled = db.settleWork({
+    workId: child.workId,
+    outcome: 'done',
+    force: true,
+    summary: 'Group replies arrived',
+    resultMeta: { role: 'report', renderedText: 'replies' },
+    reparentReportToForeground: true,
+  })
+  assert.equal(settled.settled, true)
+  assert.equal(db.listInbox(fg.workId).length, 1)
+  assert.equal(db.listInbox(fg.workId)[0].archived, false)
+  assert.equal(db.getWork(fg.workId).status, 'queued')
+})
+
+// #3975-R1 (Reviewer-Sec P1): reparenting must never mutate state before it is provably safe.
+// `ensureForegroundWork` resurrects terminal `fg:<botId>` rows as a side effect, so the guard
+// order is: read-only checks first, writes only for a proven-safe target. These three tests pin
+// each forbidden mutation path.
+test('#3975-R1: a report-back whose parent IS the terminal foreground work leaves that row stopped, unqueued, and unmodified', (t) => {
+  const { db } = makeDb(t)
+  const fg = db.ensureForegroundWork({ botId: 'botA', sessionId: 'sess-a' }).work
+  const child = db.createWork({
+    botId: 'botA',
+    kind: 'room_work',
+    logicalAddress: 'room-report:r1:rep-fg',
+    originKind: 'group_report',
+    status: 'waiting',
+    title: 'Group report',
+    meta: { kind: 'room_report' },
+  }).work
+  db.createCall({
+    callId: 'call-rep-fg',
+    parentWorkId: fg.workId,
+    childWorkId: child.workId,
+    callerBotId: 'botA',
+    calleeBotId: 'botA',
+    meta: { kind: 'room_report', reportId: 'rep-fg', roomId: 'r1', role: 'report' },
+  })
+  db.settleWork({ workId: fg.workId, outcome: 'stopped', force: true, summary: 'user stopped the foreground work' })
+  assert.equal(db.getWork(fg.workId).status, 'stopped')
+
+  const settled = db.settleWork({
+    workId: child.workId,
+    outcome: 'done',
+    force: true,
+    summary: 'Group replies arrived',
+    resultMeta: { role: 'report', renderedText: 'replies' },
+    reparentReportToForeground: true,
+  })
+  assert.equal(settled.settled, true)
+
+  const after = db.getWork(fg.workId)
+  assert.equal(after.status, 'stopped', 'the terminal foreground row is NEVER resurrected')
+  assert.ok(after.finishedAt !== null, 'the terminal row keeps its finished marker')
+  assert.equal(db.peekReady({}).some(row => row.workId === fg.workId), false, 'nothing enters the scheduler queue')
+  assert.equal(db.listInbox(fg.workId).filter(row => row.kind === 'result').length, 1, 'only the archived copy exists on the row itself')
+  assert.equal(db.listInbox(fg.workId)[0].archived, true)
+})
+
+test('#3975-R1: a report-back never resurrects a DIFFERENT terminal foreground row for the same bot', (t) => {
+  const { db } = makeDb(t)
+  const { fg, parent, child } = setupReportCall(db)
+  // The delegated parent ends terminal, AND the bot's own foreground row is already terminal
+  // too (e.g. the user stopped the chat's work earlier).
+  db.settleWork({ workId: parent.workId, outcome: 'stopped', force: true, summary: 'caller cancelled' })
+  db.settleWork({ workId: fg.workId, outcome: 'stopped', force: true, summary: 'foreground stopped' })
+
+  const settled = db.settleWork({
+    workId: child.workId,
+    outcome: 'done',
+    force: true,
+    summary: 'Group replies arrived',
+    resultMeta: { role: 'report', renderedText: 'replies' },
+    reparentReportToForeground: true,
+  })
+  assert.equal(settled.settled, true)
+
+  const after = db.getWork(fg.workId)
+  assert.equal(after.status, 'stopped', 'the pre-existing terminal foreground row is NEVER resurrected')
+  assert.ok(after.finishedAt !== null, 'the terminal row keeps its finished marker')
+  assert.equal(db.peekReady({}).some(row => row.workId === fg.workId), false, 'nothing enters the scheduler queue')
+  assert.equal(db.listInbox(fg.workId).filter(row => row.kind === 'result' && row.payload?.reparentedFrom !== undefined).length, 0, 'no reparented copy is written onto a terminal row')
+  // The result is still preserved: archived on the terminal parent as honest history.
+  assert.equal(db.listInbox(parent.workId).length, 1)
+  assert.equal(db.listInbox(parent.workId)[0].archived, true)
+})
+
+test('#3975-R1: a report-back never creates an orphan foreground row for an unverified caller (deleted/stopped bot path)', (t) => {
+  const { db } = makeDb(t)
+  // The caller bot never had a foreground row (deleted bots never reach deliverRoomReport,
+  // and cascade stops carry no roster validity). The delegated parent is terminal.
+  const parent = db.createWork({ botId: 'botGone', kind: 'task', logicalAddress: 'bot:botGone:delegated', title: 'delegated turn' }).work
+  const child = db.createWork({
+    botId: 'botGone',
+    kind: 'room_work',
+    logicalAddress: 'room-report:r1:rep-gone',
+    originKind: 'group_report',
+    status: 'waiting',
+    title: 'Group report',
+    meta: { kind: 'room_report' },
+  }).work
+  db.createCall({
+    callId: 'call-rep-gone',
+    parentWorkId: parent.workId,
+    childWorkId: child.workId,
+    callerBotId: 'botGone',
+    calleeBotId: 'botGone',
+    meta: { kind: 'room_report', reportId: 'rep-gone', roomId: 'r1', role: 'report' },
+  })
+  db.settleWork({ workId: parent.workId, outcome: 'stopped', force: true, summary: 'bot deleted' })
+
+  // Cascade-stop settlement carries NO reparentReportToForeground evidence (as stopWork does).
+  const settled = db.settleWork({
+    workId: child.workId,
+    outcome: 'stopped',
+    force: true,
+    summary: 'Report caller deleted',
+  })
+  assert.equal(settled.settled, true)
+
+  assert.equal(db.getWork(`fg:botGone`), undefined, 'no orphan foreground row is ever created for an unverified caller')
+  assert.equal(db.getForegroundWork('botGone'), undefined)
+  assert.equal(db.peekReady({}).length, 0, 'nothing enters the scheduler queue')
+  assert.equal(db.listInbox(parent.workId).length, 1, 'the archived copy on the terminal parent is preserved')
+  assert.equal(db.listInbox(parent.workId)[0].archived, true)
+})
+
+test('#3975-R1: even WITH roster validity, a terminal deterministic foreground row blocks row creation but live rows still receive', (t) => {
+  const { db } = makeDb(t)
+  // Half of the guard: when the deterministic row exists terminal, even the validated path must skip.
+  const { fg, parent, child } = setupReportCall(db)
+  db.settleWork({ workId: parent.workId, outcome: 'stopped', force: true, summary: 'caller cancelled' })
+  db.settleWork({ workId: fg.workId, outcome: 'stopped', force: true, summary: 'foreground stopped' })
+  db.settleWork({
+    workId: child.workId,
+    outcome: 'done',
+    force: true,
+    summary: 'Group replies arrived',
+    reparentReportToForeground: true,
+  })
+  assert.equal(db.getWork(fg.workId).status, 'stopped')
+
+  // And the other half: a VALIDATED delivery with a live foreground row must still re-anchor.
+  const db2 = makeDb(t).db
+  const { fg: fg2, parent: parent2, child: child2 } = setupReportCall(db2)
+  db2.settleWork({ workId: parent2.workId, outcome: 'stopped', force: true, summary: 'caller cancelled' })
+  db2.settleWork({
+    workId: child2.workId,
+    outcome: 'done',
+    force: true,
+    summary: 'Group replies arrived',
+    reparentReportToForeground: true,
+  })
+  assert.equal(db2.listInbox(fg2.workId).length, 1, 'live foreground rows still receive the reparented copy')
+  assert.equal(db2.getWork(fg2.workId).status, 'queued')
+})
+
+test('#3975-R2: reparenting that creates the deterministic foreground row carries session, workspace, and privacy metadata', (t) => {
+  const { db, dir } = makeDb(t)
+  // The caller has NO existing foreground row. A reparented report must not materialize
+  // `fg:botPriv` with blank session/workspace and `privacy_scoped = 0`; row creation must
+  // consume the validated caller metadata the host proved immediately before settlement.
+  const parent = db.createWork({ botId: 'botPriv', kind: 'task', logicalAddress: 'bot:botPriv:delegated', title: 'delegated turn' }).work
+  const child = db.createWork({
+    botId: 'botPriv',
+    kind: 'room_work',
+    logicalAddress: 'room-report:r1:rep-meta',
+    originKind: 'group_report',
+    status: 'waiting',
+    title: 'Group report',
+    meta: { kind: 'room_report' },
+  }).work
+  db.createCall({
+    callId: 'call-rep-meta',
+    parentWorkId: parent.workId,
+    childWorkId: child.workId,
+    callerBotId: 'botPriv',
+    calleeBotId: 'botPriv',
+    meta: { kind: 'room_report', reportId: 'rep-meta', roomId: 'r1', role: 'report' },
+  })
+  db.settleWork({ workId: parent.workId, outcome: 'stopped', force: true, summary: 'caller cancelled' })
+
+  const workspace = join(dir, 'private workspace')
+  mkdirSync(workspace, { recursive: true })
+  const settled = db.settleWork({
+    workId: child.workId,
+    outcome: 'done',
+    force: true,
+    summary: 'Group replies arrived',
+    resultMeta: { role: 'report', renderedText: 'replies' },
+    reparentReportToForeground: true,
+    reparentForegroundMeta: {
+      sessionId: 'sess-private-caller',
+      workspaceDir: workspace,
+      privacyScoped: true,
+    },
+  })
+  assert.equal(settled.settled, true)
+
+  const fg = db.getWork('fg:botPriv')
+  assert.ok(fg, 'the validated reparent creates the deterministic foreground row')
+  assert.equal(fg.kind, 'foreground')
+  assert.equal(fg.sessionId, 'sess-private-caller')
+  assert.equal(fg.workspaceDir, canonicalizeWorkspaceDir(workspace))
+  assert.equal(fg.privacyScoped, true, 'a private caller never loses its privacy scope on a newly created foreground row')
+  assert.equal(fg.visibility, 'private')
+  assert.equal(db.listInbox(fg.workId).length, 1)
+  assert.equal(db.listInbox(fg.workId)[0].payload.reparentedFrom, parent.workId)
+  assert.equal(db.getWork(fg.workId).status, 'queued')
+
+  // An existing live foreground row is returned unchanged: the metadata is creation-only and
+  // never overwrites the caller's real current session/workspace/privacy state.
+  const settledAgain = db.settleWork({
+    workId: child.workId,
+    outcome: 'done',
+    force: true,
+    summary: 'replayed',
+    reparentReportToForeground: true,
+    reparentForegroundMeta: {
+      sessionId: 'sess-must-not-overwrite',
+      workspaceDir: join(dir, 'other workspace'),
+      privacyScoped: false,
+    },
+  })
+  assert.equal(settledAgain.alreadyTerminal, true)
+  const after = db.getWork('fg:botPriv')
+  assert.equal(after.sessionId, 'sess-private-caller')
+  assert.equal(after.workspaceDir, canonicalizeWorkspaceDir(workspace))
+  assert.equal(after.privacyScoped, true)
+})
+
+// #3975-R2/P1: the reparented copy on the caller's OWN foreground chat must be sanitized.
+// `resultMeta.sessionId` names the room member session the report was posted from — never the
+// foreground chat — so it must be stripped, and a stopped room parent's `imOrigin` must not
+// leak into the Bot's own chat. The archived copy on the terminal parent keeps both.
+test('#3975-R2: a reparented foreground copy strips room routing metadata while the archived parent copy keeps it', (t) => {
+  const { db } = makeDb(t)
+  const { fg, parent, child } = setupReportCall(db)
+  db.settleWork({ workId: parent.workId, outcome: 'stopped', force: true, summary: 'caller cancelled' })
+
+  const settled = db.settleWork({
+    workId: child.workId,
+    outcome: 'done',
+    force: true,
+    summary: 'Group replies arrived',
+    resultMeta: {
+      role: 'report',
+      renderedText: 'replies',
+      sessionId: 'sess-room-member-a',
+      imOrigin: { kind: 'feishu', chatId: 'chat-room-a' },
+    },
+    reparentReportToForeground: true,
+  })
+  assert.equal(settled.settled, true)
+
+  // The archived copy on the terminal parent keeps full routing metadata as honest history.
+  const parentRows = db.listInbox(parent.workId)
+  assert.equal(parentRows.length, 1)
+  assert.equal(parentRows[0].payload.sessionId, 'sess-room-member-a')
+  assert.deepEqual(parentRows[0].payload.imOrigin, { kind: 'feishu', chatId: 'chat-room-a' })
+
+  // The live foreground copy is sanitized: no room session id, so the scheduler can never
+  // deliver it back into a stopped group session or overwrite `fg:<botId>.session_id`.
+  const fgRows = db.listInbox(fg.workId)
+  assert.equal(fgRows.length, 1)
+  assert.equal(fgRows[0].payload.sessionId, undefined, 'reparented copy never carries the room member session id')
+  assert.equal(db.getWork(fg.workId).sessionId, 'sess-a', 'the foreground row session is never overwritten by room routing')
+})
+
+test('#3975-R2: a reparented copy strips imOrigin only when the dead parent was a room work', (t) => {
+  const { db } = makeDb(t)
+  const fg = db.ensureForegroundWork({ botId: 'botA', sessionId: 'sess-a' }).work
+  // The caller delegated from inside room r1: its parent work carries the room identity.
+  const parent = db.createWork({
+    botId: 'botA',
+    kind: 'task',
+    logicalAddress: 'bot:botA:delegated',
+    roomId: 'r1',
+    title: 'delegated turn from a group',
+  }).work
+  const child = db.createWork({
+    botId: 'botA',
+    kind: 'room_work',
+    logicalAddress: 'room-report:r1:rep-room',
+    originKind: 'group_report',
+    status: 'waiting',
+    title: 'Group report',
+    meta: { kind: 'room_report' },
+  }).work
+  db.createCall({
+    callId: 'call-rep-room',
+    parentWorkId: parent.workId,
+    childWorkId: child.workId,
+    callerBotId: 'botA',
+    calleeBotId: 'botA',
+    meta: { kind: 'room_report', reportId: 'rep-room', roomId: 'r1', role: 'report' },
+  })
+  db.settleWork({ workId: parent.workId, outcome: 'stopped', force: true, summary: 'room stopped' })
+
+  db.settleWork({
+    workId: child.workId,
+    outcome: 'done',
+    force: true,
+    summary: 'Group replies arrived',
+    resultMeta: {
+      role: 'report',
+      renderedText: 'replies',
+      sessionId: 'sess-room-member-a',
+      imOrigin: { kind: 'weixin', chatId: 'wx-room-a' },
+    },
+    reparentReportToForeground: true,
+  })
+
+  const fgRows = db.listInbox(fg.workId)
+  assert.equal(fgRows.length, 1)
+  assert.equal(fgRows[0].payload.imOrigin, undefined, 'a stopped room parent never leaks its IM origin into the caller foreground chat')
+  const parentRows = db.listInbox(parent.workId)
+  assert.deepEqual(parentRows[0].payload.imOrigin, { kind: 'weixin', chatId: 'wx-room-a' }, 'the archived parent copy still keeps the honest origin')
+})
+
+// #3975-R2/P1-3 (reverse race): the report settles onto a LIVE parent first, then the parent
+// is stopped before consuming it — the exact #3965 production interleaving. The terminal
+// settlement must re-anchor every zombie report row onto the caller foreground work.
+test('#3975-R2: a report result delivered live then orphaned by a parent stop re-anchors during the terminal settlement', (t) => {
+  const { db } = makeDb(t)
+  const { fg, parent, child } = setupReportCall(db)
+
+  // Step 1: deliver live — the parent is still waiting, so no foreground copy exists yet.
+  const first = db.settleWork({
+    workId: child.workId,
+    outcome: 'done',
+    force: true,
+    summary: 'Group replies arrived',
+    resultMeta: { role: 'report', renderedText: 'live replies', sessionId: 'sess-room-member-a' },
+    reparentReportToForeground: true,
+  })
+  assert.equal(first.settled, true)
+  assert.equal(db.listInbox(parent.workId).length, 1)
+  assert.equal(db.listInbox(parent.workId)[0].archived, false, 'live delivery is unarchived')
+  assert.equal(db.listInbox(parent.workId)[0].readAt, null, 'live delivery is unread')
+  assert.equal(db.listInbox(fg.workId).length, 0, 'no foreground copy while the parent is alive')
+  const callsAfterDelivery = db.listCalls({ childWorkId: child.workId })
+  assert.equal(callsAfterDelivery[0].deliveryStatus, 'delivered')
+
+  // Step 2: the user stops the parent before it consumes the result.
+  db.stopWork(parent.workId, { reason: 'user stopped the delegation' })
+  assert.equal(db.getWork(parent.workId).status, 'stopped')
+
+  // The zombie row is archived on the terminal parent (honest history) and re-anchored as a
+  // LIVE unread copy onto the caller's foreground work, which is queued to consume it.
+  const parentRows = db.listInbox(parent.workId)
+  assert.equal(parentRows.length, 1)
+  assert.equal(parentRows[0].archived, true, 'the zombie row is archived with the terminal parent')
+  const fgRows = db.listInbox(fg.workId)
+  assert.equal(fgRows.length, 1, 'exactly one foreground copy exists')
+  assert.equal(fgRows[0].archived, false)
+  assert.equal(fgRows[0].readAt, null)
+  assert.equal(fgRows[0].payload.renderedText, 'live replies')
+  assert.equal(fgRows[0].payload.reparentedFrom, parent.workId)
+  assert.equal(fgRows[0].payload.reparentedParentStatus, 'stopped')
+  assert.equal(fgRows[0].payload.sessionId, undefined, 'the re-anchored copy is sanitized of room routing')
+  assert.equal(fgRows[0].dedupKey, 'call:call-rep-1:result', 'the copy keeps the original dedup key')
+  assert.equal(db.getWork(fg.workId).status, 'queued', 'the foreground work is queued to consume it')
+  assert.equal(db.peekReady({}).some(row => row.workId === fg.workId), true)
+})
+
+test('#3975-R2: the zombie scan never re-anchors plain delegate_work results or non-report rows', (t) => {
+  const { db } = makeDb(t)
+  const { fg, parent, child } = setupReportCall(db, { reportBacked: false })
+
+  // A plain delegated child settles live onto the parent.
+  db.settleWork({ workId: child.workId, outcome: 'done', force: true, summary: 'delegated answer' })
+  assert.equal(db.listInbox(parent.workId).length, 1)
+  assert.equal(db.listInbox(parent.workId)[0].archived, false)
+
+  // Stopping the parent must NOT re-anchor a plain delegated result: it belongs to the
+  // parent work alone, unlike a report-back promise to the caller Bot.
+  db.stopWork(parent.workId, { reason: 'user stopped the delegation' })
+  assert.equal(db.listInbox(fg.workId).length, 0, 'a delegated result never re-anchors')
+  assert.equal(db.listInbox(parent.workId)[0].archived, false, 'the plain result keeps its live-delivery shape untouched by the report-only scan')
+})
+
+test('#3975-R3: a zombie scan skips exactly the DELETED bot\'s works while cascade-stopped children of living bots still re-anchor', (t) => {
+  const { db } = makeDb(t)
+  const { fg, parent, child } = setupReportCall(db)
+
+  db.settleWork({
+    workId: child.workId,
+    outcome: 'done',
+    force: true,
+    summary: 'Group replies arrived',
+    resultMeta: { role: 'report', renderedText: 'replies' },
+    reparentReportToForeground: true,
+  })
+  assert.equal(db.listInbox(parent.workId).length, 1)
+
+  // Simulate the deletion cascade: `roster:deleteBot`/`forgetBot` pass the DELETED bot's id
+  // down every cascade stop, so the zombie scan must skip exactly this work's owner —
+  // no copy is written and no wake is scheduled for a dead roster entry.
+  db.stopWork(parent.workId, { reason: 'Bot was deleted', by: 'botA', deletingBotId: 'botA' })
+  assert.equal(db.listInbox(fg.workId).length, 0, 'no reparenting onto a deleted bot\'s foreground')
+  assert.equal(db.listInbox(parent.workId)[0].archived, false, 'the row is untouched: the scan never runs for the deleted bot at all')
+  assert.equal(db.peekReady({}).some(row => row.workId === fg.workId), false, 'no wake is scheduled for the deleted bot')
+
+  // Per-bot granularity: a cascade-stopped work owned by a DIFFERENT, living bot still
+  // re-anchors its zombie reports — its caller is alive and expects the report back.
+  const { db: db2 } = makeDb(t)
+  const fgB = db2.ensureForegroundWork({ botId: 'botB', sessionId: 'sess-b' }).work
+  const parentB = db2.createWork({ botId: 'botB', kind: 'task', logicalAddress: 'bot:botB:delegated', title: 'botB delegated turn' }).work
+  const childB = db2.createWork({
+    botId: 'botB',
+    kind: 'room_work',
+    logicalAddress: 'room-report:r1:rep-b',
+    originKind: 'group_report',
+    status: 'waiting',
+    title: 'Group report',
+    meta: { kind: 'room_report' },
+  }).work
+  db2.createCall({
+    callId: 'call-rep-b',
+    parentWorkId: parentB.workId,
+    childWorkId: childB.workId,
+    callerBotId: 'botB',
+    calleeBotId: 'botB',
+    meta: { kind: 'room_report', reportId: 'rep-b', roomId: 'r1', role: 'report' },
+  })
+  db2.settleWork({
+    workId: childB.workId,
+    outcome: 'done',
+    force: true,
+    summary: 'Group replies arrived',
+    resultMeta: { role: 'report', renderedText: 'replies for botB' },
+    reparentReportToForeground: true,
+  })
+  assert.equal(db2.listInbox(fgB.workId).length, 0, 'delivered live, no copy yet')
+  // botA's deletion cascades through a child call and stops botB's work: botB is alive,
+  // so its zombie report still re-anchors even though the cascade carries deletingBotId.
+  db2.stopWork(parentB.workId, { reason: 'Bot was deleted', by: 'botA', cascadeChildren: true, deletingBotId: 'botA' })
+  assert.equal(db2.listInbox(fgB.workId).length, 1, 'a living bot\'s report still re-anchors through a foreign deletion cascade')
+  assert.equal(db2.listInbox(fgB.workId)[0].payload.renderedText, 'replies for botB')
+})
+
+test('#3975-R4: a true parentA -> childB cascade propagates a living bot\'s re-anchored wake to the outer caller', (t) => {
+  const { db } = makeDb(t)
+  // botA delegates to botB (parentA -> childB); botB's report-back tracker (childRB) hangs
+  // under childB. The report settles live onto childB and parks unread — childB never consumed it.
+  const fgB = db.ensureForegroundWork({ botId: 'botB', sessionId: 'sess-b' }).work
+  const parentA = db.createWork({ botId: 'botA', kind: 'task', logicalAddress: 'bot:botA:delegated', title: 'botA delegated turn' }).work
+  const childB = db.createWork({ botId: 'botB', kind: 'task', logicalAddress: 'bot:botB:delegated', title: 'botB delegated turn' }).work
+  db.createCall({ callId: 'call-a-b', parentWorkId: parentA.workId, childWorkId: childB.workId, callerBotId: 'botA', calleeBotId: 'botB' })
+  const childRB = db.createWork({
+    botId: 'botB',
+    kind: 'room_work',
+    logicalAddress: 'room-report:r1:rep-rb',
+    originKind: 'group_report',
+    status: 'waiting',
+    title: 'Group report',
+    meta: { kind: 'room_report' },
+  }).work
+  db.createCall({
+    callId: 'call-rep-rb',
+    parentWorkId: childB.workId,
+    childWorkId: childRB.workId,
+    callerBotId: 'botB',
+    calleeBotId: 'botB',
+    meta: { kind: 'room_report', reportId: 'rep-rb', roomId: 'r1', role: 'report' },
+  })
+  db.settleWork({
+    workId: childRB.workId,
+    outcome: 'done',
+    force: true,
+    summary: 'Group replies arrived',
+    resultMeta: { role: 'report', renderedText: 'replies for botB' },
+    reparentReportToForeground: true,
+  })
+  assert.equal(db.listInbox(childB.workId).length, 1, 'the report delivered live onto the still-active childB')
+  assert.equal(db.listInbox(childB.workId)[0].readAt, null, 'childB never consumed it — the zombie row is born')
+
+  // #3975-R4/P1: botA cancels its delegation — the cascade settles childB terminal, the
+  // zombie scan re-anchors the report onto fgB and queues it. The outer stopWork MUST
+  // surface that wake so its caller kicks the scheduler; otherwise fg:botB sits unconsumed.
+  const res = db.stopWork(parentA.workId, { reason: 'user cancelled', by: 'botA', cascadeChildren: true, suppressParentBotId: 'botA' })
+  assert.equal(res.settled, true)
+  assert.deepEqual(res.stoppedChildren, [childB.workId], 'the cascade settles childB (the report tracker was already terminal)')
+  assert.equal(db.listInbox(fgB.workId).length, 1, 'the living bot\'s report re-anchored onto its foreground')
+  assert.ok(Array.isArray(res.wokenParents) && res.wokenParents.includes(fgB.workId), 'the child cascade wake reaches the outer caller so kickScheduler fires')
+  assert.equal(db.peekReady({}).some(row => row.workId === fgB.workId), true, 'fg:botB is genuinely queued to consume the report')
+})
+
+test('#3975-R2: a report settling onto a stopping parent re-anchors immediately instead of parking a zombie', (t) => {
+  const { db } = makeDb(t)
+  const fg = db.ensureForegroundWork({ botId: 'botA', sessionId: 'sess-a' }).work
+  // A parent mid-stop: `stopping` is non-terminal, so the old `parentLive` check treated it
+  // as receivable — but `wakeWorkIfSchedulable` can never wake it and the unread result row
+  // became a zombie the moment the work fell into `stopped`.
+  const parent = db.createWork({
+    botId: 'botA',
+    kind: 'task',
+    logicalAddress: 'bot:botA:delegated',
+    status: 'stopping',
+    title: 'delegated turn being stopped',
+  }).work
+  const child = db.createWork({
+    botId: 'botA',
+    kind: 'room_work',
+    logicalAddress: 'room-report:r1:rep-stopping',
+    originKind: 'group_report',
+    status: 'waiting',
+    title: 'Group report',
+    meta: { kind: 'room_report' },
+  }).work
+  db.createCall({
+    callId: 'call-rep-stopping',
+    parentWorkId: parent.workId,
+    childWorkId: child.workId,
+    callerBotId: 'botA',
+    calleeBotId: 'botA',
+    meta: { kind: 'room_report', reportId: 'rep-stopping', roomId: 'r1', role: 'report' },
+  })
+
+  const settled = db.settleWork({
+    workId: child.workId,
+    outcome: 'done',
+    force: true,
+    summary: 'Group replies arrived',
+    resultMeta: { role: 'report', renderedText: 'replies' },
+    reparentReportToForeground: true,
+  })
+  assert.equal(settled.settled, true)
+
+  // The foreground copy exists immediately — no zombie row is left behind for the scan.
+  const fgRows = db.listInbox(fg.workId)
+  assert.equal(fgRows.length, 1, 'a stopping parent is non-receivable: the report re-anchors at settle time')
+  assert.equal(fgRows[0].payload.reparentedFrom, parent.workId)
+  assert.equal(fgRows[0].payload.reparentedParentStatus, 'stopping')
+  assert.equal(db.getWork(fg.workId).status, 'queued')
+
+  // #3975-R3: `parentReceivable` uniformly downgrades the parent copy to archived history —
+  // no live unread row is parked on the dying parent for the terminal scan to clean up.
+  const parentRows = db.listInbox(parent.workId)
+  assert.equal(parentRows.length, 1)
+  assert.equal(parentRows[0].archived, true, 'the stopping parent copy is archived at insert time')
+  assert.equal(parentRows[0].readAt !== null, true, 'the stopping parent copy is never unread')
+  const callRow = db.listCalls({ childWorkId: child.workId })[0]
+  assert.equal(callRow.deliveryStatus, 'archived', 'delivery is recorded as archived, not delivered')
+
+  // When the parent lands terminal moments later, the terminal scan must NOT flip the idle
+  // foreground back to queued: the copy was already consumed (dedup-hit inserts nothing).
+  const claim = db.claimReady({ botId: 'botA' })
+  const yielded = db.yieldWork({
+    workId: fg.workId,
+    claimToken: claim.claimToken,
+    nextStatus: 'idle',
+    expectedRevision: claim.claimedRevision,
+    expectedInboxSeq: claim.claimedInboxSeq,
+    ackThroughSeq: fgRows[0].seq,
+  })
+  assert.equal(yielded.yielded, true)
+  assert.equal(db.getWork(fg.workId).status, 'idle')
+  db.stopWork(parent.workId, { reason: 'the stop completes' })
+  assert.equal(db.getWork(fg.workId).status, 'idle', 'no phantom second wake on a dedup-hit scan')
+  assert.equal(db.listInbox(fg.workId).length, 1, 'still exactly one foreground copy')
+  assert.equal(db.peekReady({}).some(row => row.workId === fg.workId), false)
+})
+
+test('#3975-R3: the zombie scan archives orphaned rows even with no foreground row, and never fabricates one from parent work fields', (t) => {
+  const { db } = makeDb(t)
+  // NO foreground row is ever created for botA: the bot's chat simply never opened. The scan
+  // must not copy the delegated work's session/workspace/privacy fields into a fabricated
+  // `fg:<botId>` row — a room work's session_id would bind the group session as `foreground`.
+  const parent = db.createWork({
+    botId: 'botA',
+    kind: 'task',
+    logicalAddress: 'bot:botA:delegated',
+    title: 'delegated turn',
+    sessionId: 'sess-room-member-a',
+    workspaceDir: '/tmp/group-folder',
+    privacyScoped: true,
+  }).work
+  const child = db.createWork({
+    botId: 'botA',
+    kind: 'room_work',
+    logicalAddress: 'room-report:r1:rep-nofg',
+    originKind: 'group_report',
+    status: 'waiting',
+    title: 'Group report',
+    meta: { kind: 'room_report' },
+  }).work
+  db.createCall({
+    callId: 'call-rep-nofg',
+    parentWorkId: parent.workId,
+    childWorkId: child.workId,
+    callerBotId: 'botA',
+    calleeBotId: 'botA',
+    meta: { kind: 'room_report', reportId: 'rep-nofg', roomId: 'r1', role: 'report' },
+  })
+  db.settleWork({
+    workId: child.workId,
+    outcome: 'done',
+    force: true,
+    summary: 'Group replies arrived',
+    resultMeta: { role: 'report', renderedText: 'replies', sessionId: 'sess-room-member-a' },
+    reparentReportToForeground: true,
+  })
+  assert.equal(db.listInbox(parent.workId).length, 1)
+  assert.equal(db.listInbox(parent.workId)[0].archived, false, 'live delivery is unarchived while the parent is alive')
+
+  db.stopWork(parent.workId, { reason: 'user stopped the delegation' })
+
+  // Nothing is fabricated: no `fg` row appears, nothing is queued, no session is polluted.
+  assert.equal(db.getWork('fg:botA'), undefined, 'the scan never creates the deterministic foreground row')
+  assert.equal(db.getForegroundWork('botA'), undefined)
+  assert.equal(db.peekReady({}).some(row => row.botId === 'botA'), false)
+  // The zombie row is still archived as honest terminal-parent history.
+  const parentRows = db.listInbox(parent.workId)
+  assert.equal(parentRows[0].archived, true, 'the zombie row is archived even without a re-anchor target')
+})
+
+test('#3975-R3: a dedup-hit zombie scan never phantom-wakes an idle foreground it inserted nothing into', (t) => {
+  const { db } = makeDb(t)
+  const { fg, parent, child } = setupReportCall(db)
+
+  // Deliver live onto the waiting parent: an unread zombie row now exists.
+  db.settleWork({
+    workId: child.workId,
+    outcome: 'done',
+    force: true,
+    summary: 'Group replies arrived',
+    resultMeta: { role: 'report', renderedText: 'replies' },
+    reparentReportToForeground: true,
+  })
+  assert.equal(db.listInbox(parent.workId)[0].archived, false)
+
+  // Edge interleaving: the foreground ALREADY holds a copy under the same dedup key (e.g. an
+  // earlier direct delivery). Its wake is then fully consumed, returning the row to idle.
+  db.receiveMessage({
+    workId: fg.workId,
+    kind: 'result',
+    dedupKey: 'call:call-rep-1:result',
+    senderAddress: 'room-report:r1:rep-1',
+    senderBotId: 'botA',
+    bodyPreview: 'replies',
+    payload: { role: 'report', renderedText: 'replies' },
+    wake: true,
+  })
+  const claim = db.claimReady({ botId: 'botA' })
+  assert.equal(claim?.work?.workId, fg.workId, 'the foreground work is claimed for its consumption turn')
+  const consumed = db.yieldWork({
+    workId: fg.workId,
+    claimToken: claim.claimToken,
+    nextStatus: 'idle',
+    expectedRevision: claim.claimedRevision,
+    expectedInboxSeq: claim.claimedInboxSeq,
+    ackThroughSeq: claim.claimedInboxSeq,
+  })
+  assert.equal(consumed.yielded, true, `the consumption turn yields cleanly (got ${JSON.stringify({ reason: consumed.reason, conflict: consumed.conflict })})`)
+  assert.equal(db.getWork(fg.workId).status, 'idle')
+
+  // The parent now settles terminal. The scan archives the zombie but inserts NOTHING
+  // (dedup hit) — so it must not flip the idle foreground back to queued.
+  db.stopWork(parent.workId, { reason: 'user stopped the delegation' })
+  assert.equal(db.listInbox(parent.workId)[0].archived, true, 'the zombie row is archived regardless')
+  assert.equal(db.listInbox(fg.workId).length, 1, 'no duplicate copy is inserted on a dedup hit')
+  assert.equal(db.getWork(fg.workId).status, 'idle', 'no phantom wake: nothing new was inserted')
+  assert.equal(db.peekReady({}).some(row => row.workId === fg.workId), false)
+})
+
+test('#3975-R2: zombie reparenting dedups against a copy already re-anchored at delivery time', (t) => {
+  const { db } = makeDb(t)
+  const { fg, parent, child } = setupReportCall(db)
+
+  // The parent was already terminal-adjacent (stopping-equivalent live delivery is simulated
+  // by settling the parent first, then replaying the race backwards): deliver the report onto
+  // a LIVE parent AND re-anchor through the terminal-settle path in the same shape.
+  db.settleWork({
+    workId: child.workId,
+    outcome: 'done',
+    force: true,
+    summary: 'Group replies arrived',
+    resultMeta: { role: 'report', renderedText: 'replies' },
+    reparentReportToForeground: true,
+  })
+  // Simulate the wake never firing (running parent) then the stop: the scan inserts the copy.
+  db.stopWork(parent.workId, { reason: 'user stopped' })
+  assert.equal(db.listInbox(fg.workId).length, 1)
+
+  // A second settlement replay on the child must be alreadyTerminal and insert nothing new.
+  const replay = db.settleWork({ workId: child.workId, outcome: 'done', force: true, summary: 'replay' })
+  assert.equal(replay.alreadyTerminal, true)
+  assert.equal(db.listInbox(fg.workId).length, 1, 'exactly one foreground copy ever exists across delivery and scan paths')
+})
+
+test('reconcileDeliveryStatus skips scoped notes on plain key ack and watermarks never cross unread scoped notes', (t) => {
+  const { db } = makeDb(t)
+  const fg = db.ensureForegroundWork({ botId: 'botA', sessionId: 'sess-fg-wm' }).work
+
+  // seq=1 is a group-scoped note parked on fg; seq=2 is a plain DM row sharing the same idempotency key.
+  const scoped = db.receiveMessage({
+    workId: fg.workId,
+    kind: 'note',
+    dedupKey: 'scoped-k1',
+    dshIdempotencyKey: 'shared-dm-key',
+    bodyPreview: 'Group cancellation notice',
+    payload: { renderedText: 'Group cancellation notice', targetSessionId: 'sess-group-1' },
+    wake: false,
+  }).message
+  const plain = db.receiveMessage({
+    workId: fg.workId,
+    kind: 'revise',
+    dedupKey: 'plain-k1',
+    dshIdempotencyKey: 'shared-dm-key',
+    bodyPreview: 'Plain DM follow-up',
+    wake: false,
+  }).message
+  db.recordDirectDeliveryAttempt({ workId: fg.workId, idempotencyKey: 'shared-dm-key', sessionId: 'sess-fg-wm' })
+
+  const recPlain = db.reconcileDeliveryStatus({
+    workId: fg.workId,
+    deliveryStatus: { status: 'completed', consumed: true, idempotencyKey: 'shared-dm-key' },
+  })
+  assert.equal(recPlain.action, 'yielded')
+  assert.equal(db.getWork(fg.workId).status, 'idle')
+  const afterPlain = db.listInbox(fg.workId)
+  assert.equal(afterPlain.find(r => r.seq === scoped.seq).readAt, null, 'plain DM reconcile must not ack scoped note with same key')
+  assert.ok(afterPlain.find(r => r.seq === plain.seq).readAt !== null, 'plain DM row with matching key must be acked')
+  assert.equal(db.getWork(fg.workId).lastConsumedSeq, 0, 'contiguous watermark must not cross unread scoped note at seq=1')
+
+  // Wrong explicit targetSessionId must leave the scoped note unread.
+  db.reconcileDeliveryStatus({
+    workId: fg.workId,
+    targetSessionId: 'sess-group-other',
+    deliveryStatus: { status: 'completed', consumed: true, idempotencyKey: 'shared-dm-key' },
+  })
+  assert.equal(db.listInbox(fg.workId).find(r => r.seq === scoped.seq).readAt, null)
+  assert.equal(db.getWork(fg.workId).lastConsumedSeq, 0)
+
+  // Matching explicit targetSessionId acks the scoped note and advances contiguous watermark past seq=2.
+  db.reconcileDeliveryStatus({
+    workId: fg.workId,
+    targetSessionId: 'sess-group-1',
+    deliveryStatus: { status: 'completed', consumed: true, idempotencyKey: 'shared-dm-key' },
+  })
+  assert.ok(db.listInbox(fg.workId).find(r => r.seq === scoped.seq).readAt !== null)
+  assert.equal(db.getWork(fg.workId).lastConsumedSeq, plain.seq)
+
+  // When only a scoped note holds the key, plain reconcile must not mark it read.
+  const scopedOnly = db.receiveMessage({
+    workId: fg.workId,
+    kind: 'note',
+    dedupKey: 'scoped-only-k',
+    dshIdempotencyKey: 'only-scoped-key',
+    bodyPreview: 'Scoped only',
+    payload: { renderedText: 'Scoped only', targetSessionId: 'sess-group-2' },
+    wake: false,
+  }).message
+  db.recordDirectDeliveryAttempt({ workId: fg.workId, idempotencyKey: 'only-scoped-key', sessionId: 'sess-fg-wm' })
+  db.reconcileDeliveryStatus({
+    workId: fg.workId,
+    deliveryStatus: { status: 'completed', consumed: true, idempotencyKey: 'only-scoped-key' },
+  })
+  assert.equal(db.listInbox(fg.workId).find(r => r.seq === scopedOnly.seq).readAt, null)
+  assert.equal(db.getWork(fg.workId).lastConsumedSeq, plain.seq)
+
+  // Exact ackInboxSeq, range ackInbox, and dropUnreadInboxSeq must also stay below an earlier unread scoped note.
+  const later1 = db.receiveMessage({
+    workId: fg.workId,
+    kind: 'note',
+    dedupKey: 'later-1',
+    bodyPreview: 'Later note 1',
+    payload: { renderedText: 'Later note 1' },
+    wake: false,
+  }).message
+  db.ackInboxSeq(fg.workId, later1.seq)
+  assert.equal(db.getWork(fg.workId).lastConsumedSeq, plain.seq, 'ackInboxSeq on seq > unread scoped note must not cross it')
+
+  const later2 = db.receiveMessage({
+    workId: fg.workId,
+    kind: 'request',
+    dedupKey: 'later-2',
+    bodyPreview: 'Later req 2',
+    wake: false,
+  }).message
+  db.ackInbox(fg.workId, later2.seq)
+  assert.equal(db.listInbox(fg.workId).find(r => r.seq === scopedOnly.seq).readAt, null)
+  assert.ok(db.listInbox(fg.workId).find(r => r.seq === later2.seq).readAt !== null)
+  assert.equal(db.getWork(fg.workId).lastConsumedSeq, plain.seq, 'ackInbox must not advance watermark past unread scoped note')
+
+  // Acking the scoped note unlocks the contiguous watermark through later2.seq.
+  db.ackInboxSeq(fg.workId, scopedOnly.seq)
+  assert.equal(db.getWork(fg.workId).lastConsumedSeq, later2.seq)
+
+  // dropUnreadInboxSeq, yieldWork, and fallback reconcileDeliveryStatus (via lastDeliveredSeq)
+  // must also keep lastConsumedSeq below an earlier unread scoped note.
+  const fgFb = db.ensureForegroundWork({ botId: 'botB', sessionId: 'sess-fg-wm-b' }).work
+  const s1 = db.receiveMessage({
+    workId: fgFb.workId,
+    kind: 'note',
+    dedupKey: 'fb-scoped-1',
+    bodyPreview: 'Scoped 1',
+    payload: { renderedText: 'Scoped 1', targetSessionId: 'sess-group-b' },
+    wake: false,
+  }).message
+  const s2 = db.receiveMessage({
+    workId: fgFb.workId,
+    kind: 'request',
+    dedupKey: 'fb-req-2',
+    bodyPreview: 'Drop me',
+    wake: false,
+  }).message
+  assert.equal(db.dropUnreadInboxSeq(fgFb.workId, s2.seq), true)
+  assert.equal(db.getWork(fgFb.workId).lastConsumedSeq, 0, 'dropUnreadInboxSeq must not cross unread scoped note')
+  const s3 = db.receiveMessage({
+    workId: fgFb.workId,
+    kind: 'result',
+    dedupKey: 'fb-res-3',
+    bodyPreview: 'Batch result',
+    wake: true,
+  }).message
+  const claimFb = db.claimReady({ workId: fgFb.workId })
+  const { deliveryKey } = db.beginDeliveryAttempt({ workId: fgFb.workId, claimToken: claimFb.claimToken, throughSeq: s3.seq, sessionId: 'sess-fg-wm-b' })
+  db.reconcileDeliveryStatus({
+    workId: fgFb.workId,
+    deliveryStatus: { status: 'completed', consumed: true, idempotencyKey: deliveryKey },
+  })
+  assert.equal(db.listInbox(fgFb.workId).find(r => r.seq === s1.seq).readAt, null)
+  assert.ok(db.listInbox(fgFb.workId).find(r => r.seq === s3.seq).readAt !== null)
+  assert.equal(db.getWork(fgFb.workId).lastConsumedSeq, 0, 'fallback reconcileDeliveryStatus must not cross unread scoped note')
+  db.ackInboxSeq(fgFb.workId, s1.seq)
+  assert.equal(db.getWork(fgFb.workId).lastConsumedSeq, s3.seq)
+
+  // Without scoped notes, exact ackInboxSeq still advances contiguous watermark normally.
+  const plainWork = db.createWork({ botId: 'botA', kind: 'task', sessionId: 'sess-plain-wm' }).work
+  const r1 = db.receiveMessage({ workId: plainWork.workId, kind: 'note', bodyPreview: 'n1', wake: false }).message
+  const r2 = db.receiveMessage({ workId: plainWork.workId, kind: 'note', bodyPreview: 'n2', wake: false }).message
+  db.ackInboxSeq(plainWork.workId, r2.seq)
+  assert.equal(db.getWork(plainWork.workId).lastConsumedSeq, 0)
+  db.ackInboxSeq(plainWork.workId, r1.seq)
+  assert.equal(db.getWork(plainWork.workId).lastConsumedSeq, r2.seq)
+})
+
+test('listInbox filters by optional kind before ORDER BY and LIMIT', (t) => {
+  const { db } = makeDb(t)
+  const work = db.createWork({ workId: 'w-kind-filter', botId: 'botA', kind: 'task', sessionId: 'sess-kind-filter' }).work
+  db.transaction(() => {
+    for (let i = 0; i < 205; i += 1) {
+      db.receiveMessage({
+        workId: work.workId,
+        kind: 'request',
+        dedupKey: `req-${i}`,
+        bodyPreview: `req ${i}`,
+        wake: false,
+      })
+    }
+    db.receiveMessage({
+      workId: work.workId,
+      kind: 'note',
+      dedupKey: 'note-206',
+      bodyPreview: 'Note behind 205 requests',
+      payload: { renderedText: 'Note behind 205 requests' },
+      wake: false,
+    })
+  })
+  const notes = db.listInbox(work.workId, { unreadOnly: true, kind: 'note' })
+  assert.equal(notes.length, 1)
+  assert.equal(notes[0].seq, 206)
+  assert.equal(notes[0].kind, 'note')
+  assert.deepEqual(db.listInbox(work.workId, { unreadOnly: true, kind: 'note', includeNotes: false }), [])
+})
+
+test('recordDirectDeliveryAttempt excludes kind=note rows when stamping waking batch dsh_idempotency_key', (t) => {
+  const { db } = makeDb(t)
+  const work = db.createWork({ workId: 'w-begin-no-notes', botId: 'botA', kind: 'task', sessionId: 'sess-begin-no-notes' }).work
+  const noteA = db.receiveMessage({
+    workId: work.workId,
+    kind: 'note',
+    dedupKey: 'unscoped-note-a',
+    bodyPreview: 'Silent note A without dshIdempotencyKey',
+    payload: { renderedText: 'Silent note A without dshIdempotencyKey' },
+    wake: false,
+  }).message
+  const noteB = db.receiveMessage({
+    workId: work.workId,
+    kind: 'note',
+    dedupKey: 'unscoped-note-b',
+    bodyPreview: 'Silent note B without dshIdempotencyKey',
+    payload: { renderedText: 'Silent note B without dshIdempotencyKey' },
+    wake: false,
+  }).message
+  const wakingReq = db.receiveMessage({
+    workId: work.workId,
+    kind: 'request',
+    dedupKey: 'waking-req-1',
+    bodyPreview: 'Waking request',
+    wake: true,
+  }).message
+
+  assert.equal(noteA.dshIdempotencyKey, null)
+  assert.equal(noteB.dshIdempotencyKey, null)
+  assert.equal(wakingReq.dshIdempotencyKey, null)
+
+  db.recordDirectDeliveryAttempt({
+    workId: work.workId,
+    idempotencyKey: 'wake-batch-key-1',
+    sessionId: 'sess-begin-no-notes',
+    throughSeq: wakingReq.seq,
+  })
+
+  const rows = db.listInbox(work.workId)
+  assert.equal(rows.find(r => r.seq === noteA.seq)?.dshIdempotencyKey, null, 'unscoped note A must NOT receive waking batch dsh_idempotency_key')
+  assert.equal(rows.find(r => r.seq === noteB.seq)?.dshIdempotencyKey, null, 'unscoped note B must NOT receive waking batch dsh_idempotency_key')
+  assert.equal(rows.find(r => r.seq === wakingReq.seq)?.dshIdempotencyKey, 'wake-batch-key-1', 'waking request must still receive waking batch dsh_idempotency_key')
+})
+
+test('exactSeq delivery rotated via rotateDeliveryKey never falls back to ackInboxWaking in reconcileDeliveryStatus', (t) => {
+  const { db, path: dbPath } = makeDb(t)
+
+  // Case 1: seq=1 raised last_delivered_seq=1 without being consumed; seq=2 is delivered via exactSeq=2,
+  // then rotated via rotateDeliveryKey, then reconciled after crash.
+  const work = db.createWork({ workId: 'w-exact-rotate', botId: 'botA', kind: 'task', sessionId: 'sess-exact-rotate' }).work
+  const msg1 = db.receiveMessage({ workId: work.workId, kind: 'request', bodyPreview: 'plain 1', wake: true }).message
+  assert.equal(msg1.seq, 1)
+  const claim1 = db.claimReady({ workId: work.workId })
+  db.beginDeliveryAttempt({ workId: work.workId, claimToken: claim1.claimToken, throughSeq: 1, sessionId: 'sess-exact-rotate' })
+  db.reconcileDeliveryStatus({ workId: work.workId, deliveryStatus: { status: 'not_found', consumed: false } })
+  assert.equal(db.getWork(work.workId).lastDeliveredSeq, 1)
+  assert.equal(db.getWork(work.workId).lastConsumedSeq, 0)
+
+  const msg2 = db.receiveMessage({
+    workId: work.workId,
+    kind: 'request',
+    bodyPreview: 'secret receipt',
+    payload: { role: 'secret', callId: 'call-1', text: 'secret granted' },
+    wake: true,
+  }).message
+  assert.equal(msg2.seq, 2)
+
+  const claim2 = db.claimReady({ workId: work.workId })
+  const { deliveryKey: key1 } = db.beginDeliveryAttempt({
+    workId: work.workId,
+    claimToken: claim2.claimToken,
+    throughSeq: 0,
+    exactSeq: 2,
+    sessionId: 'sess-exact-rotate',
+  })
+  assert.equal(db.listInbox(work.workId).find(r => r.seq === 2)?.dshIdempotencyKey, key1)
+
+  const rotated = db.rotateDeliveryKey({
+    workId: work.workId,
+    claimToken: claim2.claimToken,
+    expectedDeliveryKey: key1,
+    nextDeliveryKey: 'coord:w-exact-rotate:rotated-key2',
+  })
+  assert.equal(rotated.rotated, true)
+  assert.equal(
+    db.listInbox(work.workId).find(r => r.seq === 2)?.dshIdempotencyKey,
+    'coord:w-exact-rotate:rotated-key2',
+    'rotateDeliveryKey must sync inbox.dsh_idempotency_key for activeDelivery.exactSeq',
+  )
+
+  const rec1 = db.reconcileDeliveryStatus({
+    workId: work.workId,
+    deliveryStatus: { status: 'completed', consumed: true, idempotencyKey: 'coord:w-exact-rotate:rotated-key2' },
+    autoSettle: true,
+  })
+  assert.equal(rec1.action, 'requeue', 'work with unread seq=1 must requeue rather than settle')
+  const rows1 = db.listInbox(work.workId)
+  assert.notEqual(rows1.find(r => r.seq === 2)?.readAt, null, 'exactSeq=2 must be acknowledged')
+  assert.equal(rows1.find(r => r.seq === 1)?.readAt, null, 'unconsumed plain seq=1 must remain unread')
+  assert.equal(db.getWork(work.workId).lastConsumedSeq, 0, 'last_consumed_seq must stay 0 while seq=1 is unread')
+
+  // Case 2: activeDelivery.exactSeq matches deliveryKey even when inbox.dsh_idempotency_key is stale/missing
+  // (e.g. crash recovery on a DB written before rotateDeliveryKey synced inbox rows).
+  const work2 = db.createWork({ workId: 'w-exact-stale-key', botId: 'botA', kind: 'task', sessionId: 'sess-exact-stale' }).work
+  db.receiveMessage({ workId: work2.workId, kind: 'request', bodyPreview: 'plain 1', wake: true })
+  const c2a = db.claimReady({ workId: work2.workId })
+  db.beginDeliveryAttempt({ workId: work2.workId, claimToken: c2a.claimToken, throughSeq: 1, sessionId: 'sess-exact-stale' })
+  db.reconcileDeliveryStatus({ workId: work2.workId, deliveryStatus: { status: 'not_found', consumed: false } })
+  db.receiveMessage({
+    workId: work2.workId,
+    kind: 'request',
+    bodyPreview: 'secret receipt 2',
+    payload: { role: 'secret', callId: 'call-2', text: 'secret granted' },
+    wake: true,
+  })
+  const c2b = db.claimReady({ workId: work2.workId })
+  const { deliveryKey: key2 } = db.beginDeliveryAttempt({
+    workId: work2.workId,
+    claimToken: c2b.claimToken,
+    throughSeq: 0,
+    exactSeq: 2,
+    sessionId: 'sess-exact-stale',
+  })
+  // Simulate pre-fix rotated key where inbox.dsh_idempotency_key still holds the old key.
+  const rawDb = new DatabaseSync(dbPath)
+  try {
+    rawDb.prepare('UPDATE inbox SET dsh_idempotency_key = ? WHERE work_id = ? AND seq = 2').run('stale-old-key', work2.workId)
+  } finally {
+    rawDb.close()
+  }
+  const rec2 = db.reconcileDeliveryStatus({
+    workId: work2.workId,
+    deliveryStatus: { status: 'completed', consumed: true, idempotencyKey: key2 },
+    autoSettle: true,
+  })
+  assert.equal(rec2.action, 'requeue')
+  const rows2 = db.listInbox(work2.workId)
+  assert.notEqual(rows2.find(r => r.seq === 2)?.readAt, null, 'resolvedExactSeq from activeDelivery must ack seq=2')
+  assert.equal(rows2.find(r => r.seq === 1)?.readAt, null, 'must never fall back to ackInboxWaking(last_delivered_seq=1)')
+  assert.equal(db.getWork(work2.workId).lastConsumedSeq, 0)
+
+  // Case 3: explicit deliveryStatus.exactSeq with no keyed row match must ack only exactSeq and never sweep seq<=bound.
+  const work3 = db.createWork({ workId: 'w-exact-explicit', botId: 'botA', kind: 'task', sessionId: 'sess-exact-explicit' }).work
+  db.receiveMessage({ workId: work3.workId, kind: 'request', bodyPreview: 'plain 1', wake: true })
+  const c3a = db.claimReady({ workId: work3.workId })
+  db.beginDeliveryAttempt({ workId: work3.workId, claimToken: c3a.claimToken, throughSeq: 1, sessionId: 'sess-exact-explicit' })
+  db.reconcileDeliveryStatus({ workId: work3.workId, deliveryStatus: { status: 'not_found', consumed: false } })
+  db.receiveMessage({
+    workId: work3.workId,
+    kind: 'request',
+    bodyPreview: 'secret receipt 3',
+    payload: { role: 'secret', callId: 'call-3', text: 'secret granted' },
+    wake: true,
+  })
+  const c3b = db.claimReady({ workId: work3.workId })
+  db.beginDeliveryAttempt({
+    workId: work3.workId,
+    claimToken: c3b.claimToken,
+    throughSeq: 0,
+    exactSeq: 2,
+    sessionId: 'sess-exact-explicit',
+  })
+  const rec3 = db.reconcileDeliveryStatus({
+    workId: work3.workId,
+    deliveryStatus: { status: 'completed', consumed: true, idempotencyKey: 'coord:unmatched-explicit-key', exactSeq: 2 },
+    autoSettle: true,
+  })
+  assert.equal(rec3.action, 'requeue')
+  const rows3 = db.listInbox(work3.workId)
+  assert.notEqual(rows3.find(r => r.seq === 2)?.readAt, null, 'explicit deliveryStatus.exactSeq=2 must be acknowledged')
+  assert.equal(rows3.find(r => r.seq === 1)?.readAt, null, 'explicit deliveryStatus.exactSeq must never ack seq=1')
+  assert.equal(db.getWork(work3.workId).lastConsumedSeq, 0)
 })

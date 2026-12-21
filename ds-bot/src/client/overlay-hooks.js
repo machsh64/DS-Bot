@@ -101,28 +101,54 @@ function hasHigherModalThan(container, doc) {
 // Traps Tab / Shift+Tab and isolates background siblings with ref-counted `inert`
 // while a foreground modal (such as ShortcutsDialog or PresetConfigModal) is open.
 export function useModalFocusTrap(containerRef, active = true, { initialFocusRef, isolateRootRef } = {}) {
+  const trapActiveRef = useRef(false)
   useSafeLayoutEffect(() => {
     if (!active) return undefined
     const container = containerRef?.current ?? null
     const doc = container?.ownerDocument ?? (typeof document === 'undefined' ? null : document)
     if (!doc) return undefined
 
+    trapActiveRef.current = true
     const returnFocus = doc.activeElement
     const restorePreviousFocus = () => {
       const activeEl = doc.activeElement
       const insideClosing = Boolean(container && typeof container.contains === 'function' && container.contains(activeEl))
       const shouldRestore = !activeEl || activeEl === doc.body || activeEl === doc.documentElement || insideClosing
-      if (!shouldRestore || !returnFocus || returnFocus.isConnected === false || typeof returnFocus.focus !== 'function') return
-      if (returnFocus.closest?.('[inert]')) return
+      if (!shouldRestore) return
       const remainingModals = activeModalsIn(doc).filter(m => m !== container && !(container && typeof container.contains === 'function' && container.contains(m)))
-      if (remainingModals.length === 0 || remainingModals.some(m => typeof m.contains === 'function' && m.contains(returnFocus))) {
-        returnFocus.focus({ preventScroll: true })
+      if (returnFocus && returnFocus.isConnected !== false && typeof returnFocus.focus === 'function' && !returnFocus.closest?.('[inert]')) {
+        if (remainingModals.length === 0 || remainingModals.some(m => typeof m.contains === 'function' && m.contains(returnFocus))) {
+          returnFocus.focus({ preventScroll: true })
+          return
+        }
+      }
+      const fallbackModal = remainingModals.at(-1)
+      if (fallbackModal && !fallbackModal.closest?.('[inert]')) {
+        const controls = collectFocusableControls([fallbackModal], doc)
+        ;(controls[0] ?? fallbackModal).focus?.({ preventScroll: true })
+      }
+    }
+    const restoreAfterCommit = () => {
+      restorePreviousFocus()
+      // React runs useLayoutEffect cleanups inside flushMutationEffects before
+      // resetAfterCommit restores the pre-commit activeElement. While a closing
+      // modal lingers in the DOM (e.g. exit animation), React can pull focus back
+      // onto the still-connected leaving node right after cleanup; re-apply once
+      // commit finishes so focus does not drop to document.body on unmount.
+      if (container?.isConnected) {
+        queueMicrotask(() => {
+          if (trapActiveRef.current || doc.defaultView === null) return
+          restorePreviousFocus()
+        })
       }
     }
 
     if (!container || !doc.body || typeof doc.addEventListener !== 'function') {
       initialFocusRef?.current?.focus?.({ preventScroll: true })
-      return restorePreviousFocus
+      return () => {
+        trapActiveRef.current = false
+        restoreAfterCommit()
+      }
     }
 
     const held = new Set()
@@ -226,12 +252,13 @@ export function useModalFocusTrap(containerRef, active = true, { initialFocusRef
 
     return () => {
       disposed = true
+      trapActiveRef.current = false
       observer?.disconnect()
       doc.removeEventListener('focusin', onFocusIn, true)
       doc.removeEventListener('keydown', onKeyDown, true)
       win?.removeEventListener('keydown', onWinKeyDown, true)
       releaseAll()
-      restorePreviousFocus()
+      restoreAfterCommit()
     }
   }, [active, containerRef, initialFocusRef, isolateRootRef])
 }

@@ -8,18 +8,19 @@ This file says what DS Bot is meant to be and why. For how to use it, see the [R
 
 DS Bot is a persistent team of Bots, built on [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (DSH). It is open source under the Apache 2.0 license. The user can chat with one Bot, or work with a team with clear roles: one or more Main Bots organize the work, every Bot does its own part and talks to the others, and the user can see at any time who is doing what. Bots keep working over time and have a long-term memory.
 
-## Two forms
+## Product forms
 
 | Form | What it is |
 |---|---|
-| The `ds-bot` plugin | A standard DSH plugin for DSH Desktop and DSH Web. All the Bot features are here |
-| The DS Bot desktop app | Opens straight into DS Bot itself. It brings a pinned DSH, its own profile and its own data folder, imports a team the user already has in DSH, and installs DSH-compatible plugins, so that DS Bot grows its own plugin ecosystem. The plugin can still be used on its own |
+| The DS Bot desktop app (primary) | Opens straight into DS Bot's own frontend (`app/ui/`), with a pinned DSH engine, its own profile and data folder, DSH team import, and DS Bot's plugin ecosystem |
+| The `ds-bot` plugin & Docker | Standard DSH plugin for DSH Desktop and DSH Web, plus a self-hostable Docker image (`docker/`) for NAS and Linux servers |
+| Remote surfaces | iOS / Android app (`mobile/`), browser remote, IM bridges, and Local API / MCP—all controlling the user's running host team |
 
-Both forms run the same `ds-bot` plugin. The point of the app is that DS Bot controls its own profile and interface, free of the limits of DSH's general interface and global settings (see the [DSH concessions](plans/2026-10-13-dsh-concessions.md)).
+Every form runs the same `ds-bot` core. The desktop app owns its profile and interface directly, keeping DSH strictly as the underlying engine (remaining engine/plugin-mode limits are tracked in [DSH concessions](plans/2026-10-13-dsh-concessions.md)).
 
 ## Ten core requirements
 
-1. **Built on DSH, independent of each other, one continuous chat per Bot.** Every Bot is built on DSH, independent of the others, and always has one continuous conversation (including Bots backed by a local agent CLI): no session list, no manual session switching, no manual new-session button, and no parallel sessions inside one Bot. When context fills up, DS Bot moves to a fresh part automatically while earlier history stays continuously readable and searchable. Slow shell commands continue as DSH native background jobs so quick turns stay responsive; parallel multi-step work comes from multiple Bots working together, never from splitting one Bot into multiple sessions.
+1. **Built on DSH, independent of each other, one continuous chat per Bot.** Every Bot is built on DSH, independent of the others, and always has one continuous conversation (including Bots backed by a local agent CLI): no session list, no manual session switching, and no parallel sessions inside one Bot (users can type `/new-part` when idle for a clean part inside the same continuous conversation). When context fills up, DS Bot moves to a fresh part automatically while earlier history stays continuously readable and searchable. Slow shell commands continue as DSH native background jobs so quick turns stay responsive; parallel multi-step work comes from multiple Bots working together, never from splitting one Bot into multiple sessions.
 2. **Reliable.** Bots work reliably: they stay aligned with the goal, act on evidence, stay inside their task, and their results can be checked. After long work, an idle-time review can propose reusable skills or project rules; the user approves changes before they are saved.
 3. **Memory and persistence.** Bots keep working over time, that is, they have a long-term memory. A Bot can read the other public Bots' memories but not change them (only a Main Bot can change another public Bot's memory). Private memory stays with its Bot and the user. A Bot manages its own memory, and the user can manage each Bot's memory too. A group chat shares one memory among its members.
 4. **Levels of rights.** A Main Bot has the highest rights: it creates and changes other Bots. Other Bots can change themselves but not other Bots, and only the user deletes a Bot. There can be more than one Main Bot. Bots can call on each other subject to privacy and approval checks.
@@ -32,7 +33,7 @@ Both forms run the same `ds-bot` plugin. The point of the app is that DS Bot con
 
 ## Principles for trade-offs
 
-- **Correct Bot behavior comes first.** Where a DSH mode or limit does not fit Bots, DS Bot does not pile up complexity to stay compatible. Concessions that cannot be avoided go into the [DSH concessions](plans/2026-10-13-dsh-concessions.md), to be removed once the app controls its own profile.
+- **Correct Bot behavior comes first.** Where a DSH mode or limit does not fit Bots, DS Bot does not pile up complexity to stay compatible. Remaining engine or plugin-mode concessions are tracked in [DSH concessions](plans/2026-10-13-dsh-concessions.md) and retired as upstream or DS Bot ownership closes them.
 - **Data stays on the user's computer.** Teams, chats and memory live in DS Bot's data folder on the user's computer.
 - **Done means checked.** Behavior is covered by tests; interface changes are looked at for real.
 

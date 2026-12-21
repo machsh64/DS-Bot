@@ -626,7 +626,7 @@ test('Fix #2 & #3: Classic Chinese slash aliases (/计划, /压缩, /权限, /�
     assert.equal(recordedFeedback.length, 1)
     assert.equal(recordedFeedback[0][0], 'classic-1')
     assert.equal(recordedFeedback[0][1].text, 'Great experience')
-    const leavingBackdrop = all(tree, n => typeof n.props?.className === 'string' && n.props.className.split(/\s+/).includes('dsb-fb-backdrop') && n.props?.['data-leaving'] !== undefined)
+    const leavingBackdrop = all(tree, n => n.props?.['data-bt-dialog-mask'] !== undefined && n.props?.['data-leaving'] !== undefined)
     assert.equal(leavingBackdrop.length, 1, 'feedback dialog transitions to closing state after submit')
   } finally {
     classic.unmount()
@@ -747,6 +747,98 @@ test('Fix #4: Directory drop guard, image count/total-bytes limits, and binary X
   )
   assert.deepEqual(fallbackCalls, ['note.txt'])
   assert.deepEqual(plain(staged.files), ['fallback-1'])
+
+  // 5. uploadAttachment aborts a stalled XHR after stallTimeoutMs and classifies as retryable transport failure.
+  let stalledAborted = false
+  sandbox.XMLHttpRequest = class StalledXHR {
+    constructor() { this.upload = {} }
+    open() {}
+    setRequestHeader() {}
+    send() {}
+    abort() { stalledAborted = true; this.onabort?.() }
+  }
+  await assert.rejects(
+    () => uploadAttachment(regularFile, { isImage: true, mediaType: 'image/png', name: 'stuck.png', stallTimeoutMs: 35 }),
+    (err) => err?.code === 'bot/network' && err?.transport === true && err?.timeout === true && err?.phase === 'not-delivered',
+  )
+  assert.equal(stalledAborted, true, 'stalled upload must abort underlying XHR')
+
+  // 6. Forward progress resets the stall watchdog so slow-but-advancing uploads finish cleanly.
+  sandbox.XMLHttpRequest = class SlowAdvancingXHR {
+    constructor() { this.upload = {} }
+    open() {}
+    setRequestHeader() {}
+    send() {
+      setTimeout(() => { this.upload.onprogress?.({ lengthComputable: true, loaded: 40, total: 100 }) }, 20)
+      setTimeout(() => { this.upload.onprogress?.({ lengthComputable: true, loaded: 80, total: 100 }) }, 40)
+      setTimeout(() => {
+        this.status = 200
+        this.responseText = JSON.stringify({ ok: true, value: { id: 'slow-ok-1' } })
+        this.onload?.()
+      }, 60)
+    }
+    abort() { this.onabort?.() }
+  }
+  const slowUploaded = await uploadAttachment(regularFile, { isImage: true, mediaType: 'image/png', name: 'slow.png', stallTimeoutMs: 45 })
+  assert.equal(slowUploaded.id, 'slow-ok-1')
+
+  // 7. Unsolicited xhr.onabort (without caller signal abort) rejects as retryable bot/network instead of AbortError;
+  //    explicit caller signal abort still rejects as AbortError.
+  sandbox.XMLHttpRequest = class UnsolicitedAbortXHR {
+    constructor() { this.upload = {} }
+    open() {}
+    setRequestHeader() {}
+    send() { setTimeout(() => { this.onabort?.() }, 5) }
+    abort() { this.onabort?.() }
+  }
+  await assert.rejects(
+    () => uploadAttachment(regularFile, { isImage: true, mediaType: 'image/png', name: 'drop.png', stallTimeoutMs: 200 }),
+    (err) => err?.code === 'bot/network' && err?.transport === true && err?.name !== 'AbortError',
+  )
+  const callerAc = new AbortController()
+  sandbox.XMLHttpRequest = class CallerAbortXHR {
+    constructor() { this.upload = {} }
+    open() {}
+    setRequestHeader() {}
+    send() {}
+    abort() { this.onabort?.() }
+  }
+  const callerPromise = uploadAttachment(regularFile, { isImage: true, mediaType: 'image/png', name: 'cancel.png', signal: callerAc.signal, stallTimeoutMs: 200 })
+  callerAc.abort()
+  await assert.rejects(() => callerPromise, (err) => err?.name === 'AbortError')
+
+  // 8. After upload.onload fires (body completely transmitted), watchdog extends to responseTimeoutMs
+  //    so slow host staging completes cleanly, and X-Upload-Idempotency-Key header is forwarded.
+  let capturedHeaders = null
+  sandbox.XMLHttpRequest = class SlowResponseXHR {
+    constructor() { this.upload = {}; this.headers = {} }
+    open() {}
+    setRequestHeader(k, v) { this.headers[k] = v }
+    send() {
+      capturedHeaders = this.headers
+      setTimeout(() => {
+        this.upload.onprogress?.({ lengthComputable: true, loaded: 100, total: 100 })
+        this.upload.onload?.()
+      }, 15)
+      // Host replies at 75ms: longer than stallTimeoutMs (40ms) but within responseTimeoutMs (140ms).
+      setTimeout(() => {
+        this.status = 200
+        this.responseText = JSON.stringify({ ok: true, value: { id: 'slow-stage-ok' } })
+        this.onload?.()
+      }, 75)
+    }
+    abort() { this.onabort?.() }
+  }
+  const slowStageUploaded = await uploadAttachment(regularFile, {
+    isImage: true,
+    mediaType: 'image/png',
+    name: 'slow-stage.png',
+    idempotencyKey: 'idem-key-123',
+    stallTimeoutMs: 40,
+    responseTimeoutMs: 140,
+  })
+  assert.equal(slowStageUploaded.id, 'slow-stage-ok')
+  assert.equal(capturedHeaders['X-Upload-Idempotency-Key'], 'idem-key-123')
 })
 
 test('Fix #5: TodoIslandPod, ClassicGoalIslandPod, and ContextMeter render and handle actions', async () => {

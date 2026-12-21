@@ -1,58 +1,101 @@
 // Host-side read-only detection, quarantine, and recovery guidance for corrupt DSH v4
-// session logs (#2649, #2666).
+// session logs (#2649, #2666, #3093).
 //
 // Strictly respects DSH's documented public APIs: resolves log paths via
-// `ctx.sessionPersistence.stat(sessionId)` (falling back to DSH's own `(raw log: ...)`
-// error annotation) and performs read-only fail-all inspection via `session-log-repair.js`.
+// `ctx.sessionPersistence.stat(sessionId)` (falling back only to DSH's own `(raw log: ...)`
+// error annotation on host-side errors — never client-supplied strings) and performs
+// read-only fail-all inspection via `session-log-repair.js`.
 // Never mutates, deletes, or overwrites DSH-owned session files or private caches.
+import {
+  buildSessionRecoveryCommands,
+  isCorruptSessionError,
+} from '../shared/session-corruption.js'
 import {
   extractRawLogPath,
   inspectSessionLogFile,
-  isCorruptSessionError,
   summarizeViolations,
 } from './session-log-repair.js'
 import { serviceOf } from './services.js'
 
 const GUIDANCE_MARKER = 'ds-bot repair-session'
+const SESSION_ID_RE = /^[\w-]{1,128}$/
+const UNVERIFIED_REASON = 'Structural check found no known pattern, but DeepSeek Harness could not open this session. Run the strict check command offline to inspect the exact format error.'
 
-function quotePath(filePath) {
-  return `"${String(filePath).replaceAll('"', '\\"')}"`
-}
-
-function buildCommands(logPath) {
-  if (typeof logPath !== 'string' || logPath.length === 0) {
-    return {
-      checkCommand: 'ds-bot repair-session --check <session.v4.jsonl.zstd>',
-      recoveryCommand: 'ds-bot repair-session <session.v4.jsonl.zstd> <session.v4.jsonl.zstd>.repaired',
-    }
-  }
-  return {
-    checkCommand: `ds-bot repair-session --check ${quotePath(logPath)}`,
-    recoveryCommand: `ds-bot repair-session ${quotePath(logPath)} ${quotePath(`${logPath}.repaired`)}`,
-  }
-}
-
-function buildGuidance({ logPath, status, repairable, violationSummary, checkCommand, recoveryCommand }) {
+function buildGuidance({ logPath, status, repairable, violationSummary, checkCommand, repairCommand }) {
   const detail = violationSummary && violationSummary !== 'none' ? ` (${violationSummary})` : ''
   if (repairable) {
-    return `Session log is corrupt${detail} and quarantined read-only; original data was not modified. Quit DS Bot, keep a backup of ${logPath ?? 'the session log'}, and run: ${recoveryCommand} (or inspect all violations with: ${checkCommand}).`
+    return `Session log is corrupt${detail} and quarantined read-only; original data was not modified. Quit DS Bot and any DSH instances using the same data folder, keep a backup of ${logPath ?? 'the session log'}, and run: ${repairCommand} (or inspect all violations with: ${checkCommand}).`
   }
-  if (status === 'unrepairable' || status === 'parse-error') {
-    return `Session log is corrupt${detail} and quarantined read-only; original data was not modified. Inspect all violations with: ${checkCommand}.`
+  if (status === 'unrepairable' || status === 'parse-error' || status === 'unverified') {
+    return `Session log is corrupt${detail} and quarantined read-only; original data was not modified. Quit DS Bot and inspect all violations with: ${checkCommand}.`
   }
-  return `Session log is corrupt${detail} and quarantined read-only; original data was not modified. Run ${checkCommand} or ${recoveryCommand} offline after quitting DS Bot.`
+  return `Session log is corrupt${detail} and quarantined read-only; original data was not modified. Quit DS Bot and run ${checkCommand} or ${repairCommand} offline.`
+}
+
+function sameRecord(a, b) {
+  if (a === b) return true
+  if (!a || !b) return false
+  return a.sessionId === b.sessionId
+    && a.logPath === b.logPath
+    && a.status === b.status
+    && a.repairable === b.repairable
+    && a.strategy === b.strategy
+    && a.violationSummary === b.violationSummary
+    && a.reason === b.reason
+    && a.checkCommand === b.checkCommand
+    && a.repairCommand === b.repairCommand
+    && a.recoveryCommand === b.recoveryCommand
+    && a.shell === b.shell
+    && a.violations?.length === b.violations?.length
+}
+
+function summarizeRecordForClient(record) {
+  if (!record) return null
+  return {
+    sessionId: record.sessionId,
+    detectedAt: record.detectedAt,
+    ...(record.logPath === undefined ? {} : { logPath: record.logPath }),
+    status: record.status,
+    repairable: record.repairable,
+    ...(record.strategy === undefined ? {} : { strategy: record.strategy }),
+    ...(record.reason === undefined ? {} : { reason: record.reason }),
+    movedBlocks: record.movedBlocks,
+    rehomedToolResults: record.rehomedToolResults,
+    droppedOrphanToolResults: record.droppedOrphanToolResults,
+    repairedUnresolvedToolCalls: record.repairedUnresolvedToolCalls,
+    violationCount: Array.isArray(record.violations) ? record.violations.length : 0,
+    violationSummary: record.violationSummary,
+    shell: record.shell,
+    hasPath: record.hasPath,
+    checkCommand: record.checkCommand,
+    repairCommand: record.repairCommand,
+    recoveryCommand: record.recoveryCommand,
+    docsUrl: record.docsUrl,
+    guidance: record.guidance,
+  }
 }
 
 export function install(rt) {
   const { ctx } = rt
   const quarantined = new Map()
+  // Track in-flight inspections paired with their generation so a `clearCorruptSession`
+  // triggered by a successful DSH read always invalidates older slow checks.
   const inFlight = new Map()
+  const generations = new Map()
   let disposed = false
+
+  const generationOf = sessionId => generations.get(sessionId) ?? 0
+  const bumpGeneration = (sessionId) => {
+    const next = generationOf(sessionId) + 1
+    generations.set(sessionId, next)
+    return next
+  }
 
   ctx.effect?.(() => () => {
     disposed = true
     inFlight.clear()
     quarantined.clear()
+    generations.clear()
   }, 'ds-bot: session recovery')
 
   async function resolveLogPath(sessionId, error) {
@@ -64,22 +107,25 @@ export function install(rt) {
           return snapshot.location.path
         }
       } catch {
-        // Fall back to the path reported in DSH's own corruption error.
+        // Fall back to the path reported in DSH's own host-side corruption error.
       }
     }
-    return extractRawLogPath(error)
+    return error === undefined ? undefined : extractRawLogPath(error)
   }
 
-  async function noteCorruptSession(sessionId, error) {
-    if (disposed || typeof sessionId !== 'string' || sessionId === '') return undefined
-    const existing = inFlight.get(sessionId)
-    if (existing !== undefined) return existing
+  async function inspectAndRecord(sessionId, error, { publish = true, preInspected } = {}) {
+    if (disposed || typeof sessionId !== 'string' || !SESSION_ID_RE.test(sessionId)) return undefined
+    const gen = generationOf(sessionId)
+    const active = inFlight.get(sessionId)
+    if (active !== undefined && active.gen === gen) return active.promise
 
-    const run = (async () => {
+    const promise = (async () => {
       const prior = quarantined.get(sessionId)
-      const logPath = await resolveLogPath(sessionId, error)
-      let inspection
-      if (typeof logPath === 'string' && logPath.length > 0) {
+      const logPath = preInspected !== undefined ? preInspected.logPath : await resolveLogPath(sessionId, error)
+      if (disposed || generationOf(sessionId) !== gen) return undefined
+
+      let inspection = preInspected?.inspection
+      if (inspection === undefined && typeof logPath === 'string' && logPath.length > 0) {
         try {
           inspection = await inspectSessionLogFile(logPath)
         } catch (inspectError) {
@@ -90,38 +136,58 @@ export function install(rt) {
             reason: detail,
           }
         }
+        if (disposed || generationOf(sessionId) !== gen) return undefined
       }
+
+      // Structural inspection is narrower than DSH's strict format catalog validator.
+      // When DSH failed to open a session yet structural inspection reports `ok`, never
+      // mark it healthy or clear quarantine — report `unverified` so the user runs the
+      // strict offline `--check` command against DSH's catalog.
+      const rawStatus = inspection?.status ?? 'unknown'
+      const unverified = rawStatus === 'ok'
+      const status = unverified ? 'unverified' : rawStatus
       const violations = Array.isArray(inspection?.violations) ? inspection.violations : []
       const violationSummary = summarizeViolations(violations)
-      const repairable = inspection?.status === 'repairable'
-      const status = inspection?.status ?? 'unknown'
-      const { checkCommand, recoveryCommand } = buildCommands(logPath)
+      const repairable = status === 'repairable'
+      const reason = unverified
+        ? UNVERIFIED_REASON
+        : (typeof inspection?.reason === 'string' && inspection.reason.length > 0 ? inspection.reason : undefined)
+      const commands = buildSessionRecoveryCommands(logPath, { platform: process.platform })
       const guidance = buildGuidance({
         logPath,
         status,
         repairable,
         violationSummary,
-        checkCommand,
-        recoveryCommand,
+        checkCommand: commands.checkCommand,
+        repairCommand: commands.repairCommand,
       })
+
       const record = {
         sessionId,
         detectedAt: prior?.detectedAt ?? Date.now(),
-        errorMessage: String(error?.message ?? error ?? 'Session log is corrupt'),
+        errorMessage: String(error?.message ?? error ?? prior?.errorMessage ?? 'Session log is corrupt'),
         ...(logPath === undefined ? {} : { logPath }),
         status,
         repairable,
-        ...(inspection?.strategy === undefined ? {} : { strategy: inspection.strategy }),
-        movedBlocks: inspection?.movedBlocks ?? 0,
-        rehomedToolResults: inspection?.rehomedToolResults ?? 0,
-        droppedOrphanToolResults: inspection?.droppedOrphanToolResults ?? 0,
-        repairedUnresolvedToolCalls: inspection?.repairedUnresolvedToolCalls ?? 0,
+        ...(repairable && inspection?.strategy !== undefined ? { strategy: inspection.strategy } : {}),
+        ...(reason === undefined ? {} : { reason }),
+        movedBlocks: repairable ? (inspection?.movedBlocks ?? 0) : 0,
+        rehomedToolResults: repairable ? (inspection?.rehomedToolResults ?? 0) : 0,
+        droppedOrphanToolResults: repairable ? (inspection?.droppedOrphanToolResults ?? 0) : 0,
+        repairedUnresolvedToolCalls: repairable ? (inspection?.repairedUnresolvedToolCalls ?? 0) : 0,
         violations,
         violationSummary,
-        checkCommand,
-        recoveryCommand,
+        shell: commands.shell,
+        hasPath: commands.hasPath,
+        checkCommand: commands.checkCommand,
+        repairCommand: commands.repairCommand,
+        recoveryCommand: commands.recoveryCommand,
+        docsUrl: commands.docsUrl,
         guidance,
       }
+
+      if (disposed || generationOf(sessionId) !== gen) return undefined
+      const changed = !sameRecord(prior, record)
       quarantined.set(sessionId, record)
       if (prior === undefined) {
         rt.warn?.(
@@ -133,15 +199,64 @@ export function install(rt) {
           guidance,
         )
       }
+      if (publish && changed) rt.publishLocalFeed?.('live', {})
       return record
     })()
 
-    inFlight.set(sessionId, run)
+    const entry = { gen, promise }
+    inFlight.set(sessionId, entry)
     try {
-      return await run
+      return await promise
     } finally {
-      if (inFlight.get(sessionId) === run) inFlight.delete(sessionId)
+      if (inFlight.get(sessionId) === entry) inFlight.delete(sessionId)
     }
+  }
+
+  async function noteCorruptSession(sessionId, error, options) {
+    return inspectAndRecord(sessionId, error, options)
+  }
+
+  // On-demand host inspection requested by a local window (e.g. DSH Desktop plugin mode)
+  // when DSH's client session store reports a corrupt open error. Never accepts a file path
+  // or error text from the client, and never quarantines a healthy or missing session:
+  // without an existing quarantine record, first verifies host-side DSH corruption via a
+  // passive cold-safe `sessionController.events` read (falling back to structural violations
+  // only when `sessionController.events` is absent).
+  async function inspectCorruptSession(sessionId) {
+    if (disposed || typeof sessionId !== 'string' || !SESSION_ID_RE.test(sessionId)) return undefined
+    const existing = quarantined.get(sessionId)
+    if (existing !== undefined) return existing
+
+    const gen = generationOf(sessionId)
+    const controller = serviceOf(ctx, 'sessionController')
+    if (typeof controller?.events === 'function') {
+      try {
+        await controller.events({ address: { kind: 'session', sessionId }, maxMessages: 1 })
+        if (!disposed && generationOf(sessionId) === gen) clearCorruptSession(sessionId)
+        return undefined
+      } catch (probeError) {
+        if (disposed || generationOf(sessionId) !== gen) return undefined
+        if (!isCorruptSessionError(probeError)) return undefined
+        return inspectAndRecord(sessionId, probeError, { publish: true })
+      }
+    }
+
+    const logPath = await resolveLogPath(sessionId)
+    if (disposed || generationOf(sessionId) !== gen || typeof logPath !== 'string' || logPath.length === 0) {
+      return undefined
+    }
+    let inspection
+    try {
+      inspection = await inspectSessionLogFile(logPath)
+    } catch {
+      return undefined
+    }
+    if (disposed || generationOf(sessionId) !== gen) return undefined
+    const explicitCorrupt = inspection?.status === 'repairable'
+      || inspection?.status === 'unrepairable'
+      || inspection?.status === 'parse-error'
+    if (!explicitCorrupt) return undefined
+    return inspectAndRecord(sessionId, undefined, { publish: true, preInspected: { logPath, inspection } })
   }
 
   async function decorateCorruptSessionError(sessionId, error) {
@@ -159,15 +274,53 @@ export function install(rt) {
   }
 
   function clearCorruptSession(sessionId) {
-    if (typeof sessionId === 'string' && sessionId !== '') quarantined.delete(sessionId)
+    if (typeof sessionId !== 'string' || sessionId === '') return
+    bumpGeneration(sessionId)
+    inFlight.delete(sessionId)
+    if (quarantined.delete(sessionId)) {
+      rt.publishLocalFeed?.('live', {})
+    }
+  }
+
+  function corruptSessionsView() {
+    const out = {}
+    for (const [sessionId, record] of quarantined.entries()) {
+      out[sessionId] = summarizeRecordForClient(record)
+    }
+    return out
   }
 
   Object.assign(rt, {
     isCorruptSessionError,
     noteCorruptSession,
+    inspectCorruptSession,
     decorateCorruptSessionError,
     clearCorruptSession,
     corruptSessionOf: sessionId => quarantined.get(sessionId),
     corruptSessions: () => [...quarantined.values()],
+    corruptSessionsView,
   })
+}
+
+export function sessionRecoveryRoutes(rt) {
+  return {
+    'session-recovery': {
+      readOnly: true,
+      handler: async ({ body, remote }) => {
+        if (remote) {
+          throw Object.assign(new Error('Session recovery is only available on this computer'), { code: 'bot/refused' })
+        }
+        const sessionId = typeof body?.sessionId === 'string' ? body.sessionId.trim() : ''
+        if (!SESSION_ID_RE.test(sessionId)) {
+          throw Object.assign(new Error('A valid Session id is needed'), { code: 'bot/invalid' })
+        }
+        await rt.load?.()
+        const record = await rt.inspectCorruptSession?.(sessionId)
+        return {
+          sessionId,
+          record: summarizeRecordForClient(record),
+        }
+      },
+    },
+  }
 }

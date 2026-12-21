@@ -10,4 +10,10 @@
 export const submitProps = (sends: boolean): { returnKeyType: 'send' | 'default'; submitBehavior: 'submit' | 'newline' } =>
   sends ? { returnKeyType: 'send', submitBehavior: 'submit' } : { returnKeyType: 'default', submitBehavior: 'newline' }
 
-export const enterHandler = (_sends: boolean, _send: () => void): undefined => undefined
+export const enterHandler = (
+  _sends: boolean,
+  _send: () => void,
+  _onPickerEnter?: () => void,
+  _awaitEnterRelease?: boolean | (() => boolean),
+  _onPickerEscape?: () => void,
+): undefined => undefined

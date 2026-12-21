@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { Context } from '@deepseek-ai/cordis'
+import { Context, Service } from '@deepseek-ai/cordis'
 import { createScope } from '@deepseek-ai/dsh-scope'
 import { install as installSessionLifecycle } from '../src/host/session-lifecycle.js'
 import { install as installTools } from '../src/host/tools.js'
@@ -592,6 +592,191 @@ test('bot-code-mode disposes native fallback fiber when an archived Agent is rel
   assert.equal(toolsService.selectExecutor(fakeAgent), fakeFallbackExec, 'reloaded code-mode instance still restores native executor on unarchive')
 })
 
+test('bot-code-mode cold-session unarchiving on a Cordis child plugin without agents inject completes with zero warnings', async (t) => {
+  const root = new Context()
+  t.after(() => root.fiber.dispose())
+
+  const executors = new Map()
+  const liveAgents = new Map()
+  const fakeFallbackExec = { kind: 'native-fallback' }
+
+  class FakeTools extends Service {
+    constructor(ctx) {
+      super(ctx, 'tools', true)
+    }
+    setExecutor() {
+      return () => {}
+    }
+    selectExecutor(key) {
+      if (!executors.has(key)) throw new Error('no executor')
+      return executors.get(key)
+    }
+  }
+  class FakeSystemPrompt extends Service {
+    constructor(ctx) {
+      super(ctx, 'systemPrompt', true)
+    }
+  }
+  class FakeAgents extends Service {
+    constructor(ctx) {
+      super(ctx, 'agents', true)
+    }
+    get(id) {
+      return liveAgents.get(id)
+    }
+    list() {
+      return [...liveAgents.values()]
+    }
+  }
+
+  await root.plugin(FakeTools)
+  await root.plugin(FakeSystemPrompt)
+  await root.plugin(FakeAgents)
+
+  const warnings = []
+  const rt = {
+    ctx: root,
+    chatOwners: new Map(),
+    groupOwners: new Map(),
+    roomOwners: new Map(),
+    agentOf: () => undefined,
+    isBotSession: () => false,
+    onSaved: () => () => {},
+    warn: (...args) => warnings.push(args),
+  }
+  installSessionLifecycle(rt)
+
+  const fakePlugin = {
+    apply: () => {},
+    createFallbackExecutor: () => fakeFallbackExec,
+  }
+  const childFiber = root.plugin({
+    name: 'ds-bot-code-mode-scopes',
+    inject: ['tools', 'systemPrompt'],
+    apply(child) {
+      installBotCodeMode(rt, { ctx: child, plugin: fakePlugin, config: {} })
+    },
+  })
+  await childFiber
+  t.after(() => childFiber.dispose())
+
+  await root.parallel('workspace/session-unarchiving', { sessionId: 'cold-sess-1' })
+  assert.deepEqual(warnings, [], 'cold unarchiving must not warn or throw on uninjected agents')
+
+  const liveAgent = { id: 'live-sess-1', session: { id: 'live-sess-1' } }
+  const agentScope = createScope(root, liveAgent)
+  t.after(() => agentScope.dispose())
+  const origPlugin = agentScope.ctx.plugin.bind(agentScope.ctx)
+  agentScope.ctx.plugin = (pluginObj) => {
+    if (pluginObj?.name === 'ds-bot-code-mode-fallback') {
+      const child = {
+        tools: {
+          setExecutor(exec) {
+            executors.set(liveAgent, exec)
+            return () => {
+              if (executors.get(liveAgent) === exec) executors.delete(liveAgent)
+            }
+          },
+        },
+      }
+      const fiber = Promise.resolve().then(() => pluginObj.apply(child))
+      fiber.dispose = async () => {}
+      return fiber
+    }
+    return origPlugin(pluginObj)
+  }
+  liveAgent.ctx = agentScope.ctx
+  liveAgents.set('live-sess-1', liveAgent)
+
+  await root.parallel('workspace/session-unarchiving', { sessionId: 'live-sess-1' })
+  assert.equal(root.get('tools').selectExecutor(liveAgent), fakeFallbackExec)
+  assert.deepEqual(warnings, [])
+})
+
+test('bot-code-mode llm/stream passes through without throwing when llm is uninjected or disposed on scopeCtx', async (t) => {
+  const root = new Context()
+  t.after(() => root.fiber.dispose())
+
+  const seenRequests = []
+  class FakeTools extends Service {
+    constructor(ctx) {
+      super(ctx, 'tools', true)
+    }
+  }
+  class FakeSystemPrompt extends Service {
+    constructor(ctx) {
+      super(ctx, 'systemPrompt', true)
+    }
+  }
+  class FakeLlm extends Service {
+    constructor(ctx) {
+      super(ctx, 'llm', true)
+    }
+    stream(options) {
+      return root.waterfall(this, 'llm/stream', options, () => {
+        seenRequests.push(options)
+        return (async function* () {
+          yield { type: 'finish', reason: { kind: 'stop' } }
+        })()
+      })
+    }
+  }
+
+  await root.plugin(FakeTools)
+  await root.plugin(FakeSystemPrompt)
+  const llmFiber = root.plugin(FakeLlm)
+  await llmFiber
+
+  const sessionEvents = [
+    { seq: 0, type: 'tool/ptc-dispatch-start', data: { rootCallId: 'rc-1', parentCallId: 'rc-1', subCallId: 'rc-1:ptc:1', name: 'read', arguments: { path: 'a.txt' } } },
+    { seq: 1, type: 'tool/ptc-dispatch', data: { rootCallId: 'rc-1', parentCallId: 'rc-1', subCallId: 'rc-1:ptc:1', name: 'read', arguments: { path: 'a.txt' }, isError: false, content: [{ type: 'text', text: 'ok' }] } },
+  ]
+  const session = { id: 'bot-off-1', seq: sessionEvents.length, eventAt: seq => sessionEvents[seq] }
+  root.provide('sessions', { get: id => (id === 'bot-off-1' ? session : undefined) })
+
+  const rt = {
+    ctx: root,
+    isBotSession: id => id === 'bot-off-1',
+    selfOf: id => id,
+    botOf: id => (id === 'bot-off-1' ? { id: 'bot-off-1', codeMode: 'off' } : undefined),
+    onSaved: () => () => {},
+    warn: () => {},
+  }
+
+  const childFiber = root.plugin({
+    name: 'ds-bot-code-mode-scopes',
+    inject: ['tools', 'systemPrompt'],
+    apply(child) {
+      installBotCodeMode(rt, { ctx: child, plugin: { apply: () => {} }, config: {}, defaultEnabled: false })
+    },
+  })
+  await childFiber
+  t.after(() => childFiber.dispose())
+
+  const scriptMessages = [
+    { role: 'user', content: [{ type: 'text', text: 'check' }] },
+    { role: 'assistant', content: [{ type: 'tool-call', id: 'rc-1', name: 'run_code', arguments: '{}' }] },
+    { role: 'tool', toolCallId: 'rc-1', content: [{ type: 'text', text: '[Script completed]' }] },
+  ]
+  const chunks = []
+  for await (const chunk of root.get('llm').stream({ sessionId: 'bot-off-1', messages: scriptMessages, tools: [{ name: 'read' }] })) {
+    chunks.push(chunk)
+  }
+  assert.ok(chunks.length > 0)
+  assert.equal(seenRequests.length, 1)
+  assert.notStrictEqual(seenRequests[0].messages, scriptMessages, 'active llm service still projects off-mode history')
+
+  await llmFiber.dispose()
+
+  const sentinel = Symbol('passthrough')
+  const result = root.waterfall(
+    'llm/stream',
+    { sessionId: 'bot-off-1', messages: scriptMessages, tools: [{ name: 'read' }] },
+    () => sentinel,
+  )
+  assert.equal(result, sentinel, 'disposed/uninjected llm must pass through to next() without throwing')
+})
+
 test('session-lifecycle tracks async teardown barrier and drains it during workspace/session-unarchiving', async (t) => {
   const root = new Context()
   t.after(() => root.fiber.dispose())
@@ -712,7 +897,15 @@ test('computer/index.js restores masking on unarchive and allows fresh Agent aft
     },
   })
   ctx.tools = ctx.get('tools')
-  ctx.plugin = () => ({ await: async () => {}, dispose: async () => {} })
+  // The provider mount registers its seat on the registry, as the real provider
+  // does: ownership verification binds mountedByUs to the live fiber plus this
+  // seat name, so a mount that never registers governs nobody. The provider
+  // mount is the one carrying a config object; the registry mount carries none.
+  ctx.plugin = (module, config) => {
+    const computerUse = ctx.get('computerUse')
+    if (config !== undefined && computerUse) computerUse.providerName = 'fake-provider'
+    return { await: async () => {}, dispose: async () => {} }
+  }
 
   const rt = {
     ctx,

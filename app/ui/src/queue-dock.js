@@ -8,6 +8,10 @@ import { UserMessageText } from './user-text.js'
 
 export { queueRowText }
 
+const isRowHidden = (row, ids) => Boolean(
+  ids && row && ((typeof row.id === 'string' && ids.has(row.id)) || (row.source?.rpcId && ids.has(row.source.rpcId))),
+)
+
 const EMPTY_ROWS = Object.freeze([])
 
 function normalizeQueuePreviewText(raw, facts) {
@@ -20,17 +24,19 @@ function normalizeQueuePreviewText(raw, facts) {
 export function DesktopQueueDock({
   sessionId,
   running = false,
+  canSendIdle = true,
   readOnly = false,
   useSessionQueues,
   pendingQueue = EMPTY_ROWS,
+  hiddenQueueIds = null,
   actions,
   onWithdraw,
   classic = false,
 }) {
   const rawQueue = useSessionQueues?.(map => map?.[sessionId] ?? EMPTY_ROWS) ?? EMPTY_ROWS
   const queue = useMemo(
-    () => rawQueue.filter(row => row && typeof row.id === 'string' && OWN_QUEUE_KINDS.has(row.source?.kind)),
-    [rawQueue],
+    () => rawQueue.filter(row => row && typeof row.id === 'string' && OWN_QUEUE_KINDS.has(row.source?.kind) && !isRowHidden(row, hiddenQueueIds)),
+    [rawQueue, hiddenQueueIds],
   )
 
   const updateQueue = useCallback(async (itemId, action) => {
@@ -66,6 +72,7 @@ export function DesktopQueueDock({
     queue,
     pendingQueue,
     running,
+    canSendIdle,
     queueMutable: !readOnly,
     updateQueue,
     loadImage,

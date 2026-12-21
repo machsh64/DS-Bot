@@ -79,6 +79,7 @@ const DEFAULT_CORE_TOOLS = [
   'note_bot',
   'list_bots',
   'post_to_group',
+  'present',
   'read_group_chat',
   'group_task',
   'bot_recall',
@@ -234,6 +235,9 @@ export class LoopbackMcp {
     this.closed = false
     this.detached = false
     this.bindingEpoch = 0
+    this.admissionEpoch = 0
+    this.admissionClosedReason = undefined
+    this.lastAdmissionCloseReason = undefined
     this.lastServedToolSig = undefined
     this.server = createServer((request, response) => void this.serve(request, response).catch(() => {
       try {
@@ -282,6 +286,31 @@ export class LoopbackMcp {
     return notified
   }
 
+  // Invalidates every in-flight HTTP request whose headers arrived before
+  // cancellation and blocks new tools/call admission until openAdmission().
+  closeAdmission(reason = 'the turn was stopped') {
+    this.admissionEpoch += 1
+    this.admissionClosedReason = String(reason ?? 'the turn was stopped')
+    this.lastAdmissionCloseReason = this.admissionClosedReason
+    return this.admissionEpoch
+  }
+
+  // Opens a fresh admission epoch for the replacement prompt. Requests
+  // captured in an earlier (pre-cancel or closed) epoch stay rejected.
+  openAdmission() {
+    this.admissionEpoch += 1
+    this.admissionClosedReason = undefined
+    return this.admissionEpoch
+  }
+
+  admissionError(epoch) {
+    if (this.admissionClosedReason !== undefined || epoch !== this.admissionEpoch) {
+      const reason = this.admissionClosedReason ?? this.lastAdmissionCloseReason ?? 'the turn was stopped'
+      return { isError: true, text: `${reason}. This tool call belongs to the cancelled turn and was not run; the replacement prompt starts over.` }
+    }
+    return undefined
+  }
+
   // Detaches the loopback server from an idle live session while keeping its
   // listener, bearer token, and open SSE streams alive for a shared CLI process.
   detach() {
@@ -293,6 +322,9 @@ export class LoopbackMcp {
       snapshot = []
     }
     this.bindingEpoch += 1
+    this.admissionEpoch += 1
+    this.admissionClosedReason = undefined
+    this.lastAdmissionCloseReason = undefined
     this.detached = true
     this.onToolsListed = undefined
     this.onStreamsEmpty = undefined
@@ -306,6 +338,9 @@ export class LoopbackMcp {
   rebind(tools, onCall, { onToolsListed, onStreamsEmpty, onCallClosed, schemaBudget, coreTools } = {}) {
     if (this.closed) return
     this.bindingEpoch += 1
+    this.admissionEpoch += 1
+    this.admissionClosedReason = undefined
+    this.lastAdmissionCloseReason = undefined
     this.detached = false
     this.tools = tools
     this.onCall = onCall
@@ -321,6 +356,9 @@ export class LoopbackMcp {
     this.closed = true
     this.detached = false
     this.bindingEpoch += 1
+    this.admissionEpoch += 1
+    this.admissionClosedReason = undefined
+    this.lastAdmissionCloseReason = undefined
     this.onToolsListed = undefined
     this.onStreamsEmpty = undefined
     this.onCallClosed = undefined
@@ -392,10 +430,12 @@ export class LoopbackMcp {
       return
     }
     if (request.method !== 'POST') { response.writeHead(405); response.end(); return }
-    // Capture the binding epoch before reading the body so a request that
-    // started while detached (or bound to a previous live) cannot dispatch
-    // into a newly rebound live after detach()/rebind().
+    // Capture both bindingEpoch and admissionEpoch before reading the body so a
+    // request that started while detached, bound to a previous live, or before
+    // a turn cancellation cannot dispatch into a rebound live or a replacement
+    // turn even if its body finishes streaming after admission reopens.
     const epoch = this.bindingEpoch
+    const admissionEpoch = this.admissionEpoch
     let body
     try {
       body = await readBody(request, this.maxBodyBytes, this.bodyTimeoutMs)
@@ -451,7 +491,7 @@ export class LoopbackMcp {
     }
     const toolsCall = calls.find(item => item.method === 'tools/call')
     if (toolsCall !== undefined) {
-      this.serveCall(toolsCall, response, epoch)
+      this.serveCall(toolsCall, response, epoch, admissionEpoch)
       return
     }
     const replies = calls.map(item => this.answer(item)).filter(Boolean)
@@ -585,7 +625,7 @@ export class LoopbackMcp {
 
   // tools/call answers on an SSE stream: progress notifications keep the agent
   // patient while DSH runs the call, then the result arrives on the same stream.
-  serveCall({ id, params }, response, epoch = this.bindingEpoch) {
+  serveCall({ id, params }, response, epoch = this.bindingEpoch, admissionEpoch = this.admissionEpoch) {
     const callId = `mcp-${randomUUID()}`
     const progressToken = params?._meta?.progressToken ?? callId
     const onCall = this.onCall
@@ -597,6 +637,11 @@ export class LoopbackMcp {
     }
     if (this.closed || epoch !== this.bindingEpoch) {
       respondImmediately({ isError: true, text: this.closed ? 'the session closed' : 'The session state changed while handling the request.' })
+      return
+    }
+    const gated = this.admissionError(admissionEpoch)
+    if (gated !== undefined) {
+      respondImmediately(gated)
       return
     }
 
@@ -657,7 +702,9 @@ export class LoopbackMcp {
         if (this.closed || epoch !== this.bindingEpoch) {
           return { isError: true, text: this.closed ? 'the session closed' : 'The session state changed while handling the request.' }
         }
-        return onCall({ name: targetName, arguments: targetArgs, callId })
+        const gatedNow = this.admissionError(admissionEpoch)
+        if (gatedNow !== undefined) return gatedNow
+        return onCall({ name: targetName, arguments: targetArgs, callId, admissionEpoch })
       })
       .then(entry.settle, error => entry.settle({ isError: true, text: error?.message ?? String(error) }))
   }

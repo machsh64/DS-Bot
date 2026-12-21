@@ -14,6 +14,7 @@ import { basename, dirname, isAbsolute, join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { isLoopbackHost } from '../src/host/api/auth.js'
+import { OFFLINE_REPAIR_DOCS_URL, buildOfflineRepairCommand } from '../src/shared/session-corruption.js'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const DOCTOR_BIN = join(HERE, 'ds-bot-doctor.mjs')
@@ -153,30 +154,21 @@ function offlineRepairGuidance(error, args, positional) {
   const catalog = '@deepseek-ai/dsh-session-format-catalog'
   if (error.code !== 'ERR_MODULE_NOT_FOUND' || !error.message.startsWith(`Cannot find package '${catalog}' imported from `)) return undefined
 
-  const docs = 'https://github.com/Fei-Craft/DS-Bot/blob/main/docs/known-issues.md#a-bot-session-will-not-open-toolresult-is-outside-an-open-turn-or-out-of-step-orphan-toolresult'
-  const guidance = `Quit DS Bot and any DSH instances using the same data folder. With Node.js 24 or later, open a terminal in an empty directory outside DSH and any npm project, then follow the offline npm exec instructions: ${docs}`
-  if (process.platform === 'win32') return guidance
+  const guidance = `Quit DS Bot and any DSH instances using the same data folder. With Node.js 24 or later, open a terminal in an empty directory outside DSH and any npm project, then follow the offline npm exec instructions: ${OFFLINE_REPAIR_DOCS_URL}`
   let cwd = ''
   if (!positional.every(isAbsolute)) {
     try {
-      cwd = process.cwd().replace(/\/$/u, '')
+      cwd = process.cwd().replace(/[\\/]+$/u, '')
     } catch {
       return guidance
     }
   }
-  const paths = positional.map(path => isAbsolute(path) ? path : `${cwd}/${path}`)
-  if (paths.some(path => /[\p{Cc}\p{Cf}]/u.test(path))) return guidance
-
-  const dsh = '0.2.2-rc.5'
-  const packages = ['ds-bot', '@deepseek-ai/cordis@4.1.0', ...[
-    '@deepseek-ai/dsh-error', '@deepseek-ai/dsh-scope', '@deepseek-ai/dsh-session', catalog,
-  ].map(name => `${name}@${dsh}`)]
-  const quotedPaths = paths.map(path => `'${path.replaceAll("'", "'\\''")}'`)
-  const command = [
-    'npm exec --legacy-peer-deps', ...packages.map(name => `--package=${name}`),
-    '-- ds-bot repair-session', ...args, ...quotedPaths,
-  ].join(' ')
-  return `${guidance}\nIn a POSIX shell, run:\n  ${command}`
+  const sep = process.platform === 'win32' ? '\\' : '/'
+  const paths = positional.map(path => isAbsolute(path) ? path : `${cwd}${sep}${path}`)
+  const built = buildOfflineRepairCommand({ args, paths, platform: process.platform })
+  if (built === null) return guidance
+  const label = built.shell === 'powershell' ? 'In PowerShell, run:' : 'In a POSIX shell, run:'
+  return `${guidance}\n${label}\n  ${built.command}`
 }
 
 async function apiRequest({ endpoint, token, method = 'GET', path, body, headers = {} }) {

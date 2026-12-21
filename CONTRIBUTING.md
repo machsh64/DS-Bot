@@ -31,14 +31,14 @@ Anyone on the team can do any kind of work: triage, bug fixes, features, the int
 | `fix/<issue>-<name>`, `feat/<issue>-<name>`, `docs/<name>`, `chore/<name>` | Your work. Start it from the latest `dev` | — |
 
 - Do not start a branch name with `dev/`. Git cannot create `dev/<name>` while the branch `dev` exists.
-- To bring your branch up to date, run `scripts/merge-dev.sh`: it merges `origin/dev`, and a conflict in the generated `ds-bot/client.js` is taken from dev and rebuilt (on a hotfix branch, `git merge main`). Do not rebase a pushed branch and do not force-push.
+- To bring your branch up to date, run `scripts/merge-dev.sh`: it merges `origin/dev`, takes conflicting generated `ds-bot/client.js` / `ds-bot/src/shared/release-notes-generated.js` from `dev`, and rebuilds via `npm run build` (on a hotfix branch, `git merge main`). Do not rebase a pushed branch and never force-push.
 - `main` is the default branch, so GitHub suggests `main` as the base of a new pull request. Change the base to `dev`.
 
 ### Issues
 
 1. **Triage.** Give each new issue a type, a priority and an area (see [Labels](#labels)). One priority label per issue. The steps, with a script that lists what needs triage, are in [.agents/skills/issue-triage/](.agents/skills/issue-triage/SKILL.md) (in Chinese); an AI agent can follow them as well.
    - A question (how to install, how to use): select **Convert to discussion** and move it to the Q&A category.
-   - Not enough information to find the cause: add `needs-info` and ask for exactly what is missing. Say that the issue is closed after 14 days without an answer.
+   - Not enough information to find the cause: add `needs-info` and ask for exactly what is missing. `issue-housekeeping.yml` posts a reminder after 7 days and closes the issue after 14 days without an answer.
    - A cause in DSH or in another plugin: add `upstream` and link the place where it belongs.
    - The same as an open issue: add `duplicate`, link the other issue and close this one.
 2. **Claim.** Assign the issue to yourself and write "I'll take this" in it before you start, so that two people do not work on the same thing. Do not take an issue that already has an assignee; ask in the issue first.
@@ -52,7 +52,8 @@ Anyone on the team can do any kind of work: triage, bug fixes, features, the int
 | Type | `bug` · `enhancement` · `documentation` |
 | Priority | `P0` crash, data loss or cannot use · `P1` hurts daily use · `P2` ordinary bug or feature · `P3` suggestion or narrow case |
 | Area | `area/host` server side (`index.js`, `src/host/`) · `area/client` interface (`src/client/`) · `area/group` group chats, mentions, Bot-to-Bot messages · `area/memory` memory, conversation parts, context · `area/browser` Bot browser, page reading, web search · `area/build` CI, release, scripts, test bench · `area/docs` |
-| Flow | `maintainer` waits for the maintainer · `needs-info` waits for the reporter · `upstream` the cause is in DSH or another plugin · `duplicate` · `auto-found` found by automated testing |
+| Flow | `maintainer` waits for the maintainer · `needs-info` waits for the reporter · `upstream` the cause is in DSH or another plugin · `duplicate` · `auto-found` found by automated testing · `good first issue` · `do-not-close` exempt from auto-close |
+| Release & Guard | `needs-product-ok` holds user-visible PR for product sign-off · `ui-slot-approved` maintainer sign-off for UI guard changes · `ci/full-package` opt-in packaging CI · `release/hotfix` · `release-blocker` |
 | PR Agent | `agent/antigravity` · `agent/claude-code` · `agent/codex` · `agent/devin` · `agent/dsbot` · `agent/other` (which AI agent opened the PR) |
 | PR Review | `review/approved` · `review/changes-requested` · `review/needs-decision` · `review/re-review` (mutually exclusive) · `reviewed-by/<agent>` (which AI agent reviewed the PR) |
 
@@ -93,15 +94,15 @@ A clear bug report, root-cause trace, or well-reasoned idea is often as valuable
 
 ### Merge conflicts
 
-- **`ds-bot/client.js`**: never resolve it by hand. Resolve the conflicts in `ds-bot/src/client/`, run `npm run build` in `ds-bot/` and commit the new `client.js`.
+- **Generated bundles (`ds-bot/client.js`, `ds-bot/assets/deep-view-rich.js`, `ds-bot/office.js`, `ds-bot/src/shared/release-notes-generated.js`, `ds-bot/link.js`)**: never resolve them by hand. Resolve the conflicts in source files, run `npm run build` in `ds-bot/`, and commit the rebuilt outputs.
 - **`CHANGELOG.md`**: pull requests do not change it, so it should not conflict. If it does, keep both sides.
 
 ### Releases (maintainer)
 
-1. In a pull request into `dev`, update the version in `ds-bot/package.json`, `app/package.json`, and the `README.md` / `README.zh.md` badges, and write the `CHANGELOG.md` section from the Changelog sentences of the merged pull requests.
-2. Open a pull request from `dev` into `main` titled `release: vX.Y.Z`. List every `Fixes #<number>` of the release in its description, so that these issues close when it is merged.
-3. Before you merge it, run the [release checklist](docs/dev/release-checklist.md) (in Chinese) on a real Windows machine, and on macOS when the change touches it, and post the result in the pull request. Merge it with a merge commit and publish a GitHub release `vX.Y.Z` on `main`, with "Set as the latest release" turned off: the workflow marks it latest itself once the installers, `SHA256SUMS.txt` and the download table are attached. The Release workflow checks that the tag matches the version and is on `main`, runs the checks and publishes the package to npm (a pre-release version under the npm tag `next`). Do not run `npm publish` by hand.
-4. For a hotfix, start `fix/hot-<name>` from `main`, open the pull request into `main`, release a patch version, then merge `main` into `dev`.
+1. Run `.github/workflows/cut-release.yml` (mode `stable`, `daily`, or `hotfix`)—or prepare manually in a PR into `dev`—to bump versions in `ds-bot/package.json`, `app/package.json`, and the `README.md` / `README.zh.md` badges, update `ds-bot/src/shared/release-notes.json` (in-app notes) and `CHANGELOG.md`, and rebuild generated artifacts. Twice-daily Alpha pre-releases from `dev` are automated by `.github/workflows/alpha-release.yml`.
+2. Open the `dev` → `main` PR titled `release: vX.Y.Z`. `.github/workflows/release-auto-fixes.yml` reconciles `Fixes #<number>` entries on the release PR and closes any missed issues after merge.
+3. Before merging, run the [release checklist](docs/dev/release-checklist.md) (in Chinese) on real machines and post the result in the PR. Merge with a merge commit and publish GitHub release `vX.Y.Z` on `main` with "Set as the latest release" turned off: `.github/workflows/release.yml` validates the tag, builds desktop installers (Windows, macOS arm64/x64, Linux AppImage/deb) and Android APK (when `mobile/` changed or `force_android` is set), attaches `SHA256SUMS.txt` and the download table, marks it latest, and publishes `ds-bot` to npm (pre-releases under `next`). Do not run `npm publish` by hand.
+4. For a hotfix, start `fix/hot-<name>` from `main`, open the PR into `main` with `release/hotfix`, release a patch version, then merge `main` into `dev`.
 
 ## Set up
 
@@ -144,29 +145,47 @@ The `@deepseek-ai/*` packages are peer dependencies: in a real install, the DSH 
 
 | Path | What it is |
 |---|---|
-| `ds-bot/index.js`, `ds-bot/src/host/` | The server side: Bot roster and store, tools, turns and delivery, background tasks, group chats and ledger, memory, capabilities and feature packs, connectors, IM, phone and MCP gateways, the `api/bot` channel |
-| `ds-bot/src/client/` | The browser side: sidebar, chat, settings console, panels and dialogs, themes, 8-language i18n, characters, the Bot browser panel |
-| `ds-bot/client.js` | Generated from `src/client/` by `scripts/build-client.mjs`. Committed so that Git installs need no build step |
-| `ds-bot/web-search.js` | The `auto` web-search provider. Independent of the Bot team code |
-| `ds-bot/cordis.patch.yml` | The profile patch that the plugin brings |
-| `ds-bot/test/`, `ds-bot/dev/` | Unit tests, browser tests, mock model, test bench, smoke test, character generator and evaluation tools |
-| `app/` | Standalone desktop app (Electron main process, start window, import and move-data, auto-updates, installers) |
-| `mobile/`, `link/` | Mobile app (Expo React Native + browser remote export) and encrypted relay transport |
-| `browser-plugins/`, `docker/` | Optional interactive browser plugins (`refs` / `script` / `task`) and Docker deployment |
-| `docs/` | [Docs index](docs/README.md), vision, UI standard, decided design plans and release checklist |
+| `ds-bot/plugin.js`, `ds-bot/index.js`, `ds-bot/src/host/` | Server side: Bot roster and store, tools, turns and delivery, background tasks, group chats and ledger, SQLite coordination (`coordination.sqlite`), memory, capabilities/packs/plugins, connectors, IM, phone and local API/MCP gateway (`src/host/api/`) |
+| `ds-bot/src/client/`, `ds-bot/src/deep-view/`, `ds-bot/src/office/`, `ds-bot/src/shared/` | Client UI (`ui/deep-view.js`, `ui/island.js`, settings console, 8-language `locales/`), Deep View blueprint renderer, Office document tooling, shared constants & release notes |
+| `ds-bot/client.js`, `assets/deep-view-rich.js`, `office.js`, `link.js`, `src/shared/release-notes-generated.js` | Generated bundles produced by `npm run build` in `ds-bot/` and committed so Git installs need no build step |
+| `ds-bot/web-search.js`, `web-fetch.js`, `code-mode.js`, `bin/`, `cordis.patch.yml` | `auto` search/fetch providers, experimental code-mode executor, `ds-bot` CLI binaries, and default profile patch |
+| `ds-bot/test/`, `ds-bot/dev/` | Unit tests, browser tests, architecture/style guards, mock model, test bench, smoke test, character generator and evaluation tools |
+| `app/`, `app/engine/`, `app/ui/` | Standalone desktop app: Electron main process (`src/`), custom frontend (`ui/src/`), pinned DSH engine profile (`engine/`), installers and auto-updates |
+| `link/`, `mobile/` | Noise IK encrypted link library & Relay Server (`link/`), and Expo React Native mobile app + browser remote export (`mobile/`) |
+| `cloud-auth/`, `telemetry/` | Cloudflare Worker + D1 OAuth 2.0/OIDC service (`auth.dsbot.app`) and opt-in anonymous telemetry collector |
+| `browser-plugins/`, `docker/` | Standalone DSH browser plugin wrappers/benchmarks (`refs` / `script` / `task`) and Docker deployment |
+| `docs/`, `scripts/` | [Docs index](docs/README.md), vision, UI standard, decided plans, self-maintenance, release checklist, and repo-wide CI/hygiene scripts |
 
 ## Test a change
 
 Run these in `ds-bot/`:
 
 ```sh
-npm run build                          # src/client → client.js
-npm test                               # unit tests; they also fail if client.js is stale
-node scripts/build-client.mjs --check  # client.js matches src/client
+npm run build                          # builds all 5 committed artifacts
+npm test                               # unit tests + generated-bundle checks (use npm run test:windows for --test-concurrency=2)
+node scripts/build-client.mjs --check  # checks client.js, deep-view-rich.js, office.js, release-notes-generated.js
+node scripts/build-link.mjs --check    # checks link.js
 npm run lint                           # oxlint
 ```
 
-CI runs `npm test` (sharded across Linux runners, including the generated-bundle checks) and `npm run lint` for pull requests to `dev` that touch `ds-bot/`, `link/`, or `start.ps1` (Docker changes also verify Docker on PRs to `dev`). Cross-platform Windows, Node 22, Docker, and desktop/mobile packaging suites run on the daily `dev` Nightly CI, on release/hotfix pull requests to `main`, and on demand via manual workflow dispatch (the `ci/full-package` PR label also triggers `Package & Native` on demand). CI also scans the tracked files for keys, tokens, personal paths and e-mail addresses, and for material that must stay local. To run the scan yourself, from the repository root:
+Run checks for any other package you touch:
+
+```sh
+# app/
+ELECTRON_SKIP_BINARY_DOWNLOAD=1 npm ci && npm run build && npm test
+node ../scripts/check-desktop-selectors.mjs
+
+# link/
+npm ci && npm run typecheck && npm test
+
+# mobile/
+npm ci --prefix ../link && npm ci && npm run typecheck && npm test
+
+# cloud-auth/ and telemetry/
+npm test
+```
+
+CI (`.github/workflows/test.yml`) runs path-filtered PR jobs for `ds-bot` (sharded Linux unit tests + bundle checks + lint; the path filter covers `ds-bot/`, `link/`, and the source launcher `start.cmd`, `start.command`, `start.sh`, `start.ps1`, `scripts/start.mjs`), `ds-bot-browser`, `app`, `mobile`, `link`, `cloud-auth`, and `docker`, plus `scan` on every PR—all rolled up into the required **Test result** check alongside **PR merge guard** (`.github/workflows/pr-merge-guard.yml`). Cross-platform Windows, Node 22, Docker, and desktop/mobile packaging suites run on the daily `dev` Nightly CI, release/hotfix PRs to `main`, manual workflow dispatch, or opt-in `ci/full-package` PRs. To run the leak/hygiene scan locally from the repository root:
 
 ```sh
 mkdir -p /tmp/ds-bot-tree && git archive HEAD | tar -x -C /tmp/ds-bot-tree && node scripts/scan.mjs /tmp/ds-bot-tree
@@ -203,8 +222,11 @@ For a change to the Bot browser, check it in DSH Desktop. On Linux, the scripts 
 ## Write a change
 
 - Keep a change to one subject.
-- Do not edit `client.js` by hand. Change `src/client/`, run `npm run build` and commit both.
-- In `src/client/`, take colors from the `--bt-*` variables, corner radii from the steps 4, 6, 8, 10, 12, 16, 18, 20, 22, 999px and 50%, and springs from `motion.js`. A unit test checks this. The places written before the test are listed in `test/style-debt.json`; that list only gets shorter. When you remove one, run `node scripts/style-debt.mjs --write` to update it.
+- Do not edit generated bundles by hand (`client.js`, `assets/deep-view-rich.js`, `office.js`, `src/shared/release-notes-generated.js`, `link.js`). Edit source files, run `npm run build` in `ds-bot/`, and commit both.
+- Follow the UI and architecture guards:
+  - Compose UI in `ds-bot/src/client/` and `app/ui/src/` from the canonical carriers in `ds-bot/src/client/ui/` (`DeepView`, `DynamicIsland`, `Dialog`, `Slider`, `PopoverMenu`, `LAYER`, `controls.js`). Use `--bt-*` colors, radii from `0, 4, 6, 8, 10, 12, 16, 18, 20, 22, 999px, 50%, inherit`, and springs from `motion.js`. Enforced by `ui-architecture-guard.test.js`, `composer-slot-guard.test.js`, `style-debt.test.js`, `scripts/check-desktop-selectors.mjs`, and `mobile/src/ui/architecture-guard.test.ts`. When you remove an existing debt item, update the baseline with `node scripts/style-debt.mjs --write` or `node scripts/ui-architecture-guard.mjs --write`.
+  - Keep `ds-bot/src/host/` free of ESM import cycles (`host-cycles.test.js`) and in sync with the `rt` contract (`rt-contract.test.js`).
+  - Translate every new `t('...')` literal in `ds-bot/src/client/` and `ds-bot/src/shared/` across all locale packs (`ds-bot/src/client/locales/{zh,ja,ko,es,fr,de}.js`; enforced by `i18n.test.js`).
 - Follow the style of the code around your change. Write a comment only when the reason for the code is not clear from the code itself.
 - Write commit messages in English. Use a short subject in the imperative mood ("Keep group replies visible") and explain the reason in the body.
 - The author of a commit is the person who made the change. When an AI tool helped, do not add it as an author or with a `Co-authored-by` line; turn that setting off in the tool. Human authors of substantive external issues or accepted ideas may still be credited as co-authors (see [Issue co-author credit](#issue-co-author-credit)).

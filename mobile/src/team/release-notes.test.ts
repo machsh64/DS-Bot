@@ -62,7 +62,7 @@ before(async () => {
           format: 'module',
           shortCircuit: true,
           source: `
-            export const Linking = { openURL: async () => {} }
+            export const Linking = { openURL: async (url) => globalThis.__rnReleaseNotesOpenUrl?.(url) }
             export const Modal = ({ children, visible }) => (visible ? children : null)
             export const Pressable = ({ children, ...props }) => ({ type: 'Pressable', props, children })
             export const ScrollView = ({ children, ...props }) => ({ type: 'ScrollView', props, children })
@@ -90,10 +90,10 @@ before(async () => {
           format: 'module',
           shortCircuit: true,
           source: `
-            export const radius = { dialog: 16, pill: 999 }
+            export const radius = { tag: 4, card: 12, dialog: 16, pill: 999 }
             export const shadow = () => ({})
             export const type = { headerTitle: {}, caption: {}, small: {} }
-            export const useTheme = () => ({ dark: false, p: { main: '#fff', line: '#eee', line2: '#ddd', ink: '#111', ink2: '#444', ink3: '#888', hover: '#f5f5f5', accent: '#06f', accentInk: '#fff' } })
+            export const useTheme = () => ({ dark: false, p: { main: '#fff', sidebar: '#fafafa', line: '#eee', line2: '#ddd', ink: '#111', ink2: '#444', ink3: '#888', hover: '#f5f5f5', accent: '#06f', accentInk: '#fff', tagBg: '#eee', tagInk: '#333', danger: '#e02135' } })
           `,
         }
       }
@@ -257,6 +257,129 @@ test('ReleaseNotesModal renders only current version, never earlier versions, an
   assert.match(missingText, /No release notes for this version yet\./)
   assert.doesNotMatch(missingText, /\bten\b|\bnine\b|2026-11-22/)
   assert.match(missingText, /Full changelog/)
+
+  // Case 3: version with optional sponsor block renders title, badge, body, and safe https link
+  // that invokes Linking.openURL with the normalized URL; unsafe URLs omit the clickable link.
+  const findLinks = (node: unknown): Array<{ onPress?: () => void }> => {
+    if (node === null || node === undefined || typeof node !== 'object') return []
+    if (Array.isArray(node)) return node.flatMap(findLinks)
+    const el = node as { props?: { accessibilityRole?: string; onPress?: () => void; children?: unknown }; children?: unknown }
+    const own = el.props?.accessibilityRole === 'link' ? [{ onPress: el.props.onPress }] : []
+    return [...own, ...findLinks(el.props?.children), ...findLinks(el.children)]
+  }
+  const expectedUrl = 'https://modelgo.ai/?utm_source=dsbot&utm_content=release_notes'
+  const sponsoredReleases: MobileReleaseNotesEntry[] = [
+    {
+      version: '0.4.10',
+      date: '2026-12-11',
+      notes: {
+        en: {
+          items: ['Built-in presets'],
+          sponsor: {
+            provider: 'modelgo',
+            title: 'ModelGo built in',
+            body: 'One API key for leading models.',
+            url: expectedUrl,
+          },
+        },
+      },
+    },
+    {
+      version: '0.4.11',
+      date: '2026-12-12',
+      notes: {
+        en: {
+          items: ['Unsafe url stripped'],
+          sponsor: {
+            provider: 'modelgo',
+            title: 'ModelGo built in',
+            body: 'One API key for leading models.',
+            url: 'https:modelgo.ai',
+          },
+        },
+      },
+    },
+  ]
+  const openedUrls: string[] = []
+  const g = globalThis as { __rnReleaseNotesOpenUrl?: (url: string) => Promise<void> }
+  const origOpenURL = g.__rnReleaseNotesOpenUrl
+  g.__rnReleaseNotesOpenUrl = async (url: string) => { openedUrls.push(url) }
+  try {
+    mod.openMobileReleaseNotes({ mode: 'manual', current: '0.4.10' })
+    function CaptureSponsor() {
+      captured = modalMod.ReleaseNotesModal({ releases: sponsoredReleases })
+      return null
+    }
+    renderToStaticMarkup(React.createElement(CaptureSponsor))
+    const sponsorText = collectText(captured).join(' ')
+    assert.match(sponsorText, /ModelGo built in/)
+    assert.match(sponsorText, /Sponsored/)
+    assert.match(sponsorText, /One API key for leading models\./)
+    assert.match(sponsorText, /Get API key/)
+    const links = findLinks(captured)
+    assert.equal(links.length, 2, 'renders sponsor link and Full changelog link')
+    links[0].onPress?.()
+    links[1].onPress?.()
+    assert.deepEqual(openedUrls, [expectedUrl, 'https://github.com/Fei-Craft/DS-Bot/releases'])
+
+    // Rejection from Linking.openURL is caught cleanly without unhandled rejection for both links.
+    g.__rnReleaseNotesOpenUrl = async () => { throw new Error('cannot open url') }
+    links[0].onPress?.()
+    links[1].onPress?.()
+    await Promise.resolve()
+
+    // Authority-less https:modelgo.ai must be rejected and omit the sponsor link (leaving only Full changelog).
+    openedUrls.length = 0
+    g.__rnReleaseNotesOpenUrl = async (url: string) => { openedUrls.push(url) }
+    mod.openMobileReleaseNotes({ mode: 'manual', current: '0.4.11' })
+    function CaptureUnsafe() {
+      captured = modalMod.ReleaseNotesModal({ releases: sponsoredReleases })
+      return null
+    }
+    renderToStaticMarkup(React.createElement(CaptureUnsafe))
+    const unsafeLinks = findLinks(captured)
+    assert.equal(unsafeLinks.length, 1, 'unsafe sponsor url renders no clickable sponsor link')
+    unsafeLinks[0].onPress?.()
+    assert.deepEqual(openedUrls, ['https://github.com/Fei-Craft/DS-Bot/releases'])
+  } finally {
+    if (origOpenURL === undefined) delete g.__rnReleaseNotesOpenUrl
+    else g.__rnReleaseNotesOpenUrl = origOpenURL
+  }
+
+  mod.closeMobileReleaseNotes()
+})
+
+test('mobile release notes fall back to base version for Alpha prereleases and avoid re-popping consecutive alphas', async () => {
+  const storage = memoryStorage({ [mod.RELEASE_NOTES_SEEN_KEY]: '0.3.9' })
+  const firstAlpha = await mod.checkMobileReleaseNotes({
+    currentVersion: '0.3.10-alpha.2',
+    hadExistingIdentity: true,
+    storage,
+    releases: SAMPLE_RELEASES,
+  })
+  assert.equal(firstAlpha.show, true)
+  assert.equal(firstAlpha.current, '0.3.10-alpha.2')
+  assert.deepEqual(firstAlpha.versions, ['0.3.10-alpha.2'])
+  assert.equal(storage.map.get(mod.RELEASE_NOTES_SEEN_KEY), '0.3.10-alpha.2')
+
+  const nextAlpha = await mod.checkMobileReleaseNotes({
+    currentVersion: '0.3.10-alpha.3',
+    hadExistingIdentity: true,
+    storage,
+    releases: SAMPLE_RELEASES,
+  })
+  assert.equal(nextAlpha.show, false)
+  assert.deepEqual(nextAlpha.versions, [])
+  assert.equal(storage.map.get(mod.RELEASE_NOTES_SEEN_KEY), '0.3.10-alpha.3')
+
+  const stablePromotion = await mod.checkMobileReleaseNotes({
+    currentVersion: '0.3.10',
+    hadExistingIdentity: true,
+    storage,
+    releases: SAMPLE_RELEASES,
+  })
+  assert.equal(stablePromotion.show, true)
+  assert.deepEqual(stablePromotion.versions, ['0.3.10'])
 
   mod.closeMobileReleaseNotes()
 })

@@ -1,7 +1,8 @@
-import { createContext, createElement as h, Fragment, useContext, useEffect, useState } from 'react'
+import { createContext, createElement as h, Fragment, useContext, useEffect, useRef, useState } from 'react'
 import { call } from '../../../ds-bot/src/client/api.js'
 import { t } from '../../../ds-bot/src/client/i18n.js'
 import { ImageIcon } from '../../../ds-bot/src/client/icons.js'
+import { buildImageUrl, imageSizeCache, previewImageCache } from './image-cache.js'
 import { ImageContextMenu, ImageLightbox, defaultImageFilename } from './image-lightbox.js'
 
 export const MarkdownImageSession = createContext(null)
@@ -87,6 +88,7 @@ function ImageFallback({ alt, path, loading = false, inLink = false, onRetry }) 
   return h('span', {
     className: loading ? 'dsb-md-img-fallback is-loading' : 'dsb-md-img-fallback is-error',
     title: path || label,
+    'data-bt-img-pending': loading ? '' : undefined,
   },
   h('span', {
     className: 'dsb-md-img-fallback-main',
@@ -106,15 +108,49 @@ function ImageFallback({ alt, path, loading = false, inLink = false, onRetry }) 
 
 // A reply image opens the shared lightbox on click, like images the model returns.
 // Inside a link the link keeps the click, so the image stays plain.
-function ZoomableImage({ src, alt, downloadName, inLink = false, onError, ...props }) {
+function ZoomableImage({ src, alt, downloadName, dimKey, inLink = false, onError, onLoad, ...props }) {
   const [open, setOpen] = useState(false)
-  const [failed, setFailed] = useState(false)
+  const [failedSrc, setFailedSrc] = useState(null)
+  const [loadedSrc, setLoadedSrc] = useState(null)
   const [ctxMenu, setCtxMenu] = useState(null)
-  useEffect(() => { setFailed(false) }, [src])
-  const fail = (event) => { setFailed(true); onError?.(event) }
+  const imgRef = useRef(null)
+  const sizeKey = dimKey || (typeof src === 'string' && !src.startsWith('data:') ? `md-url:${src}` : null)
+  const savedDims = sizeKey ? imageSizeCache.peek(sizeKey) : null
+  const failed = Boolean(src) && failedSrc === src
+  const loaded = Boolean(src) && loadedSrc === src
+  useEffect(() => {
+    const img = imgRef.current
+    if (!src || !img) return
+    if (img.complete && img.naturalWidth > 0) {
+      if (sizeKey) imageSizeCache.set(sizeKey, img.naturalWidth, img.naturalHeight)
+      setLoadedSrc(src)
+    }
+  }, [src, sizeKey])
+  const fail = (event) => {
+    if (!dimKey && sizeKey) imageSizeCache.delete(sizeKey)
+    setFailedSrc(src)
+    onError?.(event)
+  }
+  const handleLoad = (event) => {
+    setLoadedSrc(src)
+    if (sizeKey) imageSizeCache.set(sizeKey, event?.currentTarget?.naturalWidth, event?.currentTarget?.naturalHeight)
+    onLoad?.(event)
+  }
   if (!src) return h('img', { ...props, alt, onError, src: undefined })
   if (failed) return h(ImageFallback, { alt, path: src, inLink })
   const saveName = defaultImageFilename(src, alt, downloadName)
+  const useSavedDims = props.width == null && props.height == null
+  const imgProps = {
+    ...props,
+    ref: imgRef,
+    alt,
+    src,
+    width: useSavedDims ? savedDims?.width : props.width,
+    height: useSavedDims ? savedDims?.height : props.height,
+    'data-bt-img-pending': !loaded && !savedDims ? '' : undefined,
+    onLoad: handleLoad,
+    onError: fail,
+  }
   const onContextMenu = (event) => {
     event.preventDefault()
     event.stopPropagation()
@@ -122,7 +158,7 @@ function ZoomableImage({ src, alt, downloadName, inLink = false, onError, ...pro
   }
   if (inLink) {
     return h(Fragment, null,
-      h('img', { ...props, alt, src, onError: fail, onContextMenu }),
+      h('img', { ...imgProps, onContextMenu }),
       h(ImageContextMenu, { menu: ctxMenu, src, filename: saveName, onClose: () => setCtxMenu(null) }))
   }
   return h(Fragment, null,
@@ -133,31 +169,88 @@ function ZoomableImage({ src, alt, downloadName, inLink = false, onError, ...pro
       'aria-label': alt ? undefined : t('Image'),
       onClick: () => setOpen(true),
       onContextMenu,
-    }, h('img', { ...props, alt, src, onError: fail })),
+    }, h('img', imgProps)),
     h(ImageContextMenu, { menu: ctxMenu, src, filename: saveName, onClose: () => setCtxMenu(null) }),
     h(ImageLightbox, { open, src, alt: alt || t('Image'), downloadName: saveName, onClose: () => setOpen(false) }))
 }
 
+const ACCESS_REVOKED_CODES = new Set([
+  'bot/forbidden',
+  'bot/not-found',
+  'bot/refused',
+  'bot/invalid',
+  'HTTP_403',
+  'HTTP_404',
+])
+
+function isAccessRevokedError(error) {
+  if (!error || error.transport === true) return false
+  if (typeof error.code === 'string' && ACCESS_REVOKED_CODES.has(error.code)) return true
+  return error.status === 403 || error.status === 404
+}
+
 function WorkspaceImage({ sessionId, botId, path, alt, inLink = false, ...props }) {
-  const [state, setState] = useState({ status: 'loading', src: undefined })
+  const cacheKey = `md-img:${sessionId}:${botId ?? ''}:${path}`
+  const [state, setState] = useState(() => {
+    const cached = previewImageCache.peek(cacheKey)
+    return cached ? { status: 'ready', src: cached } : { status: 'loading', src: undefined }
+  })
   const [attempt, setAttempt] = useState(0)
+  const effectReleaseRef = useRef(() => {})
   useEffect(() => {
     const controller = new AbortController()
-    setState({ status: 'loading', src: undefined })
+    const setRelease = (fn) => {
+      effectReleaseRef.current()
+      effectReleaseRef.current = fn
+    }
     const payload = { sessionId, path, ...(botId ? { botId } : {}) }
-    void call('markdown-image', payload, controller.signal).then(result => {
-      if (controller.signal.aborted) return
-      const { mime, bytes } = result ?? {}
+    const bindResult = (result, evictOnInvalid, expectedRev) => {
+      const { mime, bytes, rev } = result ?? {}
       if (/^image\/[a-z\d.+-]+$/i.test(mime) && typeof bytes === 'string' && bytes !== '') {
-        setState({ status: 'ready', src: `data:${mime};base64,${bytes}` })
+        const prevRev = previewImageCache.peekRev(cacheKey)
+        const nextRev = typeof rev === 'string' && rev !== '' ? rev : null
+        const url = previewImageCache.set(cacheKey, { ...buildImageUrl(mime, bytes, { blob: false }), rev })
+        // Keep cached intrinsic dimensions when revalidation returned the same revision
+        // (e.g. a peer without knownRev support returning full bytes), avoiding a stuck pending box.
+        if (evictOnInvalid && (!nextRev || prevRev !== nextRev)) imageSizeCache.delete(cacheKey)
+        setRelease(previewImageCache.acquire(cacheKey, url))
+        setState(prev => (prev.status === 'ready' && prev.src === url ? prev : { status: 'ready', src: url }))
       } else {
-        setState({ status: 'error', src: undefined })
+        const sameRev = previewImageCache.peekRev(cacheKey) === expectedRev
+        if (!expectedRev || sameRev || !previewImageCache.has(cacheKey)) {
+          if (evictOnInvalid) {
+            if (sameRev) previewImageCache.delete(cacheKey)
+            imageSizeCache.delete(cacheKey)
+            setRelease(() => {})
+          }
+          setState({ status: 'error', src: undefined })
+        }
       }
+    }
+    if (attempt === 0) {
+      const cached = previewImageCache.get(cacheKey)
+      if (cached) {
+        setRelease(previewImageCache.acquire(cacheKey, cached))
+        setState(prev => (prev.status === 'ready' && prev.src === cached ? prev : { status: 'ready', src: cached }))
+        const knownRev = previewImageCache.peekRev(cacheKey, cached)
+        if (knownRev) {
+          void call('markdown-image', { ...payload, knownRev }, controller.signal).then(result => {
+            if (!controller.signal.aborted && result?.unchanged !== true) bindResult(result, true, knownRev)
+          }).catch((error) => {
+            if (!controller.signal.aborted && isAccessRevokedError(error)) bindResult(null, true, knownRev)
+          })
+        }
+        return () => { controller.abort(); setRelease(() => {}) }
+      }
+    }
+    setState({ status: 'loading', src: undefined })
+    void call('markdown-image', payload, controller.signal).then(result => {
+      if (!controller.signal.aborted) bindResult(result, false)
     }).catch(() => {
       if (!controller.signal.aborted) setState({ status: 'error', src: undefined })
     })
-    return () => controller.abort()
-  }, [sessionId, botId, path, attempt])
+    return () => { controller.abort(); setRelease(() => {}) }
+  }, [cacheKey, sessionId, botId, path, attempt])
 
   if (state.status === 'loading') {
     return h(ImageFallback, { alt, path, loading: true, inLink })
@@ -165,7 +258,24 @@ function WorkspaceImage({ sessionId, botId, path, alt, inLink = false, ...props 
   if (state.status === 'error' || !state.src) {
     return h(ImageFallback, { alt, path, inLink, onRetry: () => setAttempt(n => n + 1) })
   }
-  return h(ZoomableImage, { ...props, alt, downloadName: defaultImageFilename(path, alt), inLink, src: state.src })
+  return h(ZoomableImage, {
+    ...props,
+    alt,
+    downloadName: defaultImageFilename(path, alt),
+    dimKey: cacheKey,
+    inLink,
+    src: state.src,
+    onError: (event) => {
+      const cur = previewImageCache.peek(cacheKey)
+      if (cur === state.src || cur === null) {
+        effectReleaseRef.current()
+        effectReleaseRef.current = () => {}
+        if (cur === state.src) previewImageCache.delete(cacheKey)
+        imageSizeCache.delete(cacheKey)
+      }
+      props.onError?.(event)
+    },
+  })
 }
 
 export function MarkdownImage({ node: _node, src, ...props }) {

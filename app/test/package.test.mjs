@@ -95,6 +95,38 @@ test('the app has the version of ds-bot', () => {
   assert.equal(version('../package.json'), version('../../ds-bot/package.json'))
 })
 
+// The desktop app installs ds-bot from `file:../ds-bot` with `npm ci`, which installs
+// exactly what app/package-lock.json lists: the `node_modules/ds-bot` snapshot must
+// mirror ds-bot's runtime dependencies, and every one of them must have a lock entry.
+// A stale snapshot silently dropped quickjs-emscripten-core and
+// @jitl/quickjs-ng-wasmfile-release-sync, so packaged `run_code` sandboxes died with
+// ERR_MODULE_NOT_FOUND (#3782). Keep this strict: npm regenerates the snapshot from
+// ds-bot/package.json, so any drift here is a forgotten lock sync, never intent.
+test('app lockfile mirrors ds-bot runtime dependencies (#3782)', () => {
+  const readJson = file => JSON.parse(readFileSync(new URL(file, import.meta.url), 'utf8'))
+  const dsBot = readJson('../../ds-bot/package.json')
+  const lock = readJson('../package-lock.json')
+  const snapshot = lock.packages['node_modules/ds-bot']
+  assert.ok(snapshot, 'app lockfile must carry a node_modules/ds-bot entry')
+  assert.deepEqual(snapshot.dependencies, dsBot.dependencies,
+    'sync app/package-lock.json: node_modules/ds-bot dependencies must equal ds-bot/package.json dependencies')
+  const missing = Object.keys(dsBot.dependencies)
+    .filter(name => lock.packages[`node_modules/${name}`] === undefined)
+  assert.deepEqual(missing, [], `app lockfile is missing entries for: ${missing.join(' ')}`)
+  // Transitive runtime deps of the mirrored packages must be locked too, or the
+  // packaged install resolves them differently than the ds-bot lock does.
+  const dsLock = readJson('../../ds-bot/package-lock.json')
+  const transitiveMissing = []
+  for (const name of Object.keys(dsBot.dependencies)) {
+    const locked = lock.packages[`node_modules/${name}`]
+    for (const dep of Object.keys(locked.dependencies ?? {})) {
+      if (lock.packages[`node_modules/${dep}`] === undefined
+        && dsLock.packages[`node_modules/${dep}`] !== undefined) transitiveMissing.push(`${name} -> ${dep}`)
+    }
+  }
+  assert.deepEqual(transitiveMissing, [], `app lockfile is missing transitive entries: ${transitiveMissing.join(' ')}`)
+})
+
 // Tool processes (bash, scripts a Bot runs) connect to devices on the local network;
 // macOS blocks them outright when Info.plist has no NSLocalNetworkUsageDescription.
 test('the mac package asks macOS for local network access', () => {

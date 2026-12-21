@@ -1,5 +1,4 @@
 import { createElement as h, Fragment, useEffect, useMemo, useRef, useState } from 'react'
-import { createPortal } from 'react-dom'
 import * as ui from './dsh-primitives.js'
 import { fileChunks } from '../shared/file-chunks.js'
 import { presentedFileName } from '../shared/group-replies.js'
@@ -10,14 +9,16 @@ import { detectSecrets, maskSecrets, projectSecretsToSlice } from '../shared/sec
 import { call } from './api.js'
 import { BotMark } from './mark.js'
 import { CheckIcon, CloseIcon, CopyIcon, EyeIcon, FileIcon, HideIcon, ImageIcon } from './icons.js'
+import { DeepViewFileRows } from './ui/deep-view-row.js'
 import { t } from './i18n.js'
 import { lruGet, lruSet } from './memo.js'
 import { noHover } from './motion.js'
-import { ESCAPE_PRIORITY, useCloseLayer, useEscape, useModalFocusTrap } from './overlay-hooks.js'
+import { Dialog } from './ui/dialog.js'
 import { messagePopupRoot } from './popup-ownership.js'
 import { clockLabel, clockTime, messageClock } from './text.js'
-import { messageAnchor } from './message-jump.js'
+import { messageAnchor, sessionEventMessageId } from './message-jump.js'
 import { useFold } from './fold.js'
+import { HoverTip } from './ui/hover.js'
 
 const EMPTY_REVEALED_SECRETS = new Set()
 
@@ -209,9 +210,6 @@ function EarlierImageLightbox({ popupRoot, previewSrc, sessionId, attachmentId, 
   const open = popupRoot !== null
   const dialog = useRef(null)
   const closeButton = useRef(null)
-  useModalFocusTrap(dialog, open && popupRoot !== popupRoot.ownerDocument.body, { initialFocusRef: closeButton })
-  useEscape(onClose, open, { priority: ESCAPE_PRIORITY.LIGHTBOX })
-  useCloseLayer(onClose, open, { priority: ESCAPE_PRIORITY.LIGHTBOX })
   useEffect(() => {
     if (!open || !sessionId || !attachmentId) {
       setFullSrc(null)
@@ -225,13 +223,15 @@ function EarlierImageLightbox({ popupRoot, previewSrc, sessionId, attachmentId, 
   }, [open, sessionId, attachmentId])
   if (!open || !popupRoot) return null
   const shown = fullSrc || previewSrc
-  return createPortal(h('div', {
-    ref: dialog,
+  return h(Dialog, {
+    variant: 'lightbox',
+    portalTarget: popupRoot,
+    dialogRef: dialog,
+    label: alt,
+    onClose,
+    focusTrap: popupRoot !== popupRoot.ownerDocument.body,
+    initialFocusRef: closeButton,
     className: 'bt-lightbox',
-    role: 'dialog',
-    'aria-modal': true,
-    'aria-label': alt,
-    onClick: (event) => { if (event.target === event.currentTarget) onClose() },
   },
   h('button', {
     ref: closeButton,
@@ -243,7 +243,7 @@ function EarlierImageLightbox({ popupRoot, previewSrc, sessionId, attachmentId, 
   }, h(CloseIcon)),
   h('figure', { className: 'bt-lightbox-fig' },
     h('img', { className: 'bt-lightbox-img', src: shown, alt }),
-    alt ? h('figcaption', { className: 'bt-lightbox-cap' }, alt) : null)), popupRoot)
+    alt ? h('figcaption', { className: 'bt-lightbox-cap' }, alt) : null))
 }
 
 function EarlierUserImage({ sessionId, attachment }) {
@@ -332,43 +332,51 @@ async function savePresentedFile(target) {
   setTimeout(() => URL.revokeObjectURL(url), 10_000)
 }
 
-// The files a Bot presented in a group, as cards like the files the user sends (#975).
-// A card opens its file in the side panel when an opener is available; on web or when
-// opening fails and a presented locator exists, it falls back to downloading the bytes.
+// The files a Bot presented in a group, rendered via the unified DeepViewFileRows
+// block so DM and group deliverables share layout, collapse, open, and save behavior (#975).
 export function PresentedFiles({ files, openFile, actions }) {
   if (!files?.length) return null
-  return h('div', { className: 'bt-pfiles' }, files.map((file) => {
+  const canOpen = typeof openFile === 'function' || typeof actions?.openFile === 'function'
+  const items = files.map((file, index) => {
     const name = file.name || presentedFileName(file.path)
     const meta = file.description ?? ui.fileExtension?.(name)?.toUpperCase().slice(0, 8)
     const icon = ui.FileTypeIcon
-      ? h(ui.FileTypeIcon, { key: 'icon', path: name, className: 'bt-ufile-icon' })
-      : h('span', { key: 'icon', className: 'bt-ufile-icon bt-pfile-ico', 'aria-hidden': true }, h(FileIcon))
-    const body = [
-      icon,
-      h('span', { key: 'text', className: 'bt-ufile-text' },
-        h('span', { className: 'bt-ufile-name' }, name),
-        meta ? h('span', { className: 'bt-ufile-meta' }, meta) : null),
-    ]
+      ? h(ui.FileTypeIcon, { path: name, className: 'dsb-deliverable-icon' })
+      : null
     const target = typeof file.sessionId === 'string' && file.sessionId !== '' && Number.isInteger(file.seq) && Number.isInteger(file.index)
       ? { sessionId: file.sessionId, seq: file.seq, index: file.index }
       : null
-    const canOpen = typeof openFile === 'function' || typeof actions?.openFile === 'function'
-    if (!canOpen && target === null) return h('span', { key: file.path, className: 'bt-ufile', title: file.path }, body)
-    const open = () => {
-      const fallback = target !== null ? () => savePresentedFile(target) : undefined
-      const attempt = typeof openFile === 'function'
-        ? Promise.resolve().then(() => openFile(file.path))
-        : typeof actions?.openFile === 'function'
-          ? Promise.resolve().then(() => actions.openFile(file.sessionId
-            ? { path: file.path, sessionId: file.sessionId, ...(fallback ? { onUnavailable: fallback } : {}) }
-            : (fallback ? { path: file.path, onUnavailable: fallback } : file.path)))
-          : savePresentedFile(target)
-      void attempt
-        .catch(() => (canOpen && target !== null ? savePresentedFile(target) : Promise.reject(new Error())))
-        .catch(() => { actions?.notice?.(t('Could not save this file')) })
+    return {
+      key: `${file.path}:${index}`,
+      name,
+      path: file.path,
+      description: meta || '',
+      icon,
+      canOpen: canOpen || target !== null,
+      raw: file,
+      target,
     }
-    return h('button', { key: file.path, type: 'button', className: 'bt-ufile bt-pfile', title: file.path, 'aria-label': t('Open {name}', { name }), onClick: open }, body)
-  }))
+  })
+  const open = (item) => {
+    const { raw: file, target } = item
+    const fallback = target !== null ? () => savePresentedFile(target) : undefined
+    const attempt = typeof openFile === 'function'
+      ? Promise.resolve().then(() => openFile(file.path))
+      : typeof actions?.openFile === 'function'
+        ? Promise.resolve().then(() => actions.openFile(file.sessionId
+          ? { path: file.path, sessionId: file.sessionId, ...(fallback ? { onUnavailable: fallback } : {}) }
+          : (fallback ? { path: file.path, onUnavailable: fallback } : file.path)))
+        : savePresentedFile(target)
+    void attempt
+      .catch(() => (canOpen && target !== null ? savePresentedFile(target) : Promise.reject(new Error())))
+      .catch(() => { actions?.notice?.(t('Could not save this file')) })
+  }
+  return h(DeepViewFileRows, {
+    className: 'bt-pfiles',
+    files: items,
+    collapseAt: 0,
+    onOpen: open,
+  })
 }
 
 function CopyButton({ text }) {
@@ -376,7 +384,9 @@ function CopyButton({ text }) {
   const copy = () => {
     void navigator.clipboard?.writeText(text)?.then(() => { setCopied(true); setTimeout(() => setCopied(false), 1000) })
   }
-  return h('button', { type: 'button', className: 'bt-tool', 'aria-label': copied ? t('Copied') : t('Copy'), title: copied ? t('Copied') : t('Copy'), onClick: copy }, copied ? h(CheckIcon) : h(CopyIcon))
+  const label = copied ? t('Copied') : t('Copy')
+  return h(HoverTip, { label },
+    h('button', { type: 'button', className: 'bt-tool', 'aria-label': label, onClick: copy }, copied ? h(CheckIcon) : h(CopyIcon)))
 }
 
 const clock = time => (typeof time === 'number' ? clockTime(time) : undefined)
@@ -508,7 +518,7 @@ export function UserMessageCell({ node, sessionId, useRoster, actions, renderMes
     setToolsOpen(value => !value)
   }
   const fold = { data, text, shown, folded, control, onClick: tapTools }
-  return h('div', { ref: row, className: 'bt-umsg', 'data-steering': steering || undefined, ...messageAnchor(sessionId, node.location?.turn?.turn ?? data.turn, 'prompt') },
+  return h('div', { ref: row, className: 'bt-umsg', 'data-steering': steering || undefined, ...messageAnchor(sessionId, node.location?.turn?.turn ?? data.turn, 'prompt', sessionEventMessageId(data.seq)) },
     h('div', { className: 'bt-ustack' },
       prepared === undefined
         ? h(ProjectedContent, { ...fold, fullSecrets, revealedSecrets, onToggleSecret: toggleSecret, roster, sessionId, actions, renderMessageImages, openFile, openSkill, mentionRefs: shownMentionRefs })
@@ -541,7 +551,7 @@ export const USER_MESSAGE_CSS = `
 .bt-uimg-btn{padding:0;border:.5px solid var(--bt-line-2);border-radius:12px;overflow:hidden;background:var(--bt-card);cursor:zoom-in;display:block;max-width:240px;max-height:220px;line-height:0}
 .bt-uimg-btn:focus-visible{outline:2px solid var(--bt-accent);outline-offset:2px}
 .bt-uimg{display:block;max-width:240px;max-height:220px;width:auto;height:auto;object-fit:cover}
-.bt-lightbox{position:fixed;inset:0;z-index:90;display:grid;place-items:center;padding:24px;background:rgba(0,0,0,.72)}
+.bt-lightbox{display:grid;place-items:center}
 .bt-lightbox-close{position:fixed;top:16px;right:16px;width:36px;height:36px;padding:0;border:0;border-radius:50%;display:inline-grid;place-items:center;background:var(--bt-card);color:var(--bt-ink);cursor:pointer;box-shadow:var(--bt-glass-shadow)}
 .bt-lightbox-close:hover{background:var(--bt-hover)}
 .bt-lightbox-close:focus-visible{outline:2px solid var(--bt-accent);outline-offset:2px}

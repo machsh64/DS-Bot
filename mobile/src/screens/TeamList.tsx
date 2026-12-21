@@ -61,8 +61,8 @@ export function TeamList({ onOpen, query = '', current }: { onOpen: (target: Cha
     ]
     const matches = list.filter(entry => needle === '' || (entry.item.name ?? '').toLowerCase().includes(needle) ||
       (entry.kind === 'room' && roomTitle(entry.item).toLowerCase().includes(needle)))
-    return orderConversations(matches, entry => entry.item.lastAt)
-  }, [bots, team?.rooms, team?.mainBotIds, needle, lang])
+    return orderConversations(matches, entry => entry.item.lastAt, { sections: team?.sections })
+  }, [bots, team?.rooms, team?.mainBotIds, team?.sections, needle, lang])
 
   const emptyMessage = teamListEmptyMessage(team !== null, needle, mainList.length + agentList.length + entries.length)
 

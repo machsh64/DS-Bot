@@ -75,6 +75,86 @@ test('an old lock from another host is taken over', (t) => {
   assert.equal(near.owns(), true)
 })
 
+// #1273: a replaced container leaves a foreign-host lock whose heartbeat is
+// still fresh, yet its holder is dead. A foreign lock must stay live only
+// while its heartbeat actually advances; one frozen beat in, the lock is
+// reclaimed instead of blocking for the whole 60 s stale window.
+test('a foreign-host lock whose heartbeat never advances is taken over after one beat window (#1273)', (t) => {
+  const path = join(tempHome(t), 'state.lock')
+  let now = 1_000_000
+  writeFileSync(path, JSON.stringify({ pid: 101, host: 'old-container', token: 'foreign' }))
+  const written = new Date(now)
+  utimesSync(path, written, written)
+  const near = homeLock(path, { pid: 202, isAlive: () => false, now: () => now, beatMs: 15_000, staleMs: 60_000 })
+  t.after(() => near.release())
+  // First sighting: the heartbeat looks fresh, so the lock reads as live.
+  assert.equal(near.claim().token, 'foreign')
+  assert.equal(near.owns(), false)
+  // The window passes with no heartbeat: the holder cannot be alive.
+  now += 16_100
+  assert.equal(near.claim(), undefined)
+  assert.equal(near.owns(), true)
+  assert.equal(JSON.parse(readFileSync(path, 'utf8')).pid, 202)
+})
+
+test('a foreign-host lock whose heartbeat keeps advancing stays live (#1273)', (t) => {
+  const path = join(tempHome(t), 'state.lock')
+  let now = 1_000_000
+  writeFileSync(path, JSON.stringify({ pid: 101, host: 'other-container', token: 'foreign' }))
+  utimesSync(path, new Date(now), new Date(now))
+  const near = homeLock(path, { pid: 202, isAlive: () => true, now: () => now, beatMs: 15_000, staleMs: 60_000 })
+  t.after(() => near.release())
+  assert.equal(near.claim().token, 'foreign')
+  // The holder beats inside the window: the mtime moves and the lock must
+  // never be taken from it, no matter how long this watcher waits.
+  now += 14_000
+  utimesSync(path, new Date(now), new Date(now))
+  now += 16_100
+  assert.equal(near.claim().token, 'foreign')
+  assert.equal(near.owns(), false)
+  now += 14_000
+  utimesSync(path, new Date(now), new Date(now))
+  now += 16_100
+  assert.equal(near.claim().token, 'foreign')
+  assert.equal(near.owns(), false)
+  assert.equal(JSON.parse(readFileSync(path, 'utf8')).token, 'foreign')
+})
+
+test('a foreign heartbeat that arrives late inside the window resets the probe (#1273)', (t) => {
+  const path = join(tempHome(t), 'state.lock')
+  let now = 1_000_000
+  writeFileSync(path, JSON.stringify({ pid: 101, host: 'slow-container', token: 'foreign' }))
+  utimesSync(path, new Date(now), new Date(now))
+  const near = homeLock(path, { pid: 202, isAlive: () => true, now: () => now, beatMs: 15_000, staleMs: 60_000 })
+  t.after(() => near.release())
+  assert.equal(near.claim().token, 'foreign')
+  // A stall shorter than the window: the beat lands just in time, so this is
+  // a live holder under load, not a dead one.
+  now += 16_000
+  utimesSync(path, new Date(now), new Date(now))
+  now += 100
+  assert.equal(near.claim().token, 'foreign')
+  assert.equal(near.owns(), false)
+})
+
+test('a foreign lock replaced by a live holder mid-probe is never stolen (#1273)', (t) => {
+  const path = join(tempHome(t), 'state.lock')
+  let now = 1_000_000
+  writeFileSync(path, JSON.stringify({ pid: 101, host: 'first-container', token: 'first' }))
+  utimesSync(path, new Date(now), new Date(now))
+  const near = homeLock(path, { pid: 202, isAlive: () => true, now: () => now, beatMs: 15_000, staleMs: 60_000 })
+  t.after(() => near.release())
+  assert.equal(near.claim().token, 'first')
+  // The first holder dies but a live successor takes over with a fresh token
+  // inside the probe window; the probe must not complete against the new lock.
+  writeFileSync(path, JSON.stringify({ pid: 303, host: 'second-container', token: 'second' }))
+  now += 16_100
+  utimesSync(path, new Date(now), new Date(now))
+  assert.equal(near.claim().token, 'second')
+  assert.equal(near.owns(), false)
+  assert.equal(JSON.parse(readFileSync(path, 'utf8')).token, 'second')
+})
+
 test('a stale-lock recheck does not delete a new owner token', (t) => {
   const path = join(tempHome(t), 'state.lock')
   writeFileSync(path, JSON.stringify({ pid: 101, host: hostname(), token: 'stale' }))

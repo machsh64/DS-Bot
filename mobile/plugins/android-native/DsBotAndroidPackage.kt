@@ -12,6 +12,7 @@ class DsBotAndroidPackage : BaseReactPackage() {
     when (name) {
       DsBotUpdaterModule.NAME -> DsBotUpdaterModule(reactContext)
       DsBotNotificationsModule.NAME -> DsBotNotificationsModule(reactContext)
+      DsBotMediaModule.NAME -> DsBotMediaModule(reactContext)
       else -> null
     }
 
@@ -28,6 +29,14 @@ class DsBotAndroidPackage : BaseReactPackage() {
       DsBotNotificationsModule.NAME to ReactModuleInfo(
         DsBotNotificationsModule.NAME,
         DsBotNotificationsModule::class.java.name,
+        false,
+        false,
+        false,
+        false,
+      ),
+      DsBotMediaModule.NAME to ReactModuleInfo(
+        DsBotMediaModule.NAME,
+        DsBotMediaModule::class.java.name,
         false,
         false,
         false,

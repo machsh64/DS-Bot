@@ -1,17 +1,20 @@
-import { Component, createElement as h, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { Component, createElement as h, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { isMainOf } from './sources.js'
 import { ApiIcon, BlocksIcon, CheckIcon, ChevronDownIcon, ChevronLeftIcon, ChevronRightIcon, ClockIcon, CloseIcon, CompassIcon, ConnectorIcon, GlobeIcon, InfoIcon, KeyboardIcon, LayersIcon, MonitorIcon, OverviewIcon, PaletteIcon, PersonIcon, PhoneIcon, PlusIcon, PuzzleIcon, SearchIcon, SendIcon, ShieldIcon, SlidersIcon, TerminalIcon, WaveIcon, SETTINGS_ICONS } from './icons.js'
 import { IconAgentPresetOutlineMedium, IconArchiveOutlineMedium, IconSettingsOutlineMedium, IconUserOutlineMedium } from './dsh-primitives.js'
 import { AdminStar, BotAvatar, RoomAvatar } from './mark.js'
 import { AgentBadge } from './agent-badge.js'
 import { modelLine } from './bot-models-page.js'
-import { settingsOwnsKeyboard, useCloseLayer, useEscape } from './overlay-hooks.js'
+import { settingsOwnsKeyboard } from './overlay-hooks.js'
+import { Dialog } from './ui/dialog.js'
 export { settingsOwnsKeyboard }
 import { Choice, Segmented, SelectMenu, SettingRow as SetRow, SettingSection as SetSection, Switch } from './ui/controls.js'
+import { useScrollFade } from './ui/scroll-fade.js'
 import { useGlide } from './motion.js'
+import { pageMove, pageTransition } from './page-transition.js'
 import { KeyIcon } from './secret-card.js'
 import { FeedbackIcon } from './feedback.js'
-import { SettingsTour, canAutoStartTour, hasSectionTour, markTourSeen } from './settings-tour.js'
+import { SettingsTour, canAutoStartTour, hasSectionTour, markTourSeen, measureSpotlightElement } from './settings-tour.js'
 import { FolderMenu } from './folder-menu.js'
 import { ModelMenu } from './model-menu.js'
 import { AgentPresetMenu, useAgentPresets } from './agent-preset-menu.js'
@@ -23,6 +26,7 @@ import { runningEnterMode } from './enter-key.js'
 import { PREFERENCE_ITEMS, SettingsPreferences } from './settings-preferences.js'
 import { isShortcutRecording } from './shortcuts-model.js'
 import { isImeComposing } from './enter-key.js'
+import { closeActiveQuotaPopover, warmClientQuotas } from './quota-strip.js'
 import {
   AboutPage,
   ApiPage,
@@ -121,7 +125,7 @@ const DSH_ICONS = { account: IconUserOutlineMedium, 'agent-presets': IconAgentPr
 export const dshPages = dsh => (dsh?.sections ?? []).filter(row => row.id !== '' && !MERGED_SECTIONS.has(row.id))
 const hasSection = (dsh, id) => (dsh?.sections ?? []).some(row => row.id === id)
 const dshItem = (dsh, id) => h('div', { key: id, className: 'bt-dsh-item', 'data-item': id },
-  dsh.preferences && PREFERENCE_ITEMS.has(id) ? h(SettingsPreferences, { id, preferences: dsh.preferences }) : dsh.renderSlot('settings.general.item', {}, { only: id }))
+  dsh.preferences && PREFERENCE_ITEMS.has(id) ? h(SettingsPreferences, { id, preferences: dsh.preferences }) : dsh.renderSlot(dsh.items?.find(row => row.id === id)?.slot ?? 'settings.general.item', { SelectMenu }, { only: id }))
 const PAGE_ICONS = { ...SETTINGS_ICONS, overview: OverviewIcon, account: PersonIcon, shortcuts: KeyboardIcon, appearance: PaletteIcon, models: SlidersIcon, 'bot-models': LayersIcon, 'local-agents': TerminalIcon, connectors: ConnectorIcon, im: SendIcon, phone: PhoneIcon, api: ApiIcon, capabilities: BlocksIcon, 'deepseek-services': WaveIcon, browser: GlobeIcon, 'web-search': SearchIcon, plugins: PuzzleIcon, computer: MonitorIcon, schedules: ClockIcon, secrets: KeyIcon, privacy: ShieldIcon, feedback: FeedbackIcon, about: InfoIcon }
 
 // What each MEMORY.md holds by default, in characters of entry text.
@@ -171,10 +175,10 @@ export function GeneralPage({ roster, actions, run, dsh, openAdvanced = 0 }) {
   const advancedSummary = [t('Memory'), t('Background work')].join(' · ')
   return [
     // In Agent mode, keep the way back to Bot mode visible at the top.
-    inAgentMode ? h(SetSection, { key: 'mode', title: t('Mode') },
+    inAgentMode ? h(SetSection, { key: 'mode', title: t('Mode'), settingId: 'surface-mode' },
       h(SetRow, { label: t('Bot mode') }, h('button', { type: 'button', className: 'bt-send bt-soft-sm', onClick: () => actions.setSurface('bot') }, t('Switch')))) : null,
     h(SetSection, { key: 'new-bots', title: t('New Bots') },
-      h(SetRow, { label: t('Default model'), className: 'bt-set-model', tour: 'default-model' },
+      h(SetRow, { label: t('Default model'), className: 'bt-set-model', tour: 'default-model', settingId: 'default-model' },
         h(ModelMenu, {
           bot: { id: 'new-bots', name: t('New Bots'), model: isLocalRoute(prefs.defaultBotModel) ? undefined : prefs.defaultBotModel },
           roster, actions, run, wide: true, withEfforts: false, disabled: readOnly,
@@ -182,7 +186,7 @@ export function GeneralPage({ roster, actions, run, dsh, openAdvanced = 0 }) {
           onPick: ref => run(actions.setPrefs({ defaultBotModel: ref })),
         }),
         prefs.defaultBotModel ? h('button', { type: 'button', className: 'bt-soft bt-soft-sm', disabled: readOnly, onClick: () => run(actions.setPrefs({ defaultBotModel: null })) }, t('Reset')) : null),
-      h(SetRow, { label: t('Agent preset'), className: 'bt-set-model' },
+      h(SetRow, { label: t('Agent preset'), className: 'bt-set-model', settingId: 'default-agent-preset' },
         h(AgentPresetMenu, {
           value: prefs.defaultBotPreset, presets, dsBotDefault, error: presetError,
           onRefresh: refreshPresets, onPick: defaultBotPreset => run(actions.setPrefs({ defaultBotPreset })),
@@ -192,10 +196,10 @@ export function GeneralPage({ roster, actions, run, dsh, openAdvanced = 0 }) {
       ...newBotDsh.map(id => dshItem(dsh, id))),
     h(SetSection, { key: 'basics', title: t('Basics') },
       basicDsh.includes('language') ? dshItem(dsh, 'language') : null,
-      h(SetRow, { label: t('Enter sends message') },
+      h(SetRow, { label: t('Enter sends message'), settingId: 'enter-send' },
         h(Switch, { label: t('Enter sends message'), on: prefs.enterToSend !== false, disabled: readOnly, onChange: enterToSend => run(actions.setPrefs({ enterToSend })) })),
       !basicDsh.includes('composer-enter')
-        ? h(SetRow, { label: t('Enter while running') },
+        ? h(SetRow, { label: t('Enter while running'), settingId: 'enter-while-running' },
           h(Choice, {
             label: t('Enter while running'),
             value: runningEnterMode(prefs),
@@ -205,7 +209,7 @@ export function GeneralPage({ roster, actions, run, dsh, openAdvanced = 0 }) {
           }))
         : dshItem(dsh, 'composer-enter')),
     h(SetSection, { key: 'approvals', title: t('Approvals') },
-      h(SetRow, { label: t('Approval model'), className: 'bt-set-model' },
+      h(SetRow, { label: t('Approval model'), className: 'bt-set-model', settingId: 'approval-model' },
         h(ModelMenu, {
           bot: { id: 'approval-model', name: t('Approval model'), model: prefs.approvalModel || prefs.defaultBotModel || roster.defaultModel },
           roster: { ...roster, models: (roster.models ?? []).filter(model => !isLocalRoute(model.ref)) }, actions, run, wide: true, withEfforts: false, disabled: readOnly,
@@ -214,7 +218,7 @@ export function GeneralPage({ roster, actions, run, dsh, openAdvanced = 0 }) {
         prefs.approvalModel ? h('button', { type: 'button', className: 'bt-soft bt-soft-sm', disabled: readOnly, onClick: () => run(actions.setPrefs({ approvalModel: null })) }, t('Follow team default')) : null)),
     h(LocationsSection, { key: 'places', actions, run, readOnly }),
     h(NetworkSection, { key: 'network' }),
-    actions.setSurface && !inAgentMode ? h(SetSection, { key: 'classic-mode', title: t('Mode') },
+    actions.setSurface && !inAgentMode ? h(SetSection, { key: 'classic-mode', title: t('Mode'), settingId: 'surface-mode' },
       h(SetRow, { label: t('Classic Agent mode') },
         h('button', { type: 'button', className: 'bt-soft bt-soft-sm', onClick: () => actions.setSurface('agent') }, t('Switch')))) : null,
     h(SetSection, { key: 'more', className: 'bt-dsh-items' },
@@ -230,12 +234,12 @@ export function GeneralPage({ roster, actions, run, dsh, openAdvanced = 0 }) {
         !advancedOpen ? h('span', { className: 'bt-set-hint' }, advancedSummary) : null),
       h('span', { className: 'bt-chevron bt-collapse-chevron', 'data-open': advancedOpen || undefined }, h(ChevronDownIcon))),
       advancedOpen ? [
-        h(SetRow, { key: 'recall', label: t('Bring up related memory') },
+        h(SetRow, { key: 'recall', label: t('Bring up related memory'), settingId: 'memory-recall' },
           h(Switch, { label: t('Bring up related memory'), on: prefs.memoryAutoRecall !== false, disabled: readOnly, onChange: memoryAutoRecall => run(actions.setPrefs({ memoryAutoRecall })) })),
-        roster.memoryReviewAvailable === true ? h(SetRow, { key: 'memory-review', label: t('Automatic memory review') },
+        roster.memoryReviewAvailable === true ? h(SetRow, { key: 'memory-review', label: t('Automatic memory review'), settingId: 'memory-review' },
           h(Switch, { label: t('Automatic memory review'), on: roster.memoryReview === true, disabled: readOnly, onChange: memoryReview => run(actions.setPrefs({ memoryReview })) })) : null,
         roster.memoryReviewAvailable === true ? h(SetRow, {
-          key: 'memory-review-model', label: t('Automatic memory review model'), className: 'bt-set-model',
+          key: 'memory-review-model', label: t('Automatic memory review model'), className: 'bt-set-model', settingId: 'memory-review-model',
           hint: t('Automatic memory review sends conversation excerpts and relevant saved memory entries to the selected model provider.'),
         },
         h(ModelMenu, {
@@ -245,9 +249,11 @@ export function GeneralPage({ roster, actions, run, dsh, openAdvanced = 0 }) {
           unsetLabel: t('Use Bot model'),
           onPick: ref => run(actions.setPrefs({ memoryReviewModel: ref })),
         })) : null,
-        ...MEMORY_SIZES.map(({ scope, label, size }) => h(SetRow, { key: scope, label: t(label) },
+        roster.learningAvailable === true ? h(SetRow, { key: 'learning', label: t('Automatic skill & AGENTS.md suggestions'), settingId: 'learning' },
+          h(Switch, { label: t('Automatic skill & AGENTS.md suggestions'), on: roster.learningEnabled === true, disabled: readOnly, onChange: learning => run(actions.setPrefs({ learning })) })) : null,
+        ...MEMORY_SIZES.map(({ scope, label, size }) => h(SetRow, { key: scope, label: t(label), settingId: `memory-limit-${scope}` },
           h(MemorySize, { label: t(label), value: prefs.memoryLimits?.[scope] ?? size, disabled: readOnly, save: value => run(actions.setPrefs({ memoryLimits: { [scope]: value } })) }))),
-        h(SetRow, { key: 'bg', label: t('Background commands after (seconds)') },
+        h(SetRow, { key: 'bg', label: t('Background commands after (seconds)'), settingId: 'background-after' },
           h(SecondsField, { label: t('Background commands after (seconds)'), value: prefs.backgroundAfterSec ?? BACKGROUND_AFTER_SEC, disabled: readOnly, save: backgroundAfterSec => run(actions.setPrefs({ backgroundAfterSec })) })),
         ...more.map(id => dshItem(dsh, id)),
       ] : null),
@@ -283,10 +289,10 @@ function LocationsSection({ actions, run, readOnly = false }) {
       setMoving(false)
     }))
   }
-  return h(SetSection, { title: t('Locations'), className: 'bt-set-places', tour: 'locations' },
-    h(SetRow, { label: t('Team workspace') },
+  return h(SetSection, { title: t('Locations'), className: 'bt-set-places', tour: 'locations', settingId: 'locations' },
+    h(SetRow, { label: t('Team workspace'), settingId: 'team-workspace' },
       team === null ? null : h(FolderMenu, { value: team, team: true, actions, run, onPick: pickTeam, disabled: moving || readOnly })),
-    data === null ? null : h(SetRow, { label: t('Data location'), hint: data.path },
+    data === null ? null : h(SetRow, { label: t('Data location'), hint: data.path, settingId: 'data-location' },
       data.fixed ? null : h('button', { type: 'button', className: 'bt-soft bt-soft-sm', disabled: moving || readOnly, onClick: () => { if (!busy.current && !readOnly) void run(app.moveData(team ?? undefined)) } }, t('Change…'))))
 }
 
@@ -383,7 +389,7 @@ function NetworkSection() {
     || saved.url !== url.trim()
     || saved.bypass !== bypass.trim()
 
-  return h(SetSection, { title: t('Network'), className: 'bt-set-network' },
+  return h(SetSection, { title: t('Network'), className: 'bt-set-network', settingId: 'network-proxy' },
     h(SetRow, { label: t('Proxy') },
       h(Choice, { label: t('Proxy'), value: mode, options: PROXY_OPTIONS, pick: pickMode })),
     mode === 'custom' ? h('form', { className: 'bt-set-proxy-form', onSubmit: saveCustom },
@@ -436,7 +442,7 @@ function MainBotsSection({ roster, actions, run }) {
       confirmTimer.current = setTimeout(() => setConfirmed(cur => (cur === bot.id ? null : cur)), 380)
     })
   }
-  return h(SetSection, { title: t('Main Bots'), tour: 'main-bot' },
+  return h(SetSection, { title: t('Main Bots'), tour: 'main-bot', settingId: 'main-bots' },
     h('div', { className: 'bt-main-bots', role: 'group', 'aria-label': t('Main Bots') },
       roster.bots.map((bot) => {
         const isMain = isMainOf(roster, bot.id)
@@ -556,11 +562,35 @@ const reducedMotion = () => typeof window !== 'undefined' && window.matchMedia?.
 const OWN_HEAD_PARTS = new Set(['groups', 'schedules', 'capabilities', 'feedback'])
 
 // While `leaving`, the dialog plays its exit and takes no input.
-export function SettingsDialog({ page, id, roster, actions, useUpdate, leaving = false, dsh }) {
+export function SettingsDialog({ page, id, roster, actions: hostActions, useUpdate, leaving = false, dsh }) {
+  // Warm host and client local-agent quota caches as soon as Settings opens so Models →
+  // Local agents and Usage show readings with zero wait. The proxy below passes
+  // `providers` through unchanged, so the host's own reference keys the effect.
+  useEffect(() => {
+    if (leaving) {
+      closeActiveQuotaPopover()
+      return
+    }
+    if (hostActions.providers !== undefined) warmClientQuotas()
+  }, [leaving, hostActions.providers])
   const [error, setError] = useState('')
   const [palette, setPalette] = useState(false)
   const [paletteFailures, setPaletteFailures] = useState(0)
   const [advancedToken, setAdvancedToken] = useState(0)
+  const [moreColorsToken, setMoreColorsToken] = useState(0)
+  const [shortcutsResetToken, setShortcutsResetToken] = useState(0)
+  const [settingFocusToken, setSettingFocusToken] = useState(0)
+  const [searchSpot, setSearchSpot] = useState(null)
+  const highlightedRef = useRef({ el: null, pageKey: null, fadeTimer: 0, clearTimer: 0, stopTrack: null })
+  const clearSearchHighlight = useCallback(() => {
+    const cur = highlightedRef.current
+    clearTimeout(cur.fadeTimer)
+    clearTimeout(cur.clearTimer)
+    cur.stopTrack?.()
+    cur.el?.removeAttribute?.('data-search-focus')
+    highlightedRef.current = { el: null, pageKey: null, fadeTimer: 0, clearTimer: 0, stopTrack: null }
+    setSearchSpot(null)
+  }, [])
   const [tour, setTour] = useState(() => (!leaving && (!page || page === 'overview' || page === 'general' || page === 'guide') && !id && canAutoStartTour() ? { mode: 'full', nonce: 1 } : null))
   const dialogRef = useRef(null)
   const scrollRef = useRef(null)
@@ -568,34 +598,71 @@ export function SettingsDialog({ page, id, roster, actions, useUpdate, leaving =
   const tourNonceRef = useRef(1)
   const tourRef = useRef(tour)
   tourRef.current = tour
+  // Every move to another page, from the rail or from a page, runs as one view transition
+  // (page-transition.js). A walkthrough moves the page under its own spotlight, so its
+  // steps change in place.
+  const transition = useMemo(() => pageTransition(), [])
+  const routeRef = useRef({ page, id })
+  routeRef.current = { page, id }
+  const askedRef = useRef(null)
+  // Each explicit trip to a page counts, so going again to the part already routed (or to
+  // the first part of the open domain) still scrolls to it. The count moves with the route,
+  // inside the change, so the old page does not scroll before it is captured.
+  const [jump, setJump] = useState(0)
+  const navigate = useMemo(() => (route, counted) => {
+    const [nextPage = 'general', nextId = null] = route
+    const apply = () => {
+      if (counted) setJump(count => count + 1)
+      return hostActions.openSettings(...route)
+    }
+    const same = asked => asked?.page === nextPage && (asked.id ?? null) === nextId
+    if (tourRef.current || same(routeRef.current)) {
+      // Back to where the page already is: a change on its way elsewhere is dropped.
+      if (transition.busy() && !same(askedRef.current)) transition.cancel()
+      return apply()
+    }
+    // A second click on the way to the same page: the change under way brings it.
+    if (transition.busy() && same(askedRef.current)) return undefined
+    askedRef.current = { page: nextPage, id: nextId }
+    transition.start(apply)
+    return undefined
+  }, [hostActions, transition])
+  const actions = useMemo(
+    () => new Proxy(hostActions, { get: (target, key) => (key === 'openSettings' ? (...route) => navigate(route, false) : target[key]) }),
+    [hostActions, navigate],
+  )
+  useLayoutEffect(() => { if (leaving) transition.cancel() }, [leaving, transition])
   const update = useUpdate?.(value => value) ?? {}
   const close = useCallback(() => {
     if (tourRef.current?.mode === 'full') markTourSeen()
+    transition.cancel()
     actions.closeSettings()
-  }, [actions])
+  }, [actions, transition])
   const onEscape = useCallback(() => {
     if (palette) { setPalette(false); return }
     close()
   }, [palette, close])
-  useEscape(onEscape, !leaving)
-  useCloseLayer(onEscape, !leaving)
   // Search sits over the page; a walkthrough under way ends when the user opens it, since
   // the walkthrough keeps the keyboard to its own card.
   const paletteRef = useRef(palette)
   paletteRef.current = palette
   const startTour = useCallback((mode) => {
+    closeActiveQuotaPopover()
     setPalette(false)
+    clearSearchHighlight()
     tourNonceRef.current += 1
     setTour({ mode, nonce: tourNonceRef.current })
-  }, [])
+  }, [clearSearchHighlight])
   const dismissTour = useCallback(() => {
     if (tourRef.current?.mode === 'full') markTourSeen()
     setTour(null)
   }, [])
   const openPalette = useCallback(() => {
+    closeActiveQuotaPopover()
     if (tourRef.current) dismissTour()
+    clearSearchHighlight()
     setPalette(true)
-  }, [dismissTour])
+  }, [dismissTour, clearSearchHighlight])
   // ⌘K on a Mac, Ctrl+K elsewhere, toggles search from anywhere in Settings. Ctrl+K on a
   // Mac stays the text fields' delete-to-end.
   useEffect(() => {
@@ -614,14 +681,7 @@ export function SettingsDialog({ page, id, roster, actions, useUpdate, leaving =
     window.addEventListener('keydown', onKeyDown, true)
     return () => window.removeEventListener('keydown', onKeyDown, true)
   }, [leaving, openPalette])
-  // Each explicit trip to a page counts, so going again to the part already routed (or to
-  // the first part of the open domain) still scrolls to it.
-  const [jump, setJump] = useState(0)
-  const go = useCallback((nextPage, nextId) => {
-    setJump(count => count + 1)
-    if (nextId === undefined) actions.openSettings(nextPage)
-    else actions.openSettings(nextPage, nextId)
-  }, [actions])
+  const go = useCallback((nextPage, nextId) => navigate(nextId === undefined ? [nextPage] : [nextPage, nextId], true), [navigate])
   const navigateForTour = useCallback((nextPage) => {
     setPalette(false)
     go(nextPage)
@@ -702,7 +762,11 @@ export function SettingsDialog({ page, id, roster, actions, useUpdate, leaving =
   const label = section ? section.label : creatingBot ? t('New Bot') : enginePlugins ? t('Engine plugins') : atHome && narrowNav ? t('Settings') : t(activeGroup.label)
   // Phone width: the rail hides and Overview lists the pages, so each page leads back there.
   const back = bot || creatingBot ? t('Back to Bots') : room ? t('Back to group chats') : usageFocus ? t('All usage') : providerRoute ? t('Back to models') : enginePlugins ? t('Back to Plugins') : narrowNav && !atHome ? t('Settings') : null
-  const goBack = () => actions.openSettings(depth > 0 || usageFocus ? shown : 'overview')
+  const goBack = () => {
+    pendingSettingRef.current = null
+    clearSearchHighlight()
+    actions.openSettings(depth > 0 || usageFocus ? shown : 'overview')
+  }
   const navKey = section ? `dsh:${section.id}` : activeGroup.id
   const lookPrefs = roster?.prefs?.appearance
   const layoutSyncKey = `${lookPrefs?.fontSize ?? ''}:${lookPrefs?.lineHeight ?? ''}:${lookPrefs?.density ?? ''}:${lookPrefs?.font ?? ''}:${t('Appearance')}`
@@ -724,6 +788,14 @@ export function SettingsDialog({ page, id, roster, actions, useUpdate, leaving =
       pendingAdvancedScroll.current = true
       setAdvancedToken(token => token + 1)
     }
+    if (hit.expandColorsMore) setMoreColorsToken(token => token + 1)
+    if (hit.page === 'shortcuts' && hit.settingId) setShortcutsResetToken(token => token + 1)
+    if (hit.settingId) {
+      pendingSettingRef.current = { page: hit.page, settingId: hit.settingId, highlighted: false }
+      setSettingFocusToken(token => token + 1)
+    } else {
+      pendingSettingRef.current = null
+    }
     if (hit.page === 'dsh') go('dsh', hit.dshId)
     else go(hit.page, hit.target)
   }
@@ -737,6 +809,7 @@ export function SettingsDialog({ page, id, roster, actions, useUpdate, leaving =
   const [spied, setSpied] = useState(null)
   const activePart = parts ? (partKeys.includes(spied) ? spied : shown) : tabbed ? shown : null
   const anchors = useGlide(activePart ?? '', { axis: 'x', selector: '[aria-selected="true"], [aria-current="location"]', syncKey: layoutSyncKey })
+  useScrollFade(anchors.box, { axis: 'x', active: Boolean(domainPages), syncKey: `${tabbed ? 't' : 'n'}:${partKeys.join(',')}` })
   // Phone width: the anchor/tab row scrolls sideways, so the current one stays in view.
   useEffect(() => {
     anchors.box.current?.querySelector?.('[aria-selected="true"], [aria-current=location]')?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' })
@@ -765,12 +838,23 @@ export function SettingsDialog({ page, id, roster, actions, useUpdate, leaving =
     }
   }
   const request = part => requests.current.parts[part]
-  useEffect(() => { setError('') }, [pageKey])
+  useEffect(() => {
+    setError('')
+    const cur = highlightedRef.current
+    if (cur.el && cur.pageKey !== pageKey) clearSearchHighlight()
+  }, [pageKey, clearSearchHighlight])
+  useEffect(() => {
+    if (leaving) {
+      pendingSettingRef.current = null
+      clearSearchHighlight()
+    }
+  }, [leaving, clearSearchHighlight])
   useEffect(() => {
     if (shown !== 'general') {
       pendingAdvancedScroll.current = false
       if (advancedToken !== 0) setAdvancedToken(0)
     }
+    if (shown !== 'appearance' && moreColorsToken !== 0) setMoreColorsToken(0)
   }, [shown])
   // A section guide runs while its domain stays open.
   useEffect(() => {
@@ -784,10 +868,112 @@ export function SettingsDialog({ page, id, roster, actions, useUpdate, leaving =
   // scrolled meanwhile. An anchor scrolls smoothly on its own and holds until arrival.
   const userScrolled = useRef(false)
   const pendingAdvancedScroll = useRef(false)
+  const pendingSettingRef = useRef(null)
   const heading = useRef(null)
   const headingTimer = useRef(0)
-  useEffect(() => () => clearTimeout(headingTimer.current), [])
+  useEffect(() => () => {
+    clearTimeout(headingTimer.current)
+    const cur = highlightedRef.current
+    clearTimeout(cur.fadeTimer)
+    clearTimeout(cur.clearTimer)
+    cur.stopTrack?.()
+    cur.el?.removeAttribute?.('data-search-focus')
+  }, [])
+  const syncSearchSpot = (el) => {
+    const dialogEl = dialogRef.current
+    if (!el || !dialogEl || el.isConnected === false) {
+      if (highlightedRef.current.el === el) clearSearchHighlight()
+      else setSearchSpot(null)
+      return
+    }
+    const measured = measureSpotlightElement(dialogEl, el)
+    setSearchSpot(prev => {
+      if (!measured) return null
+      if (prev && prev.left === measured.left && prev.top === measured.top && prev.width === measured.width && prev.height === measured.height) return prev
+      return { ...measured, leaving: Boolean(prev?.leaving) }
+    })
+  }
+  const flashSetting = (el) => {
+    if (!el?.setAttribute) return
+    clearSearchHighlight()
+    el.setAttribute('data-search-focus', '')
+    const dialogEl = dialogRef.current
+    let raf = 0
+    const track = () => {
+      if (highlightedRef.current.el !== el) return
+      if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(raf)
+      if (typeof requestAnimationFrame === 'function') {
+        raf = requestAnimationFrame(() => {
+          if (highlightedRef.current.el === el) syncSearchSpot(el)
+        })
+      } else {
+        syncSearchSpot(el)
+      }
+    }
+    const onResize = () => track()
+    const onScroll = () => track()
+    if (typeof window !== 'undefined') window.addEventListener?.('resize', onResize)
+    dialogEl?.addEventListener?.('scroll', onScroll, true)
+    const stopTrack = () => {
+      if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(raf)
+      if (typeof window !== 'undefined') window.removeEventListener?.('resize', onResize)
+      dialogEl?.removeEventListener?.('scroll', onScroll, true)
+    }
+    const fadeTimer = setTimeout(() => {
+      if (highlightedRef.current.el !== el) return
+      setSearchSpot(prev => (prev ? { ...prev, leaving: true } : null))
+    }, 1900)
+    const clearTimer = setTimeout(() => {
+      if (highlightedRef.current.el !== el) return
+      clearSearchHighlight()
+    }, 2250)
+    highlightedRef.current = { el, pageKey, fadeTimer, clearTimer, stopTrack }
+    syncSearchSpot(el)
+    track()
+  }
+  const findSettingEl = (box, settingId) => {
+    if (!box || !settingId) return null
+    const raw = String(settingId)
+    const esc = typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+      ? CSS.escape(raw)
+      : raw.replace(/[\0-\x1f\x7f"\\]/g, ch => `\\${ch.codePointAt(0).toString(16)} `)
+    const safeQuery = (selector) => {
+      try { return box.querySelector?.(selector) ?? null } catch { return null }
+    }
+    const direct = safeQuery(`[data-setting="${esc}"]`)
+      ?? safeQuery(`[data-item="${esc}"]`)
+      ?? safeQuery(`[data-diagnostic-item="${esc}"]`)
+    if (direct) return direct
+    // Fallbacks when a control is hosted by a DSH item or conditionally hidden beneath its parent switch.
+    if (raw === 'enter-while-running') return safeQuery('[data-item="composer-enter"]')
+    if (raw === 'color-mode') return safeQuery('[data-item="appearance"]')
+    if (raw === 'svc-voice') return safeQuery('[data-setting="svc-tts"]')
+    if (raw === 'cloud-sign-in') return safeQuery('.bt-dsh-section')
+    if (raw === 'ws-results-per-search' || raw === 'ws-rate-limit' || raw === 'ws-send-original' || raw === 'ws-search-billing') {
+      return safeQuery('[data-setting="ws-search-provider"]')
+    }
+    if (raw === 'ws-fetch-billing') return safeQuery('[data-setting="ws-fetch-provider"]')
+    return null
+  }
+  const scrollToSetting = () => {
+    const req = pendingSettingRef.current
+    if (!req) return false
+    const box = scrollRef.current ?? dialogRef.current?.querySelector?.('.bt-settings-scroll')
+    const target = findSettingEl(box, req.settingId)
+    if (!box || !target) return false
+    const offset = Math.min(96, Math.round((box.clientHeight || 400) * 0.22))
+    const top = target.getBoundingClientRect().top - box.getBoundingClientRect().top + box.scrollTop - offset
+    box.scrollTo?.({ top: Math.max(0, top), behavior: 'auto' })
+    if (!req.highlighted) {
+      req.highlighted = true
+      flashSetting(target)
+    } else if (highlightedRef.current.el === target) {
+      syncSearchSpot(target)
+    }
+    return true
+  }
   const scrollToAdvanced = () => {
+    if (pendingSettingRef.current && scrollToSetting()) return true
     const box = scrollRef.current ?? dialogRef.current?.querySelector?.('.bt-settings-scroll')
     const target = box?.querySelector?.('[data-tour="advanced"]')
     if (!box || !target) return false
@@ -805,9 +991,10 @@ export function SettingsDialog({ page, id, roster, actions, useUpdate, leaving =
   const diagOpenToken = isDiagRoute ? jump + 1 : 0
   useEffect(() => {
     if (shown !== 'plugins' || enginePlugins || !isDiagRoute) return undefined
+    userScrolled.current = false
     let stopped = false
     const scrollToDiag = () => {
-      if (stopped) return
+      if (stopped || userScrolled.current) return
       const box = dialogRef.current?.querySelector?.('.bt-settings-scroll')
       const target = (diagSubTarget ? box?.querySelector?.(`[data-diagnostic-item="${diagSubTarget}"]`) : null)
         ?? box?.querySelector?.('[data-engine-diagnostics]')
@@ -821,7 +1008,10 @@ export function SettingsDialog({ page, id, roster, actions, useUpdate, leaving =
     let stopObserve = 0
     const box = dialogRef.current?.querySelector?.('.bt-settings-scroll')
     if (box && typeof ResizeObserver === 'function') {
-      observer = new ResizeObserver(scrollToDiag)
+      observer = new ResizeObserver(() => {
+        if (stopped || userScrolled.current) { observer?.disconnect(); observer = null; return }
+        scrollToDiag()
+      })
       if (box.firstElementChild) observer.observe(box.firstElementChild)
       else observer.observe(box)
       stopObserve = setTimeout(() => { observer?.disconnect(); observer = null }, 2500)
@@ -875,6 +1065,50 @@ export function SettingsDialog({ page, id, roster, actions, useUpdate, leaving =
     }
   }, [shown, advancedToken])
   useEffect(() => {
+    if (settingFocusToken === 0 || !pendingSettingRef.current) return undefined
+    const req = pendingSettingRef.current
+    const inTarget = shown === req.page || (parts && parts.some(([key]) => key === req.page))
+    if (!inTarget) return undefined
+    userScrolled.current = false
+    const settle = () => {
+      if (userScrolled.current || pendingSettingRef.current !== req) return
+      scrollToSetting()
+    }
+    settle()
+    const frame = typeof requestAnimationFrame === 'function' ? requestAnimationFrame(settle) : 0
+    const later = setTimeout(settle, 380)
+    let observer = null
+    let stopObserve = 0
+    const box = scrollRef.current ?? dialogRef.current?.querySelector?.('.bt-settings-scroll')
+    if (box && typeof ResizeObserver === 'function') {
+      observer = new ResizeObserver(() => {
+        if (userScrolled.current || pendingSettingRef.current !== req) { observer?.disconnect(); observer = null; return }
+        settle()
+      })
+      const observed = [...(box.querySelectorAll?.('[data-part]') ?? [])]
+      const children = [...(box.children ?? [])]
+      if (observed.length > 0) for (const el of observed) observer.observe(el)
+      else if (children.length > 0) for (const el of children) observer.observe(el)
+      else if (box.firstElementChild) observer.observe(box.firstElementChild)
+      else observer.observe(box)
+      stopObserve = setTimeout(() => {
+        observer?.disconnect()
+        observer = null
+        if (pendingSettingRef.current === req) pendingSettingRef.current = null
+      }, 2400)
+    } else {
+      stopObserve = setTimeout(() => {
+        if (pendingSettingRef.current === req) pendingSettingRef.current = null
+      }, 2400)
+    }
+    return () => {
+      if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(frame)
+      clearTimeout(later)
+      clearTimeout(stopObserve)
+      observer?.disconnect()
+    }
+  }, [shown, pageKey, jump, settingFocusToken])
+  useEffect(() => {
     userScrolled.current = false
     if (!parts) return undefined
     if (anchored.current === shown) { anchored.current = null; return undefined }
@@ -883,6 +1117,7 @@ export function SettingsDialog({ page, id, roster, actions, useUpdate, leaving =
     setSpied(shown)
     const settle = () => {
       if (userScrolled.current) return
+      if (pendingSettingRef.current && scrollToSetting()) return
       if (shown === 'general' && pendingAdvancedScroll.current) {
         if (scrollToAdvanced()) return
       }
@@ -925,10 +1160,13 @@ export function SettingsDialog({ page, id, roster, actions, useUpdate, leaving =
   const takeOver = () => {
     userScrolled.current = true
     pendingAdvancedScroll.current = false
+    pendingSettingRef.current = null
     heading.current = null
   }
   const goPart = (key) => {
     if (tourRef.current) dismissTour()
+    pendingSettingRef.current = null
+    clearSearchHighlight()
     if (tabbed) {
       userScrolled.current = false
       pendingAdvancedScroll.current = false
@@ -944,7 +1182,7 @@ export function SettingsDialog({ page, id, roster, actions, useUpdate, leaving =
     scrollToPart(key, true)
     if (key !== shown) {
       anchored.current = key
-      actions.openSettings(key)
+      hostActions.openSettings(key)
     }
   }
   const onAnchorKeyDown = (event) => {
@@ -963,10 +1201,28 @@ export function SettingsDialog({ page, id, roster, actions, useUpdate, leaving =
     anchors.box.current?.querySelector?.(`#bt-anchor-${nextKey}`)?.focus?.({ preventScroll: true })
   }
 
-  const depthRef = useRef({ key: pageKey, depth, move: 'up' })
-  if (depthRef.current.key !== pageKey) {
-    depthRef.current = { key: pageKey, depth, move: depth > depthRef.current.depth ? 'in' : depth < depthRef.current.depth ? 'out' : 'up' }
+  // Where the page sits: its rail entry, its level and its tab. A change of page takes
+  // the way from the last place; a page that mounts inside a view transition leaves the
+  // motion to it, so its own entrance below does not play twice.
+  const railOrder = [
+    ...groups.filter(group => group.section !== 'last').map(group => group.id),
+    ...extra.map(row => `dsh:${row.id}`),
+    ...groups.filter(group => group.section === 'last').map(group => group.id),
+  ]
+  const place = { key: pageKey, nav: navKey, navIndex: railOrder.indexOf(navKey), depth, tab: tabbed ? partKeys.indexOf(shown) : -1 }
+  const moveRef = useRef({ place, move: null, held: false })
+  if (moveRef.current.place.key !== pageKey) {
+    moveRef.current = { place, move: pageMove(moveRef.current.place, place), held: transition.pending() }
   }
+  const dataMove = moveRef.current.held ? undefined : moveRef.current.move ?? undefined
+  const landed = useRef(pageKey)
+  useLayoutEffect(() => {
+    const moved = landed.current !== pageKey
+    landed.current = pageKey
+    // Only the page in view can hold the change: Usage stays mounted, hidden, when another is open.
+    transition.land(moved ? moveRef.current.move ?? 'swap' : null, dialogRef.current?.querySelector('.bt-settings-main>.bt-settings-page, .bt-settings-usage:not([data-off])'))
+  }, [page, id, pageKey, transition])
+  useEffect(() => () => transition.cancel(), [transition])
   // Usage stays mounted from its first visit until Settings closes: coming back to it
   // shows the same page at once instead of loading it again. Meanwhile it keeps its
   // rendered state off screen (content-visibility).
@@ -997,6 +1253,8 @@ export function SettingsDialog({ page, id, roster, actions, useUpdate, leaving =
 
   const goUser = (nextPage, nextId) => {
     if (tourRef.current) dismissTour()
+    pendingSettingRef.current = null
+    clearSearchHighlight()
     go(nextPage, nextId)
   }
 
@@ -1033,7 +1291,7 @@ export function SettingsDialog({ page, id, roster, actions, useUpdate, leaving =
   const partPage = (key) => {
     switch (key) {
       case 'general': return h(GeneralPage, { roster, actions, run, dsh, openAdvanced: advancedToken })
-      case 'shortcuts': return h(ShortcutsPage, { roster, actions, surfaceMode: dsh?.surfaceMode ?? 'bot', Section: SetSection, Row: SetRow })
+      case 'shortcuts': return h(ShortcutsPage, { roster, actions, surfaceMode: dsh?.surfaceMode ?? 'bot', Section: SetSection, Row: SetRow, resetFilterToken: shortcutsResetToken })
       case 'models': return h(ProvidersPage, { actions, roster, Section: SetSection })
       case 'local-agents': return h(LocalAgentsPage, { run, Section: SetSection, Row: SetRow, readOnly: Boolean(roster?.readOnly) })
       // A preset opens the page afresh each time search offers it.
@@ -1073,13 +1331,13 @@ export function SettingsDialog({ page, id, roster, actions, useUpdate, leaving =
         key: pageKey,
         ref: scrollRef,
         className: 'bt-settings-scroll bt-settings-page bt-settings-parts',
-        'data-move': depthRef.current.move,
+        'data-move': dataMove,
         'data-page': shown,
         onScroll: onPartsScroll,
         onWheel: takeOver,
         onTouchMove: takeOver,
-        onKeyDown: (event) => { if (SCROLL_KEYS.has(event.key)) takeOver() },
-        onPointerDown: (event) => { if (event.target === event.currentTarget) takeOver() },
+        onKeyDown: (event) => { if (SCROLL_KEYS.has(event.key) || event.key === 'Enter') takeOver() },
+        onPointerDownCapture: takeOver,
       },
       errorLine,
       parts.map(([key, partLabel], index) => {
@@ -1103,12 +1361,12 @@ export function SettingsDialog({ page, id, roster, actions, useUpdate, leaving =
       id: tabbed ? `bt-tabpanel-${shown}` : undefined,
       'aria-labelledby': tabbed ? `bt-anchor-${shown}` : undefined,
       className: tabbed ? 'bt-settings-scroll bt-settings-page bt-settings-parts' : 'bt-settings-scroll bt-settings-page',
-      'data-move': depthRef.current.move,
+      'data-move': dataMove,
       'data-page': shown,
       onWheel: takeOver,
       onTouchMove: takeOver,
-      onKeyDown: (event) => { if (SCROLL_KEYS.has(event.key)) takeOver() },
-      onPointerDown: (event) => { if (event.target === event.currentTarget) takeOver() },
+      onKeyDown: (event) => { if (SCROLL_KEYS.has(event.key) || event.key === 'Enter') takeOver() },
+      onPointerDownCapture: takeOver,
     },
       errorLine,
       h(PageBoundary, null,
@@ -1124,7 +1382,7 @@ export function SettingsDialog({ page, id, roster, actions, useUpdate, leaving =
         shown === 'account' && hasCloudAccount ? h(CloudAccountPage, { roster, actions, Section: SetSection, Row: SetRow }) : null,
         shown === 'account' && hasAccount ? h('div', { className: 'bt-dsh-section' }, dsh.renderSlot('settings.section', { close, openModels: () => actions.openSettings('models') }, { only: 'account' })) : null,
         shown === 'general' ? h(GeneralPage, { roster, actions, run, dsh, openAdvanced: advancedToken }) : null,
-        shown === 'appearance' ? h(AppearancePage, { roster, actions, run, Section: SetSection, Row: SetRow, Choice, Switch, ownWindow: dsh?.ownWindow ?? (dsh === undefined), dshRows: lookRows(dsh) }) : null,
+        shown === 'appearance' ? h(AppearancePage, { roster, actions, run, Section: SetSection, Row: SetRow, Choice, Switch, ownWindow: dsh?.ownWindow ?? (dsh === undefined), dshRows: lookRows(dsh), openMoreColors: moreColorsToken }) : null,
         shown === 'plugins' && !enginePlugins ? h(PluginsPage, {
           roster,
           actions,
@@ -1134,6 +1392,9 @@ export function SettingsDialog({ page, id, roster, actions, useUpdate, leaving =
           initialFilter: id === 'browser' ? 'browser' : null,
           ownWindow: dsh?.ownWindow,
           openEnginePlugins: hasSection(dsh, 'plugins') ? () => actions.openSettings('plugins', 'dsh') : null,
+          windowPlugins: dsh?.ownWindow === true && hasSection(dsh, 'plugins')
+            ? dsh.renderSlot('settings.section', { close, onlyWindowPlugins: true }, { only: 'plugins' })
+            : null,
           engineDiagnostics: hasEngineDiagnostics ? dsh.renderSlot('settings.section', { close, subTarget: diagSubTarget, openToken: diagOpenToken }, { only: 'engine-diagnostics' }) : null,
         }) : null,
         enginePlugins ? h('div', { className: 'bt-dsh-section' }, dsh.renderSlot('settings.section', { close, subTarget, jump }, { only: 'plugins' })) : null,
@@ -1145,9 +1406,17 @@ export function SettingsDialog({ page, id, roster, actions, useUpdate, leaving =
         !parts && !atHome && !bot && !creatingBot && !room && !enginePlugins && !providerRoute && !section && !['account', 'general', 'appearance', 'plugins', 'usage'].includes(shown) ? partPage(shown) : null))
   }
 
-  return h('div', { className: 'bt-settings-layer', 'data-leaving': leaving || undefined },
-    h('div', { className: 'bt-scrim', onMouseDown: close }),
-    h('div', { ref: dialogRef, className: 'bt-settings', role: 'dialog', 'aria-modal': true, 'aria-label': t('Settings'), 'data-shortcut-modal': 'settings', 'data-home': atHome || undefined },
+  return h(Dialog, {
+    variant: 'console',
+    size: 'xl',
+    leaving,
+    dialogRef,
+    label: t('Settings'),
+    onClose: onEscape,
+    onBackdrop: close,
+    className: 'bt-settings',
+    dataAttrs: { 'data-shortcut-modal': 'settings', 'data-home': atHome || undefined },
+  },
       h('div', { className: 'bt-settings-rail' },
         h('button', { type: 'button', className: 'bt-set-search', 'data-tour': 'search', 'aria-haspopup': 'dialog', 'aria-keyshortcuts': isMac() ? 'Meta+K' : 'Control+K', onClick: openPalette },
           h(SearchIcon),
@@ -1176,26 +1445,27 @@ export function SettingsDialog({ page, id, roster, actions, useUpdate, leaving =
               className: 'bt-soft bt-soft-sm bt-with-icon bt-tour-trigger',
               onClick: () => startTour(guideKey),
             }, h(CompassIcon), t('Guide')) : null)),
-        domainPages ? h(tabbed ? 'div' : 'nav', {
-          ref: anchors.box,
-          role: tabbed ? 'tablist' : undefined,
-          className: 'bt-settings-anchors',
-          'aria-label': tabbed ? t(activeGroup.label) : t('On this page'),
-          onKeyDown: onAnchorKeyDown,
-        },
-          h('span', { ref: anchors.thumb, className: 'bt-thumb', 'aria-hidden': true }),
-          domainPages.map(([key, partLabel]) => h('button', {
-            key,
-            id: `bt-anchor-${key}`,
-            type: 'button',
-            role: tabbed ? 'tab' : undefined,
-            tabIndex: tabbed ? (activePart === key ? 0 : -1) : undefined,
-            className: 'bt-anchor',
-            'aria-selected': tabbed ? activePart === key : undefined,
-            'aria-controls': tabbed && activePart === key ? `bt-tabpanel-${key}` : undefined,
-            'aria-current': !tabbed && activePart === key ? 'location' : undefined,
-            onClick: () => goPart(key),
-          }, t(partLabel), beta(key)))) : null,
+        domainPages ? h('div', { className: 'bt-settings-anchors-wrap' },
+          h(tabbed ? 'div' : 'nav', {
+            ref: anchors.box,
+            role: tabbed ? 'tablist' : undefined,
+            className: 'bt-settings-anchors',
+            'aria-label': tabbed ? t(activeGroup.label) : t('On this page'),
+            onKeyDown: onAnchorKeyDown,
+          },
+            h('span', { ref: anchors.thumb, className: 'bt-thumb', 'aria-hidden': true }),
+            domainPages.map(([key, partLabel]) => h('button', {
+              key,
+              id: `bt-anchor-${key}`,
+              type: 'button',
+              role: tabbed ? 'tab' : undefined,
+              tabIndex: tabbed ? (activePart === key ? 0 : -1) : undefined,
+              className: 'bt-anchor',
+              'aria-selected': tabbed ? activePart === key : undefined,
+              'aria-controls': tabbed && activePart === key ? `bt-tabpanel-${key}` : undefined,
+              'aria-current': !tabbed && activePart === key ? 'location' : undefined,
+              onClick: () => goPart(key),
+            }, t(partLabel), beta(key))))) : null,
         body(),
         usageOpened ? h('div', { key: 'usage', className: 'bt-settings-scroll bt-settings-usage', 'data-off': shown === 'usage' ? undefined : '', 'aria-hidden': shown === 'usage' ? undefined : true, inert: shown !== 'usage' },
           shown === 'usage' ? errorLine : null,
@@ -1214,6 +1484,12 @@ export function SettingsDialog({ page, id, roster, actions, useUpdate, leaving =
         onClose: () => setPalette(false),
         returnFocus: true,
       })) : null,
+      searchSpot && !tour && !leaving ? h('div', {
+        className: 'bt-tour-spot bt-search-spot',
+        'data-leaving': searchSpot.leaving ? '' : undefined,
+        'aria-hidden': true,
+        style: { left: searchSpot.left, top: searchSpot.top, width: searchSpot.width, height: searchSpot.height },
+      }) : null,
       leaving ? null : h(SettingsTour, {
         tour,
         currentPage: activePart ?? shown,
@@ -1221,5 +1497,5 @@ export function SettingsDialog({ page, id, roster, actions, useUpdate, leaving =
         hasProviders,
         onNavigate: navigateForTour,
         onDismiss: dismissTour,
-      })))
+      }))
 }

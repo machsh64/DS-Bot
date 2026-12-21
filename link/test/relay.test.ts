@@ -660,3 +660,106 @@ test('RelayTransport watchdog re-probes instead of killing a healthy socket afte
     Date.now = realNow
   }
 })
+
+test('RelayTransport watchdog grants wake grace on mobile 5s/15s mid-probe stalls and retries ping mid-probe', async () => {
+  const realNow = Date.now
+  const realSetInterval = globalThis.setInterval
+  const realClearInterval = globalThis.clearInterval
+  let fakeNow = 500_000
+  let tick: (() => void) | null = null
+  Date.now = () => fakeNow
+  globalThis.setInterval = ((cb: () => void) => {
+    tick = cb
+    return { ref() { return this }, unref() { return this } } as unknown as ReturnType<typeof setInterval>
+  }) as typeof setInterval
+  globalThis.clearInterval = (() => { tick = null }) as typeof clearInterval
+  try {
+    // 1. Exact production mobile tuple: default 5s watchdogIntervalMs, 30s silence, 15s probeTimeoutMs.
+    const socket = new FakeSocket()
+    const transport = new RelayTransport('ws://unused', {
+      deviceId: 'd-phone', identityKey: 'k', accessToken: 't', targetDeviceId: 'd-host',
+      watchdogSilenceMs: 30_000, probeTimeoutMs: 15_000,
+      createSocket: () => socket as unknown as WebSocket,
+    })
+    let closes = 0
+    transport.onClose(() => { closes += 1 })
+    void transport.connect().catch(() => {})
+    socket.readyState = 1
+    socket.onopen?.()
+    ;(transport as unknown as { connectionId?: string }).connectionId = 'conn-mobile'
+    ;(transport as unknown as { finishConnection(): void }).finishConnection()
+    assert.ok(tick !== null, 'watchdog interval registered')
+    const runTick = () => { tick?.() }
+
+    // Advance smoothly in 5s intervals to silenceMs (30s) -> initial silence ping fires.
+    for (let i = 0; i < 6; i += 1) {
+      fakeNow += 5_000
+      runTick()
+    }
+    assert.equal(socket.sent.length, 2, 'initial silence ping sent at 30s')
+
+    // One normal 5s tick at 35s (below 7.5s mid-probe retry).
+    fakeNow += 5_000
+    runTick()
+    assert.equal(socket.sent.length, 2, 'no retry ping at 5s elapsed (< 7.5s)')
+
+    // Simulate a 12s Android Doze stall (35s -> 47s): >= 2*5s (10s) and < probeTimeoutMs (15s),
+    // while total probe age is 17s (>= 15s). Previously max(2*interval, probeTimeout) = 15s missed this.
+    fakeNow += 12_000
+    runTick()
+    assert.equal(closes, 0, '12s mid-probe stall on 5s/15s mobile timing must grant wake grace probe')
+    assert.equal(socket.sent.length, 3, 'fresh wake grace ping sent')
+
+    // A second stall past probeTimeoutMs with zero replies must close the dead socket.
+    fakeNow += 5_000
+    runTick()
+    assert.equal(closes, 0)
+    fakeNow += 12_000
+    runTick()
+    assert.equal(closes, 1, 'second stall without reply closes dead socket')
+    await transport.close()
+
+    // 2. Smooth ticks during a probe (no stall): verify mid-probe retry fires once past max(1000, probeTimeout/2).
+    const retrySocket = new FakeSocket()
+    const retryTransport = new RelayTransport('ws://unused', {
+      deviceId: 'd-phone', identityKey: 'k', accessToken: 't', targetDeviceId: 'd-host',
+      watchdogSilenceMs: 30_000, probeTimeoutMs: 15_000,
+      createSocket: () => retrySocket as unknown as WebSocket,
+    })
+    let retryCloses = 0
+    retryTransport.onClose(() => { retryCloses += 1 })
+    void retryTransport.connect().catch(() => {})
+    retrySocket.readyState = 1
+    retrySocket.onopen?.()
+    ;(retryTransport as unknown as { connectionId?: string }).connectionId = 'conn-retry'
+    ;(retryTransport as unknown as { finishConnection(): void }).finishConnection()
+
+    for (let i = 0; i < 6; i += 1) {
+      fakeNow += 5_000
+      runTick()
+    }
+    assert.equal(retrySocket.sent.length, 2, 'initial silence ping sent')
+
+    // +5s: below 7.5s retry threshold.
+    fakeNow += 5_000
+    runTick()
+    assert.equal(retryCloses, 0)
+    assert.equal(retrySocket.sent.length, 2, 'no duplicate ping before half of probeTimeoutMs')
+
+    // +10s total: past 7.5s retry threshold and < 15s probe timeout -> single mid-probe retry ping.
+    fakeNow += 5_000
+    runTick()
+    assert.equal(retryCloses, 0, 'socket stays open while waiting for mid-probe retry')
+    assert.equal(retrySocket.sent.length, 3, 'mid-probe retry ping sent at 10s (>= 7.5s)')
+
+    // +15s total with zero replies -> dead socket closes.
+    fakeNow += 5_000
+    runTick()
+    assert.equal(retryCloses, 1, 'dead socket closes once 15s probeTimeoutMs elapses')
+    await retryTransport.close()
+  } finally {
+    Date.now = realNow
+    globalThis.setInterval = realSetInterval
+    globalThis.clearInterval = realClearInterval
+  }
+})

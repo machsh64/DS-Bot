@@ -1,0 +1,68 @@
+name: Issue Housekeeping
+
+# Daily conservative issue hygiene:
+#   1. Warns inactive `needs-info` issues after 7 days and closes after 7 more days without reply
+#      (never touches P0, release-blocker, maintainer, needs-decision, upstream, do-not-close,
+#      pinned, or issues referenced by an open PR).
+#   2. Closes open `duplicate` issues only when an unambiguous canonical issue is already closed
+#      as `completed` and the duplicate has no open PRs referencing it.
+
+on:
+  schedule:
+    # Daily at 01:30 UTC (09:30 Asia/Shanghai), outside the 13:00-15:00 CST release freeze window.
+    - cron: '30 1 * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Report planned actions without commenting or closing issues
+        type: boolean
+        default: true
+      max_actions:
+        description: Maximum issue actions per run
+        type: string
+        default: '20'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: issue-housekeeping
+  cancel-in-progress: false
+
+jobs:
+  housekeeping:
+    name: Needs-info & duplicate housekeeping
+    if: github.repository == 'Fei-Craft/DS-Bot'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Run issue housekeeping
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          INPUT_MAX_ACTIONS: ${{ inputs.max_actions }}
+        run: |
+          set -euo pipefail
+          args=(--repo "$GH_REPO" --warn-days 7 --close-days 7 --json)
+          max_actions="${INPUT_MAX_ACTIONS:-20}"
+          if ! [[ "$max_actions" =~ ^[0-9]+$ ]]; then
+            echo "::error::Invalid max_actions '$max_actions': expected a non-negative integer."
+            exit 1
+          fi
+          args+=(--max-actions "$max_actions")
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$INPUT_DRY_RUN" != "false" ]; then
+            args+=(--dry-run)
+          fi
+          node scripts/issue-housekeeping.mjs "${args[@]}"

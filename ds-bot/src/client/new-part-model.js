@@ -5,7 +5,7 @@
 import { currentPart } from './text.js'
 import { language, t } from './i18n.js'
 import { mentionSpans } from '../shared/mentions.js'
-import { NEW_PART_ALIASES, parseNewPartLine } from './new-part-syntax.js'
+import { NEW_PART_ALIASES, parseNewPartLine } from '../shared/new-part-syntax.js'
 
 export { NEW_PART_ALIASES, parseNewPartLine }
 export const NEW_PART_SOURCE = 'ds-bot-new-part'

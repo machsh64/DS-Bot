@@ -5,7 +5,7 @@ import { createChunkLoader, createRetryableLazy } from '../retryable-lazy.js'
 
 const loadMod = createChunkLoader(
   () => import('../../../../ds-bot/src/client/side-app-card.js'),
-  /\/side-app-card(?:-[^/?#]+)?\.js(?:$|[?#])/i,
+  'side-app-card',
 )
 
 const LazySideAppCard = createRetryableLazy(loadMod, m => m.SideAppCard)

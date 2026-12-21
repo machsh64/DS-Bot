@@ -232,6 +232,24 @@ function runTurn(thread, turnId, text, effort, images = []) {
     return
   }
   // What the thread was opened with, for a test that checks the fields.
+  if (text.includes('call-secret-card')) {
+    void fetchMcpToolsOnce(thread.params)
+      .then(() => callMcpTool(thread.params, 'request_secret', { name: 'PPIO_PARTNER_KEY', purpose: 'Test key', delivery: 'file' }))
+      .then((content) => {
+        if (thread.turn !== turnId) return
+        const out = content.includes('Update —') ? `CARD_CONTINUED: ${content}` : `STALE_WAIT: ${content}`
+        notice('item/completed', { threadId: thread.id, turnId, item: { id: 'i-secret', type: 'agentMessage', text: out } })
+        thread.turn = undefined
+        notice('turn/completed', { threadId: thread.id, turn: { id: turnId, status: 'completed' } })
+      })
+      .catch((error) => {
+        if (thread.turn !== turnId) return
+        notice('item/completed', { threadId: thread.id, turnId, item: { id: 'i-secret', type: 'agentMessage', text: `tool failed: ${error.message}` } })
+        thread.turn = undefined
+        notice('turn/completed', { threadId: thread.id, turn: { id: turnId, status: 'completed' } })
+      })
+    return
+  }
   // A turn that stays open until a steer lands on it.
   if (text.includes('hold')) return
   if (text.includes('show-thread')) {

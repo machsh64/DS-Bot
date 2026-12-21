@@ -4,7 +4,7 @@
 
 **官网：[dsbot.app](https://dsbot.app)** · [English](README.md) | 中文 · [文档导航](docs/README.md) · [愿景](docs/vision.zh.md) · [已知问题](docs/known-issues.zh.md) · [参与开发](CONTRIBUTING.zh.md)
 
-![版本](https://img.shields.io/badge/版本-v0.4.9-blue) ![DSH](https://img.shields.io/badge/DSH-0.2.2--rc.5-4D6BFE) ![许可](https://img.shields.io/badge/许可-Apache_2.0-green)
+![版本](https://img.shields.io/badge/版本-v0.4.15-blue) ![DSH](https://img.shields.io/badge/DSH-0.2.2--rc.5-4D6BFE) ![许可](https://img.shields.io/badge/许可-Apache_2.0-green)
 
 DS Bot 是一个基于 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)（简称 DSH）的开源项目，提供独立桌面应用和 DSH 插件两种形态。它将 DSH 转化为一支持久化的 Bot 团队，你可以创建、交流并与它们一起工作。
 
@@ -45,48 +45,34 @@ npx @deepseek-ai/dsh@0.2.2-rc.5 web
 
 见 [`docker/README.md`](docker/README.md)。
 
-**可选代码执行器（实验性）**
-
-可选代码执行器通过 `ds-bot/code-mode` 提供（要求 DSH **0.2.2-rc.1 或更新版本**，默认关闭，不影响旧版宿主和默认 Bot）。在当前 profile 的 `bot`（`ds-bot`）行中设置 `config.codeMode.enabled: true` 并重启 engine，多文件补丁可同时在 agent 预设中开启 `tool-fs` 的 `applyPatch: true`。参见[配置和限制](docs/plans/2026-11-18-code-mode.md)。
-
 ## 配置
 
 最简单的方式是直接和你的 Main Bot 对话，让它帮你创建和配置其他 Bot 与群聊。
 
-**设置**默认打开**概览**总控台，汇总待处理事项、团队卡片、近 7 天用量与各功能区入口；按 `⌘K` / `Ctrl+K`（或点顶部搜索栏）可直接搜到任意设置项、Bot、群聊或模型。各大类在一页内滚动并附顶部锚点：
+**设置**默认打开**概览**总控台，汇总待处理事项、团队卡片、近 7 天用量与各功能区入口；按 `⌘K` / `Ctrl+K`（或点顶部搜索栏）可直接搜到任意设置项、Bot、群聊或模型。**通用**在「通用 / 快捷键」页签间切换，其余多分区大类在一页内滚动并附顶部锚点：
 
-- **通用**与**外观**（实时预览、8 种界面语言、主题、布局与动效）
-- **模型**：服务商 · 本地智能体 · Bot 模型 · DeepSeek 服务
+- **账号**：DS Bot 云账号与 DSH 账号
+- **通用**与**外观**（通用 · 快捷键；实时预览、8 种界面语言、主题、布局与动效）
+- **模型**：服务商 · 本地 Agent · Bot 模型 · DeepSeek 服务
 - **团队**：Bot · 群聊 · 定时任务
 - **连接**：连接器 · IM · 手机 · API
-- **工具**：电脑操控 · 浏览器 · 能力 · 密钥
-- **用量**与**关于 DS Bot**（含**反馈**）
+- **工具**：电脑操控 · 浏览器 · 能力 · 密钥 · 网页搜索
+- **插件**：内置插件（如 Bot Browser）、插件目录与界面/主题扩展
+- **用量**与**关于 DS Bot**（含**隐私**与**反馈**）
 
-在独立桌面应用中，可以用 ChatGPT 套餐为 Bot 提供模型，无需 OpenAI API 密钥。在**设置 → 模型 → 服务商**打开 **OpenAI**（或在**添加服务商**里选择它），然后选择**使用 ChatGPT 登录**。这需要系统提供的安全存储。如何启用套餐用量并选择模型，见[模型说明](ds-bot/README.md#models)。
+在独立桌面应用中，可以直接登录 **ChatGPT** 或 **SpaceXSI** 套餐为 Bot 提供模型，无需 API 密钥（需要系统安全存储）。打开 **设置 → 模型 → 服务商**，选择 **OpenAI** 或 **SpaceXSI Plan**（或在**添加服务商**里添加）并登录。详见[模型说明](ds-bot/README.md#models)。
 
-> **网页搜索提示**：DS Bot 会把 `auto` 搜索 provider 选为整个 profile 的后端。禁用 `web-search-auto` 时，须同时为该 profile 指定另一个已注册的搜索 provider。详见[网页搜索说明](ds-bot/README.md#web-search)和[恢复步骤](docs/known-issues.zh.md#关掉web-search-auto后所有会话的网页搜索都失败)。
+> **网页搜索与抓取提示**：DS Bot 会把 `auto` 提供方（`web-search-auto` 与 `web-fetch-auto`）设为整个 profile 的后端。禁用其中任一项时，须同时为该 profile 指定另一个已注册的对应提供方。详见[网页搜索说明](ds-bot/README.md#web-search)和[恢复步骤](docs/known-issues.zh.md#关掉web-search-auto后所有会话的网页搜索都失败)。
 
 ## 功能
-
-### 浏览器远程访问（预览）
-
-无需安装 App，也能在浏览器里使用手机端界面。在电脑上打开 **设置 → 手机**，开启手机访问并显示配对码，然后选择 **Open in a browser** 或 **Copy browser link**；也可以在网页里粘贴配对链接。浏览器作为一台额外设备，经已有的端到端加密链路配对；在电脑的已配对设备列表里移除即可撤销访问。
-
-中转服务器需要部署网页构建：在 `mobile/` 运行 `npm ci && npm run export:web`，启动[中转服务器](link/README.md)时把 `DSBOT_LINK_WEB_DIR` 设为 `mobile/dist` 的绝对路径。localhost 以外使用 HTTPS/WSS。`relay.dsbot.app` 完成这项部署后，默认服务器的浏览器链接才能使用。浏览器存储由 IndexedDB 中不可导出的密钥进行 AES-GCM 加密，但浏览器仍运行服务器提供的网页，请只使用可信的服务器。敏感操作需要改用手机 App 或电脑；网页没有后台通知。详见[设计与安全限制](docs/plans/2026-11-17-web-remote.md)。
-
-### 本地 API 与 MCP
-
-本机的其他智能体（Claude Desktop、Cursor、Codex、Antigravity 或你自己的脚本与本地服务）可以通过统一的本地 API 网关调用你的 Bot 和群聊。打开 **设置 → 连接 → API** 开启服务（默认关闭，仅监听 `127.0.0.1:17830`），按能力域与目标范围创建可撤销的 Bearer 令牌；令牌只在创建时展示一次并仅存哈希，隐私 Bot 默认彻底隔离，仅在显式二次确认后才对指定令牌开放。
-
-同一本地网关同时提供版本化 `/v1/*` REST + SSE、MCP Streamable HTTP（`/mcp`）、可单独开关的 OpenAI 兼容层（`/compat/openai/v1/*`）以及薄层命令行（`ds-bot mcp` stdio 桥、`ds-bot send`、`ds-bot event`）。旧版 `mcp.json` 配置与 `npx -p ds-bot ds-bot-mcp` 命令自动平滑迁移与兼容。详见[设计](docs/plans/2026-11-21-external-api.md)。
 
 ### Bot
 
 每个 Bot 都是持久化身份，对外始终只有一条连续对话——没有会话列表，也不用手动切会话或开新会话。上下文快满时系统自动压缩或换段，历史记录持续可读可搜。每个 Bot 拥有自己保存的配置（模型、思考强度、指令、工作文件夹和权限预设），不同于 DSH 的安装 profile。
 
-想让 Bot 从干净的上下文开始（比如接下来做一件不相关的事），等它空闲后在它的私聊里输入 `/new-part`。在群聊里，输入 `/new-part` 可为群内所有空闲 Bot 开启干净新段（忙碌中的成员会自动跳过并提示），也可以输入 `/new-part @Bot` 指定单个或多个成员；群聊天记录、群公告、共享待办和各 Bot 的长期记忆都完整保留。新的一段不带交接摘要和之前的消息；Bot 的配置、指令和长期记忆都还在，定时任务跟着进入新的一段，之前的各段照样可读可搜。其他找 Bot 的方式都接着当前对话：你的消息、它的定时任务、IM 私聊、对它的本地 API 调用，以及其他 Bot 在群外发来的消息都进它的私聊；不管从哪里发到群里的内容，都进它在该群的对话。没有「每次调用都开新的一段」的设置：互不相关的工作交给不同的 Bot 或群，或者每次开始前输入 `/new-part`。IM 和手机 App 里没有 `/new-part`。
+Bot 空闲时输入 `/new-part` 可开启不带交接摘要的干净新段（群聊中输入 `/new-part` 为所有空闲成员换段，或 `/new-part @Bot` 指定成员；群记录、群公告、共享待办、定时任务与长期记忆都完整保留）。IM 不提供 `/new-part`。手机 App 里可以在 Bot 的私聊输入 `/new-part`，或用 Bot 详情里的「换到新的一段」；群聊换段请在电脑上操作。其他渠道发往 Bot 的消息都继续当前对话；互不相关的工作请交给不同的 Bot 或群聊。
 
-每个 Bot 可以单独设置工作文件夹和权限，换文件夹直接和它说一声就行；一个 Bot 同时负责几个项目时，可以再给它加几个额外工作文件夹，它在这些文件夹里同时干活。耗时的终端命令会自动转入后台执行；Bot 正忙时发新消息可顺手插话或排队，需要并行干活时交给多个 Bot 分工协作，也可以输入 `/side` 开侧边对话顺手问一句。Bot 还支持长期记忆、在回复里绘制交互式图表/表格/表单、定时任务（`/scheduled-task` 打开本对话的定时任务），并可在侧边栏按工作收进折叠分组。
+每个 Bot 可以单独设置工作文件夹、额外文件夹和权限预设——换文件夹直接和它说一声就行。耗时的终端命令会自动转入后台执行；Bot 正忙时发新消息可顺手插话或排队，需要并行干活时交给多个 Bot 分工协作，也可以输入 `/side` 开侧边对话顺手问一句。Bot 还支持长期记忆、在回复里绘制交互式图表/表格/表单、定时任务（`/scheduled-task` 打开本对话的定时任务），并可在侧边栏按工作收进折叠分组。
 
 ![bot 详情页：模型、记忆、用量](docs/images/details.zh.png)
 
@@ -98,25 +84,15 @@ Main Bot 是你的团队总管，拥有创建和修改其他 Bot、管理群聊�
 
 ### 群聊
 
-每个群聊都有一名管理员，默认由管理员回复你的消息。你可以在消息里输入 `@名字` 直接叫某位成员参与，或通过输入框 **+ → 引用对话** 带入另一段对话作为上下文。
-
-从 v0.4.3 起，Bot 在群内回复中写的 `@名字` 只用于显示。Bot 在当前群内派活时使用 `delegate_work`。如果你的 v0.4.2 群规则要求 Bot 写下 `@名字` 来派活，请将规则改为使用 `delegate_work`。从其他对话发起请求时，Bot 可以调用 `post_to_group`，将 `intent` 设为 `"request"`，并在该工具的消息中用 `@名字` 指定谁来回答。
+每个群聊都有一名管理员，默认由管理员回复你的消息。你可以在消息里输入 `@名字` 直接叫某位成员参与，或通过输入框 **+ → 引用对话** 带入另一段对话作为上下文。Bot 在群内回复里写的 `@名字` 只用于显示——群内派活统一使用 `delegate_work`（从群外发起请求时调用 `post_to_group` 并设 `intent: "request"`）。
 
 在**设置 → 团队 → 群聊**中选择群聊，可以设置或移除群头像。没有照片时，群聊会显示成员头像拼图。
 
 你在同一条消息中点名多位成员时，他们会并行开工并回报进度。成员共享群记忆、群工作文件夹、群任务面板（`group_task`）和群待办（`group_todo`）。做大任务时，群聊可以运行 **Goal**（`/goal`）：管理员先和你对齐完成标准，拆分成阶段派给成员，每段带证据验收后再推进。
 
+每个 Bot 在每个群里都有独立于私聊的会话记录。由于 Bot 在新群首轮会自动带入一小段近期私聊摘要，建议让 Bot 在对应群里同步进展与派活，以保持各项目上下文集中。
+
 ![群聊：管理员 Chief 把活派给写手和程序员](docs/images/group.zh.png)
-
-#### 群聊与私聊的上下文
-
-每个 Bot 在每个群里都有独立的会话，和它与你的私聊分开。即使项目 A 和项目 B 的群里有相同的 Bot，群内消息和派活也分别记在各自的群聊记录里。
-
-私下备注（`note_bot`）进入接收方自己的私聊上下文，不会作为群消息发出。两个项目的备注可能进入同一个私聊，不按项目或发送方分开。备注不会唤醒接收方，也不要求回复。Bot 不能在群会话里直接发这类备注。群外的私下派活也可能在接收方自己的私聊中处理，不按项目分开。
-
-群聊记录分开，不等于上下文完全隔离。Bot 在群里新建会话后，首轮上下文会带入一小段自己近期的私聊内容。如果其中有项目 A 的私下备注，Bot 在项目 B 的群会话里也能看到它，但它不会出现在项目 B 的群聊记录中。
-
-要让项目上下文和决定留在一起，可以让 Bot 在对应群里更新进展和派活；需要某个成员参与时，你可以在群里 `@` 它。
 
 ### 隐私 Bot
 
@@ -124,17 +100,17 @@ Main Bot 是你的团队总管，拥有创建和修改其他 Bot、管理群聊�
 
 隐私 Bot 不能担任 Main Bot，也不能加入群聊。这道边界只隔离团队内的其他 Bot，不是操作系统沙箱：终端和联网权限仍会生效，模型服务商也会收到对话内容。
 
-### 本地智能体
+### 本地 Agent
 
-可直接把电脑上已安装的编程 Agent CLI（Claude Code、Codex CLI、Cursor CLI、GitHub Copilot、Devin CLI、OpenCode、Gemini CLI、Antigravity、Kimi CLI、Kilo CLI 及自定义 CLI）接入为 Bot。它使用 CLI 自己的登录、套餐、模型、工具和上下文，同时照常参与私聊、群聊、派活和记忆。
+可直接把电脑上已安装的编程 Agent CLI 接入为 Bot——包括 Claude Code、Codex CLI、Cursor CLI、GitHub Copilot、Devin CLI、OpenCode、Gemini CLI、Antigravity、Kimi CLI、Kilo CLI、Kiro CLI、Qwen Code 等（内置 24 款 CLI 及自定义 CLI）。它使用 CLI 自己的登录、套餐、模型、工具和上下文，同时照常参与私聊、群聊、派活和记忆。
 
 由于使用 CLI 自己的工具，DS Bot 里的共享能力和连接器不会传给它，切换运行方式会新开一段对话；只有完全拒绝 MCP 服务的 CLI 才拿不到团队工具。注意 Cursor CLI 会把最后一次选中的模型存为全局默认（`~/.cursor`），不想改终端默认时保持「CLI 默认」即可。
 
 ### 浏览器
 
-每个 Bot 有独立的浏览器和登录态，桌面应用支持从文件或本机浏览器（Chrome/Edge、Safari、Brave、Arc、Firefox、Zen 等）导入 Cookie 及受支持的 `localStorage`。需要交互式操作网页时，在 DSH profile 里将 `browserPlugin` 设为 `refs`、`script` 或 `task` 并重启 DS Bot；**设置 → 工具 → 浏览器**提供配置指引和按站点操作授权。发帖、上传、下载、删除默认需要你批准；登录、验证码和付款会交还由你操作。
+每个 Bot 有独立的浏览器和登录态，桌面应用支持从文件或本机浏览器（Chrome/Edge、Safari、Brave、Arc、Firefox、Zen 等）导入 Cookie 及受支持的 `localStorage`。**Bot Browser** 已内置并默认启用；可在 **设置 → 插件** 关闭其开关（回退为只读侧边栏 `read_browser` / `open_browser`）或接入其他浏览器插件，并在 **设置 → 工具 → 浏览器** 管理按站点操作授权。发帖、上传、下载、删除默认需要你批准；登录、验证码和付款会交还由你操作。
 
-内嵌浏览器面板仅桌面应用和 DSH Desktop 可用（DSH Web 没有）；仅桌面应用会在退出后保留登录态并支持导入 Cookie。
+在 DS Bot 桌面应用中，Bot Browser 共用内嵌侧边栏面板并保留 `read_browser` / `open_browser`；在无桌面应用 CDP 面板中继的 DSH Desktop 插件模式下，Bot Browser 在独立 Chromium 窗口运行并自动隐藏侧边栏 `read_browser` / `open_browser`（在 **设置 → 插件** 关闭 Bot Browser 开关即可恢复只读侧边栏）；DSH Web 没有内嵌浏览器面板。仅桌面应用会在退出后保留登录态并支持导入 Cookie。
 
 ### 电脑操控
 
@@ -142,32 +118,39 @@ Main Bot 是你的团队总管，拥有创建和修改其他 Bot、管理群聊�
 
 所有 Bot 共用你的桌面，同一时间只有一个 Bot 可占用指定应用或前台鼠标。Windows 上 Chrome/Electron 应用通常需要「可以动前台」，且无法操控管理员权限应用；macOS 需要 14+ 并授予辅助功能与屏幕录制权限；Linux 支持 X11（Wayland 受限）。
 
-### 连接器、能力与功能包
+### 连接器、能力与插件
 
-- **设置 → 连接 → 连接器**：接入 GitHub、Gmail、QQ 邮箱、163 等邮箱及远程 MCP 服务（支持浏览器 OAuth 登录或固定 Header/Key），或从 Claude Desktop、Cursor、VS Code 导入配置。凭据存在受保护/可加密的密钥库中（**设置 → 工具 → 密钥**），发邮件默认需要确认。
+- **设置 → 连接 → 连接器**：接入 GitHub、X、Gmail、QQ 邮箱、163 等邮箱及远程 MCP 服务（支持浏览器 OAuth 登录或固定 Header/Key），或从 Claude Desktop、Cursor、VS Code 导入配置。凭据存在受保护/可加密的密钥库中（**设置 → 工具 → 密钥**，可选接入 1Password CLI），发邮件默认需要确认。
 - **设置 → 工具 → 能力**：管理团队共享的 MCP 服务、技能和能力包。每个 Bot 可按项设为**常驻**（每轮加载）、**清单**（提示词仅占一行索引，任务需要时由 Bot 用 `use_pack` / `drop_pack` 按会话装卸）或**关**；Bot 添加的本地命令必须经你批准才能运行。
+- **设置 → 插件**：管理内置插件（如 Bot Browser）、浏览插件目录并启用界面或主题扩展。详见 [`docs/plugin-development.md`](docs/plugin-development.md)。
+- **可选代码执行器（实验性）**：在当前 profile 的 `bot` 行（`cordis.patch.yml`）中设置 `config.codeMode.enabled: true` 并重启，即可启用 `ds-bot/code-mode` 脚本执行沙箱。详见 [`docs/plans/2026-12-09-code-mode-v2.md`](docs/plans/2026-12-09-code-mode-v2.md)。
 
 ### 联网搜索与 DeepSeek 服务
 
-- **联网搜索**：`auto` 搜索坚持使用发起会话自己的模型路由与 Key（绝不借用其他路由的 Key），支持同源 DeepSeek 官方 Search API，不可用时回退至无 Key 搜索。如需所有模型统一使用官方 Search / Fetch API，可在 **插件 → 网页搜索** 打开 **Use the new Web Search API**。
+- **联网搜索与抓取**：`auto` 提供方（`web-search-auto` 与 `web-fetch-auto`）坚持使用发起会话自己的模型路由与 Key（绝不借用其他路由的 Key），支持同源 DeepSeek 官方 Search API，不可用时回退至无 Key 搜索与分层 HTTP/浏览器抓取。如需所有模型统一使用官方 Search / Fetch API，可在 **设置 → 工具 → 网页搜索** 打开 **Use the new Web Search API**。
 - **DeepSeek 服务**（**设置 → 模型 → DeepSeek 服务**）：在 **设置 → 模型 → 服务商** 配好 DeepSeek API Key 后，可为任意主模型单独开启文档/图片识别（`read_document`）、DeepSeek 朗读与 DeepSeek 听写。各项默认关闭，按自己的 API Key 用量计费。
 
 ### Office 文件
 
 Bot 可直接创建、检查和编辑 Word（`.docx`）、PowerPoint（`.pptx`）与 Excel（`.xlsx`）文档，并将页面渲染为图片核对排版。桌面应用自带完整离线运行时；DSH Web 仅支持检查和编辑已有文档，从零创建与页面渲染需使用桌面应用或 DSH Desktop。
 
+### 本地 API 与 MCP
+
+本机的其他智能体（Claude Desktop、Cursor、Codex、Antigravity 或你自己的脚本与本地服务）可以通过统一的本地 API 网关调用你的 Bot 和群聊。打开 **设置 → 连接 → API** 开启服务（默认关闭，仅监听 `127.0.0.1:17830`），按能力域与目标范围创建可撤销的 Bearer 令牌；令牌只在创建时展示一次并仅存哈希，隐私 Bot 默认彻底隔离，仅在显式二次确认后才对指定令牌开放。
+
+同一本地网关同时提供版本化 `/v1/*` REST + SSE、MCP Streamable HTTP（`/mcp`）、可单独开关的 OpenAI 兼容层（`/compat/openai/v1/*`）以及 `ds-bot` 命令行（`ds-bot mcp` stdio 桥、`ds-bot send`、`ds-bot bots`、`ds-bot groups`、`ds-bot run`、`ds-bot event`、`ds-bot health`、`ds-bot doctor`、`ds-bot repair-session`）。旧版 `mcp.json` 配置与 `npx -p ds-bot ds-bot-mcp` 命令自动平滑迁移与兼容。详见[设计](docs/plans/2026-11-21-external-api.md)。
+
 ### 手机 App 与浏览器远程访问
 
-通过端到端加密链路（Noise IK）在 iOS、Android 或浏览器里远程操控电脑上的 Bot 团队——电脑仅向外连接，不需要公网 IP 或开放端口。在 **设置 → 连接 → 手机** 开启手机访问，用手机 App 扫码即可配对（Android APK 见 [Releases](https://github.com/Fei-Craft/DS-Bot/releases/latest)，iOS 构建见 [`mobile/README.md`](mobile/README.md)）。
+通过端到端加密链路（Noise IK）在 iOS、Android 或浏览器里远程操控电脑上的 Bot 团队——既可经中转服务器（电脑仅向外连接，不需要公网 IP 或开放端口），也可使用直连传输（局域网 / Tailscale / SSH 隧道）。在 **设置 → 连接 → 手机** 开启手机访问，用手机 App 扫码即可配对（Android APK 见 [Releases](https://github.com/Fei-Craft/DS-Bot/releases/latest)，iOS 构建见 [`mobile/README.md`](mobile/README.md)）。
 
-无需安装 App 也可使用**浏览器远程访问（预览）**：在同一配对页点 **Open in a browser** 或 **Copy browser link**。自建中转服务器与安全限制见 [`link/README.md`](link/README.md) 和 [`docs/plans/2026-11-17-web-remote.md`](docs/plans/2026-11-17-web-remote.md)。
+无需安装 App 也可使用**浏览器远程访问（预览）**：在同一配对页点 **在浏览器中打开** 或 **复制浏览器链接**，在已配对设备列表中移除即可撤销访问。浏览器存储由 IndexedDB 中不可导出的密钥进行 AES-GCM 加密，但浏览器仍运行中转服务器提供的网页，请只使用可信的服务器（敏感操作需要改用手机 App 或电脑，且无后台通知）。自建中转服务器部署（`mobile/` `npm run export:web` + `DSBOT_LINK_WEB_DIR`）与安全限制见 [`link/README.md`](link/README.md) 和 [`docs/plans/2026-11-17-web-remote.md`](docs/plans/2026-11-17-web-remote.md)。
 
 ### IM
 
 在 **设置 → 连接 → IM**，可将任意 Bot 或群聊绑定到微信、飞书、钉钉、企业微信、QQ、Telegram、Discord 或 Slack。电脑运行时即可在聊天软件里对话、群内 `@` 机器人、回复提问卡和审批卡。
 
 微信仅支持与扫码账号私聊；微信与 QQ 有平台回复时间窗；微信、QQ、钉钉不支持卡片按钮，按编号回复即可；密钥卡不允许在聊天软件中填写。
-
 
 ### 用量与外观
 
@@ -184,14 +167,16 @@ Bot 可直接创建、检查和编辑 Word（`.docx`）、PowerPoint（`.pptx`�
 ## 文档与开发
 
 - 文档总导航与架构速览：[`docs/README.md`](docs/README.md)
+- AI 编程 Agent 协作规则：[`AGENTS.md`](AGENTS.md)
 - 插件内部结构与配置项：[`ds-bot/README.md`](ds-bot/README.md)
 - 桌面应用结构与打包：[`app/README.md`](app/README.md)
+- 安全模型：[`SECURITY_MODEL.md`](SECURITY_MODEL.md)
 - 开发环境、测试与协作规范：[`CONTRIBUTING.zh.md`](CONTRIBUTING.zh.md)
 - 版本更新日志：[`CHANGELOG.md`](CHANGELOG.md)
 
 ## 致谢
 
-- [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)：DS Bot 建在 DSH 的插件系统和 Session 上。模型 Bot 用它的 Agent 循环和模型服务；本地智能体 Bot 用 CLI 自己的工具和模型访问。辅助模型调用不经过 Agent 循环，搜索 / 抓取和 DeepSeek OCR、TTS、ASR 则直接请求服务。
+- [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)：DS Bot 建在 DSH 的插件系统和 Session 上。模型 Bot 用它的 Agent 循环和模型服务；本地 Agent Bot 用 CLI 自己的工具和模型访问。辅助模型调用不经过 Agent 循环，搜索 / 抓取和 DeepSeek OCR、TTS、ASR 则直接请求服务。
 - [esbuild](https://esbuild.github.io/)：用来打包插件的界面代码。
 - 感谢下面这些项目公开的设计思路。DS Bot 参考了它们的思路，没有使用它们的代码：
   - [AgentMemoryRepo](https://github.com/AgentMemoryRepo/agentmemoryrepo)：Bot 记忆的 Markdown 格式。

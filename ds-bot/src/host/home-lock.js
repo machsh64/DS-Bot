@@ -275,6 +275,46 @@ export function homeLock(path, {
   let timer
   let ownStart
   let startKnown = false
+
+  // A lock held on another host — a replaced container is the common case — cannot be
+  // checked by pid, so before this file existed only the heartbeat's age decided, and a
+  // dead holder blocked every new instance for the whole `staleMs` window (#1273). The
+  // heartbeat itself is the liveness proof instead: a live holder bumps the file's mtime
+  // every `beatMs`, so a foreign lock stays live only while its mtime actually advances.
+  // Each path is observed once, and a heartbeat that has not moved one beat window later
+  // (`beatMs` plus a margin for the worst-case phase and filesystem timestamp jitter) can
+  // only belong to a dead holder: takeover is never possible from a live one, because a
+  // live one's beat always moves the mtime inside the window. A replaced lock (a new
+  // token or host at the same path) starts a fresh observation, so the probe can never
+  // complete against a successor that took over mid-probe.
+  const foreignProbeMs = beatMs + 1100
+  const foreignObservations = new Map() // filePath -> { key, mtimeMs, since, dead }
+  const foreignAliveAt = (filePath, holder) => {
+    if (ageAt(filePath) >= staleMs) return false
+    const stat = statAt(filePath)
+    if (stat === undefined) return false
+    const key = `${holder?.token ?? ''}:${holder?.host ?? ''}`
+    const seen = foreignObservations.get(filePath)
+    if (seen !== undefined && seen.key === key) {
+      if (stat.mtimeMs > seen.mtimeMs) {
+        // Proof of life: the beat moved inside the window. The clock restarts —
+        // a holder that stalled once is alive, and only a new frozen window counts.
+        foreignObservations.set(filePath, { key, mtimeMs: stat.mtimeMs, since: now(), dead: false })
+        return true
+      }
+      // The death verdict is sticky for as long as the file still names the same
+      // holder: the reclaim path re-reads the lock inside its critical section, and a
+      // probe that re-opened on every read would never finish. Only a moved heartbeat
+      // or a different holder can lift it, never the mere passage of time.
+      if (seen.dead === true) return false
+      if (now() - seen.since < foreignProbeMs) return true
+      foreignObservations.set(filePath, { ...seen, dead: true })
+      return false
+    }
+    // First sighting or a new holder at the same path: the clock starts now.
+    foreignObservations.set(filePath, { key, mtimeMs: stat.mtimeMs, since: now(), dead: false })
+    return true
+  }
   let cachedReadSig
   let cachedReadValue
 
@@ -351,7 +391,7 @@ export function homeLock(path, {
     if (holder === undefined) return false
     if (holder === null || typeof holder !== 'object') return ageAt(filePath) < staleMs
     if (holder.released === true) return false
-    if (holder.host !== host) return ageAt(filePath) < staleMs
+    if (holder.host !== host) return foreignAliveAt(filePath, holder)
     if (holder.pid === pid) return false
     if (!isAlive(holder.pid)) return false
     if (ageAt(filePath) < staleMs) return true

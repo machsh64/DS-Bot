@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import { createServer } from 'node:http'
 import { mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -220,6 +221,56 @@ async function fixtureServer() {
     } else if (path === '/download-redirect') {
       response.writeHead(302, { location: 'http://' + request.headers.host.replace('127.0.0.1', 'localhost') + '/download' })
       response.end()
+    } else if (path === '/redirect-metadata') {
+      response.writeHead(302, { location: 'http://169.254.169.254/latest/meta-data/' })
+      response.end()
+    } else if (path === '/redirect-mapped-metadata') {
+      response.writeHead(302, { location: 'http://[::ffff:169.254.169.254]/latest/meta-data/' })
+      response.end()
+    } else if (path === '/redirect-dns-metadata') {
+      response.writeHead(302, { location: 'http://rebind-meta.example/latest/meta-data/' })
+      response.end()
+    } else if (path === '/cors-ok') {
+      counters.filter += 1
+      response.writeHead(200, { 'content-type': 'text/plain', 'access-control-allow-origin': '*', 'cache-control': 'no-store' })
+      response.end('ok')
+    } else if (path === '/ws-check') {
+      const localWs = `ws://${request.headers.host}/ws-ok`
+      const port = new URL(`http://${request.headers.host}`).port
+      html('WebSocket check', `<p id="out">pending</p><script>
+        (async () => {
+          const probe = url => new Promise(resolve => {
+            const ws = new WebSocket(url)
+            ws.onopen = () => { ws.close(); resolve('open') }
+            ws.onclose = e => resolve('close:' + e.code)
+            ws.onerror = () => {}
+          })
+          const a = await probe(${JSON.stringify(localWs)})
+          const b = await probe('ws://169.254.169.254/ws')
+          const c = await probe('ws://rebind-meta.example/ws')
+          const workerCode = \`
+            const probe = url => new Promise(resolve => {
+              const ws = new WebSocket(url)
+              const timer = setTimeout(() => { try { ws.close() } catch {} resolve('timeout') }, 3000)
+              ws.onopen = () => { clearTimeout(timer); ws.close(); resolve('open') }
+              ws.onclose = e => { clearTimeout(timer); resolve('closed') }
+              ws.onerror = () => {}
+            })
+            Promise.all([
+              probe(\${JSON.stringify(${JSON.stringify(localWs)})}),
+              probe('ws://169.254.169.254/ws'),
+              probe('ws://rebind-meta.example/ws'),
+            ]).then(r => postMessage(r.join('|')))
+          \`
+          const workerRes = await new Promise(resolve => {
+            const w = new Worker(URL.createObjectURL(new Blob([workerCode], { type: 'application/javascript' })))
+            w.onmessage = e => { w.terminate(); resolve(e.data) }
+          })
+          const flipRes = await fetch('http://rebind-flip.example:${port}/cors-ok').then(r => 'http:' + r.status).catch(() => 'blocked')
+          const pinnedRes = await fetch('http://pinned-ok.example:${port}/cors-ok').then(r => 'http:' + r.status).catch(() => 'blocked')
+          document.querySelector('#out').textContent = [a, b, c, workerRes, flipRes, pinnedRes].join(' / ')
+        })()
+      </script>`)
     } else if (path === '/download') {
       response.writeHead(200, {
         'content-type': 'text/plain',
@@ -270,6 +321,16 @@ async function fixtureServer() {
   server.on('connection', socket => {
     sockets.add(socket)
     socket.on('close', () => sockets.delete(socket))
+  })
+  server.on('upgrade', (request, socket) => {
+    const key = request.headers['sec-websocket-key']
+    if (typeof key !== 'string') {
+      socket.destroy()
+      return
+    }
+    const accept = createHash('sha1').update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest('base64')
+    socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`)
+    socket.on('error', () => {})
   })
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
   const address = server.address()
@@ -977,7 +1038,7 @@ test('cross-origin popup bindings expire after observation and do not unlock lat
   // Returning to the old cross-origin popup without navigating it must NOT unlock
   // the second write: its binding belonged only to the first unknown write.
   await session.selectTab(popupTab)
-  await session.open('about:blank')
+  await session.open(new URL('link', fixture.url.replace('127.0.0.1', 'localhost')).href)
   const blocked = await gateScope.run(gate, () => session.open(new URL('download', fixture.url).href))
   assert.match(blocked, /An earlier "Publish delayed" action on 127\.0\.0\.1 has an unknown result/)
 })
@@ -995,7 +1056,7 @@ test('explicit session.open to an unrelated origin after chrome-error does not u
   // chrome-error fallback binding rather than adopting localhost as evidence for
   // the 127.0.0.1 write.
   await session.open(fixture.url.replace('127.0.0.1', 'localhost'))
-  await session.open('about:blank')
+  await session.open(new URL('link', fixture.url.replace('127.0.0.1', 'localhost')).href)
   const blocked = await gateScope.run(gate, () => session.open(new URL('download', fixture.url).href))
   assert.match(blocked, /An earlier "Publish broken same tab" action on 127\.0\.0\.1 has an unknown result/)
 })
@@ -1333,4 +1394,83 @@ test('downloads resolve a function-valued directory for every save and remove fa
   const failed = await session.open(new URL('download-fail', fixture.url).href)
   assert.match(failed, /Download "unfinished\.txt" failed/u)
   assert.deepEqual(await readdir(second), ['report.txt'])
+})
+
+test('session.open enforces URL safety policy and blocks HTTP redirects, DNS rebinding, and page/Worker metadata WebSockets', { timeout: 20_000 }, async t => {
+  let flipCount = 0
+  let pinnedCount = 0
+  const dnsLookup = async (host) => {
+    if (host === 'rebind-meta.example') return [{ address: '169.254.169.254', family: 4 }]
+    if (host === 'rebind-meta6.example') return [{ address: 'fd00:ec2::254', family: 6 }]
+    if (host === 'rebind-flip.example') {
+      // Simulates TTL=0 DNS rebinding: first lookup (Fetch pre-check) returns 127.0.0.1,
+      // second lookup (proxy TCP connect) flips to 169.254.169.254 and must be rejected with 403.
+      flipCount += 1
+      return flipCount === 1
+        ? [{ address: '127.0.0.1', family: 4 }]
+        : [{ address: '169.254.169.254', family: 4 }]
+    }
+    if (host === 'pinned-ok.example') {
+      pinnedCount += 1
+      return [{ address: '127.0.0.1', family: 4 }]
+    }
+    return [{ address: '127.0.0.1', family: 4 }]
+  }
+  const { fixture, session } = await setup(t, { dnsLookup })
+  for (const bad of [
+    'file:///etc/passwd',
+    'javascript:alert(1)',
+    'data:text/html,<h1>x</h1>',
+    'http://user:pass@127.0.0.1/',
+    'http://169.254.169.254/latest/meta-data/',
+    'http://[::ffff:169.254.169.254]/latest/meta-data/',
+    'http://[fd00:ec2::254]/',
+    'http://metadata.google.internal/',
+    'http://rebind-meta.example/latest/meta-data/',
+    'http://rebind-meta6.example/latest/meta-data/',
+  ]) {
+    await assert.rejects(session.open(bad), /cannot open in your browser panel/, `expected refusal: ${bad}`)
+  }
+
+  // Page & Web Worker WebSockets + subresource DNS-rebind blocking + pinned-IP proxying.
+  await session.open(new URL('ws-check', fixture.url).href)
+  const wsSnapshot = await session.snapshotText({ waitFor: 'open / close:1008 / close:1008 / open|closed|closed / blocked / http:200', waitMs: 5000 })
+  assert.match(wsSnapshot, /open \/ close:1008 \/ close:1008 \/ open\|closed\|closed \/ blocked \/ http:200/)
+  assert.ok(flipCount >= 2, 'proxy performed its own DNS check and blocked the rebind')
+  assert.ok(pinnedCount >= 1, 'non-loopback hostname routed cleanly via pinned guard proxy')
+  assert.equal(fixture.counters.filter, 1, 'only pinned-ok reached the server; rebind-flip was blocked by proxy')
+
+  for (const redirPath of ['redirect-metadata', 'redirect-mapped-metadata', 'redirect-dns-metadata']) {
+    await assert.rejects(
+      session.open(new URL(redirPath, fixture.url).href),
+      /ERR_BLOCKED_BY_CLIENT/,
+      `expected redirect block: ${redirPath}`,
+    )
+    // Allow Chromium to settle its chrome-error navigation before the next test goto.
+    await session.snapshotText().catch(() => {})
+  }
+})
+
+test('cross-origin download checks both page origin and download source origin when page origin already has an observed write', { timeout: 15_000 }, async t => {
+  const { fixture, session } = await setup(t, 1500)
+  const gate = () => {}
+  const localhostUrl = fixture.url.replace('127.0.0.1', 'localhost')
+
+  // 1. Trigger and observe an unknown write on localhost so localhost has an observed record in unknownByOrigin.
+  const localSnap = await session.open(localhostUrl)
+  const localUnknown = await gateScope.run(gate, () => session.click(findRef(localSnap, 'Publish delayed')))
+  assert.match(localUnknown, /was sent, but its result is unknown/)
+  // Opening a fresh page on localhost replaces the hanging submit and snapshots localhost, marking it observed.
+  await session.open(new URL('link', localhostUrl).href)
+
+  // 2. Trigger an unobserved unknown write on 127.0.0.1.
+  const ipSnap = await session.open(fixture.url)
+  const ipUnknown = await gateScope.run(gate, () => session.click(findRef(ipSnap, 'Publish delayed')))
+  assert.match(ipUnknown, /was sent, but its result is unknown/)
+
+  // 3. Return to localhost (observed record) and attempt a cross-origin download from 127.0.0.1 (unobserved):
+  // the observed localhost lock must NOT mask the unobserved 127.0.0.1 lock.
+  await session.open(new URL('link', localhostUrl).href)
+  const blocked = await gateScope.run(gate, () => session.open(new URL('download', fixture.url).href))
+  assert.match(blocked, /An earlier "Publish delayed" action on 127\.0\.0\.1 has an unknown result/)
 })

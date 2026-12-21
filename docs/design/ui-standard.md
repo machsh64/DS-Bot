@@ -1,14 +1,15 @@
 # DS Bot UI 设计标准
 
-适用于 `ds-bot/src/client/` 中的全部界面（基于 `v0.3.10` 实现整理并作为活标准维护）。
+适用于 `ds-bot/src/client/` 与 `app/ui/src/` 中的全部桌面与插件界面（作为活标准随实现持续维护）。
 
 ## 0. 使用方式与自动化门禁
 
 - **等级**：「必须」不能违反；「应该」默认照做，有理由可以例外并在代码注释说明；「可以」是推荐做法。
 - **标杆界面**：顶部胶囊（灵动岛）与设置页用量视图。新表面的变形与动效手感以这两处为准。
-- **自动化检查**：`npm test` 会同时运行两道架构门禁：
-  1. **样式门禁**（`scripts/style-debt.mjs` / `test/style-debt.json`）：校验 `src/client/` 中的颜色变量（`--bt-*`）、圆角档位和弹簧常量，只减不增（清掉后运行 `node scripts/style-debt.mjs --write`）。
-  2. **统一载体门禁**（`scripts/ui-architecture-guard.mjs` / `test/ui-architecture-debt.json`）：跨 `ds-bot/src/client/` 与 `app/ui/src/` 强制要求开关、滑块、下拉、卡片、顶部弹窗与对话框全部复用 `ds-bot/src/client/ui/` 中的唯一交互载体，禁止新造裸控件或平行组件（清掉历史债后运行 `node scripts/ui-architecture-guard.mjs --write`）。
+- **自动化检查**：`npm test` 会同时运行三道架构门禁：
+  1. **样式门禁**（`scripts/style-debt.mjs` / `test/style-debt.json`）：校验 `ds-bot/src/client/` 与 `app/ui/src/**/*.css` 中的颜色变量（`--bt-*`）、圆角档位、弹簧常量、曲线与 `!important`，只减不增（清掉后运行 `node scripts/style-debt.mjs --write`）。
+  2. **统一载体门禁**（`scripts/ui-architecture-guard.mjs` / `test/ui-architecture-debt.json`）：跨 `ds-bot/src/client/` 与 `app/ui/src/` 强制要求开关、滑块、下拉、卡片、顶部弹窗、图层（`ui/layers.js`）与对话框全部复用 `ds-bot/src/client/ui/` 中的唯一交互载体，禁止新造裸控件或平行组件（清掉历史债后运行 `node scripts/ui-architecture-guard.mjs --write`）。
+  3. **输入框上方封闭白名单门禁**（`scripts/composer-slot-guard.mjs` / `test/composer-slot-allowlist.json`）：严禁在输入框上方新增状态条、业务卡或 Dock（由 `.github/workflows/pr-merge-guard.yml` 保护，修改门禁或扩大白名单须维护者 `ui-slot-approved` 签字）。
   `npm run lint` 在 `src/client/**/*.js` 强制执行 `react/rules-of-hooks` 规则，防止浮层与设置页出现 Hook 顺序崩溃。
 - **浮层隔离**：全局弹层与设置对话框由可复位的 `OverlayBoundary` 包裹，捕获异常后安全关闭出问题的浮层并弹出 toast，在下次打开或目标切换时复位，避免拖垮主聊天页。
 - **原创与多语言**：只用原创图形与自绘图标；界面源文案写英文，多语言翻译在 `i18n.js` 与 `locales/`（共 8 种语言：英、简中、繁中、日、韩、西、法、德）。
@@ -123,6 +124,14 @@ Bot 形象色定义在 `inks.js`（均含浅色、深色双值）：
 
 字重只用 `400`、`500`、`600`；分区标题 `13 / 600`。
 
+### 3.3 排版细节、溢出与布局稳定
+
+- **多语言与中英文混排**：标题与空状态引导文案使用 `text-wrap: balance`；对话正文、卡片说明与提示文字使用 `text-wrap: pretty`、`text-autospace: normal` 与 `text-spacing-trim: trim-start`（渐进增强）；代码块与行内代码（`pre`、`code`、`kbd`、`samp`）必须显式豁免 `text-autospace: no-autospace; text-spacing-trim: space-all`，不干扰代码间距。
+- **按钮与 Flex 截断**：按钮文字统一 `white-space: nowrap`；所有参与单行省略的 Flex 子项必须声明 `min-width: 0`。
+- **智能省略**：路径、带版本号的文件名、长密钥与同前缀编号优先使用 `MiddleEllipsis`（`ui/controls.js`）省略中间重复段、保留末尾差异；视觉省略不得破坏复制、页内搜索与读屏读取原始全文。
+- **滚动边缘渐隐**：限高可滚动菜单（`PopoverMenu`、`SelectMenu`）、额度浮层（`.bt-la-q-body`）与横向可滚动锚点条（`.bt-settings-anchors`）通过 `useScrollFade`（`ui/scroll-fade.js`）按实际溢出方向挂载 `data-fade` / `data-fade-x` 渐隐遮罩；遮罩只作用在内层滚动容器，外框边框、分隔线与圆角由外层承载，不被淡化或裁切。
+- **消除中间态布局偏移（Layout Shift）**：① 先占位再出现（图片/附件/头像预设固定尺寸或比例）；② 同位同尺寸（状态切换保持区域体积稳定）；③ 少变化、晚变化（异步操作按钮使用 `useStableBusyWidth` 以 `min-width` 锁定进入 `busy` 时的最小宽度，防止长文案切短文案时回缩挤压相邻控件，同时允许较长的多语言过渡文案完整展示不截断；空闲态释放保持自然宽度）；④ 结构确需变化时用弹簧过渡替代瞬间跳变。
+
 ## 4. 间距与尺寸
 
 ### 4.1 间距
@@ -209,6 +218,9 @@ Bot 形象色定义在 `inks.js`（均含浅色、深色双值）：
 
 - 必须使用 `icons.js` 中的自绘描边图标（`viewBox="0 0 20 20"`、`stroke="currentColor"`、圆头圆角），不复制其他产品图标；官方 `FishLogo` 仅表示 DSH Agent。连接第三方本地 Agent CLI 时仅用其官方 logo 并在 `NOTICE` 登记。
 - 线宽：15px 图标 1.5；16–18px 图标 1.6；箭头可用 1.8。尺寸：行内/菜单 14–15px，按钮 16px，主操作 18px。
+- **父级悬停微动（同组一致、零过冲）**：默认保持静止，**严禁孤立微动或密集小按钮抖动**（菜单、设置浮窗 `.bt-account-menu`、设置导航栏、命令面板、混合操作栏与紧排消息工具栏 `.bt-tools` 内均保持图标静止，靠底色高亮与稳态 `HoverTip` 反馈）。仅对无相邻图标干扰的独立直接动作按钮显式作用域启用纯 CSS `:hover` 零过冲微动（`SPRING_SLIDE`、保留 `color` 过渡、严禁循环与 JS 开销），并受 `@media (hover: hover) and (prefers-reduced-motion: no-preference)`、`data-bt-effects`（`reduced`/`off` 关闭）与 `:not([data-spinning])` 门控：
+  - 独立主发送 CTA（`.dsb-send` / `.bt-nc-send` / `.bt-side-send` / `.bt-mem-send` / `.bt-btask-send`）：发送箭头（`ArrowUpIcon` 上推）；
+  - 独立单图标工具按钮（滑块重置 `.bt-slider-reset` / `.bt-effort-reset`、配额刷新 `.bt-la-q-refresh` / `.bt-us-card-btn`、独立复制 `.bt-fail-copy` / `.bt-sapp-end`）：重置（`ResetIcon` 逆转）、复制（`CopyIcon` 前页轻提）。
 
 ## 8. Bot 形象与动画
 
@@ -267,10 +279,16 @@ Bot 形象色定义在 `inks.js`（均含浅色、深色双值）：
 
 仅用于颜色与透明度：`.12s ease`（悬停与边框）、`.16s`（退场淡出）、`.22s ease-out`（内容模糊淡入 `bt-veil-in` / 遮罩淡入）。
 
-### 9.3 共用件与入退场
+### 9.3 共用件、悬停意图与入退场
 
-- 共用原语：`useGlide`、`Segmented`、`useFlip`、`useMorph`、`useLinger`、`stepMenuFocus`、`bt-veil-in`。
+- 共用原语：`useGlide`、`Segmented`、`useFlip`、`useMorph`、`useLinger`、`stepMenuFocus`、`bt-veil-in`、`createHoverGroup`、`useHoverIntent`、`useScrollFade`。
+- **悬停意图延时（`HOVER_TIMING`，`ui/hover.js`）**：悬停浮层不写死统一短延时，按视觉打扰体量分级并支持同组热启动（首次悬停过滤无意划过，组内连续切换 `0ms` 即时跟手并让上一浮层立即让位，彻底离开整组后冷却重置）：
+  - 单行轻提示（`HoverTip`）：首次 `380ms`（零过冲入场）→ 组内跨缝宽限 `65ms` + `0ms` 即时稳态切换（`data-warm` 跳过上下弹跳并立即清退旧提示残影，保证同组同时最多 1 个提示）→ 离开 `400ms` 冷却；
+  - 资料卡 / 配额浮层（如 `QuotaHoverRow`）：首次 `450ms` → 组内 `0ms` → 移出缓冲 `280ms`，触发器与浮层缝隙必须配透明桥接区；
+  - 大面积预览浮层：首次 `720ms`；
+  - 触屏设备（`noHover()`）一律不触发悬停浮层。
 - 入退场：`bt-pop-drop` / `bt-pop-lift` → `bt-pop-out`（菜单与下拉）；`bt-dialog-rise` → `bt-dialog-sink`（对话框）。关键帧仅操作独立 `translate` / `scale`，不覆盖 `transform`。
+- 设置页切换（`page-transition.js`）：换页走 View Transition，旧页留在屏上直到新页渲染完（含懒加载代码块，最多等 300ms），不出现空白或「Loading…」占位。标题、返回键、页头操作、标签栏、页面各自从旧位置变形到新位置（弹簧 `SPRING_SHAPE`），画面只做透明度交叉淡化；页面按去向位移：进下一级从右推入、返回从左，沿侧栏上下 10px，沿标签左右 16px。只命名这几个元素，侧栏与对话框保持实时；减少动态效果时直接切换。
 
 ### 9.4 性能与减少动态效果
 
@@ -286,23 +304,25 @@ Bot 形象色定义在 `inks.js`（均含浅色、深色双值）：
 
 | 交互族 | 唯一载体模块 | 导出组件 |
 |---|---|---|
-| **顶部弹窗 / 通知 / 状态胶囊** | `ui/island.js` | `DynamicIsland`、`IslandNotice`、`IslandPod`、`IslandPanel`、`IslandPager` |
-| **所有卡片（请求 / 审批 / 确认 / 表单 / 完成态）** | `ui/card.js`（`view-card.js` 接入 show_view 蓝图） | **`ViewCard`**：全产品唯一卡片。show_view、提问、审批、密钥、连接器、交接、应用授权、学习提案、经典计划/提问、配 Key 都走它；`raised` 进输入框上方 Dock，`settled` 留在对话里。缺能力就扩展 `ViewCard`，不另造卡片 |
-| **工具审批 / 应用授权** | `approval-card.js` | `ToolApprovalCard`、`AppAccessCard`（都基于 `ViewCard`）：输入框上方 Dock、群灵动岛、成员详情、收件箱、后台任务都画同一张审批卡，不再各写按钮 |
-| **工具折叠行 / Dock 容器** | `ui/card.js` | `CardShell`、`CardDock` |
+| **顶部弹窗 / 通知 / 状态胶囊** | `ui/island.js` | `DynamicIsland`、`IslandNotice`、`IslandPod`、`IslandPanel`、`IslandPager`（含 `ComputerIslandPod`、`MemberWorkIslandPod`、`TodoIslandPod`、`ClassicGoalIslandPod`、`LearningIslandPod`、`ApprovalIslandPod` 与带 action 的 `ErrorToast`） |
+| **所有卡片与行卡（请求 / 审批 / 确认 / 表单 / 发送失败 / 完成态 / 工具行）** | `ui/deep-view.js` + `ui/deep-view-row.js`（`deep-view-blueprint.js` 装配 `show_view` 蓝图） | **`DeepView`**、**`DeepViewRow`**、**`DeepViewFileRows`**、**`IntoTranscript`**、**`BlueprintSlot`**：全产品唯一卡片与行卡骨架，零业务依赖、零 `deep-view` 静态依赖。提问、审批、密钥、连接器、交接、应用授权、模型选择、学习提案、经典计划/提问、发送失败恢复、旁白（`/btw`）、压缩摘要都走 `DeepView`；通用工具行、变更卡、经典计划行、侧边应用卡、群失败事件都走 `DeepViewRow`。全部待处理卡留在对话流尾部（`RequestTail` + 无卸载稳定宿主 `IntoTranscript`），输入框上方只留排队消息 |
+| **声明式卡片块原语** | `ui/deep-view-blocks.js` | `DeepViewOptions`（平铺/分组/多选/自填 + 单卡字母快捷键 `useOptionKeys`）、`DeepViewFields`（含 `MaskedInput` 密码管理器防护）、`DeepViewCode`、`DeepViewDiff`、`DeepViewActions`（含异步锁 `useCardAction`） |
+| **统一请求注册表与尾宿主** | `request-registry.js` / `transcript-tail.js` | `defineRequestKinds`、`visibleKinds`、`makeTailContext`、`RequestTail`（每类独立错误边界）、`IntoTranscript`（单一持久 `display:contents` 宿主节点，blank→flow 迁移不卸载状态、不跨列全局查找、无 `.bt-tail-blank` 孤儿）。DSH 侧 `plugin-tail.js` 与桌面端 `chat-tail.js` 各自薄装配 |
+| **工具审批 / 应用授权** | `approval-card.js` / `approval-match.js` | `ToolApprovalCard`、`InlineToolApprovals`、`AppAccessCard`（基于 `DeepView` + `DeepViewCode` + `useCardAction`，统一风格与按钮条）；默认按 `callId`/`callTurn`/`sessionId` 精确内嵌在发起审批的工具调用下，通过 `approvalNoteKeys` 与 `RequestTail` / `HeaderPill` 去重（缺 `callId` 时 fail-open 画出） |
 | **连续与分档滑块** | `ui/slider.js` | `Slider`（内置弹簧轨迹、键盘、拖拽与重置） |
 | **居中模态对话框** | `ui/dialog.js` | `Dialog`（内置无边框顶栏拖拽带、Escape 栈、焦点陷阱与弹簧升降） |
-| **锚定菜单与折叠** | `ui/popover.js` | `PopoverMenu`、`useAnchoredMenu`、`useInlineMenu`、`Collapse` |
-| **设置与表单基础控件** | `ui/controls.js` | `Switch`、`SwitchRow`、`SettingSection`、`SettingCard`、`SettingRow`、`Choice`、`SelectMenu`、`Segmented`、`InlineText`、`StatusAlert`、`EmptyState`、`SearchInput` |
+| **锚定菜单、悬停提示与折叠** | `ui/popover.js`（轻量原语拆分在 `ui/hover.js` / `ui/scroll-fade.js`） | `PopoverMenu`、`useAnchoredMenu`、`useInlineMenu`、`Collapse`、`HoverTip`、`createHoverGroup`、`useHoverIntent`、`useScrollFade` |
+| **设置与表单基础控件** | `ui/controls.js` | `Switch`、`SwitchRow`、`SettingSection`、`SettingCard`、`SettingRow`、`Choice`、`SelectMenu`、`Segmented`、`InlineText`、`StatusAlert`、`EmptyState`、`SearchInput`、`MiddleEllipsis`、`useStableBusyWidth` |
 
 - **按钮**：主按钮 `.bt-send`（高 40 / 小号 28，胶囊，强调色底）、次按钮 `.bt-soft` / `.bt-soft-sm`（高 36 / 28，`--bt-hover` 底）、圆形 `.bt-round`（36 × 36）、图标 `.bt-icon-btn`（28 × 28）、迷你 `.bt-mini`（12px，圆角 6）。危险操作用 `--bt-danger`，放菜单末尾并加分隔线，不可逆操作需二次确认。
 - **输入与选择**：`.bt-input`（高 36，圆角 8）、`.bt-select`（高 34，圆角 8）、`.bt-input-area`（最小高 80）、`Segmented`（2–4 互斥项）、`.bt-switch`（36 × 20 开关）、`.bt-swatch`（22 × 22 色块）。
 - **菜单**：`.bt-menu`（圆角 12，最小宽 200，第 2 档阴影），`Esc` 关闭，支持 `stepMenuFocus` 键盘导航。
 - **设置总控台**（详见 [设置总控台](../plans/2026-11-22-settings-console.md)）：左侧 212px 分组导航 + 顶部搜索触发（`⌘K` / `Ctrl+K` 唤起 `SettingsPalette`）；默认打开 **Overview** 概览页；多子页大类在同一滚动页内以顶部锚点跳转；**Appearance** 带实时预览；页内统一采用「分区标题 `h3` + `.bt-set-card` + `.bt-set-row`」结构。
 - **连接器页**：搜索 + 自定义入口 + 已连接计数，分类胶囊与两列网格卡片；未连接图标置灰，首次连接成功时褪色转彩、图标轻弹并掠过一道淡光（打开页面时已连接行不重复播动画）。
-- **右侧面板**：详情（320px）与浏览器（默认 520px，可拖）共用右栏；顶部 52px 标签条与左栏顶行、中栏顶部胶囊共享同一水平中轴线（`y = 26px`），配 `useGlide` 滑块，依次放 Bot 详情、任务标签、浏览器页签与侧边对话页签。
-- **顶部胶囊（灵动岛）**：高 40 胶囊，承载当前会话身份、记忆更新通知、后台任务进度、会话待办清单（`TodoIslandPod`）、经典模式目标状态（`ClassicGoalIslandPod`）与待审批/追问展开（支持卡片左右切换）；严禁在输入框上方新增状态或进度 Dock（由 `ui-architecture-guard` 门禁按零存量拦截）。
-- **侧栏**：支持折叠分组（微缩角色簇与待处理状态透出）、拖拽归组、88px 窄栏吸附与置顶图钉；无单 Bot 会话切换列表。
+- **右侧面板**：详情（320px）与浏览器/工作台（默认 520px，可拖）共用右栏；顶部 52px 标签条与左栏顶行、中栏顶部胶囊共享同一水平中轴线（`y = 26px`），配 `useGlide` 滑块，承载 Bot 详情、任务标签、浏览器页签、侧边对话页签以及 Side App 工作台（Canvas、Reader、工作区文件预览与第三方插件面板）。
+- **顶部胶囊（灵动岛）**：高 40 胶囊，承载当前会话身份、记忆更新通知、电脑操控租约（`ComputerIslandPod`）、后台任务进度、群成员与跨群工作状态（`MemberWorkIslandPod`）、会话待办清单（`TodoIslandPod`）、经典模式目标状态（`ClassicGoalIslandPod`）与待审批/追问展开（支持卡片左右切换）；语音听写提示与缺模型引导走带动作按钮的岛下 `ErrorToast`；严禁在输入框上方新增状态、进度或业务卡 Dock（由 `composer-slot-guard` 与 `ui-architecture-guard` 强制拦截）。
+- **单卡字母快捷键语义（`useOptionKeys`）**：当页面同时存在多张待处理选项卡（如收件箱或并排卡片）时，单字母快捷键（`A`–`Z`）仅在当前只有一个活跃租约时生效，避免按键串卡；`deep-view-blueprint.js` 双向桥接 `ui/deep-view-blocks.js` 与 `deep-view/react` 的快捷键计数，保证普通选项卡与 `show_view` 蓝图卡共享同一租约。
+- **侧栏**：支持折叠分组（微缩角色簇与待处理状态透出）、分组头拖动排序、置顶区拖动排序、拖拽归组、88px 窄栏吸附与置顶图钉；无单 Bot 会话切换列表。
 - **对话与反馈**：气泡圆角 12（连续堆叠内侧圆角 4）、输入框最小高 44 圆角 22、动作行高 36、长回复阅读胶囊 `.bt-reading` 高 28；报错按位置分流为行内 `.bt-error`、全局 `.bt-toast` 与空状态 `.bt-empty`。
 
 ## 11. 文案与多语言
@@ -335,3 +355,6 @@ Bot 形象色定义在 `inks.js`（均含浅色、深色双值）：
 | 2026-11-28 | 统一交互载体与架构门禁 | 在 `ds-bot/src/client/ui/` 沉淀 6 类产品级唯一交互载体（灵动岛、卡片、滑块、对话框、弹出菜单、基础控件），插件与桌面端全面收口并新增 `ui-architecture-guard` CI 门禁 |
 | 2026-12-05 | 卡片只剩一个：`ViewCard` | show_view 蓝图改为在与提问、审批、密钥等同一个卡片外框里画内容；`ActionCard` / `SettledCard` / 手写 `.bt-q` 外框 / 私有卡片壳全部收进 `ViewCard`，门禁按「零存量」拦截第二种卡片；工具审批与应用授权在所有入口共用 `approval-card.js` |
 | 2026-12-05 | 待办清单与经典目标收口进灵动岛 | 移除输入框上方的 `TodoDock` / `ClassicGoalDock`，改为灵动岛内 `TodoIslandPod` / `ClassicGoalIslandPod`（复用 `IslandPod` + `IslandPanel`），并在 `ui-architecture-guard` 增设 `composerStatusDocks` 零存量门禁 |
+| 2026-12-08 | 真 Deep View 声明式内核与对话尾统一架构 | `ui/card.js` 升级为纯骨架 `ui/deep-view.js` + 声明式块原语 `ui/deep-view-blocks.js`，蓝图装配隔离到 `deep-view-blueprint.js`（首屏零 eager 加载 `deep-view`）；所有待处理业务卡经 `request-registry.js` + `RequestTail` + 无卸载持久宿主 `IntoTranscript` 落入对话流尾部，彻底清空输入框上方 15 个业务 dock（仅留群成员状态行与排队消息），`ComputerIndicator` 进灵动岛、听写提示进 toast、`ui-architecture-debt.json` 中 `cards` 归零 |
+| 2026-12-09 | 交互细节统一沉淀 | 在 `ui/hover.js`、`ui/popover.js` 与 `ui/controls.js` 沉淀悬停意图热启动（`HOVER_TIMING`/`HoverTip`）、滚动边缘渐隐（`useScrollFade`）、智能中间省略（`MiddleEllipsis`）与异步按钮最小稳宽（`useStableBusyWidth`）；补齐 CJK/多语言排版细节与高频动作图标纯 CSS 父级微动，并新增 `.agents/skills/ui-interaction-audit/SKILL.md` 交互巡检规程 |
+| 2026-12-10 | 群成员与跨群工作状态收口进灵动岛 | 移除输入框上方的 `MemberDock`（桌面端与 DSH 插件端），改为灵动岛内 `MemberWorkIslandPod`（单条直跳、多条展开面板，并与群审批 Pod 去重），同步收缩 `composer-slot-allowlist.json` |

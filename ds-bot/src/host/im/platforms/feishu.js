@@ -12,6 +12,9 @@ import { retryDelay, retryWait } from './retry.js'
 import { closeOrTerminate, socketClass } from './socket.js'
 
 const TEXT_LIMIT = 4000
+// The shared outbound reply caps all files in one reply at 20 MiB; Feishu's
+// own upload endpoint accepts up to 30 MiB per file.
+const FILE_MAX_BYTES = 20 * 1024 * 1024
 const SOCKET_TIMEOUT = 30_000
 const PARTS_TTL_MS = 30_000
 const PARTS_MAX = 500
@@ -21,6 +24,22 @@ const isPolicyDenial = message => typeof message === 'string' && /^access denied
 const pingInterval = seconds => {
   const ms = Number(seconds) * 1000
   return Number.isFinite(ms) && ms >= 1000 && ms <= 2_147_483_647 ? ms : undefined
+}
+
+// The Retry-After header is numeric seconds or an RFC 9110 HTTP-date. Anything
+// else — a missing header, a malformed value, zero, a negative count, or a date
+// in the past — is no hint at all: `Number(null)` is 0 and `Number('abc')` is
+// NaN, and either one used to land on the error as a retryAfter that paused the
+// queue for zero or NaN milliseconds.
+const parseRetryAfter = (headers) => {
+  const raw = headers?.get?.('retry-after')?.trim()
+  if (!raw) return undefined
+  const seconds = Number(raw)
+  if (Number.isFinite(seconds)) return seconds > 0 ? seconds : undefined
+  const at = Date.parse(raw)
+  if (!Number.isFinite(at)) return undefined
+  const delta = (at - Date.now()) / 1000
+  return delta > 0 ? delta : undefined
 }
 
 const apiBase = (env, fields) => String(env.config?.api ?? (fields.domain === 'lark' ? 'https://open.larksuite.com' : 'https://open.feishu.cn')).replace(/\/+$/, '')
@@ -133,6 +152,7 @@ export const decodeFrame = (buffer) => {
 
 export default {
   id: 'feishu',
+  fileMaxBytes: FILE_MAX_BYTES,
 
   async check(fields, env) {
     const { token } = await tenantToken(fields, env)
@@ -156,6 +176,13 @@ export default {
     let tokenExpiresAt = 0
     let refreshing
     let botOpenId = ''
+    // A send invoked after stop() must not touch the wire and carries `stopped`
+    // so the core drops it. An in-flight send interrupted by stop() rejects
+    // retryably WITHOUT `stopped: true`, matching Slack/QQ/WeCom, so
+    // im/index.js preserves it for replay on the restarted connection instead
+    // of dropping the reply.
+    const stoppedError = () => Object.assign(new Error('stopped'), { stopped: true })
+    const interruptedByStopError = () => new Error('Feishu connection stopped before delivery')
     // Split data frames reassemble by (sum, seq) until all parts arrive.
     const parts = new Map()
     // Two events of one chat run in arrival order: a slow image download on the
@@ -168,7 +195,7 @@ export default {
     // two images arriving together must not race two tokens.
     const freshToken = async () => {
       if (token === undefined || Date.now() > tokenExpiresAt - 30_000) {
-        refreshing ??= tenantToken({ appId, appSecret }, env)
+        refreshing ??= tenantToken({ appId, appSecret }, env, { signal: stopping.signal })
           .then(got => { token = got.token; tokenExpiresAt = got.expiresAt })
           .finally(() => { refreshing = undefined })
         await refreshing
@@ -176,8 +203,8 @@ export default {
       return token
     }
 
-    const rest = async (path, { method = 'POST', body } = {}) =>
-      api(env, apiBase(env, fields), await freshToken(), path, { method, body })
+    const rest = async (path, { method = 'POST', body, delivery } = {}) =>
+      api(env, apiBase(env, fields), await freshToken(), path, { method, body, signal: stopping.signal, delivery })
 
     const sendFrame = (buffer) => { if (socket?.readyState === 1) socket.send(buffer) }
     const pong = (frame) => sendFrame(encodeFrame({ ...frame, headers: frame.headers.map(h => h.key === 'type' ? { key: 'type', value: 'pong' } : h), payload: Buffer.from('pong') }))
@@ -336,7 +363,7 @@ export default {
           },
           async (answer, deadlineSignal) => {
             // An unexpected redirect means the credentials were forwarded to
-            // a stranger: refused permanently, like postAppCredentials.
+            // a stranger: refused permanently, like tenantToken does.
             if (answer.status >= 300 && answer.status < 400) {
               const error = new Error('Feishu/Lark returned an unexpected redirect; app credentials were not forwarded.')
               error.status = answer.status
@@ -517,10 +544,10 @@ export default {
       let attempt = 0
       while (!stopped) {
         try {
-          const got = await tenantToken({ appId, appSecret }, env)
+          const got = await tenantToken({ appId, appSecret }, env, { signal: stopping.signal })
           token = got.token
           tokenExpiresAt = got.expiresAt
-          const me = await api(env, apiBase(env, fields), token, '/open-apis/bot/v3/info', { method: 'GET' }).catch(() => ({}))
+          const me = await api(env, apiBase(env, fields), token, '/open-apis/bot/v3/info', { method: 'GET', signal: stopping.signal }).catch(() => ({}))
           botOpenId = String(me?.bot?.open_id ?? me?.open_id ?? '')
           break
         } catch (error) {
@@ -562,62 +589,144 @@ export default {
       },
     })
 
+    const uploadMedia = async (path, form, keyField, label) => {
+      const { status, headers, json } = await fetchWithDeadline(
+        env.fetch,
+        `${apiBase(env, fields)}${path}`,
+        {
+          method: 'POST',
+          headers: { authorization: `Bearer ${await freshToken()}` },
+          body: form,
+          signal: stopping.signal,
+        },
+        async (upload, deadlineSignal) => {
+          let parsed
+          try {
+            parsed = await readJson(upload, { allowInvalid: true, signal: deadlineSignal })
+          } catch (error) {
+            // A non-2xx is a definite refusal decided by the status line;
+            // an unreadable error body must not mask it as a retryable
+            // transport failure — and the upload is idempotent anyway.
+            if (!upload.ok) {
+              const failure = apiError(upload, undefined, `Feishu ${label} upload answered ${upload.status}`)
+              failure.cause = error
+              throw failure
+            }
+            throw error
+          }
+          return {
+            status: upload.status,
+            headers: upload.headers,
+            json: parsed.value && typeof parsed.value === 'object' ? parsed.value : {},
+          }
+        },
+        fetchTimeoutOf(env, 30_000),
+      )
+      const key = String(json?.data?.[keyField] ?? '')
+      if (status < 200 || status >= 300 || (json.code !== undefined && json.code !== 0) || key === '') {
+        throw apiError({ ok: status >= 200 && status < 300, status, headers }, json, `Feishu ${label} upload answered ${status}`)
+      }
+      return key
+    }
+
     return {
       send: async (chat, { text, buttons }) => {
+        if (stopped || stopping.signal.aborted) throw stoppedError()
         const chunks = chunkMarkdown(String(text ?? ''), TEXT_LIMIT)
         let messageId
-        for (const [index, chunk] of chunks.entries()) {
-          const interactive = buttons !== undefined && index === chunks.length - 1
-          const sent = await rest('/open-apis/im/v1/messages?receive_id_type=chat_id', {
-            body: {
-              receive_id: chat.key,
-              msg_type: interactive ? 'interactive' : 'text',
-              content: interactive ? card(chunk, buttons) : JSON.stringify({ text: chunk }),
-            },
-          })
-          messageId = String(sent?.data?.message_id ?? messageId ?? '')
+        try {
+          for (const [index, chunk] of chunks.entries()) {
+            if (stopped || stopping.signal.aborted) throw interruptedByStopError()
+            const interactive = buttons !== undefined && index === chunks.length - 1
+            const sent = await rest('/open-apis/im/v1/messages?receive_id_type=chat_id', {
+              body: {
+                receive_id: chat.key,
+                msg_type: interactive ? 'interactive' : 'text',
+                content: interactive ? card(chunk, buttons) : JSON.stringify({ text: chunk }),
+              },
+              delivery: true,
+            })
+            messageId = String(sent?.data?.message_id ?? messageId ?? '')
+          }
+          return { messageId }
+        } catch (error) {
+          if ((stopped || stopping.signal.aborted) && error?.permanent !== true && error?.unknown !== true) throw interruptedByStopError()
+          throw error
         }
-        return { messageId }
       },
       sendImage: async (chat, image) => {
         const bytes = Buffer.isBuffer(image?.data) ? image.data : Buffer.from(image?.data ?? [])
         if (bytes.byteLength === 0) throw Object.assign(new Error('Empty image'), { permanent: true })
-        const form = new FormData()
-        form.append('image_type', 'message')
-        form.append('image', new Blob([bytes], { type: image.mediaType || 'image/png' }), image.name || 'image.png')
-        const upload = await env.fetch(`${apiBase(env, fields)}/open-apis/im/v1/images`, {
-          method: 'POST',
-          headers: { authorization: `Bearer ${await freshToken()}` },
-          body: form,
-          signal: AbortSignal.timeout(30_000),
-        })
-        const json = await upload.json().catch(() => ({}))
-        const imageKey = String(json?.data?.image_key ?? '')
-        if (!upload.ok || (json.code !== undefined && json.code !== 0) || imageKey === '') {
-          const error = new Error(String(json.msg ?? `Feishu image upload answered ${upload.status}`))
-          error.status = upload.status
-          error.permanent = upload.status >= 400 && upload.status < 500 && upload.status !== 429
-          if (upload.status === 429) error.retryAfter = Number(upload.headers.get('retry-after'))
+        if (stopped || stopping.signal.aborted) throw stoppedError()
+        try {
+          const form = new FormData()
+          form.append('image_type', 'message')
+          form.append('image', new Blob([bytes], { type: image.mediaType || 'image/png' }), image.name || 'image.png')
+          // The image upload posts nothing into any chat, so a timeout here is
+          // safely retryable — the unknown-delivery classification belongs to
+          // the message POST below alone.
+          const imageKey = await uploadMedia('/open-apis/im/v1/images', form, 'image_key', 'image')
+          const sent = await rest('/open-apis/im/v1/messages?receive_id_type=chat_id', {
+            body: {
+              receive_id: chat.key,
+              msg_type: 'image',
+              content: JSON.stringify({ image_key: imageKey }),
+            },
+            delivery: true,
+          })
+          return { messageId: String(sent?.data?.message_id ?? '') }
+        } catch (error) {
+          if ((stopped || stopping.signal.aborted) && error?.permanent !== true && error?.unknown !== true) throw interruptedByStopError()
           throw error
         }
-        const sent = await rest('/open-apis/im/v1/messages?receive_id_type=chat_id', {
-          body: {
-            receive_id: chat.key,
-            msg_type: 'image',
-            content: JSON.stringify({ image_key: imageKey }),
-          },
-        })
-        return { messageId: String(sent?.data?.message_id ?? '') }
+      },
+      sendFile: async (chat, file) => {
+        const bytes = Buffer.isBuffer(file?.data) ? file.data : Buffer.from(file?.data ?? [])
+        if (bytes.byteLength === 0) throw Object.assign(new Error('Empty file'), { permanent: true })
+        if (bytes.byteLength > FILE_MAX_BYTES) throw Object.assign(new Error('File too large for Feishu'), { permanent: true })
+        if (stopped || stopping.signal.aborted) throw stoppedError()
+        try {
+          const name = file.name || 'file'
+          const form = new FormData()
+          form.append('file_type', 'stream')
+          form.append('file_name', name)
+          form.append('file', new Blob([bytes], { type: file.mediaType || 'application/octet-stream' }), name)
+          // The file upload posts nothing into any chat, so a timeout here is
+          // safely retryable — the unknown-delivery classification belongs to
+          // the message POST below alone.
+          const fileKey = await uploadMedia('/open-apis/im/v1/files', form, 'file_key', 'file')
+          const sent = await rest('/open-apis/im/v1/messages?receive_id_type=chat_id', {
+            body: {
+              receive_id: chat.key,
+              msg_type: 'file',
+              content: JSON.stringify({ file_key: fileKey }),
+            },
+            delivery: true,
+          })
+          return { messageId: String(sent?.data?.message_id ?? '') }
+        } catch (error) {
+          if ((stopped || stopping.signal.aborted) && error?.permanent !== true && error?.unknown !== true) throw interruptedByStopError()
+          throw error
+        }
       },
       edit: async (chat, messageId, { text, buttons, sentLength }) => {
         // `send` spreads a long reply over several messages and returns the last one, so
         // the edit has to describe that message's own chunk. Slicing the whole reply to
         // the limit wrote the head of it into the last message, over that message's tail.
         const last = editedBody(text, sentLength)
-        await rest(`/open-apis/im/v1/messages/${messageId}`, {
-          method: 'PATCH',
-          body: { msg_type: 'interactive', content: card(toMarkdown(last), buttons) },
-        })
+        if (stopped || stopping.signal.aborted) throw stoppedError()
+        try {
+          // A PATCH overwrites the same message, so it is idempotent: a timeout
+          // stays plainly retryable and never needs the unknown verdict a
+          // message POST gets.
+          await rest(`/open-apis/im/v1/messages/${messageId}`, {
+            method: 'PATCH',
+            body: { msg_type: 'interactive', content: card(toMarkdown(last), buttons) },
+          })
+        } catch (error) {
+          if ((stopped || stopping.signal.aborted) && error?.permanent !== true) throw interruptedByStopError()
+          throw error
+        }
       },
       stop: () => {
         stopped = true
@@ -700,54 +809,144 @@ function imageMediaType(bytes) {
   throw new Error('Feishu returned an unsupported image format')
 }
 
-async function postAppCredentials(env, url, payload, headers = {}, { signal } = {}) {
-  const response = await env.fetch(url, {
-    method: 'POST',
-    redirect: 'manual',
-    headers: { 'content-type': 'application/json', ...headers },
-    body: JSON.stringify(payload),
-    ...(signal !== undefined ? { signal } : {}),
-  })
-  if (response.status >= 300 && response.status < 400) {
-    void response.body?.cancel().catch(() => {})
-    const error = new Error('Feishu/Lark returned an unexpected redirect; app credentials were not forwarded.')
-    error.status = response.status
-    error.permanent = true
-    throw error
+// One HTTP-verdict shape for the token endpoint, the OpenAPI calls and the
+// image upload: a 4xx other than 429 is permanent, everything else retries,
+// and a retryable failure carries the server's Retry-After hint when it sent
+// a parseable one. On a permanent error the hint would only steer the
+// reconnect loop, so it is dropped there, matching slack.js.
+function apiError(response, json, fallback) {
+  const body = json && typeof json === 'object' ? json : {}
+  const error = new Error(String(body.msg ?? fallback ?? `Feishu answered ${response.status}`))
+  error.status = response.status
+  error.permanent = response.status >= 400 && response.status < 500 && response.status !== 429
+  if (!error.permanent) {
+    const retryAfter = parseRetryAfter(response.headers)
+    if (retryAfter !== undefined) error.retryAfter = retryAfter
   }
-  return response
+  return error
 }
 
-async function tenantToken(fields, env) {
-  const response = await postAppCredentials(env, `${apiBase(env, fields)}/open-apis/auth/v3/tenant_access_token/internal`, {
-    app_id: String(fields.appId ?? '').trim(),
-    app_secret: String(fields.appSecret ?? '').trim(),
-  })
-  const body = await response.json().catch(() => ({}))
-  if (body.tenant_access_token === undefined) {
-    const error = new Error(body.msg ?? 'Feishu refused these credentials')
-    error.status = response.status
-    // A 5xx or a 429 is the service, not the credentials: retry those.
-    error.permanent = !(response.status >= 500 || response.status === 429)
+// A non-2xx answer is decided by its status line: the server already gave a
+// definite refusal, so a body read that stalls, truncates or aborts underneath
+// it rethrows the same HTTP error the parsed path would have raised — never the
+// bare abort, which the send classification would misread as a transport
+// failure (or worse, as an unknown delivery). Conversely, once an HTTP 2xx
+// response header arrives for a delivery call, any body-read failure — deadline
+// timeout, stop() abort, or mid-body socket reset (TypeError: terminated) —
+// leaves the delivery outcome unknown unconditionally, matching slack.js.
+async function readApiJson(response, deadlineSignal, { unknownOnOkError } = {}) {
+  try {
+    return await readJson(response, { allowInvalid: true, signal: deadlineSignal })
+  } catch (error) {
+    if (!response.ok) {
+      const failure = apiError(response, undefined)
+      failure.cause = error
+      throw failure
+    }
+    if (unknownOnOkError !== undefined) {
+      throw Object.assign(new Error(unknownOnOkError), { unknown: true, cause: error })
+    }
     throw error
   }
-  return { token: body.tenant_access_token, expiresAt: Date.now() + Math.max(60, Number(body.expire ?? 7200) - 300) * 1000 }
 }
 
-async function api(env, base, token, path, { method = 'GET', body } = {}) {
-  const response = await env.fetch(`${base}${path}`, {
-    method,
-    headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
-    body: body === undefined ? undefined : JSON.stringify(body),
-  })
-  const json = await response.json().catch(() => ({}))
-  if (!response.ok || (json.code !== undefined && json.code !== 0)) {
-    const error = new Error(String(json.msg ?? `Feishu answered ${response.status}`))
-    error.status = response.status
-    error.permanent = response.status >= 400 && response.status < 500 && response.status !== 429
+// The app credentials are posted with redirect: 'manual' and a redirect is
+// refused permanently: following it would forward them to a stranger.
+async function tenantToken(fields, env, { signal } = {}) {
+  return fetchWithDeadline(
+    env.fetch,
+    `${apiBase(env, fields)}/open-apis/auth/v3/tenant_access_token/internal`,
+    {
+      method: 'POST',
+      redirect: 'manual',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        app_id: String(fields.appId ?? '').trim(),
+        app_secret: String(fields.appSecret ?? '').trim(),
+      }),
+      ...(signal !== undefined ? { signal } : {}),
+    },
+    async (response, deadlineSignal) => {
+      if (response.status >= 300 && response.status < 400) {
+        const error = new Error('Feishu/Lark returned an unexpected redirect; app credentials were not forwarded.')
+        error.status = response.status
+        error.permanent = true
+        throw error
+      }
+      const parsed = await readApiJson(response, deadlineSignal)
+      const body = parsed.value && typeof parsed.value === 'object' ? parsed.value : {}
+      if (body.tenant_access_token === undefined) {
+        // A valid JSON answer without a token refuses these credentials and is
+        // permanent; an unreadable or invalid body is the service failing, so
+        // it keeps the transient verdict of its own status line. Either way a
+        // 5xx or a 429 is the service, not the credentials: retry those.
+        if (response.ok && parsed.ok) {
+          const error = new Error(body.msg ?? 'Feishu refused these credentials')
+          error.status = response.status
+          error.permanent = true
+          throw error
+        }
+        throw apiError(response, body)
+      }
+      // A malformed expire (`"abc"` numberifies to NaN, and Math.max(60, NaN)
+      // is NaN) made `Date.now() > NaN` false forever: the dead token was
+      // never refreshed. Anything unreadable falls back to the two hours the
+      // endpoint documents, while a genuine zero keeps the safe one-minute TTL.
+      const expire = Number(body.expire ?? 7200)
+      return {
+        token: body.tenant_access_token,
+        expiresAt: Date.now() + Math.max(60, (Number.isFinite(expire) ? expire : 7200) - 300) * 1000,
+      }
+    },
+    fetchTimeoutOf(env),
+  )
+}
+
+// Every call is bounded end to end by fetchWithDeadline and answers to the
+// connection's stopping signal, so a stalled OpenAPI socket can neither pin a
+// send nor outlive stop(). `delivery` marks the POST that puts a message into
+// a chat: a timeout there — or an aborted or invalid body on an HTTP 2xx —
+// leaves the outcome unknown, because retrying would post the message twice.
+async function api(env, base, token, path, { method = 'GET', body, signal, delivery = false } = {}) {
+  try {
+    return await fetchWithDeadline(
+      env.fetch,
+      `${base}${path}`,
+      {
+        method,
+        headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+        body: body === undefined ? undefined : JSON.stringify(body),
+        ...(signal !== undefined ? { signal } : {}),
+      },
+      async (response, deadlineSignal) => {
+        const parsed = await readApiJson(response, deadlineSignal, {
+          unknownOnOkError: delivery ? 'Feishu accepted the send but did not finish the response body' : undefined,
+        })
+        if (!response.ok) throw apiError(response, parsed.value)
+        if (!parsed.ok) {
+          // An HTTP 2xx whose body is not valid JSON proves neither success
+          // nor refusal. For a delivery that uncertainty is exactly the
+          // unknown verdict; anywhere else the answer is simply broken and
+          // the call retries.
+          if (delivery) {
+            throw Object.assign(new Error('Feishu accepted the send but answered an unreadable body'), { unknown: true })
+          }
+          throw new Error(`Feishu returned an invalid JSON response (HTTP ${response.status})`)
+        }
+        const json = parsed.value && typeof parsed.value === 'object' ? parsed.value : {}
+        if (json.code !== undefined && json.code !== 0) throw apiError(response, json)
+        return json
+      },
+      fetchTimeoutOf(env),
+    )
+  } catch (error) {
+    if (delivery === true && error?.unknown !== true && error?.permanent !== true
+      && signal?.aborted !== true
+      && (error?.name === 'TimeoutError' || error?.name === 'AbortError')) {
+      throw Object.assign(new Error('Feishu did not answer the send in time'), { unknown: true, cause: error })
+    }
     throw error
   }
-  return json
 }
 
 async function resource(env, base, token, messageId, key, type, limit = FILE_LIMIT, signal) {

@@ -12,11 +12,11 @@ const T = 1_762_000_000_000 // fixed demo clock
 const seq = () => { let n = 0; return () => { n += 1; return n } }
 
 const BOTS: Bot[] = [
-  { id: 'b-chief', name: 'Chief', role: 'Main Bot', capabilities: ['Run shell commands', 'Read files'], color: 'deepseek', avatar: { shape: 'whale' }, model: 'deepseek-official/deepseek-v4.1', effort: 'medium', workDir: '~/ds-bot', instructions: 'Keep the team moving, review every diff before it lands.', sessionId: 's-chief', parts: ['s-chief-0'], createdAt: T - 90 * 86400e3, lastAt: T - 600e3, preview: 'Here is the plan, in order' },
-  { id: 'b-writer', name: 'Writer', role: 'Words and docs', color: 'violet', avatar: { shape: 'moon' }, model: 'deepseek-official/deepseek-flash', workDir: '~/ds-bot/docs', sessionId: 's-writer', createdAt: T - 60 * 86400e3, lastAt: T - 2400e3, preview: 'Draft is attached for review' },
-  { id: 'b-coder', name: 'Coder', role: 'Builds and fixes', color: 'cyan', avatar: { shape: 'hex' }, sessionId: 's-coder', createdAt: T - 55 * 86400e3 },
+  { id: 'b-chief', name: 'Chief', role: 'Main Bot', capabilities: ['Run shell commands', 'Read files'], color: 'deepseek', avatar: { shape: 'whale' }, model: 'deepseek-official/deepseek-v4.1', effort: 'medium', workDir: '~/ds-bot', instructions: 'Keep the team moving, review every diff before it lands.', sessionId: 's-chief', parts: ['s-chief-0'], createdAt: T - 90 * 86400e3, lastAt: T - 600e3, lastBotAt: T - 600e3, preview: 'Here is the plan, in order' },
+  { id: 'b-writer', name: 'Writer', role: 'Words and docs', color: 'violet', avatar: { shape: 'moon' }, model: 'deepseek-official/deepseek-flash', workDir: '~/ds-bot/docs', sessionId: 's-writer', createdAt: T - 60 * 86400e3, lastAt: T - 2400e3, lastBotAt: T - 2400e3, preview: 'Draft is attached for review' },
+  { id: 'b-coder', name: 'Coder', role: 'Builds and fixes', color: 'cyan', avatar: { shape: 'hex' }, sessionId: 's-coder', createdAt: T - 55 * 86400e3, lastAt: T - 1200e3, lastBotAt: T - 1200e3, preview: 'Build is green. One thing left.' },
   { id: 'b-researcher', name: 'Researcher', role: 'Reads and compares', color: 'green', avatar: { shape: 'pebbles' }, sessionId: 's-researcher', createdAt: T - 50 * 86400e3 },
-  { id: 'b-designer', name: 'Designer', role: 'Interface and brand', color: 'magenta', avatar: { shape: 'star' }, sessionId: 's-designer', pinned: true, createdAt: T - 45 * 86400e3, lastAt: T - 7200e3, preview: 'New avatar set is in' },
+  { id: 'b-designer', name: 'Designer', role: 'Interface and brand', color: 'magenta', avatar: { shape: 'star' }, model: 'local-antigravity/gemini-4-neon', engine: 'local-antigravity', sessionId: 's-designer', pinned: true, createdAt: T - 45 * 86400e3, lastAt: T - 7200e3, lastBotAt: T - 7200e3, preview: 'New avatar set is in', blocked: { code: 'LOCAL_AGENT_QUOTA', provider: 'local-antigravity', at: T - 1800e3 } },
 ]
 
 const ROOMS: Room[] = [
@@ -44,7 +44,26 @@ export function demoData(): DemoData {
     bots: BOTS.map(bot => ({ ...bot })),
     rooms: ROOMS.map(room => ({ ...room })),
     questions: { 's-researcher': { ...QUESTIONS['s-researcher'], options: QUESTIONS['s-researcher'].options?.map(o => ({ ...o })) } },
-    secretRequests: { 'b-coder': [{ id: 'k-1', name: 'NPM_TOKEN', status: 'pending' }] as SecretRequest[] },
+    secretRequests: {
+      'b-coder': [
+        { id: 'k-1', name: 'NPM_TOKEN', status: 'pending' },
+        { id: 'k-group', name: 'DEPLOY_KEY', kind: 'allow', scope: 'api.github.com', roomId: 'r-launch', status: 'pending' },
+      ] as SecretRequest[],
+    },
+    connectorRequests: {
+      'b-writer': [{ id: 'cr-1', connectorId: 'notion', name: 'Notion', purpose: 'Publish release checklist', status: 'pending' }],
+    },
+    // As the host's permissionCatalog() answers: 'auto' is filtered out of the
+    // choices a group keeps, and the default preset passes through unchanged.
+    permissions: {
+      options: [
+        { value: 'read-only', name: 'Read only' },
+        { value: 'workspace-write', name: 'Workspace' },
+        { value: 'danger-full-access', name: 'Full access' },
+        { value: 'review', name: 'Review for me' },
+      ],
+      defaultPreset: 'workspace-write',
+    },
     work: {
       bots: { 'b-coder': { tool: 'run_command', said: 'Running the test suite' } },
       rooms: { 'r-launch': [{ botId: 'b-writer', tool: 'write_file', note: 'Drafting the release notes' }] },
@@ -94,9 +113,14 @@ export function demoData(): DemoData {
     dataPath: '~/Library/Application Support/ds-bot',
     version: '0.1.2',
     models: [
-      { ref: 'deepseek-official/deepseek-v4.1', name: 'DeepSeek v4.1' },
-      { ref: 'deepseek-official/deepseek-flash', name: 'DeepSeek Flash' },
-      { ref: 'openrouter/auto', name: 'OpenRouter Auto' },
+      { ref: 'deepseek-official/deepseek-v4.1', name: 'DeepSeek v4.1', provider: 'deepseek-official', providerName: 'DeepSeek', reasoning: { efforts: [{ id: 'low', name: 'Quick' }, { id: 'medium', name: 'Balanced' }, { id: 'high', name: 'Careful' }], defaultEffort: 'medium' } },
+      { ref: 'deepseek-official/deepseek-flash', name: 'DeepSeek Flash', provider: 'deepseek-official', providerName: 'DeepSeek' },
+      { ref: 'openai/gpt-5', name: 'GPT-5', provider: 'openai', providerName: 'OpenAI', reasoning: { efforts: [{ id: 'low', name: 'Low' }, { id: 'medium', name: 'Medium' }, { id: 'high', name: 'High' }], defaultEffort: 'medium' } },
+      { ref: 'openrouter/auto', name: 'OpenRouter Auto', provider: 'openrouter', providerName: 'OpenRouter', needsKey: true },
+      { ref: 'local-antigravity/gemini-4-neon', id: 'gemini-4-neon', name: 'Gemini 4 Neon', provider: 'local-antigravity', providerName: 'Antigravity', reasoning: { efforts: [{ id: 'medium', name: 'Medium' }, { id: 'high', name: 'High' }, { id: 'xhigh', name: 'Extra High' }], defaultEffort: 'high' } },
+      { ref: 'local-antigravity/gemini-4-flash', id: 'gemini-4-flash', name: 'Gemini 4 Flash', provider: 'local-antigravity', providerName: 'Antigravity' },
+      { ref: 'local-codex-cli/default', id: 'default', name: 'CLI default', provider: 'local-codex-cli', providerName: 'Codex' },
+      { ref: 'local-codex-cli/gpt-5.4', id: 'gpt-5.4', name: 'GPT-5.4', provider: 'local-codex-cli', providerName: 'Codex' },
     ],
     defaultModel: 'deepseek-official/deepseek-v4.1',
     mainBotId: 'b-chief',

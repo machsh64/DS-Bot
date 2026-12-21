@@ -109,10 +109,11 @@ function all(node, check) {
 
 const tick = () => new Promise(resolve => setImmediate(resolve))
 
-test('ComposerVoice shows actionable missing-speech-model banner opening deepseek-services settings', async () => {
+test('ComposerVoice routes missing-speech-model notice through island toast with Voice settings action', async () => {
   delete win.SpeechRecognition
   delete win.webkitSpeechRecognition
   const openedSettings = []
+  const notices = []
   const inst = mount({
     sessionId: 'b1',
     actions: {
@@ -122,6 +123,7 @@ test('ComposerVoice shows actionable missing-speech-model banner opening deepsee
       }),
       openVoice() {},
       openSettings: tab => openedSettings.push(tab),
+      notice: (text, opts) => notices.push({ text, opts }),
     },
     inputActions: { captureInsertion: () => ({ start: 0, end: 0 }), insertText() {} },
     useRoster: s => s({ byId: { b1: { id: 'b1', name: 'Chief' } }, roomsById: {} }),
@@ -137,14 +139,12 @@ test('ComposerVoice shows actionable missing-speech-model banner opening deepsee
     await tick()
     await tick()
     tree = inst.render()
-    const banner = all(tree, n => n.props?.className === 'bt-mic-note bt-mic-note-action')[0]
-    assert.ok(banner, 'actionable missing-speech-model banner appears')
-    const settingsBtn = all(banner, n => n.type === 'button' && n.props?.className === 'bt-mic-note-btn')[0]
-    assert.ok(settingsBtn, 'Voice settings button rendered')
-    settingsBtn.props.onClick()
+    assert.equal(all(tree, n => String(n.props?.className ?? '').includes('bt-mic-note')).length, 0, 'no floating .bt-mic-note banner above composer')
+    assert.equal(notices.length, 1, 'dispatches actionable island toast notice')
+    assert.equal(notices[0].opts?.tone, 'warn')
+    assert.equal(typeof notices[0].opts?.action?.run, 'function', 'notice includes actionable Voice settings callback')
+    notices[0].opts.action.run()
     assert.deepEqual(openedSettings, ['deepseek-services'])
-    tree = inst.render()
-    assert.equal(all(tree, n => n.props?.className === 'bt-mic-note bt-mic-note-action').length, 0, 'banner dismisses after opening settings')
   } finally {
     inst.unmount()
   }
@@ -227,6 +227,121 @@ test('ComposerVoice renders inline recording bar with waveform, timer, Cancel/St
     tree = inst.render()
     assert.equal(lastRec.stopped, 1)
     assert.equal(all(tree, n => n.props?.className === 'bt-rec-bar').length, 0)
+  } finally {
+    inst.unmount()
+    delete win.webkitSpeechRecognition
+  }
+})
+
+// The desktop app ships no browser speech service, so its microphone must use the
+// host's recognizer or say what is missing — it must never hand the recording to
+// `webkitSpeechRecognition`, whose only answer there is "Couldn't hear that" (#2425).
+const micProps = (speech, extra = {}) => ({
+  sessionId: 'b1',
+  actions: { hasPluginMic: () => false, speech, openVoice() {}, openSettings() {}, ...extra },
+  inputActions: { captureInsertion: () => ({ start: 0, end: 0 }), insertText() {} },
+  useRoster: s => s({ byId: { b1: { id: 'b1', name: 'Chief' } }, roomsById: {} }),
+  useInput: s => s({ phase: 'plain', draft: '', attachmentIds: [], queue: [] }),
+  useUi: s => s({}),
+  useWork: s => s({ bots: {} }),
+})
+
+test('ComposerVoice keeps the browser recognizer off in the desktop app when the host provider is unprepared', async () => {
+  let recCount = 0
+  const notices = []
+  const openedSettings = []
+  win.webkitSpeechRecognition = class FakeRecognition {
+    constructor() { recCount += 1 }
+    start() {}
+    stop() {}
+    abort() {}
+  }
+  win.dsBotApp = {}
+  const inst = mount(micProps(() => ({
+    catalog: async () => ({
+      ok: true,
+      value: {
+        providers: [{ id: 'sensevoice-local', preparation: { phase: 'unprepared' } }],
+        selection: { providerId: 'sensevoice-local' },
+      },
+    }),
+  }), {
+    notice: (text, opts) => notices.push({ text, opts }),
+    openSettings: page => openedSettings.push(page),
+  }))
+  try {
+    let tree = inst.render()
+    all(tree, n => n.type === 'button' && n.props?.className === 'bt-mic')[0].props.onClick()
+    await tick()
+    await tick()
+    tree = inst.render()
+    assert.equal(recCount, 0, 'the browser recognizer never runs in the desktop app')
+    assert.equal(notices.length, 1, 'the microphone points at voice setup instead of pretending nothing was heard')
+    assert.equal(notices[0].text, 'Voice input needs its speech model')
+    assert.equal(notices[0].opts?.action?.label, 'Voice settings')
+    notices[0].opts.action.run()
+    assert.deepEqual(openedSettings, ['deepseek-services'])
+  } finally {
+    inst.unmount()
+    delete win.webkitSpeechRecognition
+    delete win.dsBotApp
+  }
+})
+
+test('ComposerVoice keeps the browser recognizer off in the desktop app when the host speech Remote is missing', async () => {
+  let recCount = 0
+  const notices = []
+  const openedSettings = []
+  win.webkitSpeechRecognition = class FakeRecognition {
+    constructor() { recCount += 1 }
+    start() {}
+    stop() {}
+    abort() {}
+  }
+  win.dsBotApp = {}
+  const inst = mount(micProps(() => undefined, {
+    notice: (text, opts) => notices.push({ text, opts }),
+    openSettings: page => openedSettings.push(page),
+  }))
+  try {
+    let tree = inst.render()
+    all(tree, n => n.type === 'button' && n.props?.className === 'bt-mic')[0].props.onClick()
+    await tick()
+    tree = inst.render()
+    assert.equal(recCount, 0, 'no browser recognizer is started without a host speech Remote')
+    assert.equal(notices.length, 1, 'the microphone points at voice setup')
+    assert.equal(notices[0].text, 'Voice input needs its speech model')
+    assert.equal(notices[0].opts?.action?.label, 'Voice settings')
+    notices[0].opts.action.run()
+    assert.deepEqual(openedSettings, ['deepseek-services'])
+  } finally {
+    inst.unmount()
+    delete win.webkitSpeechRecognition
+    delete win.dsBotApp
+  }
+})
+
+test('ComposerVoice reports an unreachable browser speech service instead of a missed utterance', async () => {
+  let last = null
+  const notices = []
+  win.webkitSpeechRecognition = class FakeRecognition {
+    constructor() { last = this }
+    start() {}
+    stop() {}
+    abort() {}
+  }
+  const inst = mount(micProps(() => undefined, {
+    notice: (text, opts) => notices.push({ text, opts }),
+  }))
+  try {
+    let tree = inst.render()
+    all(tree, n => n.type === 'button' && n.props?.className === 'bt-mic')[0].props.onClick()
+    tree = inst.render()
+    assert.ok(last, 'a plain browser still starts its own recognizer')
+    last.onerror({ error: 'network' })
+    tree = inst.render()
+    assert.equal(notices.length, 1, 'the failure is shown')
+    assert.equal(notices[0].text, 'Dictation is not available in this browser')
   } finally {
     inst.unmount()
     delete win.webkitSpeechRecognition

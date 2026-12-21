@@ -9,6 +9,7 @@ export function roomTitle(room: Pick<Room, 'name' | 'named'>): string {
 // What a Bot is doing, worded like the desktop's workPhrase (cells.js): what it
 // said in its step, else the kind of tool and what it works on.
 const TOOL_PHRASES: [RegExp, string][] = [
+  [/^capabilities$/, 'Preparing tools'],
   [/web_?search|search_?web/i, 'Searching online'],
   [/fetch|browse|browser|web/i, 'Reading a page'],
   [/shell|bash|pwsh|powershell|exec|command|terminal/i, 'Running shell commands'],
@@ -26,6 +27,31 @@ const ACTIVITY_PHRASES: Record<string, string> = {
 }
 
 export type WorkDetail = { tool?: string; said?: string; note?: string; target?: string; switching?: boolean; folder?: boolean; roomId?: string }
+
+// A coarse action kind for the island's visual stage badge. It is intentionally
+// derived from the tool, never shown raw: the views choose an icon and a short label.
+export type WorkStage = 'thinking' | 'search' | 'browse' | 'command' | 'read' | 'write' | 'memory' | 'send' | 'working'
+
+export function workStage(doing: WorkDetail | string | undefined): WorkStage {
+  if (typeof doing === 'string') {
+    if (doing === 'thinking') return 'thinking'
+    if (doing === 'searching') return 'search'
+    if (doing === 'sending') return 'send'
+    return 'working'
+  }
+  if (!doing || doing.switching) return 'working'
+  const { tool, said, note } = doing
+  if (!tool) return said || note ? 'working' : 'thinking'
+  if (/web_?search|search_?web/i.test(tool)) return 'search'
+  if (/grep|glob|list_dir|^ls$|find/i.test(tool)) return 'search'
+  if (/fetch|browse|browser|web/i.test(tool)) return 'browse'
+  if (/shell|bash|pwsh|powershell|exec|command|terminal/i.test(tool)) return 'command'
+  if (/^(read|view|cat)\b|read_/i.test(tool)) return 'read'
+  if (/write|edit|patch|apply|replace|create_file/i.test(tool)) return 'write'
+  if (/recall|memory|remember/i.test(tool)) return 'memory'
+  if (/send|message_bot|delegate_work|ask_back|answer_work|note_bot|stop_bot/i.test(tool)) return 'send'
+  return 'working'
+}
 
 // Foreground DM running detail for a Bot: prefers work.bots[id] (structured step) when it
 // belongs to the Bot's own chat (roomId === undefined), and falls back to activity[id] only

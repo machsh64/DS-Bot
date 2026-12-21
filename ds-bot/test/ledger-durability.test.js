@@ -21,7 +21,7 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { install, bookFile, parseBook } from '../src/host/ledger.js'
-import { syncDir, syncDirSync, syncFile, writeFileFlushedSync } from '../src/host/files.js'
+import { syncDir, syncDirRequiredSync, syncDirSync, syncFile, writeFileFlushedSync } from '../src/host/files.js'
 
 const cjsFs = createRequire(import.meta.url)('node:fs')
 
@@ -563,6 +563,62 @@ test('syncDirSync propagates real errors, tolerates unsupported-fsync platforms,
   Object.defineProperty(process, 'platform', { value: 'win32' })
   try {
     syncDirSync(join(dir, 'missing-on-purpose'))
+  } finally {
+    Object.defineProperty(process, 'platform', platform)
+  }
+})
+
+test('syncDirRequiredSync codes real errors and unsupported-fsync platforms as EDURABILITY, and only degrades on Windows', (t) => {
+  const cleanup = createCleanup(t)
+  const dir = cleanup.dir('ds-bot-sdrs-')
+
+  // The success path proves durability and returns true on POSIX; on Windows
+  // the documented degradation returns false without throwing.
+  assert.equal(syncDirRequiredSync(dir), process.platform !== 'win32')
+
+  if (process.platform !== 'win32') {
+    // A real open failure (ENOENT here) is an EDURABILITY-coded barrier
+    // failure — never a naked ENOENT a caller could mistake for an ordinary
+    // lookup miss.
+    assert.throws(
+      () => syncDirRequiredSync(join(dir, 'missing')),
+      (error) => error?.code === 'EDURABILITY' && error?.durable === false && error?.cause?.code === 'ENOENT',
+      'a real error is wrapped into the EDURABILITY barrier failure with its cause kept',
+    )
+
+    // A POSIX filesystem that cannot even attempt the fsync (EINVAL) is the
+    // one divergence from the lenient helper: tolerated there, a failure of
+    // the strict barrier here.
+    const origOpenSync = cjsFs.openSync
+    cjsFs.openSync = function () { throw Object.assign(new Error('unsupported'), { code: 'EINVAL' }) }
+    syncBuiltinESMExports()
+    assert.throws(
+      () => syncDirRequiredSync(dir),
+      (error) => error?.code === 'EDURABILITY' && error?.durable === false,
+      'an unfsyncable directory fails the strict barrier instead of passing degraded',
+    )
+    cjsFs.openSync = origOpenSync
+    syncBuiltinESMExports()
+
+    // A real fsync failure propagates wrapped as well.
+    const origFsyncSync = cjsFs.fsyncSync
+    cjsFs.fsyncSync = function () { throw Object.assign(new Error('failing fsync'), { code: 'EIO' }) }
+    syncBuiltinESMExports()
+    assert.throws(
+      () => syncDirRequiredSync(dir),
+      (error) => error?.code === 'EDURABILITY' && error?.durable === false && error?.cause?.code === 'EIO',
+      'EIO from the fsync itself is an EDURABILITY barrier failure with its cause kept',
+    )
+    cjsFs.fsyncSync = origFsyncSync
+    syncBuiltinESMExports()
+  }
+
+  // Windows: the barrier degrades to the documented no-op exactly like the
+  // lenient helper — false, never a throw, even for paths that do not exist.
+  const platform = Object.getOwnPropertyDescriptor(process, 'platform')
+  Object.defineProperty(process, 'platform', { value: 'win32' })
+  try {
+    assert.equal(syncDirRequiredSync(join(dir, 'missing-on-purpose')), false)
   } finally {
     Object.defineProperty(process, 'platform', platform)
   }

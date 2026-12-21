@@ -1,0 +1,8 @@
+version: 0.4.9
+files:
+  - url: DS-Bot-0.4.9-win-x64.exe
+    sha512: 1TwB4Hp1F62VCdotvrI4MPtx6jCbXx+f17ClxaEmPCXJATrXsJWCxyckjuqtsfyngobjfdvm+PR6eV1PSizMDg==
+    size: 364275395
+path: DS-Bot-0.4.9-win-x64.exe
+sha512: 1TwB4Hp1F62VCdotvrI4MPtx6jCbXx+f17ClxaEmPCXJATrXsJWCxyckjuqtsfyngobjfdvm+PR6eV1PSizMDg==
+releaseDate: '2026-12-09T03:21:01.371Z'

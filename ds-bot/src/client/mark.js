@@ -77,6 +77,21 @@ export function useBotHandoff(botId, useBrowserHolds, useComputer) {
   return browserHandoff || computerHandoff
 }
 
+// Pre-turn DM preparation entry from host `work.bots[botId]` (e.g. cold MCP startup
+// before message injection, when `uiSession.sessionStatus.running` is still false).
+export const dmPreparingOf = (work, botId) => {
+  if (botId === undefined) return undefined
+  const entry = work?.bots?.[botId]
+  return entry != null && entry.roomId === undefined && entry.switching !== true && entry.tool === 'capabilities'
+    ? entry
+    : undefined
+}
+
+export function useBotPreparing(botId, useWork) {
+  const useReadWork = useWork ?? useFalse
+  return useReadWork(work => dmPreparingOf(work, botId) !== undefined)
+}
+
 // Unified direct-chat mark state shared by the sidebar row, header pill and details drawer.
 // Blocking DM approvals/questions/handoffs override a running foreground turn; non-blocking items
 // (background-task approvals, learning proposals) alert once idle without hiding foreground work.

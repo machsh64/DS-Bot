@@ -57,15 +57,49 @@ test('applyArchs preserves debug architectures while enabling uncompressed 16KB 
   ])
 })
 
-test('Android config pins compileSdkVersion <= targetSdkVersion (36) and declares POST_NOTIFICATIONS', () => {
+test('Android config pins compileSdkVersion <= targetSdkVersion (36) and declares notification permissions', () => {
   const { expo } = JSON.parse(readFileSync(join(__dirname, '..', 'app.json'), 'utf8'))
   assert.ok(Array.isArray(expo.android.permissions))
   assert.ok(expo.android.permissions.includes('android.permission.POST_NOTIFICATIONS'))
+  assert.ok(expo.android.permissions.includes('android.permission.POST_PROMOTED_NOTIFICATIONS'))
+  assert.ok(expo.plugins.includes('./plugins/ios-live-activity.js'))
   const buildProps = expo.plugins.find(entry => Array.isArray(entry) && entry[0] === 'expo-build-properties')?.[1]
   assert.equal(buildProps?.android?.targetSdkVersion, 36)
   assert.equal(buildProps?.android?.compileSdkVersion, 36)
   assert.ok(buildProps.android.compileSdkVersion <= buildProps.android.targetSdkVersion)
   assert.match(buildProps.android.extraProguardRules, /io\.github\.fei2411\.dsbot\.system\.\*\*/)
+})
+
+test('Android prebuild enables cleartext so private WebSocket addresses can be dialed', () => {
+  const { expo } = JSON.parse(readFileSync(join(__dirname, '..', 'app.json'), 'utf8'))
+  const buildProps = expo.plugins.find(entry => Array.isArray(entry) && entry[0] === 'expo-build-properties')?.[1]
+  assert.equal(buildProps?.android?.usesCleartextTraffic, true)
+  const sockets = readFileSync(join(__dirname, 'android-native', 'DsBotRelaySockets.kt'), 'utf8')
+  assert.match(sockets, /OkHttpClientProvider\.setOkHttpClientFactory/)
+  assert.match(sockets, /\.followSslRedirects\(false\)/)
+  assert.match(sockets, /addInterceptor\(httpCleartextBlocker\)/)
+  assert.match(sockets, /addNetworkInterceptor\(httpCleartextBlocker\)/)
+  assert.match(sockets, /isLoopbackHost\(host\)\s*\|\|\s*\(BuildConfig\.DEBUG\s*&&\s*isLocalRelayHost\(host\)\)/)
+  assert.match(sockets, /builder\.interceptors\(\)\.remove\(httpCleartextBlocker\)/)
+  assert.match(sockets, /builder\.networkInterceptors\(\)\.remove\(httpCleartextBlocker\)/)
+  assert.match(sockets, /builder\.addInterceptor\(relayCleartextGuard\)/)
+  assert.match(sockets, /builder\.addNetworkInterceptor\(relayCleartextGuard\)/)
+  assert.match(sockets, /a == 172 && b in 16\.\.31/)
+  assert.doesNotMatch(sockets, /a === 172/)
+})
+
+test('saving a photo adds no storage permission of its own: it goes through MediaStore', () => {
+  // This covers DS Bot's own configuration and module only. Expo's own dependencies may
+  // still declare legacy storage permissions with a maxSdkVersion, so it says nothing about
+  // the manifest of a built APK.
+  const { expo } = JSON.parse(readFileSync(join(__dirname, '..', 'app.json'), 'utf8'))
+  const declared = [...(expo.android.permissions ?? []), ...REQUIRED_PERMISSIONS]
+  assert.deepEqual(declared.filter(name => /STORAGE|MANAGE_EXTERNAL|READ_MEDIA/.test(name)), [])
+  assert.ok(KOTLIN_FILES.includes('DsBotMediaModule.kt'))
+  const module = readFileSync(join(__dirname, 'android-native', 'DsBotMediaModule.kt'), 'utf8')
+  assert.match(module, /MediaStore\.Images\.Media\.IS_PENDING/)
+  assert.match(module, /MediaStore\.Images\.Media\.RELATIVE_PATH/)
+  assert.doesNotMatch(module, /WRITE_EXTERNAL_STORAGE|READ_EXTERNAL_STORAGE/)
 })
 
 test('android-native plugin patches MainApplication and AndroidManifest idempotently', () => {
@@ -107,11 +141,29 @@ test('android-native plugin patches MainApplication and AndroidManifest idempote
   assert.equal(app.service[0].$['android:foregroundServiceType'], 'remoteMessaging')
   assert.equal(app.receiver.length, 2)
   assert.equal(app.receiver[0].$['android:exported'], 'true')
+  const queryIntents = patchedManifest.manifest.queries[0].intent
+  assert.ok(queryIntents.some(i => i.action?.some(a => a.$['android:name'] === 'org.unifiedpush.android.distributor.REGISTER')))
+  for (const scheme of ['https', 'http']) {
+    assert.ok(
+      queryIntents.some(i =>
+        i.action?.some(a => a.$['android:name'] === 'android.intent.action.VIEW')
+        && i.category?.some(c => c.$['android:name'] === 'android.intent.category.BROWSABLE')
+        && i.data?.some(d => d.$['android:scheme'] === scheme),
+      ),
+      `missing browser query for ${scheme}`,
+    )
+  }
   // Re-running patchManifest does not duplicate entries.
   const again = patchManifest(patchedManifest)
   assert.equal(again.manifest.application[0].provider.length, 1)
   assert.equal(again.manifest.application[0].service.length, 2)
   assert.equal(again.manifest.application[0].receiver.length, 2)
-  assert.ok(KOTLIN_FILES.length >= 10)
+  assert.equal(again.manifest.queries[0].intent.length, queryIntents.length)
+  assert.ok(KOTLIN_FILES.length >= 16)
   assert.ok(KOTLIN_FILES.includes('DsBotRelaySockets.kt'))
+  assert.ok(KOTLIN_FILES.includes('DsBotLiveActivity.kt'))
+  assert.ok(KOTLIN_FILES.includes('DsBotLiveContent.kt'))
+  assert.ok(KOTLIN_FILES.includes('DsBotVendorInfo.kt'))
+  assert.ok(KOTLIN_FILES.includes('DsBotXiaomiFocus.kt'))
+  assert.ok(REQUIRED_PERMISSIONS.includes('android.permission.POST_PROMOTED_NOTIFICATIONS'))
 })

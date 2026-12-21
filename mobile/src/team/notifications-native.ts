@@ -37,8 +37,11 @@ export interface UnifiedPushEvent {
   error?: string
 }
 
+export type IosNotificationPermission = 'granted' | 'denied' | 'undetermined'
+
 interface NativeNotifications {
   ensureChannels(): Promise<boolean>
+  refreshNotificationChannels?(locale: string): Promise<boolean>
   areNotificationsEnabled(): Promise<boolean>
   setUiState(mounted: boolean, foreground: boolean): Promise<boolean>
   notify(payload: NativeNoticePayload): Promise<boolean>
@@ -54,18 +57,43 @@ interface NativeNotifications {
   removeListeners?(count: number): void
 }
 
+interface NativeIosNotifications {
+  getNotificationPermission?(): Promise<string>
+  requestNotificationPermission?(): Promise<boolean>
+  notifyLocal?(id: string, title: string, body: string, publicBody: string, deepLink: string, urgent: boolean): Promise<boolean>
+  cancelLocalNotifications?(prefix: string): Promise<boolean>
+  clearBadge?(): Promise<boolean>
+}
+
 function mod(): NativeNotifications | null {
   if (Platform.OS !== 'android') return null
   return (NativeModules.DsBotNotifications as NativeNotifications | undefined) ?? null
+}
+
+function iosMod(): NativeIosNotifications | null {
+  if (Platform.OS !== 'ios') return null
+  return (NativeModules.DsBotLiveActivity as NativeIosNotifications | undefined) ?? null
 }
 
 export function isAndroidNotificationsAvailable(): boolean {
   return mod() !== null
 }
 
+export function isIosNotificationsAvailable(): boolean {
+  const m = iosMod()
+  return m !== null && typeof m.notifyLocal === 'function'
+}
+
 export async function ensureNotificationChannels(): Promise<void> {
   const m = mod()
   if (m !== null) await m.ensureChannels().catch(() => {})
+}
+
+export async function refreshNotificationChannels(locale: 'zh' | 'en'): Promise<void> {
+  const m = mod()
+  if (m !== null && typeof m.refreshNotificationChannels === 'function') {
+    await m.refreshNotificationChannels(locale).catch(() => {})
+  }
 }
 
 export async function areSystemNotificationsEnabled(): Promise<boolean> {
@@ -91,7 +119,7 @@ export async function cancelNotificationTag(tag: string): Promise<void> {
   if (m !== null) await m.cancelTag(tag).catch(() => {})
 }
 
-export async function openNotificationChannelSettings(channel: 'needs_you' | 'replies' | 'background' | null = null): Promise<void> {
+export async function openNotificationChannelSettings(channel: 'needs_you' | 'replies' | 'background' | 'live' | null = null): Promise<void> {
   const m = mod()
   if (m !== null) await m.openChannelSettings(channel).catch(() => {})
 }
@@ -147,4 +175,49 @@ export function onStopKeepalive(listener: () => void): () => void {
   const emitter = new NativeEventEmitter(m as never)
   const sub = emitter.addListener('dsbotStopKeepalive', () => listener())
   return () => sub.remove()
+}
+
+export async function getIosNotificationPermission(): Promise<IosNotificationPermission | null> {
+  const m = iosMod()
+  if (m === null || typeof m.getNotificationPermission !== 'function') return null
+  try {
+    const raw = await m.getNotificationPermission()
+    if (raw === 'granted' || raw === 'denied' || raw === 'undetermined') return raw
+    return null
+  } catch {
+    return null
+  }
+}
+
+export async function requestIosNotificationPermission(): Promise<boolean> {
+  const m = iosMod()
+  if (m === null || typeof m.requestNotificationPermission !== 'function') return false
+  return m.requestNotificationPermission().catch(() => false)
+}
+
+export async function postIosLocalNotification(params: {
+  id: string
+  title: string
+  body: string
+  publicBody: string
+  deepLink: string
+  urgent: boolean
+}): Promise<boolean> {
+  const m = iosMod()
+  if (m === null || typeof m.notifyLocal !== 'function') return false
+  return m.notifyLocal(params.id, params.title, params.body, params.publicBody, params.deepLink, params.urgent).catch(() => false)
+}
+
+export async function cancelIosLocalNotifications(prefix: string): Promise<void> {
+  const m = iosMod()
+  if (m !== null && typeof m.cancelLocalNotifications === 'function') {
+    await m.cancelLocalNotifications(prefix).catch(() => {})
+  }
+}
+
+export async function clearIosBadge(): Promise<void> {
+  const m = iosMod()
+  if (m !== null && typeof m.clearBadge === 'function') {
+    await m.clearBadge().catch(() => {})
+  }
 }

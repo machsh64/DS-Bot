@@ -14,6 +14,7 @@ import { symbols as cordisSymbols } from '@deepseek-ai/cordis'
 import { boundContextSummary, createUserMessage, HarnessError } from '@deepseek-ai/dsh-llm'
 import { TOOL_ABORTED } from '@deepseek-ai/dsh-tools'
 import { BACKGROUND_WAIT_MS, STEER_CUT } from './constants.js'
+import { resolveExecutionDefinition } from './dsh-tools-compat.js'
 
 const SHELL_TOOLS = ['pwsh', 'bash']
 const STEER_GRACE_MS = 1000
@@ -136,7 +137,6 @@ export function install(rt) {
     const entry = rt.live.get(id)
     const agent = liveAgent(id)
     if (entry === undefined || agent === undefined || !isActiveForeground(id, agent)) return
-    if (rt.isLocalCliSession?.(id)) return
     const botId = rt.chatOwners.get(id)
     const activeInfo = entry.info ?? entry.claimed?.find(item => item?.silent !== true)
     if (rt.isHiddenBotWorkTurn?.(botId, activeInfo)) return
@@ -174,7 +174,7 @@ export function install(rt) {
     const track = state.get(id)
     const agent = liveAgent(id)
     if (track === undefined || !track.cutting || track.cutAnchorId === undefined || track.folding || agent === undefined) return
-    if (!isActiveForeground(id, agent) || rt.isLocalCliSession?.(id)) return
+    if (!isActiveForeground(id, agent)) return
     const botId = rt.chatOwners.get(id)
     const entry = rt.live.get(id)
     const activeInfo = entry?.info ?? entry?.claimed?.find(item => item?.silent !== true)
@@ -622,9 +622,7 @@ export function install(rt) {
     const callerTimeout = args.timeoutMs
     if (callerTimeout !== undefined && (!Number.isFinite(callerTimeout) || callerTimeout <= 0)) return next()
 
-    const def = typeof ctx.tools?.executable === 'function'
-      ? ctx.tools.executable(name, exec.agent, exec.toolSet)
-      : ctx.tools?.get?.(name, exec.agent, exec.toolSet)
+    const def = resolveExecutionDefinition(ctx.tools, exec)
     if (def === undefined) return next()
     if (!hasPromotedFormat(def)) {
       if (!formatWarned.has(name)) {
@@ -705,7 +703,7 @@ export function install(rt) {
       else map.delete(key)
     }
     const trackable = (id) => {
-      if (id === undefined || rt.readOnly?.() !== undefined || !privateOf(id) || rt.taskOwners?.has(id) || rt.isLocalCliSession?.(id)) return false
+      if (id === undefined || rt.readOnly?.() !== undefined || !privateOf(id) || rt.taskOwners?.has(id)) return false
       const botId = rt.chatOwners.get(id)
       return botId !== undefined && (typeof rt.chatOf !== 'function' || rt.chatOf(botId) === id)
     }
@@ -766,7 +764,7 @@ export function install(rt) {
 
   ctx.on('agent/inbox/inserted', ({ agent, message } = {}) => {
     const id = agent?.id ?? agent?.session?.id
-    if (id === undefined || !isActiveForeground(id, agent) || rt.isLocalCliSession?.(id) || message?.source?.kind !== 'user') return
+    if (id === undefined || !isActiveForeground(id, agent) || message?.source?.kind !== 'user') return
     const botId = rt.chatOwners.get(id)
     const entry = rt.live.get(id)
     const activeInfo = entry?.info ?? entry?.claimed?.find(item => item?.silent !== true)
@@ -885,7 +883,7 @@ export function install(rt) {
           const ownerBotId = rt.chatOwners.get(id)
           const liveEntry = rt.live.get(id)
           const activeInfo = liveEntry?.info ?? liveEntry?.claimed?.find(item => item?.silent !== true)
-          if (rt.taskOwners?.has(id) || rt.isHandingOff?.(id) || rt.isLocalCliSession?.(id)
+          if (rt.taskOwners?.has(id) || rt.isHandingOff?.(id)
             || rt.isHiddenBotWorkTurn?.(ownerBotId, activeInfo)
             || rt.mustIsolateHiddenWork?.(rt.botOf(ownerBotId), id)) break
           wake(track.steerWaiters, true)

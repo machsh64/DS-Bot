@@ -1,17 +1,31 @@
-import { ZH as DESKTOP_ZH } from '../../../ds-bot/src/client/locales/zh.js'
+import { LOCAL_AGENT_HOST_ERRORS as DESKTOP_LOCAL_AGENT_HOST_ERRORS, ZH as DESKTOP_ZH } from '../../../ds-bot/src/client/locales/zh.js'
+import {
+  extractFailureReason,
+  FAILURE_SHORT_LABELS,
+  isAuthLikeFailure,
+  LOCAL_AGENT_HOST_REASON_CODES,
+  PROVIDER_REASON_MAX,
+  shouldShowProviderReason,
+} from '../../../ds-bot/src/shared/failure-reason.js'
 
 // Phone copy shares the desktop dictionary. Mobile-only strings have their own
 // Chinese entries here; the English source stays the key, as on the desktop.
 const ZH = DESKTOP_ZH as Record<string, string>
+const LOCAL_AGENT_HOST_ZH = DESKTOP_LOCAL_AGENT_HOST_ERRORS as unknown as readonly (readonly [RegExp, string])[]
 // Words the desktop uses in another sense (its "New" badge, "Light" motion, the
 // browser's "Back", the "Not parsed" meaning of "Unknown", OAuth "Verified");
 // the phone's own meaning wins for these.
 const MOBILE_SENSE = new Set(['New', 'Light', 'Back', 'Unknown', 'Verified'])
 
 const MOBILE_ZH: Record<string, string> = {
+  'queued': '排队中',
+  'answer': '回答',
+  'view': '卡片',
+  'note': '笔记',
   "This is the phone app's code. In Settings → Phone on the computer, use Open in a browser or Copy browser link.": '这是手机 App 的配对码。请在电脑的设置 → 手机中选择“在浏览器中打开”或“复制浏览器链接”。',
   'This is a browser pairing link. In Settings → Phone on the computer, scan the QR code to pair the phone app.': '这是浏览器配对链接。请在电脑的设置 → 手机中扫描二维码以配对手机 App。',
   'Not available from a browser. Use the phone app or the computer.': '浏览器不支持此操作。请使用手机 App 或电脑。',
+  'Start a new part in a group chat from the computer.': '群聊换段请在电脑上操作。',
   'This is not a DS Bot pairing code.': '这不是 DS Bot 配对码。',
   'DS Bot is open in another tab': 'DS Bot 已在另一个标签页中打开',
   'This browser cannot keep a single DS Bot tab active. Use a browser with Web Locks over HTTPS or localhost.': '此浏览器无法确保只有一个 DS Bot 标签页处于活动状态。请使用支持 Web Locks 的浏览器，并通过 HTTPS 或 localhost 访问。',
@@ -33,13 +47,29 @@ const MOBILE_ZH: Record<string, string> = {
   'Retry': '重试',
   'Poke': '戳一戳',
   'Pet': '摸一摸',
-  'Add photos': '添加照片', 'Not sent. Tap to retry': '未发出，点按重试', 'Latest messages': '最新消息', 'Forget {name}?': '忘记 {name}？', 'Clear diagnostics?': '清空诊断记录？',
+  'Add photos': '添加照片',
+  'Add attachments': '添加附件',
+  'Photos': '照片',
+  'Files': '文件',
+  'Drop photos or files to attach': '拖放图片或文件到此处添加',
+  'Uploading…': '上传中…',
+  'A file did not arrive. Send it again.': '有文件没传到，请重新发送。',
+  'This is not a file DS Bot can send': '这不是 DS Bot 能发送的文件',
+  'Update DS Bot on the computer to send files larger than 2.8 MB': '请更新电脑端 DS Bot 以发送超过 2.8 MB 的文件',
+  'This file is too large to send (max 3 MB)': '文件太大，无法发送（最大 3 MB）',
+  'You can send up to 20 files per message': '每条消息最多可发送 20 个文件',
+  'Not sent. Tap to retry': '未发出，点按重试', 'Latest messages': '最新消息', 'Forget {name}?': '忘记 {name}？', 'Use Full access?': '使用完全权限？', 'Turn off shared permissions?': '关闭全员统一权限？', 'Turn off': '关闭', 'Members with Full access can edit files and run commands without asking.': '拥有完全权限的成员将可直接修改文件并执行命令，无需再确认。', 'Clear diagnostics?': '清空诊断记录？',
   'Pick at least two Bots. The admin leads the group.': '至少选两个 Bot，管理员带领这个群。', 'Reconnecting…': '正在重新连接…',
   'A photo did not arrive. Send it again.': '有张照片没传到，请重新发送。', 'This is not a photo DS Bot can send': '这不是 DS Bot 能发送的照片',
   'The computer did not accept this phone. Show a new QR code on the computer and scan it again.': '电脑没有接受这台手机。在电脑上出示新的二维码，再扫一次。',
   'The computer is not connected to the Server. Check that DS Bot is open and phone access is on.': '电脑没有连上服务器。确认 DS Bot 已打开且手机访问已开启。',
   'Not connected to the computer yet.': '还没有连上电脑。',
   'Card': '卡片',
+  'Type your own…': '输入自己的回答…',
+  '{nodes} nodes · {edges} edges': '{nodes} 个节点 · {edges} 条连线',
+  '{count} curves': '{count} 条曲线',
+  '{count} locations': '{count} 个地点',
+  'Use wss:// for the Server. On Android, ws:// is only for private, IPv4 link-local, or loopback addresses on trusted networks.': '请使用 wss:// 连接服务器。在 Android 上，ws:// 仅适用于可信网络中的私有 IP、IPv4 链路本地地址或回环地址。',
   "Could not reach the Server. Check the network. If the computer's Server address changed, pair again under Computers.": '连不上服务器。请检查网络；如果电脑的服务器地址改了，在「电脑」里重新配对。',
   'Update DS Bot on the computer to use this phone.': '请先更新电脑上的 DS Bot，再用这台手机。',
   'Open team list': '打开团队列表', 'Close team list': '关闭团队列表', 'Pairing link': '配对链接',
@@ -124,6 +154,15 @@ const MOBILE_ZH: Record<string, string> = {
   'Save {name}': '保存 {name}',
   'Saving to the device is not available on this phone': '这台手机还不能保存到本机',
   'Could not save this file': '保存这个文件失败',
+  'Share': '分享', 'Sharing…': '正在分享…', 'Could not share this photo': '分享这张图片失败',
+  'Save to gallery': '保存到相册', 'Saving…': '正在保存…', 'Saved to the gallery': '已保存到相册',
+  'Could not save this photo to the gallery': '保存到相册失败',
+  'This image format cannot be saved to the gallery': '这种图片格式不能保存到相册',
+  'This image format cannot be saved or shared': '这种图片格式不能保存或分享',
+  'An image from a link cannot be saved or shared': '来自链接的图片不能保存或分享',
+  'This image is too large to keep': '这张图片太大，无法保存或分享',
+  'The link is not an image': '这个链接不是图片',
+  'Saving to the gallery is not available on this phone': '这台手机还不能保存到相册',
   'Paused after {count} Bot relays. Waiting: {names}': '{count} 次 Bot 接力后暂停。还在等：{names}',
   'Side chat': '旁聊', 'Ask about the work so far': '问一下目前的进展',
   'Answering…': '正在回答…', 'Cancel this side question': '取消这个旁问',
@@ -293,10 +332,11 @@ const MOBILE_ZH: Record<string, string> = {
   'Browser handoffs': '浏览器交接',
   'Approval': '批准',
   'Question': '提问',
-  'Allow a secret': '填写密钥',
+  'Allow a secret': '允许使用密钥',
   'the Bot': 'Bot',
   '{name} could not answer: {reason}': '{name} 无法回答：{reason}',
-  'Copy data (CSV)': '复制数据（CSV）',
+  '{name} could not answer': '{name} 无法回答',
+  'Copy as CSV': '复制为 CSV',
   'Something went wrong': '出了点问题',
   'Unknown error': '未知错误',
   'New reply': '新回复',
@@ -322,6 +362,7 @@ const MOBILE_ZH: Record<string, string> = {
   'Account': '账号',
   'Zhihu': '知乎',
   'Sign in': '登录',
+  'Remote MCP unavailable': '暂不支持远程连接',
   'Sign in required': '需要登录',
   'Signed in': '已登录',
   'Sign out': '退出登录',
@@ -330,12 +371,104 @@ const MOBILE_ZH: Record<string, string> = {
   'Sign in with your DS Bot account to use this Relay Server.': '请先登录 DS Bot 账号以使用此中转服务器。',
   'Your DS Bot session expired. Sign in again.': '你的 DS Bot 登录已过期，请重新登录。',
   'Your DS Bot session is no longer valid. Sign in again.': '你的 DS Bot 登录已失效，请重新登录。',
+  'Waiting for {provider} sign-in…': '正在等待 {provider} 登录…',
+  'Did not come back here? Paste the callback link from your browser.': '没有自动回到这里？粘贴浏览器里的回调链接。',
+  'Callback link': '回调链接',
+  'Clipboard is empty. Copy the callback link from your browser first.': '剪贴板为空，请先在浏览器里复制回调链接。',
+  'Could not open the browser automatically. Copy the sign-in link and open it in your browser.': '无法自动打开浏览器，请复制登录链接后在浏览器中打开。',
+  'That is not a DS Bot sign-in callback link.': '这不是有效的 DS Bot 登录回调链接。',
+  'Sign-in could not be verified. Please try again.': '登录校验失败，请重新登录。',
+  'Sign-in expired. Please try again.': '登录已过期，请重新登录。',
+  'Missing authorization code.': '缺少授权码，请重试。',
+  'Auth server address must use https://': '认证服务器地址必须使用 https://',
+  'Could not finish signing in. Please try again.': '未能完成登录，请重试。',
+  'Could not reach the sign-in server. Check your network and try again.': '无法连接登录服务器，请检查网络后重试。',
+  'Could not open this link.': '无法打开该链接。',
+  '{name} paused because tool calls kept failing or repeating. Reply with guidance.': '{name} 的工具调用连续失败或重复循环，已自动暂停。回复指导即可继续。',
+  '{name} paused after switching conversation parts several times without stopping. Reply with guidance.': '{name} 已连续多次自动换段仍未结束，已自动暂停。回复指导即可继续。',
+  'Open the scheduled tasks of this chat': '打开当前对话的定时任务',
+  'View and edit saved memories': '查看和编辑已保存的记忆',
+  "Side chat is only available in a Bot's private chat.": '旁聊仅支持在 Bot 私聊中使用。',
+  '/side does not take attachments.': '/side 不支持发送附件。',
+  'Write a question after /side.': '请在 /side 后面输入问题。',
+  '{command} is not available in this chat.': '{command} 在当前对话中不可用。',
+  '{command} does not take attachments.': '{command} 不支持发送附件。',
+  '{command} does not take arguments.': '{command} 不接受额外参数。',
+  'Mention': '提及',
+  'Commands': '命令',
+  'This side chat was closed. Your draft is kept; pick another side chat or start a new one.': '这个旁聊已关闭。已为你保留输入内容，请另选一个旁聊或新建。',
+  'Dynamic Island & Live Activities': '灵动岛与实时活动',
+  'Live Updates & Island': '实时更新与灵动岛',
+  'Live Activities': '实时活动',
+  'Live Activity channel': '“实时活动”通知通道',
+  'Preview on Island': '在灵动岛上预览',
+  'Unavailable': '不可用',
+  'Channel blocked': '通知通道已屏蔽',
+  'Off in Settings': '系统设置中已关闭',
+  'Super Island / Focus': '超级岛 / 焦点通知',
+  'Focus Notification': '焦点通知',
+  'Live Updates': '实时更新',
+  'Fluid Cloud': '流体云',
+  'Magic Capsule': '灵动胶囊',
+  'Now Bar': '实时窗',
+  'Origin Island': '原子岛',
+  'Standard ongoing': '标准常驻通知',
+  'Needs permission': '需要开启权限',
+  'Turn on in Settings': '需在系统设置中开启',
+  'Restricted by ROM': '系统版本受限',
+  'Open iOS Settings': '打开 iOS 设置',
+  'Open notification settings': '打开通知设置',
+  'Open system settings': '打开系统设置',
+  'Open Live Updates settings': '打开实时更新设置',
+  'Dynamic Island and Lock Screen Live Activities are enabled.': '已开启灵动岛与锁屏实时活动。',
+  'Turn on Live Activities for DS Bot in iOS Settings to show Bot progress on the Dynamic Island and Lock Screen.': '请在 iOS 设置中为 DS Bot 开启“实时活动”，即可在灵动岛和锁屏查看 Bot 进度。',
+  'Requires iOS 16.2 or later with Live Activities support.': '需要 iOS 16.2 或更高版本并支持实时活动。',
+  'The Live Activity notification channel is disabled or minimized in Android settings. Restore its importance to Default or higher.': '实时活动通知通道在系统设置中被关闭或设为最低优先级，请恢复为“默认”或更高。',
+  'HyperOS Focus Notification and Android 16 Live Updates are both active.': '小米澎湃 OS 焦点通知与 Android 16 实时更新均已生效。',
+  'Xiaomi HyperOS Focus Notification is active.': '小米澎湃 OS 焦点通知已生效。',
+  'Android 16 Live Updates are active on HyperOS.': '澎湃 OS 上的 Android 16 实时更新已生效。',
+  'Enable Focus Notifications (or Live Updates on HyperOS 3.1+) for DS Bot in system settings. China HyperOS builds may restrict third-party Focus APIs unless Android 16 Live Updates are enabled.': '请在系统设置中为 DS Bot 开启焦点通知（或 HyperOS 3.1+ 的实时更新）。国行澎湃 OS 可能限制第三方焦点通知，需开启 Android 16 实时更新。',
+  'This HyperOS build does not expose Focus Notification or Android 16 Live Updates to third-party apps; Bot status falls back to a standard ongoing notification.': '当前澎湃 OS 版本未向第三方应用开放焦点通知或 Android 16 实时更新，Bot 状态将回退为标准常驻通知。',
+  'ColorOS / OxygenOS 16 Fluid Cloud Live Updates are active.': 'ColorOS / OxygenOS 16 流体云实时更新已生效。',
+  'Enable Live Updates / Fluid Cloud for DS Bot in system notification settings (ColorOS 16+).': '请在系统通知设置中为 DS Bot 开启实时更新 / 流体云（需 ColorOS 16+）。',
+  'Fluid Cloud for third-party apps requires ColorOS / OxygenOS / Realme UI 16 (Android 16). Earlier builds show a standard ongoing notification.': '第三方应用接入流体云需要 ColorOS / OxygenOS / Realme UI 16（Android 16），旧版本将显示标准常驻通知。',
+  'Honor MagicOS 10 Live Capsule (Android 16 Live Updates) is active.': '荣耀 MagicOS 10 灵动胶囊（Android 16 实时更新）已生效。',
+  'Enable Live Updates for DS Bot in MagicOS notification settings.': '请在 MagicOS 通知设置中为 DS Bot 开启实时更新。',
+  'Magic Capsule for third-party apps requires MagicOS 10 (Android 16). Earlier builds show a standard ongoing notification.': '第三方应用接入灵动胶囊需要 MagicOS 10（Android 16），旧版本将显示标准常驻通知。',
+  'Samsung One UI 8+ Now Bar Live Updates are active.': '三星 One UI 8+ 实时窗已生效。',
+  'Enable Live notifications for DS Bot in Samsung Settings (on early One UI 8 builds, also check Developer Options → Live notifications for all apps).': '请在三星系统设置中为 DS Bot 开启实时通知（早期 One UI 8 版本还需在开发者选项中开启“为所有应用启用实时通知”）。',
+  'Now Bar for third-party apps requires One UI 8 (Android 16) or later.': '第三方应用接入实时窗需要 One UI 8（Android 16）或更高版本。',
+  'Android 16 Live Updates are active on OriginOS.': 'OriginOS 上的 Android 16 实时更新已生效。',
+  'OriginOS on this device currently blocks third-party Live Updates. Check system notification settings, or use standard ongoing notifications.': '当前设备上的 OriginOS 暂未对第三方应用放开实时更新，请检查系统通知设置，或使用标准常驻通知。',
+  'Atomic Island on older or China OriginOS builds restricts third-party apps; Bot status shows as a standard ongoing notification.': '旧版或国行 OriginOS 的原子岛限制第三方应用接入，Bot 状态将显示为标准常驻通知。',
+  'Android 16 Live Updates status-bar chip is active.': 'Android 16 状态栏实时更新胶囊已生效。',
+  'Allow Live Updates for DS Bot in Android notification settings.': '请在系统通知设置中允许 DS Bot 发送实时更新。',
+  'Live status-bar chips require Android 16 or a supported vendor ROM. Bot progress shows as a standard ongoing notification.': '状态栏实时胶囊需要 Android 16 或受支持的系统版本，当前将显示为标准常驻通知。',
+  'Live Activities are unavailable on web.': '网页端不支持系统实时活动。',
+  'Show Bot progress and urgent requests on the Dynamic Island or status-bar pill.': '在灵动岛或系统状态栏胶囊中实时显示 Bot 进度与待办提醒。',
+  '{count} items waiting for you': '{count} 项等待你处理',
+  '{count} Bots working': '{count} 个 Bot 正在工作',
+  'Working on your request': '正在处理你的请求',
+  'Running background task': '正在运行后台任务',
+  'Turn failed': '执行失败',
+  'Needs attention': '需要关注',
+  'Paused in background': '后台已暂停',
+  'Previewing Live Activity on this device': '正在此设备上预览灵动岛实况通知',
+  'Live Activity preview': '实时活动预览',
+  'Working': '工作中',
+  'Completed': '已完成',
+  'Sending a message': '发送消息',
+  'waiting for you': '项等你处理',
+  '1 Bot': '1 个 Bot',
+  '1 Bot also working': '还有 1 个 Bot 也在跑',
+  '{count} Bots also working': '还有 {count} 个 Bot 也在跑',
+  'Stuck': '卡住',
 }
 
 const systemZh = (): boolean => {
   try { return Intl.DateTimeFormat().resolvedOptions().locale.toLowerCase().startsWith('zh') } catch { return false }
 }
-const isZh = (): boolean => langOverride === 'zh' || (langOverride === 'system' && systemZh())
+export const isZh = (): boolean => langOverride === 'zh' || (langOverride === 'system' && systemZh())
 
 const fill = (text: string, params?: Record<string, string | number>) =>
   params === undefined ? text : text.replace(/\{(\w+)\}/g, (match, name: string) => (params[name] === undefined ? match : String(params[name])))
@@ -348,6 +481,7 @@ const autospaced = (text: string) =>
 let langOverride: 'system' | 'zh' | 'en' = 'system'
 export function setLang(lang: 'system' | 'zh' | 'en'): void { langOverride = lang }
 export function getLang(): 'system' | 'zh' | 'en' { return langOverride }
+export function resolvedLang(): 'zh' | 'en' { return isZh() ? 'zh' : 'en' }
 
 export function t(key: string, params?: Record<string, string | number>): string {
   let text = key
@@ -359,6 +493,58 @@ export function t(key: string, params?: Record<string, string | number>): string
   }
   text = fill(text, params)
   return zh ? autospaced(text) : text
+}
+
+// A detail that already ends with a period must not print a doubled one once the
+// localized guidance follows it (mirrors i18n.js joinLocalizedSentence on the desktop).
+const joinLocalizedSentence = (text: string) => text.replace(/[.。]+\s*(?=[请請])/g, '。').replace(/。。+/g, '。')
+
+// Local-agent host failure messages reuse the desktop local-agent rules in Chinese
+// and fall back verbatim for unknown reasons.
+export function localAgentHostText(message: string): string {
+  if (message === '' || !isZh()) return message
+  const trimmed = message.trim()
+  for (const [pattern, template] of LOCAL_AGENT_HOST_ZH) {
+    if (pattern.test(trimmed)) return joinLocalizedSentence(trimmed.replace(pattern, template))
+  }
+  return message
+}
+
+export { isAuthLikeFailure, shouldShowProviderReason }
+
+// Short localized words for a known failure code, sharing desktop diagnostics.js FAILURES.
+export function knownFailure(code?: string): string | undefined {
+  if (typeof code !== 'string' || !Object.hasOwn(FAILURE_SHORT_LABELS, code)) return undefined
+  return t(FAILURE_SHORT_LABELS[code as keyof typeof FAILURE_SHORT_LABELS])
+}
+
+// The extra detail line below a DM failure/blocked card title: only shown when
+// shouldShowProviderReason says the upstream message adds to the title (hiding
+// redundant English text on QUOTA, RATE_LIMIT, LOCAL_AGENT_SIGNIN, plain MISSING,
+// and auth-shaped failures), matching desktop turn-error.js / diagnostics.js.
+export function cardFailureReasonText(message: string | undefined, code: string | undefined, status?: number): string {
+  if (!shouldShowProviderReason(code, status, message)) return ''
+  if (message === undefined || message.trim() === '') return ''
+  const extracted = extractFailureReason(message, { code, max: false })
+  if (extracted === '') return ''
+  const localized = isZh() && typeof code === 'string' && LOCAL_AGENT_HOST_REASON_CODES.has(code)
+    ? localAgentHostText(extracted)
+    : extracted
+  return localized.length > PROVIDER_REASON_MAX ? `${localized.slice(0, PROVIDER_REASON_MAX - 1).trimEnd()}…` : localized
+}
+
+// The reason a group round failure line names: prefers the extracted/localized
+// detail when shouldShowProviderReason allows it, and otherwise falls back to the
+// code's localized short label (AUTH label for auth-shaped failures, never leaking
+// keys; knownFailure(code) for known codes like RATE_LIMIT/NO_ADAPTER/SERVER) so
+// generic noise or empty text never leaves the user with no cause or a raw code.
+export function failureReasonText(text: string | undefined, code: string | undefined, status?: number): string {
+  const detail = cardFailureReasonText(text, code, status)
+  if (detail !== '') return detail
+  if (isAuthLikeFailure(code, status)) return knownFailure('AUTH') ?? ''
+  const short = knownFailure(code)
+  if (short !== undefined) return short
+  return typeof code === 'string' && code.trim() !== '' ? code : ''
 }
 
 // Built by hand: Hermes formats dates in the system locale whatever locale is

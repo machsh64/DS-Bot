@@ -1,6 +1,10 @@
 # Shell scripts are copied into the Docker image as they are; CRLF breaks them.
 *.sh text eol=lf
 
+# Double-click wrappers: cmd.exe needs CRLF in .cmd, macOS and POSIX shells break on it.
+*.cmd text eol=crlf
+*.command text eol=lf
+
 # Cookie fixtures test BOM and line-ending variants; normalizing them removes what they test.
 app/test/fixtures/** -text
 # Windows shims as npm and pnpm write them, with CRLF.

@@ -16,6 +16,7 @@ const port = () => {
 let gate
 let open
 let lastOptions
+let lastHost
 
 export const state = {
   starts: 0,
@@ -29,6 +30,7 @@ export const state = {
   held: false,
   release: () => { if (open !== undefined) { open(); open = undefined } },
   crash: (error) => { lastOptions?.onFailure?.(error) },
+  emitFromHost: (message) => { lastHost?.emitMessage(message) },
 }
 
 /** Keep the Host waiting until the test lets it answer. */
@@ -41,7 +43,11 @@ export class HostProcess {
   #options
   #messageListeners = new Set()
 
-  constructor(options) { this.#options = options; lastOptions = options }
+  constructor(options) { this.#options = options; lastOptions = options; lastHost = this }
+
+  emitMessage(message) {
+    for (const listener of [...this.#messageListeners]) listener(message)
+  }
 
   async start() {
     state.starts += 1

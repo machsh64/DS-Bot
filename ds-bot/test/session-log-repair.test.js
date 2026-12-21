@@ -42,7 +42,7 @@ test('plugin CLI without the format catalog points to strict offline repair', (t
   const cwd = realpathSync(mkdtempSync(join(tmpdir(), 'ds-bot-plugin-repair-')))
   t.after(() => rmSync(cwd, { recursive: true, force: true }))
   const plugin = join(cwd, 'node_modules', 'ds-bot')
-  for (const file of ['package.json', 'bin/ds-bot-cli.mjs', 'bin/repair-session.mjs', 'src/host/api/auth.js', 'src/host/files.js', 'src/host/session-log-repair.js']) {
+  for (const file of ['package.json', 'bin/ds-bot-cli.mjs', 'bin/repair-session.mjs', 'src/host/api/auth.js', 'src/host/files.js', 'src/host/session-log-repair.js', 'src/shared/session-corruption.js']) {
     const target = join(plugin, file)
     mkdirSync(dirname(target), { recursive: true })
     copyFileSync(new URL(`../${file}`, import.meta.url), target)

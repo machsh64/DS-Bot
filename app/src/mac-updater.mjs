@@ -11,7 +11,7 @@ import { createHash, timingSafeEqual } from 'node:crypto'
 import { EventEmitter } from 'node:events'
 import { accessSync, constants, createWriteStream, mkdirSync, readdirSync, renameSync, rmSync, statSync } from 'node:fs'
 import { basename, dirname, join, posix } from 'node:path'
-import { defaultUpdateChannel, isEligibleUpdate, isNewer, LATEST_RELEASE_API_URL, normalizeUpdateChannel, RELEASES_URL } from './updates.mjs'
+import { defaultUpdateChannel, isEligibleUpdate, isNewer, LATEST_RELEASE_API_URL, normalizeUpdateChannel, parseVersion, RELEASES_URL } from './updates.mjs'
 
 const DEFAULT_BUNDLE_ID = 'io.github.fei2411.dsbot'
 const SUMS_ASSET = 'SHA256SUMS.txt'
@@ -322,9 +322,20 @@ export function createMacUpdater({
   let staged = null
   let activeDownload = null
   let activeCancel = null
+  let activeCheckController = null
+  let checkGen = 0
   let quitHookRegistered = false
   let pendingExplicitRelaunch = null
   let installTriggered = false
+
+  const abortInFlightCheck = () => {
+    checkGen += 1
+    if (activeCheckController !== null) {
+      const controller = activeCheckController
+      activeCheckController = null
+      controller.abort()
+    }
+  }
 
   const allowLocalHttp = () => isLoopbackHttp(feedUrl)
 
@@ -518,39 +529,58 @@ export function createMacUpdater({
   }
 
   const checkForUpdates = async () => {
-    emitter.emit('checking-for-update')
+    abortInFlightCheck()
+    const gen = checkGen
+    const controller = new AbortController()
+    activeCheckController = controller
+    const { signal } = controller
+    const resolvedChannel = activeChannel
+    const isStale = () => gen !== checkGen || signal.aborted
+
     try {
+      emitter.emit('checking-for-update')
+      if (isStale()) return null
       if (!isAllowedFeedUrl(feedUrl)) {
         throw new Error('Update feed URL must use HTTPS (or loopback HTTP)')
       }
       const response = await fetch(feedUrl, {
         headers: { accept: 'application/vnd.github+json', 'user-agent': `DS-Bot/${current}` },
+        signal,
       })
+      if (isStale()) return null
       if (!response.ok) throw new Error(`HTTP ${String(response.status)}`)
       if (response.url && !isAllowedFeedUrl(response.url)) {
         throw new Error('Update feed redirected to an untrusted URL')
       }
       const releases = await response.json()
+      if (isStale()) return null
       if (!Array.isArray(releases)) throw new Error('releases response is not an array')
 
-      const resolvedChannel = activeChannel
       const allowPrerelease = resolvedChannel === 'alpha'
       const localHttp = allowLocalHttp()
       let found
+      let sawCurrentOrNewerStable = false
 
       const consider = (release) => {
-        if (release === null || typeof release !== 'object' || release.draft === true
-          || (release.prerelease === true && !allowPrerelease)) return
+        if (release === null || typeof release !== 'object' || release.draft === true) return
         const version = typeof release.tag_name === 'string' ? release.tag_name.replace(/^v/u, '') : ''
-        if (!isEligibleUpdate(version, current, resolvedChannel)) return
+        const parsedVer = parseVersion(version)
+        if (parsedVer === null) return
         if (!Array.isArray(release.assets)) return
         const assetName = `DS-Bot-${version}-mac-${arch}.zip`
         if (!isSafeSingleName(assetName)) return
         const zipAsset = release.assets.find(entry => entry?.name === assetName)
         const sumsAsset = release.assets.find(entry => entry?.name === SUMS_ASSET)
         if (!zipAsset || !sumsAsset) return
-        if (!isAllowedAssetUrl(zipAsset.browser_download_url, localHttp)
-          || !isAllowedAssetUrl(sumsAsset.browser_download_url, localHttp)) {
+        const hasValidUrls = isAllowedAssetUrl(zipAsset.browser_download_url, localHttp)
+          && isAllowedAssetUrl(sumsAsset.browser_download_url, localHttp)
+        if (release.prerelease !== true && parsedVer.pre === null && hasValidUrls
+          && parseVersion(current) !== null && !isNewer(current, version)) {
+          sawCurrentOrNewerStable = true
+        }
+        if (release.prerelease === true && !allowPrerelease) return
+        if (!isEligibleUpdate(version, current, resolvedChannel)) return
+        if (!hasValidUrls) {
           log.error('DS Bot: update check skipped release with non-HTTPS asset URL')
           return
         }
@@ -568,14 +598,34 @@ export function createMacUpdater({
 
       for (const release of releases) consider(release)
 
-      if (found === undefined && !allowPrerelease && feedUrl === RELEASES_URL && releases.length >= 100) {
-        const latestResponse = await fetch(LATEST_RELEASE_API_URL, {
-          headers: { accept: 'application/vnd.github+json', 'user-agent': `DS-Bot/${current}` },
-        })
-        if (latestResponse.ok && (!latestResponse.url || isAllowedFeedUrl(latestResponse.url))) {
-          consider(await latestResponse.json())
+      if (!sawCurrentOrNewerStable && feedUrl === RELEASES_URL && releases.length >= 100) {
+        try {
+          const latestResponse = await fetch(LATEST_RELEASE_API_URL, {
+            headers: { accept: 'application/vnd.github+json', 'user-agent': `DS-Bot/${current}` },
+            signal,
+          })
+          if (isStale()) return null
+          if (latestResponse.ok && (!latestResponse.url || isAllowedFeedUrl(latestResponse.url))) {
+            const latestRelease = await latestResponse.json()
+            if (isStale()) return null
+            consider(latestRelease)
+          }
+        } catch {
+          if (isStale()) return null
+          // Non-fatal: keep page-1 result if the secondary /releases/latest lookup fails.
         }
       }
+
+      if (found !== undefined && typeof updater.isUpdateAvailable === 'function') {
+        const available = await updater.isUpdateAvailable({
+          version: found.version,
+          ...(found.releaseNotes ? { releaseNotes: found.releaseNotes } : {}),
+        })
+        if (isStale()) return null
+        if (!available) found = undefined
+      }
+
+      if (isStale()) return null
 
       if (found === undefined) {
         pendingRelease = null
@@ -590,16 +640,17 @@ export function createMacUpdater({
         ...(found.releaseNotes ? { releaseNotes: found.releaseNotes } : {}),
       }
       emitter.emit('update-available', updateInfo)
+      if (isStale()) return null
 
       if (updater.autoDownload) {
-        const controller = new AbortController()
+        const downloadController = new AbortController()
         const cancellationToken = {
           cancelled: false,
-          signal: controller.signal,
+          signal: downloadController.signal,
           cancel() {
             if (this.cancelled) return
             this.cancelled = true
-            controller.abort()
+            downloadController.abort()
           },
         }
         const downloadPromise = downloadUpdate(cancellationToken)
@@ -607,22 +658,38 @@ export function createMacUpdater({
       }
       return { isUpdateAvailable: true, updateInfo }
     } catch (error) {
+      if (isStale()) return null
       const failure = error instanceof Error ? error : new Error(String(error))
       emitter.emit('error', failure)
       throw failure
+    } finally {
+      if (activeCheckController === controller) activeCheckController = null
     }
   }
 
   const updater = Object.assign(emitter, {
+    currentVersion: current,
     autoDownload: true,
     autoInstallOnAppQuit: true,
     allowPrerelease: activeChannel === 'alpha',
     allowDowngrade: false,
+    getStagedVersion() {
+      return staged !== null && isEligibleUpdate(staged.version, current, activeChannel) ? staged.version : null
+    },
+    async isUpdateAvailable(updateInfo) {
+      const version = updateInfo?.version
+      if (!isEligibleUpdate(version, current, activeChannel)) return false
+      if (staged !== null && isEligibleUpdate(staged.version, current, activeChannel) && !isNewer(version, staged.version)) {
+        return false
+      }
+      return true
+    },
     setChannel(nextChannel) {
       const normalized = normalizeUpdateChannel(nextChannel)
       if (normalized === null || normalized === activeChannel) return
       activeChannel = normalized
       updater.allowPrerelease = normalized === 'alpha'
+      abortInFlightCheck()
       pendingRelease = null
       if (activeCancel) {
         const cancel = activeCancel
@@ -630,6 +697,14 @@ export function createMacUpdater({
         try { cancel.cancel() } catch { /* ignore */ }
       }
       discardStagedIfIneligible()
+    },
+    stop() {
+      abortInFlightCheck()
+      if (activeCancel) {
+        const cancel = activeCancel
+        activeCancel = null
+        try { cancel.cancel() } catch { /* ignore */ }
+      }
     },
     setFeedURL(options) {
       const next = typeof options === 'string' ? options : options?.url

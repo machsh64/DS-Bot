@@ -9,11 +9,23 @@ import { isDeepStrictEqual } from 'node:util'
 import * as zlib from 'node:zlib'
 
 const ZSTD_MAGIC = 0xfd2fb528
+const ZSTD_MAGIC_BYTES = Buffer.from([0x28, 0xb5, 0x2f, 0xfd])
 const ZSTD_SKIPPABLE_MASK = 0xfffffff0
 const ZSTD_SKIPPABLE_MAGIC = 0x184d2a50
 const DICT_ID_BYTES = [0, 1, 2, 4]
 const EVENT_FRAME_MAX_BYTES = 64 * 1024
 const EVENT_FRAME_MAX_LINES = 256
+const TAIL_SCAN_MAX_CANDIDATES = 64
+const NON_ZSTD_ERROR_CODES = new Set([
+  'ERR_MEMORY_ALLOCATION_FAILED',
+  'ERR_OUT_OF_RANGE',
+  'ERR_INVALID_ARG_TYPE',
+  'ERR_INVALID_ARG_VALUE',
+  'ZSTD_error_memory_allocation',
+])
+const ZSTD_TAIL_CORRUPT = 'zstd-tail-corrupt'
+const JSONL_TAIL_TRUNCATED = 'jsonl-tail-truncated'
+const TAIL_TRUNCATION_CODES = new Set([ZSTD_TAIL_CORRUPT, JSONL_TAIL_TRUNCATED])
 const DELIVERY_ACCEPTED = 'session-log-deepseek/delivery-accepted'
 
 const HEADER_REQUIRED_KEYS = ['type', 'version', 'id', 'createdAt', 'isSeeded', 'delegationDepth']
@@ -69,17 +81,8 @@ function isSafeInt(value) {
 const INTERRUPTED_STARTED_TEXT = 'The tool call was interrupted after it was recorded, but no result was durably recorded. Its outcome is unknown. Decide whether to retry from the tool semantics: retry only if the operation is read-only or idempotent; if it may have side effects, first verify external state or ask the user. Do not retry blindly.'
 const INTERRUPTED_NOT_STARTED_TEXT = 'The tool call was interrupted before the Harness recorded it as started. Retry it if it is still needed.'
 
-/**
- * Detect DSH persistence / format corruption errors across live Error instances
- * and serialized RemoteError payloads.
- */
-export function isCorruptSessionError(error) {
-  if (error === undefined || error === null) return false
-  if (error.name === 'SessionPersistenceCorruptionError' || error.name === 'SessionFormatError') return true
-  if (error.code === 'session/log_unreadable') return true
-  const message = String(error?.message ?? error)
-  return /\bis corrupt\b|\bcorrupt session log\b|\bcorrupt Zstandard session log\b|\bSessionFormatError\b|\btool\/result is outside an open turn\b|\btool\/result does not match an open turn and step\b|\bleaves unresolved tool call\b|\bhas seq gap\b/i.test(message)
-}
+import { isCorruptSessionError } from '../shared/session-corruption.js'
+export { isCorruptSessionError }
 
 /**
  * Extract the `(raw log: <path>)` annotation DSH includes on persistence corruption errors.
@@ -181,6 +184,87 @@ export function isZstdBuffer(bytes) {
   const view = Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength)
   const magic = view.readUInt32LE(0)
   return magic === ZSTD_MAGIC || (((magic & ZSTD_SKIPPABLE_MASK) >>> 0) === ZSTD_SKIPPABLE_MAGIC)
+}
+
+/**
+ * Whether a diagnostic marks an unreadable tail that was dropped while the
+ * complete prefix was preserved (as opposed to a corrupt header or record).
+ */
+export function isTailTruncationIssue(issue) {
+  return TAIL_TRUNCATION_CODES.has(issue?.code)
+}
+
+/**
+ * Whether an exception is a real Zstandard decompression/data/checksum error.
+ * Buffer-range and allocation failures (RangeError, ERR_MEMORY_ALLOCATION_FAILED,
+ * TypeError, ...) are caller/environment faults and must never be mistaken for a
+ * corrupt tail frame.
+ */
+export function isZstdDecompressError(error) {
+  if (error === null || typeof error !== 'object') return false
+  const name = typeof error.name === 'string' ? error.name : ''
+  if (name === 'RangeError' || name === 'TypeError' || name === 'ReferenceError' || name === 'SyntaxError') return false
+  if (error instanceof RangeError || error instanceof TypeError || error instanceof ReferenceError || error instanceof SyntaxError) return false
+  const code = typeof error.code === 'string' ? error.code : ''
+  if (code === '' || NON_ZSTD_ERROR_CODES.has(code)) return false
+  return code.startsWith('ZSTD_error_') || code.startsWith('ERR_ZSTD_') || code === 'Z_BUF_ERROR' || code === 'Z_DATA_ERROR' || code === 'Z_STREAM_ERROR'
+}
+
+function containsJsonObjectLine(plain) {
+  let text
+  try {
+    text = new TextDecoder('utf-8', { fatal: true }).decode(plain)
+  } catch {
+    return false
+  }
+  for (const line of text.split('\n')) {
+    if (line.length === 0) continue
+    try {
+      const parsed = JSON.parse(line)
+      if (isPlainObject(parsed) && typeof parsed.type === 'string') return true
+    } catch { /* keep scanning the candidate frame */ }
+  }
+  return false
+}
+
+// Frame 0 was readable but a later frame bound failed. A later, complete,
+// decompressible event frame proves the damage sits in the middle of the stream
+// (not at the crash tail), so the caller must keep failing closed instead of
+// silently dropping the remaining readable history.
+function laterZstdEventFrameExists(view, startIndex) {
+  let search = startIndex
+  let attempts = 0
+  while (attempts < TAIL_SCAN_MAX_CANDIDATES) {
+    const at = view.indexOf(ZSTD_MAGIC_BYTES, search)
+    if (at < 0) return false
+    search = at + 1
+    attempts += 1
+    let next
+    try {
+      next = nextZstdFrame(view, at)
+    } catch {
+      continue
+    }
+    if (next.skippable) continue
+    let plain
+    try {
+      plain = zlib.zstdDecompressSync(view.subarray(at, next.end))
+    } catch {
+      continue
+    }
+    if (plain.length > 0 && containsJsonObjectLine(plain)) return true
+  }
+  return false
+}
+
+function laterFrameDecompresses(frames, index) {
+  for (let j = index + 1; j < frames.length; j += 1) {
+    try {
+      const plain = zlib.zstdDecompressSync(frames[j].bytes)
+      if (plain.length > 0) return true
+    } catch { /* an unreadable later frame does not prove readable history follows */ }
+  }
+  return false
 }
 
 /**
@@ -287,15 +371,39 @@ export function parseSessionLogBuffer(buffer, { compressed } = {}) {
   let headerLineBuffer
   const eventBuffers = []
   let frameCount = 0
+  let tailIssue
 
   if (isCompressed) {
     if (typeof zlib.zstdDecompressSync !== 'function') {
       throw new Error('Session repair requires Node.js with Zstandard support (Node 24 or later recommended).')
     }
-    const frames = splitZstdFrames(view)
-    frameCount = frames.length
-    if (frames.length === 0) throw new Error('Session log contains no data frames.')
-    headerLineBuffer = zlib.zstdDecompressSync(frames[0])
+    // Frame 0 stays strict: a stream without a readable header has nothing to
+    // anchor a recovery. After it, scan complete frames in order and stop at the
+    // first unreadable tail frame instead of discarding the whole prefix.
+    let offset = 0
+    let headerFrame
+    const frames = []
+    while (offset < view.length) {
+      let next
+      try {
+        next = nextZstdFrame(view, offset)
+      } catch (error) {
+        if (headerFrame === undefined) throw error
+        if (laterZstdEventFrameExists(view, offset + 1)) throw error
+        tailIssue = { offset, droppedBytes: view.length - offset, reason: error?.message ?? String(error) }
+        break
+      }
+      if (next.skippable) {
+        offset = next.end
+        continue
+      }
+      const frame = view.subarray(offset, next.end)
+      if (headerFrame === undefined) headerFrame = frame
+      else frames.push({ start: offset, bytes: frame })
+      offset = next.end
+    }
+    if (headerFrame === undefined) throw new Error('Session log contains no data frames.')
+    headerLineBuffer = zlib.zstdDecompressSync(headerFrame)
     const firstNewline = headerLineBuffer.indexOf(0x0a)
     if (firstNewline === -1) {
       throw new Error('Corrupt Zstandard session log: first frame is not newline-terminated.')
@@ -310,9 +418,29 @@ export function parseSessionLogBuffer(buffer, { compressed } = {}) {
       eventBuffers.push(headerLineBuffer.subarray(firstNewline + 1))
       headerLineBuffer = headerLineBuffer.subarray(0, firstNewline + 1)
     }
-    for (let i = 1; i < frames.length; i += 1) {
-      const plain = zlib.zstdDecompressSync(frames[i])
+    let keptFrames = 0
+    for (let i = 0; i < frames.length; i += 1) {
+      const frame = frames[i]
+      let plain
+      try {
+        plain = zlib.zstdDecompressSync(frame.bytes)
+      } catch (error) {
+        if (!isZstdDecompressError(error)) throw error
+        if (laterFrameDecompresses(frames, i)) throw error
+        tailIssue = { offset: frame.start, droppedBytes: view.length - frame.start, reason: error?.message ?? String(error) }
+        break
+      }
+      keptFrames += 1
       if (plain.length > 0) eventBuffers.push(plain)
+    }
+    frameCount = 1 + keptFrames
+    if (tailIssue !== undefined) {
+      frameIssues.push({
+        code: ZSTD_TAIL_CORRUPT,
+        seq: -1,
+        type: 'session',
+        message: `Discarded corrupt Zstandard tail at byte ${tailIssue.offset} (${tailIssue.droppedBytes} byte(s)): ${tailIssue.reason}`,
+      })
     }
   } else {
     const firstNewline = view.indexOf(0x0a)
@@ -334,28 +462,52 @@ export function parseSessionLogBuffer(buffer, { compressed } = {}) {
   }
 
   const events = []
-  let carry = ''
-  for (const chunk of eventBuffers) {
-    const text = carry + decoder.decode(chunk, { stream: true })
-    const parts = text.split('\n')
-    carry = parts.pop() ?? ''
-    for (const line of parts) {
-      if (line.length === 0) continue
-      let parsed
-      try {
-        parsed = JSON.parse(line)
-      } catch {
-        throw new Error(`Corrupt session log: unparsable JSON at event row ${events.length}.`)
-      }
-      events.push(decodePhysicalEventRow(parsed, events.length, frameIssues))
+  const rawRows = []
+  let carry = Buffer.alloc(0)
+  const pushLine = lineBytes => {
+    if (lineBytes.length === 0) return
+    let line
+    try {
+      line = decoder.decode(lineBytes)
+    } catch {
+      throw new Error(`Corrupt session log: invalid UTF-8 at event row ${events.length}.`)
     }
+    let parsed
+    try {
+      parsed = JSON.parse(line)
+    } catch {
+      throw new Error(`Corrupt session log: unparsable JSON at event row ${events.length}.`)
+    }
+    rawRows.push(parsed)
+    events.push(decodePhysicalEventRow(parsed, events.length, frameIssues))
   }
-  carry += decoder.decode()
+  for (const chunk of eventBuffers) {
+    const data = carry.length === 0 ? chunk : Buffer.concat([carry, chunk])
+    let start = 0
+    for (;;) {
+      const newline = data.indexOf(0x0a, start)
+      if (newline === -1) break
+      pushLine(data.subarray(start, newline))
+      start = newline + 1
+    }
+    carry = start === 0 ? data : data.subarray(start)
+  }
+  // An unterminated trailing record is the same crash artifact as a partially
+  // written frame: keep every complete record before it and report the dropped
+  // bytes instead of failing the whole prefix.
   if (carry.length > 0) {
-    throw new Error('Session log ends with an incomplete record.')
+    frameIssues.push({
+      code: JSONL_TAIL_TRUNCATED,
+      seq: -1,
+      type: 'session',
+      message: `Discarded ${carry.length} trailing byte(s) of an incomplete session log record.`,
+    })
+  }
+  if (events.length === 0 && frameIssues.some(isTailTruncationIssue)) {
+    throw new Error('Corrupt session log: no complete event records remain before the corrupt tail.')
   }
 
-  return { header, rawHeader, events, compressed: isCompressed, frameCount, frameIssues }
+  return { header, rawHeader, events, rawRows, compressed: isCompressed, frameCount, frameIssues }
 }
 
 /**
@@ -975,6 +1127,121 @@ export function deriveVisibleMessages(events) {
     }
   }
   return surface.map(seq => messages.get(seq))
+}
+
+/**
+ * Tool calls announced by the final assistant/message of an open (never closed by
+ * step/end or turn/end) trailing step that have no recorded tool/result yet. A crash
+ * between tool/call and tool/result leaves exactly this shape at the log tail; DSH
+ * cold recovery closes them, so the repair planner must not reject a prefix carrying
+ * them just because it also had to repair an earlier closed turn.
+ */
+function trailingOpenStepToolCalls(events) {
+  if (!Array.isArray(events) || events.length === 0) return null
+  let turn = null
+  let step = null
+  let openStepStart = -1
+  for (let i = 0; i < events.length; i += 1) {
+    const ev = events[i]
+    const data = isPlainObject(ev?.data) ? ev.data : {}
+    if (ev?.type === 'turn/start') {
+      turn = data.turn ?? null
+      step = null
+      openStepStart = -1
+    } else if (ev?.type === 'turn/end' || ev?.type === 'session/end-seed') {
+      turn = null
+      step = null
+      openStepStart = -1
+    } else if (ev?.type === 'step/start') {
+      step = data.step ?? null
+      openStepStart = i
+    } else if (ev?.type === 'step/end') {
+      step = null
+      openStepStart = -1
+    }
+  }
+  if (turn === null || step === null || openStepStart < 0) return null
+  let lastAssistantIndex = -1
+  for (let i = openStepStart + 1; i < events.length; i += 1) {
+    if (events[i]?.type === 'assistant/message') lastAssistantIndex = i
+  }
+  if (lastAssistantIndex < 0) return null
+  for (let i = lastAssistantIndex + 1; i < events.length; i += 1) {
+    const type = events[i]?.type
+    if (SURFACE_TYPES.has(type) && type !== 'tool/result') return null
+  }
+  const assistant = events[lastAssistantIndex]
+  const assistantData = isPlainObject(assistant.data) ? assistant.data : {}
+  if (assistantData.turn !== turn || assistantData.step !== step) return null
+  const content = isPlainObject(assistantData.message) && Array.isArray(assistantData.message.content)
+    ? assistantData.message.content
+    : []
+  const callIds = content
+    .filter(block => isPlainObject(block) && block.type === 'tool-call'
+      && typeof block.id === 'string' && block.id.length > 0)
+    .map(block => block.id)
+  if (callIds.length === 0) return null
+  const resolved = new Set()
+  for (let i = lastAssistantIndex + 1; i < events.length; i += 1) {
+    const ev = events[i]
+    if (ev?.type !== 'tool/result') continue
+    const data = isPlainObject(ev.data) ? ev.data : {}
+    const message = isPlainObject(data.message) ? data.message : undefined
+    const id = typeof message?.toolCallId === 'string' && message.toolCallId.length > 0
+      ? message.toolCallId
+      : (typeof message?.source?.callId === 'string' && message.source.callId.length > 0
+        ? message.source.callId
+        : undefined)
+    if (id !== undefined) resolved.add(id)
+  }
+  return {
+    announced: new Set(callIds),
+    inFlight: new Set(callIds.filter(id => !resolved.has(id))),
+  }
+}
+
+function messageToolCallIds(message) {
+  const content = message !== null && typeof message === 'object' && Array.isArray(message.content)
+    ? message.content
+    : []
+  return content
+    .filter(block => isPlainObject(block) && (block.type === 'tool-call' || block.type === 'tool_use')
+      && typeof block.id === 'string' && block.id.length > 0)
+    .map(block => block.id)
+}
+
+function messageToolCallId(message) {
+  if (message === null || typeof message !== 'object') return undefined
+  if (typeof message.toolCallId === 'string' && message.toolCallId.length > 0) return message.toolCallId
+  if (typeof message.source?.callId === 'string' && message.source.callId.length > 0) return message.source.callId
+  return undefined
+}
+
+function malformedToolHistoryOf(events, messages) {
+  const malformed = findMalformedToolHistory(messages)
+  if (malformed === undefined || malformed.kind !== 'missing-tool-result') return malformed
+  const trailing = trailingOpenStepToolCalls(events)
+  if (trailing === null || malformed.callIds.length === 0) return malformed
+  if (!malformed.callIds.every(id => trailing.inFlight.has(id))) return malformed
+  let trailingIndex = -1
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const message = messages[i]
+    if (message?.role !== 'assistant') continue
+    const ids = messageToolCallIds(message)
+    if (ids.length === 0) continue
+    if (ids.length === trailing.announced.size && ids.every(id => trailing.announced.has(id))) {
+      trailingIndex = i
+      break
+    }
+  }
+  if (trailingIndex < 0 || malformed.messageIndex !== trailingIndex) return malformed
+  for (let i = trailingIndex + 1; i < messages.length; i += 1) {
+    const message = messages[i]
+    if (message?.role !== 'tool') return malformed
+    const callId = messageToolCallId(message)
+    if (callId === undefined || !trailing.announced.has(callId)) return malformed
+  }
+  return undefined
 }
 
 /**
@@ -2206,10 +2473,11 @@ export function planSessionLogRepair(header, events, { frameIssues = [] } = {}) 
 
   const afterGapCheck = diagnoseV4Log(header, working)
   if (afterGapCheck.valid) {
+    const tailTruncated = initial.violations.some(isTailTruncationIssue)
     return {
       status: 'repairable',
       repaired: true,
-      strategy: seqGapFixed ? 'renumber-seq-gap' : 'reframe-zstd',
+      strategy: seqGapFixed ? 'renumber-seq-gap' : tailTruncated ? 'truncate-corrupt-tail' : 'reframe-zstd',
       violations: initial.violations,
       events: working,
       movedBlocks: 0,
@@ -2331,7 +2599,7 @@ export function planSessionLogRepair(header, events, { frameIssues = [] } = {}) 
           reason: `repaired messages could not be derived: ${error?.message ?? error}`,
         }
       }
-      const malformed = findMalformedToolHistory(repairedMessages)
+      const malformed = malformedToolHistoryOf(candidate, repairedMessages)
       if (malformed !== undefined) {
         return {
           status: 'unrepairable',
@@ -2431,7 +2699,7 @@ export function planSessionLogRepair(header, events, { frameIssues = [] } = {}) 
             reason: `repaired messages could not be derived: ${error?.message ?? error}`,
           }
         }
-        const malformed = findMalformedToolHistory(repairedMessages)
+        const malformed = malformedToolHistoryOf(finalEvents, repairedMessages)
         if (malformed !== undefined) {
           return {
             status: 'unrepairable',

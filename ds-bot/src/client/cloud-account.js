@@ -14,6 +14,14 @@ const FALLBACK_PROVIDERS = [
   { id: 'zhihu', label: 'Zhihu' },
 ]
 
+function isRemoteBrowser() {
+  if (typeof window === 'undefined' || !window.location) return false
+  const { protocol, hostname } = window.location
+  if ((protocol !== 'http:' && protocol !== 'https:') || !hostname) return false
+  const lower = hostname.toLowerCase()
+  return lower !== '127.0.0.1' && lower !== 'localhost' && lower !== '[::1]' && lower !== '::1'
+}
+
 function GoogleIcon() {
   return h('svg', { width: 15, height: 15, viewBox: '0 0 16 16', fill: 'currentColor', 'aria-hidden': true },
     h('path', { d: 'M15.545 6.558a9.42 9.42 0 0 1 .139 1.626c0 2.434-.87 4.492-2.384 5.885h.002C11.978 15.292 10.158 16 8 16A8 8 0 1 1 8 0a7.689 7.689 0 0 1 5.352 2.082l-2.284 2.284A4.347 4.347 0 0 0 8 3.166c-2.087 0-3.86 1.408-4.492 3.304a4.792 4.792 0 0 0 0 3.063h.003c.635 1.893 2.405 3.301 4.492 3.301 1.078 0 2.004-.276 2.722-.764h-.003a3.702 3.702 0 0 0 1.599-2.431H8v-3.08h7.545z' }))
@@ -51,7 +59,11 @@ export function CloudAccountPage({ roster, actions, Section, Row }) {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [copied, setCopied] = useState(false)
+  const [copiedCode, setCopiedCode] = useState(false)
+  const [showManual, setShowManual] = useState(() => Boolean(initial?.pending?.manualCallback))
+  const [callbackUrl, setCallbackUrl] = useState('')
   const copyTimer = useRef(null)
+  const copyCodeTimer = useRef(null)
   const live = useRef(false)
 
   useEffect(() => {
@@ -72,6 +84,7 @@ export function CloudAccountPage({ roster, actions, Section, Row }) {
       return () => {
         live.current = false
         clearTimeout(copyTimer.current)
+        clearTimeout(copyCodeTimer.current)
       }
     }
     void actions.cloudAuthStatus().then((next) => {
@@ -84,12 +97,24 @@ export function CloudAccountPage({ roster, actions, Section, Row }) {
     return () => {
       live.current = false
       clearTimeout(copyTimer.current)
+      clearTimeout(copyCodeTimer.current)
     }
   }, [actions])
 
+  const signedIn = Boolean(status?.signedIn && status?.user)
   const pending = status?.pending ?? null
+  const pendingKey = pending ? `${pending.startedAt ?? ''}:${pending.authorizeUrl ?? ''}` : ''
+  const pendingManual = Boolean(pending?.manualCallback)
+
   useEffect(() => {
-    if (!pending) return undefined
+    setCallbackUrl('')
+    setShowManual(pendingManual)
+    setCopiedCode(false)
+    setError('')
+  }, [pendingKey, pendingManual, signedIn])
+
+  useEffect(() => {
+    if (!pendingKey) return undefined
     let cancelled = false
     const timer = setInterval(() => {
       void actions.cloudAuthStatus?.().then((next) => {
@@ -97,18 +122,36 @@ export function CloudAccountPage({ roster, actions, Section, Row }) {
       }, () => {})
     }, 1500)
     return () => { cancelled = true; clearInterval(timer) }
-  }, [pending, actions])
+  }, [pendingKey, actions])
 
   const start = async (providerId) => {
     if (readOnly || busy) return
     setBusy(true)
     setError('')
     try {
-      const next = await actions.cloudAuthStart(providerId)
+      const remote = isRemoteBrowser()
+      const next = remote
+        ? await actions.cloudAuthStart(providerId, { remote: true })
+        : await actions.cloudAuthStart(providerId)
       if (live.current && next) setStatus(next)
       if (typeof next?.authorizeUrl === 'string' && next.authorizeUrl !== '') {
         window.open(next.authorizeUrl, '_blank', 'noopener,noreferrer')
       }
+    } catch (failure) {
+      if (live.current) setError(hostText(failure?.message ?? String(failure)))
+    } finally {
+      if (live.current) setBusy(false)
+    }
+  }
+
+  const completeManual = async () => {
+    const trimmed = callbackUrl.trim()
+    if (readOnly || busy || !trimmed || typeof actions?.cloudAuthComplete !== 'function') return
+    setBusy(true)
+    setError('')
+    try {
+      const next = await actions.cloudAuthComplete(trimmed)
+      if (live.current && next) setStatus(next)
     } catch (failure) {
       if (live.current) setError(hostText(failure?.message ?? String(failure)))
     } finally {
@@ -148,21 +191,38 @@ export function CloudAccountPage({ roster, actions, Section, Row }) {
     const task = navigator.clipboard?.writeText(url)
     if (!task) { setError(t('Clipboard is not available')); return }
     void task.then(() => {
+      if (!live.current) return
       setCopied(true)
       clearTimeout(copyTimer.current)
-      copyTimer.current = setTimeout(() => setCopied(false), 2000)
-    }, () => { setError(t('Clipboard is not available')) })
+      copyTimer.current = setTimeout(() => { if (live.current) setCopied(false) }, 2000)
+    }, () => { if (live.current) setError(t('Clipboard is not available')) })
   }
 
-  const signedIn = Boolean(status?.signedIn && status?.user)
+  const copyCode = (code) => {
+    const task = navigator.clipboard?.writeText(code)
+    if (!task) { setError(t('Clipboard is not available')); return }
+    void task.then(() => {
+      if (!live.current) return
+      setCopiedCode(true)
+      clearTimeout(copyCodeTimer.current)
+      copyCodeTimer.current = setTimeout(() => { if (live.current) setCopiedCode(false) }, 2000)
+    }, () => { if (live.current) setError(t('Clipboard is not available')) })
+  }
+
   const user = status?.user ?? null
   const hasServerProviders = Array.isArray(status?.providers) && status?.providersReachable !== false
   const loadingProviders = !statusReady && !hasServerProviders
   const providers = hasServerProviders ? status.providers : FALLBACK_PROVIDERS
   const displayError = error || (status?.error ? hostText(status.error) : '')
+  const isDevicePending = pending?.mode === 'device'
+  const canManualCallback = Boolean(
+    pending
+    && !isDevicePending
+    && typeof actions?.cloudAuthComplete === 'function',
+  )
 
   return h('div', { className: 'bt-cloud-account' },
-    h(Section, { title: t('DS Bot') },
+    h(Section, { title: t('DS Bot'), settingId: 'cloud-sign-in' },
       signedIn
         ? h('div', { className: 'bt-set-row bt-cloud-profile' },
           h('div', { className: 'bt-cloud-identity' },
@@ -181,28 +241,71 @@ export function CloudAccountPage({ roster, actions, Section, Row }) {
             onClick: signOut,
           }, t('Sign out')))
         : pending
-          ? h(Row, {
-            label: t('Signing in with {provider}', { provider: providerLabel(pending.provider) }),
-            hint: t('Complete sign-in in your browser'),
-          },
-          h('div', { className: 'bt-cloud-actions' },
-            h('a', {
-              className: 'bt-send bt-soft-sm',
-              href: pending.authorizeUrl,
-              target: '_blank',
-              rel: 'noopener noreferrer',
-            }, t('Open browser')),
-            h('button', {
-              type: 'button',
-              className: 'bt-soft bt-soft-sm',
-              onClick: () => copyUrl(pending.authorizeUrl),
-            }, copied ? t('Copied') : t('Copy link')),
-            h('button', {
-              type: 'button',
-              className: 'bt-soft bt-soft-sm',
-              disabled: busy || readOnly,
-              onClick: cancel,
-            }, t('Cancel'))))
+          ? [
+            h(Row, {
+              key: 'pending-row',
+              label: t('Signing in with {provider}', { provider: providerLabel(pending.provider) }),
+              hint: isDevicePending && pending.userCode
+                ? h('span', { className: 'bt-cloud-code-hint' },
+                  t('Enter this code in your browser'),
+                  h('code', { className: 'bt-cloud-code' }, pending.userCode),
+                  h('button', {
+                    type: 'button',
+                    className: 'bt-connector-link',
+                    onClick: () => copyCode(pending.userCode),
+                  }, copiedCode ? t('Copied') : t('Copy')))
+                : t('Complete sign-in in your browser'),
+            },
+            h('div', { className: 'bt-cloud-actions' },
+              h('a', {
+                className: 'bt-send bt-soft-sm',
+                href: pending.authorizeUrl,
+                target: '_blank',
+                rel: 'noopener noreferrer',
+              }, t('Open browser')),
+              h('button', {
+                type: 'button',
+                className: 'bt-soft bt-soft-sm',
+                onClick: () => copyUrl(pending.authorizeUrl),
+              }, copied ? t('Copied') : t('Copy link')),
+              h('button', {
+                type: 'button',
+                className: 'bt-soft bt-soft-sm',
+                disabled: busy || readOnly,
+                onClick: cancel,
+              }, t('Cancel')))),
+            canManualCallback
+              ? (showManual
+                ? h('form', {
+                  key: 'manual-form',
+                  className: 'bt-cloud-manual',
+                  onSubmit: (e) => { e.preventDefault(); void completeManual() },
+                },
+                h('input', {
+                  type: 'text',
+                  className: 'bt-input bt-cloud-manual-input',
+                  'aria-label': t('Paste the address you land on'),
+                  placeholder: t('Paste the address you land on'),
+                  value: callbackUrl,
+                  spellCheck: false,
+                  autoComplete: 'off',
+                  disabled: busy || readOnly,
+                  onChange: e => setCallbackUrl(e.target.value),
+                }),
+                h('button', {
+                  type: 'submit',
+                  className: 'bt-soft bt-soft-sm',
+                  disabled: busy || readOnly || callbackUrl.trim() === '',
+                }, t('Finish sign-in')))
+                : h('div', { key: 'manual-toggle', className: 'bt-cloud-manual-toggle' },
+                  h('button', {
+                    type: 'button',
+                    className: 'bt-connector-link',
+                    disabled: busy || readOnly,
+                    onClick: () => setShowManual(true),
+                  }, t('Did not come back here?'))))
+              : null,
+          ]
           : h(Row, {
             label: t('Sign in'),
             hint: status?.sessionExpired ? t('Session expired. Sign in again.') : undefined,
@@ -218,5 +321,5 @@ export function CloudAccountPage({ roster, actions, Section, Row }) {
                 disabled: busy || readOnly,
                 onClick: () => start(entry.id),
               }, h(ProviderIcon, { id: entry.id }), h('span', null, providerLabel(entry.id, entry.label)))))),
-      displayError ? h('div', { className: 'bt-connector-error bt-cloud-error', role: 'alert' }, displayError) : null))
+      displayError ? h('div', { className: 'bt-cloud-error', role: 'alert' }, displayError) : null))
 }

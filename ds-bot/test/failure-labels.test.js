@@ -65,3 +65,49 @@ test('extractProviderReason unwraps JSON, HTML, prefixes, strips request_id, hid
   assert.equal(failureLabelWithStatus('INVALID_REQUEST', 400), 'The model service refused the request (400)')
   assert.equal(failureLabelWithStatus('REQUEST_TOO_LARGE', 413), 'The request is too large for the model service (413)')
 })
+
+test('plain-text stderr keeps its source marker while structured payloads drop noise prefixes', () => {
+  // A stderr source marker is information: stripping "CUDA:" would misattribute the
+  // reason to the model service. Only a successfully unwrapped JSON/HTML payload or a
+  // prefix carrying its HTTP status makes a screaming-snake token noise.
+  assert.equal(
+    extractProviderReason('CUDA: out of memory', 'LOCAL_AGENT_EXIT'),
+    'CUDA: out of memory',
+  )
+  // (No Chinese locale is installed in this test, so the wrapper prints verbatim;
+  // the localized forms are asserted in turn-error.test.js and the phone tests.)
+  assert.equal(
+    extractProviderReason('Claude Code exited with code 1: CUDA: out of memory', 'LOCAL_AGENT_EXIT'),
+    'Claude Code exited with code 1: CUDA: out of memory',
+  )
+  assert.equal(
+    extractProviderReason('CUDA: {"error":{"message":"out of memory"}}', 'LOCAL_AGENT_EXIT'),
+    'out of memory',
+  )
+  assert.equal(
+    extractProviderReason('INVALID_REQUEST 400: Unknown parameter: reasoning_effort', 'INVALID_REQUEST'),
+    'Unknown parameter: reasoning_effort',
+  )
+  assert.equal(
+    extractProviderReason('OOM Killer: process terminated', 'LOCAL_AGENT_EXIT'),
+    'OOM Killer: process terminated',
+  )
+  // Bracketed CLI log prefixes (e.g. "[Errno 2]", "[ERROR]") are plain text, not JSON payloads.
+  assert.equal(
+    extractProviderReason("Antigravity did not switch to the model x: [Errno 2] No such file or directory. Pick another model in the Bot's settings.", 'LOCAL_AGENT_MODEL'),
+    'Antigravity did not switch to the model x: [Errno 2] No such file or directory',
+  )
+  assert.equal(
+    extractProviderReason('Codex could not start: [ERROR] binary missing', 'LOCAL_AGENT_EXIT'),
+    'Codex could not start: [ERROR] binary missing',
+  )
+  // Empty/opaque JSON payloads still drop cleanly without a dangling colon.
+  assert.equal(
+    extractProviderReason('Antigravity did not switch to the model x: {"status":500,"extra":{}}', 'LOCAL_AGENT_MODEL'),
+    'Antigravity did not switch to the model x',
+  )
+  assert.equal(
+    extractProviderReason('Antigravity did not switch to the model x: []', 'LOCAL_AGENT_MODEL'),
+    'Antigravity did not switch to the model x',
+  )
+})

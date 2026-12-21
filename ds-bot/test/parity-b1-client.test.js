@@ -119,13 +119,14 @@ test('clientFacts reports DS Bot Web when running standalone app/ui without Elec
 
 test('CommandPalette uses ESCAPE_PRIORITY.PALETTE and ReleaseNotesDialog uses ref-counted inert locks', () => {
   const paletteSrc = readFileSync(new URL('../src/client/palette.js', import.meta.url), 'utf8')
-  assert.match(paletteSrc, /useEscape\(close,\s*true,\s*\{\s*priority:\s*ESCAPE_PRIORITY\.PALETTE\s*\}\)/)
+  assert.match(paletteSrc, /h\(Dialog,\s*\{[\s\S]*?variant:\s*'palette'/)
 
   const rnSrc = readFileSync(new URL('../src/client/release-notes-dialog.js', import.meta.url), 'utf8')
   assert.match(rnSrc, /h\(Dialog,\s*\{[\s\S]*?focusTrap:\s*true/)
   assert.equal(rnSrc.includes('savedInert'), false)
 
   const dialogSrc = readFileSync(new URL('../src/client/ui/dialog.js', import.meta.url), 'utf8')
+  assert.match(dialogSrc, /palette:\s*mask\([^)]*ESCAPE_PRIORITY\.PALETTE\)/)
   assert.match(dialogSrc, /useModalFocusTrap\(/)
 
   const hooksSrc = readFileSync(new URL('../src/client/overlay-hooks.js', import.meta.url), 'utf8')

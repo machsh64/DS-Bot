@@ -25,7 +25,7 @@ Identify the active deployment from environment variables, process layout, and f
 |---|---|---|
 | **Desktop App** | `DS_BOT_APP=1`, packaged binary, `Settings > General > Locations` | `$DS_BOT_HOME`, `<root>/data`, or `~/.ds-bot` (`DSH_HOME`); `DS_BOT_SHELL_DATA` (`%APPDATA%\DS Bot`); `~/.dsh` read-only import |
 | **Docker Compose** | Container with `/data` mount and `/opt/ds-bot/ds-bot.tgz` payload | `/data` holds persistent `DSH_HOME`, `profiles/`, and `bot/` state |
-| **Source Checkout** | Git working tree with `.ds-bot-local`, `start.ps1`, or `ds-bot/dev/bench.sh` | `.ds-bot-local` (or bench `.dsh-test-<name>`), repo `ds-bot/` & `app/` |
+| **Source Checkout** | Git working tree with `.ds-bot-local`, the source launcher (`start.cmd`, `start.sh`, `start.command`, `start.ps1`, `scripts/start.mjs`), or `ds-bot/dev/bench.sh` | `.ds-bot-local` (or bench `.dsh-test-<name>`), repo `ds-bot/` & `app/` |
 | **DSH Plugin** | Host running `dsh` CLI/Web with `ds-bot` in a profile | `DSH_HOME` or default `~/.dsh` -> `profiles/<profile>/` |
 
 - **Workspace resolution:** `DS_BOT_WORKSPACE` overrides Bot workspace; defaults to `~/DS Bot`, `<root>/workspace`, or `<DSH_HOME>/bot/workspace` if `$DS_BOT_HOME` is set alone.

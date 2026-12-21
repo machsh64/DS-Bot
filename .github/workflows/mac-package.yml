@@ -1,10 +1,19 @@
-name: Mac package (fork)
+﻿name: Mac package (fork)
+# trigger: 20261221-230235 (auto-retry 2)
 
 # Manual packaging of the desktop app for macOS. The upstream packaging workflow builds every
 # platform plus the mobile apps; this one only produces the macOS arm64 zip, for building the
 # Slack parity branch from a fork without touching the upstream workflows.
 on:
   workflow_dispatch:
+  # The fine-grained token has no Actions:write, so a push to this branch is what starts the
+  # build here; the path filter keeps unrelated commits from packaging again.
+  push:
+    branches: [feat/slack-im-parity]
+    paths:
+      - '.github/workflows/mac-package.yml'
+      - 'app/**'
+      - 'ds-bot/**'
 
 permissions:
   contents: read

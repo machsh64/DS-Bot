@@ -1,14 +1,21 @@
 import {
   PROTOCOL_VERSION,
+  RELAY_BINARY_CAPABILITY,
+  RELAY_CAPABILITY,
   SecureMessageCodec,
   acceptNegotiatedCapabilities,
   createControlFrame,
   createMessage,
+  decodeBinaryRelayFrame,
   decodeControlFrame,
-  decodeMessage,
+  decodeMessageWithBinary,
+  encodeBinaryRelayFrame,
   encodeControlFrame,
   encodeMessage,
+  isBinaryReply,
   utf8ByteLength,
+  uuidBytesToHex,
+  uuidToBytes,
   type ConnectIncomingPayload,
   type ControlFrame,
   type ControlFrameByteLimits,
@@ -22,7 +29,7 @@ import {
 } from './frames.ts'
 import { deviceIdFor, fromBase64Url, toBase64Url } from './keys.ts'
 import { NoiseIkSession, createNoisePrologue } from './noise.ts'
-import { decodeHandshakeHello, encodeHandshakeHello, type HandshakeHello } from './pairing.ts'
+import { BINARY_RPC_FEATURE, decodeHandshakeHello, encodeHandshakeHello, type HandshakeHello } from './pairing.ts'
 import type { DeviceIdentity } from './secure-transport.ts'
 import { waitForRelayCapacity } from './transport.ts'
 import { closeSocketWithHardDeadline } from './socket-close.ts'
@@ -30,6 +37,10 @@ import { closeSocketWithHardDeadline } from './socket-close.ts'
 export interface HostRequest {
   deviceId: string
   signal: AbortSignal
+  /** Raw binary payload attached to this RPC call, when the peer used DSBB framing. */
+  binary?: Uint8Array
+  /** Whether the peer negotiated raw binary RPC replies (`withBinary`). */
+  supportsBinary: boolean
 }
 
 export interface HostLinkOptions {
@@ -63,6 +74,10 @@ export type HostLinkStatus = 'stopped' | 'connecting' | 'online' | 'offline'
 
 interface Tunnel {
   connectionId: string
+  connectionIdBytes?: Uint8Array
+  connectionIdHex?: string
+  binaryRelay: boolean
+  binaryRpc: boolean
   deviceId: string
   identityKey: string
   noise: NoiseIkSession
@@ -79,7 +94,6 @@ interface Tunnel {
   emitPending?: number
 }
 
-const RELAY_CAPABILITY = 'transport.relay'
 const MAX_CALLS_PER_TUNNEL = 32
 const MAX_EMIT_PENDING = 256
 const SERVER_SILENCE_MS = 75_000
@@ -108,8 +122,10 @@ export class HostLink {
   private readonly options: HostLinkOptions
   private readonly pendingTunnels = new Map<string, Tunnel>()
   private readonly readyTunnels = new Map<string, Tunnel>()
+  private readonly tunnelsByHex = new Map<string, Tunnel>()
   private socket?: WebSocket
   private limits: ControlFrameByteLimits = {}
+  private serverBinaryRelay = false
   private running = false
   private loopDone?: Promise<void>
   private wake?: () => void
@@ -343,8 +359,10 @@ export class HostLink {
       let probeAt = 0
       let suspendGraceUsed = false
       const socket = this.options.createSocket?.(this.options.url) ?? new WebSocket(this.options.url)
+      socket.binaryType = 'arraybuffer'
       this.socket = socket
       this.limits = {}
+      this.serverBinaryRelay = false
       let watchdog: ReturnType<typeof setInterval> | undefined
       const end = (): void => {
         if (ended) return
@@ -405,7 +423,7 @@ export class HostLink {
             accessToken: this.options.accessToken,
             ...(prefetchedToken ? { accountToken: prefetchedToken } : {}),
             protocols: [PROTOCOL_VERSION],
-            capabilities: [RELAY_CAPABILITY],
+            capabilities: [RELAY_CAPABILITY, RELAY_BINARY_CAPABILITY],
           } satisfies HelloPayload)
         } catch (error) {
           this.lastError = error instanceof Error ? error.message : String(error)
@@ -417,7 +435,13 @@ export class HostLink {
         probeAt = 0
         suspendGraceUsed = false
         try {
-          if (typeof event.data !== 'string') throw new Error('Control frames must be text.')
+          if (typeof event.data !== 'string') {
+            if (!accepted || !this.serverBinaryRelay) throw new Error('Control frames must be text.')
+            const bytes = toUint8Array(event.data)
+            if (bytes === undefined) throw new Error('Binary relay frame is invalid.')
+            this.handleBinaryRelay(bytes)
+            return
+          }
           const frame = decodeControlFrame(event.data, this.limits)
           if (frame.type === 'hello.ack') {
             this.acceptHello(frame.payload as Partial<HelloAckPayload>)
@@ -472,10 +496,30 @@ export class HostLink {
 
   private acceptHello(payload: Partial<HelloAckPayload>): void {
     if (payload.protocol !== PROTOCOL_VERSION) throw new Error('The Server chose an unsupported protocol.')
-    if (!acceptNegotiatedCapabilities([RELAY_CAPABILITY], payload.capabilities).includes(RELAY_CAPABILITY)) {
+    const negotiated = acceptNegotiatedCapabilities([RELAY_CAPABILITY, RELAY_BINARY_CAPABILITY], payload.capabilities)
+    if (!negotiated.includes(RELAY_CAPABILITY)) {
       throw new Error('The Server does not relay.')
     }
+    this.serverBinaryRelay = negotiated.includes(RELAY_BINARY_CAPABILITY)
     this.limits = { maxControlFrameBytes: payload.maxControlFrameBytes, maxRelayFrameBytes: payload.maxRelayFrameBytes }
+  }
+
+  private handleBinaryRelay(bytes: Uint8Array): void {
+    const decoded = decodeBinaryRelayFrame(bytes, this.limits)
+    const tunnel = this.tunnelsByHex.get(decoded.connectionIdHex)
+    if (tunnel === undefined) return
+    try {
+      if (!tunnel.binaryRelay || tunnel.stage !== 'ready' || decoded.counter <= tunnel.lastCounter) {
+        throw new TunnelError('INVALID_MESSAGE', 'Relay frame out of order.')
+      }
+      tunnel.lastCounter = decoded.counter
+      const plain = tunnel.incoming.decode(tunnel.noise.decrypt(decoded.ciphertext))
+      if (plain === undefined) return
+      const { message, binary } = decodeMessageWithBinary(plain)
+      void this.serve(tunnel, message, binary)
+    } catch (error) {
+      this.dropTunnel(tunnel, error instanceof TunnelError ? error.code : 'INVALID_MESSAGE')
+    }
   }
 
   private handleFrame(frame: ControlFrame): void {
@@ -509,8 +553,14 @@ export class HostLink {
     if (!this.options.admits(clientDeviceId!, clientIdentityKey!)) { reject('NOT_PAIRED'); return }
     this.makePendingRoom(clientDeviceId!)
     const { identity } = this.options
+    const idBytes = this.serverBinaryRelay && payload.binary === true ? uuidToBytes(connectionId) : undefined
+    const idHex = idBytes === undefined ? undefined : uuidBytesToHex(idBytes)
     const tunnel: Tunnel = {
       connectionId,
+      connectionIdBytes: idBytes,
+      connectionIdHex: idHex,
+      binaryRelay: idBytes !== undefined,
+      binaryRpc: false,
       deviceId: clientDeviceId!,
       identityKey: clientIdentityKey!,
       noise: new NoiseIkSession({
@@ -537,7 +587,8 @@ export class HostLink {
       ;(tunnel.handshakeTimer as { unref?: () => void }).unref?.()
     }
     this.pendingTunnels.set(connectionId, tunnel)
-    this.sendControl('connect.accepted', { connectionId })
+    if (idHex !== undefined) this.tunnelsByHex.set(idHex, tunnel)
+    this.sendControl('connect.accepted', { connectionId, ...(tunnel.binaryRelay ? { binary: true } : {}) })
   }
 
   private async handshake(tunnel: Tunnel, payload: Partial<SecureHandshakePayload>): Promise<void> {
@@ -558,7 +609,12 @@ export class HostLink {
       }
       if (this.pendingTunnels.get(tunnel.connectionId) !== tunnel) return
       if (!allowed) throw new TunnelError('NOT_PAIRED', 'The phone is not paired.')
-      const reply = tunnel.noise.writeHandshake(encodeHandshakeHello(this.options.name === undefined ? {} : { name: this.options.name }))
+      tunnel.binaryRpc = hello.features?.includes(BINARY_RPC_FEATURE) === true
+      const replyHello: HandshakeHello = {
+        ...(this.options.name === undefined ? {} : { name: this.options.name }),
+        ...(tunnel.binaryRpc ? { features: [BINARY_RPC_FEATURE] } : {}),
+      }
+      const reply = tunnel.noise.writeHandshake(encodeHandshakeHello(replyHello))
       if (tunnel.handshakeTimer !== undefined) {
         clearTimeout(tunnel.handshakeTimer)
         tunnel.handshakeTimer = undefined
@@ -591,14 +647,16 @@ export class HostLink {
     tunnel.lastCounter = payload.counter!
     const plain = tunnel.incoming.decode(tunnel.noise.decrypt(fromBase64Url(payload.ciphertext)))
     if (plain === undefined) return
-    void this.serve(tunnel, decodeMessage(plain))
+    const { message, binary } = decodeMessageWithBinary(plain)
+    void this.serve(tunnel, message, binary)
   }
 
-  private async serve(tunnel: Tunnel, message: RemoteMessage): Promise<void> {
+  private async serve(tunnel: Tunnel, message: RemoteMessage, binary?: Uint8Array): Promise<void> {
     if (message.type !== 'rpc.request' || tunnel.calls.has(message.id)) return
     const { method, params } = message.payload as Partial<RpcRequestPayload>
     const requestId = message.id
     let reply: RemoteMessage
+    let replyBinary: Uint8Array | undefined
     if (typeof method !== 'string' || method.length === 0) {
       reply = createMessage('rpc.error', { requestId, code: 'INVALID_REQUEST', message: 'The call has no method.' })
     } else if (tunnel.calls.size >= MAX_CALLS_PER_TUNNEL) {
@@ -607,8 +665,18 @@ export class HostLink {
       const controller = new AbortController()
       tunnel.calls.set(requestId, controller)
       try {
-        const result = await this.options.handle(method, params, { deviceId: tunnel.deviceId, signal: controller.signal })
-        reply = createMessage('rpc.response', { requestId, result: result ?? null })
+        const rawResult = await this.options.handle(method, params, {
+          deviceId: tunnel.deviceId,
+          signal: controller.signal,
+          ...(binary !== undefined ? { binary } : {}),
+          supportsBinary: tunnel.binaryRpc,
+        })
+        if (isBinaryReply(rawResult) && tunnel.binaryRpc) {
+          reply = createMessage('rpc.response', { requestId, result: rawResult.value ?? null })
+          replyBinary = rawResult.binary
+        } else {
+          reply = createMessage('rpc.response', { requestId, result: (isBinaryReply(rawResult) ? rawResult.value : rawResult) ?? null })
+        }
       } catch (error) {
         const code = typeof (error as { code?: unknown })?.code === 'string' ? (error as { code: string }).code : 'HOST_ERROR'
         reply = createMessage('rpc.error', { requestId, code, message: error instanceof Error ? error.message : String(error) })
@@ -618,7 +686,7 @@ export class HostLink {
       if (controller.signal.aborted) return
     }
     if (this.tunnelFor(tunnel.connectionId) !== tunnel) return
-    await this.sendSecure(tunnel, encodeMessage(reply)).catch(() => this.dropTunnel(tunnel, 'SEND_FAILED'))
+    await this.sendSecure(tunnel, encodeMessage(reply, replyBinary)).catch(() => this.dropTunnel(tunnel, 'SEND_FAILED'))
   }
 
   /** Noise counters are not re-entrant, so each tunnel sends one message at a time. */
@@ -628,17 +696,26 @@ export class HostLink {
         if (this.tunnelFor(tunnel.connectionId) !== tunnel || this.socket === undefined) throw new Error('The tunnel closed.')
         const ciphertext = tunnel.noise.encrypt(plaintext)
         const socket = this.socket
-        const frame = encodeControlFrame(createControlFrame('relay', {
-          connectionId: tunnel.connectionId,
-          targetDeviceId: tunnel.deviceId,
-          counter: tunnel.counter,
-          ciphertext: toBase64Url(ciphertext),
-        } satisfies RelayPayload), this.limits)
-        await waitForRelayCapacity(socket, utf8ByteLength(frame))
-        if (this.tunnelFor(tunnel.connectionId) !== tunnel || this.socket !== socket || socket.readyState !== 1) {
-          throw new Error('The tunnel closed.')
+        if (tunnel.binaryRelay && tunnel.connectionIdBytes !== undefined) {
+          const frame = encodeBinaryRelayFrame(tunnel.connectionIdBytes, tunnel.counter, ciphertext, this.limits)
+          await waitForRelayCapacity(socket, frame.byteLength)
+          if (this.tunnelFor(tunnel.connectionId) !== tunnel || this.socket !== socket || socket.readyState !== 1) {
+            throw new Error('The tunnel closed.')
+          }
+          socket.send(frame)
+        } else {
+          const frame = encodeControlFrame(createControlFrame('relay', {
+            connectionId: tunnel.connectionId,
+            targetDeviceId: tunnel.deviceId,
+            counter: tunnel.counter,
+            ciphertext: toBase64Url(ciphertext),
+          } satisfies RelayPayload), this.limits)
+          await waitForRelayCapacity(socket, utf8ByteLength(frame))
+          if (this.tunnelFor(tunnel.connectionId) !== tunnel || this.socket !== socket || socket.readyState !== 1) {
+            throw new Error('The tunnel closed.')
+          }
+          socket.send(frame)
         }
-        socket.send(frame)
         tunnel.counter += 1
       }
     })
@@ -657,6 +734,7 @@ export class HostLink {
     this.releaseReadySlot(tunnel)
     if (wasPending) this.pendingTunnels.delete(tunnel.connectionId)
     if (wasReady) this.readyTunnels.delete(tunnel.connectionId)
+    if (tunnel.connectionIdHex !== undefined) this.tunnelsByHex.delete(tunnel.connectionIdHex)
     if (wasReady) this.notifyReadyCount()
     for (const controller of tunnel.calls.values()) controller.abort(new Error('The phone link closed.'))
     tunnel.calls.clear()
@@ -676,6 +754,13 @@ export class HostLink {
     if (this.socket?.readyState !== 1) throw new Error('The Server connection is not open.')
     this.socket.send(encodeControlFrame(createControlFrame(type, payload), this.limits))
   }
+}
+
+function toUint8Array(raw: unknown): Uint8Array | undefined {
+  if (raw instanceof Uint8Array) return raw
+  if (raw instanceof ArrayBuffer) return new Uint8Array(raw)
+  if (ArrayBuffer.isView(raw)) return new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength)
+  return undefined
 }
 
 function positiveLimit(value: number | undefined, fallback: number): number {

@@ -271,6 +271,10 @@ test('REST avatar mutations return validation errors as 400 and retain internal 
     }
     const valid = await request(mutation, { image })
     assert.equal(valid.status, mutation.method === 'POST' ? 201 : 200, JSON.stringify(valid.data))
+    if (mutation.state === 'bots') {
+      assert.equal(Object.hasOwn(valid.data, 'capabilities'), false)
+      assert.equal(Object.hasOwn(valid.data, 'packs'), false)
+    }
     assert.equal(h.rt.state[mutation.state][valid.data.id].avatar.image, image)
     if (mutation.method === 'POST') mutation.body.name += ' empty'
     const empty = await request(mutation, null)
@@ -328,6 +332,11 @@ test('full REST + SSE + Idempotency + Upload + Memory + Events + MCP + OpenAI co
   const botsRes = await fetch(`${view.baseUrl}/v1/bots`, { headers: authHeader }).then(r => r.json())
   assert.equal(botsRes.bots.length, 2)
   assert.equal(botsRes.bots[0].name, 'Chief')
+  assert.deepEqual(botsRes.bots[0].capabilities, [])
+  assert.deepEqual(botsRes.bots[0].packs, [])
+  const botRes = await fetch(`${view.baseUrl}/v1/bots/b1`, { headers: authHeader }).then(r => r.json())
+  assert.deepEqual(botRes.capabilities, [])
+  assert.deepEqual(botRes.packs, [])
 
   const groupsRes = await fetch(`${view.baseUrl}/v1/groups`, { headers: authHeader }).then(r => r.json())
   assert.equal(groupsRes.groups.length, 1)

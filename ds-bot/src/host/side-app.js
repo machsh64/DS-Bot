@@ -811,6 +811,12 @@ export function install(rt) {
     }
   }
 
+  /** @type {Map<string, {openId:string, app:string, sessionId:string, descriptor:object, at:number, claimedBy?:string}>} */
+  const pendingOpens = new Map()
+  const sweepOpens = (now = Date.now()) => {
+    for (const [id, open] of pendingOpens) if (now - open.at > OPEN_KEEP_MS) pendingOpens.delete(id)
+  }
+
   // The webServer service can load after ds-bot (Web composition ordering), and an
   // in-place reload retires one instance for a fresh one. A one-shot `ctx.get` at
   // install time would then leave the Canvas route unregistered — every preview
@@ -1031,12 +1037,6 @@ export function install(rt) {
   }
 
   // ---- the open tools -----------------------------------------------------------
-  /** @type {Map<string, {openId:string, app:string, sessionId:string, descriptor:object, at:number, claimedBy?:string}>} */
-  const pendingOpens = new Map()
-  const sweepOpens = (now = Date.now()) => {
-    for (const [id, open] of pendingOpens) if (now - open.at > OPEN_KEEP_MS) pendingOpens.delete(id)
-  }
-
   async function sideAppOpened(body) {
     sweepOpens()
     const openId = String(body?.openId ?? '')

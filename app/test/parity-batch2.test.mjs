@@ -1,5 +1,5 @@
 // Unit & DOM integration tests for Batch 2 parity fixes:
-//   1. Modal portal dialog & HeaderPill showCleanHistory
+//   1. Modal portal dialog & inline clean-part history without a permanent header button
 //   2. Session references (@[label](dsh-session:...)), /skill chips, referenceLabels, QueueDock preview
 //   3. Multi-step Bot DM AgentActivityRow (gated on showThinking) & turn-level reasoning/activity aggregation
 //   4. max-tokens, aborted, and llm/retry* countdown/recovery notices
@@ -35,6 +35,7 @@ const entryCode = `
   export {
     buildSessionRows,
     buildSessionRowParts,
+    isBareHandoffTurn,
   } from './ui/src/session-transcript.js'
   export { SessionTranscript } from './ui/src/session-chat.js'
   export {
@@ -52,6 +53,7 @@ const entryCode = `
     languageForDiffPath,
   } from './ui/src/changes-review.js'
   export { ChangesCard } from '../ds-bot/src/client/changes-card.js'
+  export { HeaderPill } from '../ds-bot/src/client/header.js'
   export { sessionMention } from '../ds-bot/src/client/at-menu.js'
   export {
     Transcript,
@@ -119,6 +121,8 @@ const sandbox = {
   setInterval,
   clearInterval,
   queueMicrotask,
+  performance,
+  MutationObserver: class { observe() {} disconnect() {} takeRecords() { return [] } },
   URL,
   URLSearchParams,
   AbortController,
@@ -170,6 +174,7 @@ const {
   DesktopQueueDock,
   buildSessionRows,
   buildSessionRowParts,
+  isBareHandoffTurn,
   SessionTranscript,
   ImageLightbox,
   ToolImageThumb,
@@ -181,6 +186,7 @@ const {
   resolveInitialFileIndex,
   languageForDiffPath,
   ChangesCard,
+  HeaderPill,
   sessionMention,
   Transcript,
   getCachedScrollPosition,
@@ -244,7 +250,7 @@ function makeBotApiFetch(handler) {
 }
 
 // ---------------------------------------------------------------------------
-// 1. Modal & HeaderPill showCleanHistory
+// 1. Modal & inline clean-part history (no permanent header button)
 
 test('Modal renders an accessible body-portaled dialog and closes via backdrop click, close button, and Escape', async () => {
   let closed = 0
@@ -268,7 +274,7 @@ test('Modal renders an accessible body-portaled dialog and closes via backdrop c
     assert.equal(dialog.querySelector('.modal-inner')?.textContent, 'History body')
 
     // Backdrop click closes.
-    const mask = dom.document.body.querySelector('.dsb-modal-mask')
+    const mask = dom.document.body.querySelector('[data-bt-dialog-mask]')
     React.act(() => { clickEl(mask) })
     assert.equal(closed, 1)
 
@@ -291,9 +297,92 @@ test('Modal renders an accessible body-portaled dialog and closes via backdrop c
     view.unmount()
   }
 
-  // Verify HeaderPill passes showCleanHistory: true in app.js.
+  // Desktop renders earlier parts (including clean parts) directly inline inside the
+  // chat transcript (`SessionTranscript` `showTopEarlierParts`), so HeaderPill in app.js
+  // must not mount a permanent "Earlier messages" header button.
   const appJs = readFileSync(new URL('../ui/src/app.js', import.meta.url), 'utf8')
-  assert.match(appJs, /h\(HeaderPill,[\s\S]*?showCleanHistory:\s*true/)
+  assert.doesNotMatch(appJs, /showCleanHistory|inlineCleanHistory/)
+})
+
+test('Desktop SessionTranscript renders clean-part earlier messages directly inline in the chat panel', async () => {
+  const cleanBot = { id: 'bot-1', name: 'Chief', sessionId: 'part-2', parts: ['bot-1'], cleanParts: ['bot-1'] }
+  const roster = {
+    bots: [cleanBot],
+    rooms: [],
+    byId: { 'bot-1': cleanBot, 'part-2': cleanBot },
+    roomsById: {},
+    exchangeTurns: {},
+    questions: {},
+    views: {},
+    closedCards: {},
+    btwCards: {},
+    prefs: {},
+  }
+  const earlierCalls = []
+  const actions = {
+    beginVisit() {},
+    endVisit() {},
+    clearLive() {},
+    earlier: (sid) => {
+      earlierCalls.push(sid)
+      return Promise.resolve({
+        partIndex: 0,
+        cursor: null,
+        startedAt: 1700000100000,
+        items: [{ kind: 'user', seq: 1, time: 1700000000000, text: 'Previous clean-part question' }],
+      })
+    },
+  }
+  const hookOf = value => select => select(value)
+  const log = {
+    header: { id: 'part-2', cwd: '/tmp' },
+    cursor: 0,
+    events: [{ seq: 1, type: 'user/message', time: 1700000200000, data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'Current part message' }] } }],
+    hasMore: false,
+    projections: null,
+    writing: null,
+    streamRevision: null,
+    revision: 1,
+  }
+  const view = mountDom(h('div', { 'data-bt-center': '' },
+    h(HeaderPill, {
+      sessionId: 'part-2',
+      useRoster: hookOf(roster),
+      useSessions: hookOf({ byId: {} }),
+      useSessionStatus: hookOf(new Map()),
+      useSession: hookOf({}),
+      useActivity: hookOf({}),
+      useMemoryNews: hookOf({}),
+      useTurnClock: hookOf({}),
+      useUi: hookOf({}),
+      useLive: hookOf({}),
+      actions,
+    }),
+    h(SessionTranscript, {
+      log,
+      sessionId: 'part-2',
+      bot: cleanBot,
+      roster,
+      actions,
+      classic: false,
+      hasMore: false,
+      forceFullMount: true,
+    })))
+  try {
+    await flush(30)
+    assert.deepEqual(earlierCalls, ['part-2'])
+    const head = view.host.querySelector('.bt-head')
+    assert.ok(head, 'desktop header mounts')
+    const headButtons = [...head.querySelectorAll('button')]
+    assert.equal(headButtons.length, 1, 'desktop header mounts only the conversation pill (no Earlier messages button)')
+    assert.ok(headButtons[0].className.includes('bt-pill'))
+    assert.equal(view.host.querySelector('[data-bt-clean-earlier]'), null, 'desktop never mounts the plugin clean-history portal')
+    assert.ok(view.host.querySelector('.bt-earlier'), 'EarlierParts mounts directly inside the chat transcript')
+    assert.match(view.host.textContent ?? '', /Previous clean-part question/)
+    assert.match(view.host.textContent ?? '', /Current part message/)
+  } finally {
+    view.unmount()
+  }
 })
 
 // ---------------------------------------------------------------------------
@@ -858,6 +947,71 @@ test('projects and renders Classic automated turn triggers, expandable schedule 
     const ctx = view.host.querySelector('.dsb-ctx-row')
     assert.ok(ctx, 'renders ContextInjectionRow in Classic mode')
     assert.equal(ctx.querySelector('.dsb-ctx-source')?.textContent, 'AGENTS.md')
+  } finally {
+    view.unmount()
+  }
+})
+
+test('Bot mode renders schedule events as plain centered .bt-event lines and suppresses [SCHEDULE CHANGE] sync notices', () => {
+  const log = {
+    header: { cwd: '/repo' },
+    events: [
+      { seq: 1, time: 1000, type: 'turn/start', data: { turn: 1 } },
+      { seq: 2, time: 1001, type: 'user/message', data: { turn: 1, source: { kind: 'bot', handoff: true }, content: [{ type: 'text', text: '[Handoff · part 2]' }] } },
+      { seq: 3, time: 1002, type: 'user/message', data: { turn: 1, source: { kind: 'schedule' }, content: [{ type: 'text', text: '[SCHEDULE CHANGE]\nUpdated nightly job' }] } },
+      { seq: 4, time: 1003, type: 'turn/end', data: { turn: 1, reason: { kind: 'done' } } },
+      { seq: 5, time: 2000, type: 'turn/start', data: { turn: 2 } },
+      { seq: 6, time: 2001, type: 'user/message', data: { turn: 2, source: { kind: 'schedule' }, content: [{ type: 'text', text: 'Run nightly lint check' }] } },
+      { seq: 7, time: 2002, type: 'turn/end', data: { turn: 2, reason: { kind: 'done' } } },
+      { seq: 8, time: 3000, type: 'turn/start', data: { turn: 3 } },
+      { seq: 9, time: 3001, type: 'user/message', data: { turn: 3, source: { kind: 'schedule' }, content: [{ type: 'text', text: '[SCHEDULE REMINDER]\nreminder_prompt_json: "Check build status"' }] } },
+      { seq: 10, time: 3002, type: 'turn/end', data: { turn: 3, reason: { kind: 'done' } } },
+    ],
+    writing: null,
+  }
+
+  assert.equal(isBareHandoffTurn(log, 1), true, '[SCHEDULE CHANGE] notice must not override a bare handoff turn')
+
+  const scheduleOverrideLog = {
+    header: { cwd: '/repo' },
+    events: [
+      { seq: 1, time: 1000, type: 'turn/start', data: { turn: 1 } },
+      { seq: 2, time: 1001, type: 'user/message', data: { turn: 1, source: { kind: 'bot', handoff: true }, content: [{ type: 'text', text: '[Handoff · part 2]' }] } },
+      { seq: 3, time: 1002, type: 'user/message', data: { turn: 1, source: { kind: 'schedule' }, content: [{ type: 'text', text: '[SCHEDULE REMINDER]\nreminder_prompt_json: "Check build"' }] } },
+      { seq: 4, time: 1003, type: 'turn/end', data: { turn: 1, reason: { kind: 'done' } } },
+      { seq: 5, time: 2000, type: 'turn/start', data: { turn: 2 } },
+      { seq: 6, time: 2001, type: 'user/message', data: { turn: 2, source: { kind: 'bot', handoff: true }, content: [{ type: 'text', text: '[Handoff · part 3]' }] } },
+      { seq: 7, time: 2002, type: 'user/message', data: { turn: 2, source: { kind: 'schedule' }, content: '[SCHEDULE CHANGE]\nString payload' } },
+      { seq: 8, time: 2003, type: 'turn/end', data: { turn: 2, reason: { kind: 'done' } } },
+      { seq: 9, time: 3000, type: 'turn/start', data: { turn: 3 } },
+      { seq: 10, time: 3001, type: 'user/message', data: { turn: 3, source: { kind: 'bot', handoff: true }, content: [{ type: 'text', text: '[Handoff · part 4]' }] } },
+      { seq: 11, time: 3002, type: 'user/message', data: { turn: 3, source: { kind: 'schedule' }, content: { unexpected: true } } },
+      { seq: 12, time: 3003, type: 'turn/end', data: { turn: 3, reason: { kind: 'done' } } },
+    ],
+    writing: null,
+  }
+  assert.equal(isBareHandoffTurn(scheduleOverrideLog, 1), false, 'genuine schedule reminder still overrides bare handoff')
+  assert.equal(isBareHandoffTurn(scheduleOverrideLog, 2), true, 'string [SCHEDULE CHANGE] payload does not throw or override bare handoff')
+  assert.equal(isBareHandoffTurn(scheduleOverrideLog, 3), false, 'non-array object content does not throw in bare handoff scan')
+  assert.doesNotThrow(() => buildSessionRows(scheduleOverrideLog, { sessionId: 'b1' }))
+
+  const rows = buildSessionRows(log, { sessionId: 'b1' })
+  const scheduleRows = rows.filter(r => r.kind === 'event' && r.eventKind === 'schedule')
+  assert.equal(scheduleRows.length, 2, '[SCHEDULE CHANGE] notice must not project into a transcript row')
+  assert.equal(scheduleRows[0].text, '')
+  assert.equal(scheduleRows[1].text, 'Check build status')
+
+  const view = mountDom(h(SessionTranscript, {
+    log,
+    sessionId: 'b1',
+    roster: { bots: [], byId: {}, rooms: [], roomsById: {}, prefs: {} },
+    actions: {},
+  }))
+  try {
+    assert.equal(view.host.querySelector('.dsb-schedule-trigger'), null, 'Bot mode must not render the boxed schedule trigger')
+    assert.equal(view.host.querySelector('.dsb-trigger-row'), null, 'Bot mode must not render any trigger box')
+    const events = Array.from(view.host.querySelectorAll('.bt-event')).map(el => el.textContent)
+    assert.deepEqual(events, ['Routine started', 'Scheduled task: Check build status'])
   } finally {
     view.unmount()
   }

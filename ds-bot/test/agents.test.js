@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 import { createRuntime } from '../index.js'
 import { CATALOG_PACK_TOOLS, GROUP_ONLY_TOOLS, TEAM_TOOLS, VAULT_SHELL_TOOL } from '../src/host/constants.js'
+import { toolDefs as botBrowserTools } from '../src/host/browser/refs.js'
 import { fakeContext } from './fake-ctx.js'
 import { installAgentForks } from '../src/client/agent-fork.js'
 
@@ -391,7 +392,8 @@ test('a corrupt agents field resets instead of crashing the view', async (t) => 
 
 test('TEAM_TOOLS names exactly the tools ds-bot defines for Bot sessions', async (t) => {
   // read_browser exists only in the Desktop profile; the flag stands in for it.
-  const { stop } = start(TEAM, { config: { browser: true } })
+  // browserPlugin: false isolates core team tools from the default Bot Browser plugin tools.
+  const { stop } = start(TEAM, { config: { browser: true, browserPlugin: false } })
   t.after(stop)
   assert.deepEqual(rt.teamTools.map(d => d.name).sort(), [...TEAM_TOOLS].filter(name => name !== 'read_document').sort())
 })
@@ -447,11 +449,14 @@ test('a Bot Session gets the team tools in its own scope; a DSH Agent Session ge
   })
   await flush()
   // Main Bot m1 in a team with no groups and no catalog packs omits group-only tools
-  // (keeping create_group), delete_group, group_relay, and catalog pack tools.
-  const prunedForGrouplessMain = new Set(['read_browser', 'read_document', 'group_relay', 'delete_group', VAULT_SHELL_TOOL, ...GROUP_ONLY_TOOLS, ...CATALOG_PACK_TOOLS])
+  // (keeping create_group), delete_group, group_relay, and catalog pack tools, and
+  // receives the default built-in Bot Browser tools in its scope.
+  const prunedForGrouplessMain = new Set(['read_browser', 'open_browser', 'read_document', 'group_relay', 'delete_group', 'schedule_script', VAULT_SHELL_TOOL, ...GROUP_ONLY_TOOLS, ...CATALOG_PACK_TOOLS])
   assert.deepEqual(scoped.filter(entry => entry.sessionId === 'm1').map(entry => entry.name).sort(),
-    [...TEAM_TOOLS].filter(name => !prunedForGrouplessMain.has(name)).sort())
-  assert.equal(restricted.length, 0)
+    [...TEAM_TOOLS.filter(name => !prunedForGrouplessMain.has(name)), ...botBrowserTools.map(tool => tool.name)].sort())
+  // In non-app (plugin) mode without a desktop pane relay, default Bot Browser runs in
+  // an external window and masks only the sidebar read_browser/open_browser tools.
+  assert.deepEqual(restricted, [{ sessionId: 'm1', filter: { deny: ['read_browser', 'open_browser'] } }])
   // An Agent Session is a plain dsh conversation: nothing is scoped onto it and
   // nothing is masked, because the team tools never reach the global layer.
   const agent = (await call('add-agent')).value
@@ -468,7 +473,7 @@ test('a Bot Session gets the team tools in its own scope; a DSH Agent Session ge
     },
   })
   await flush()
-  assert.equal(restricted.length, 0)
+  assert.equal(restricted.some(entry => entry.sessionId === agent.sessions[0]), false)
   assert.equal(scoped.some(entry => entry.sessionId === agent.sessions[0]), false)
 })
 

@@ -1,15 +1,15 @@
 import { Component as ReactComponent, Fragment, createElement as h } from 'react'
 import { noteClientError } from './diagnostics.js'
 import { t } from './i18n.js'
-import { ViewCard } from './view-card.js'
+import { BlueprintCard } from './deep-view-blueprint.js'
 
 const HAS_COMPONENT = typeof ReactComponent === 'function'
 const BaseComponent = HAS_COMPONENT ? ReactComponent : class {}
 
-// Last-resort inner guard so a secondary failure inside `ViewCard` itself
+// Last-resort inner guard so a secondary failure inside `BlueprintCard` itself
 // (e.g. broken Markdown renderer) still renders a minimal inline notice
 // instead of escalating out of the ErrorBoundary.
-class SafeViewCardHost extends BaseComponent {
+class SafeDeepViewHost extends BaseComponent {
   constructor(props) {
     super(props)
     this.state = { failed: false }
@@ -20,7 +20,7 @@ class SafeViewCardHost extends BaseComponent {
   }
 
   componentDidCatch(error) {
-    console.error('ds-bot: card error fallback ViewCard failed', error)
+    console.error('ds-bot: card error fallback DeepView failed', error)
   }
 
   render() {
@@ -39,7 +39,6 @@ export function renderCardErrorFallback({
   actionLabel,
   onAction,
   onRetry,
-  raised = false,
   className,
 } = {}) {
   const action = typeof onAction === 'function'
@@ -54,11 +53,12 @@ export function renderCardErrorFallback({
       ...(action ? [{ type: 'submit', id: 'retry', label }] : []),
     ],
   }
-  const wrapClass = [raised ? 'bt-q-dock' : 'bt-q-inline', 'bt-card-error', className].filter(Boolean).join(' ')
-  const card = h(ViewCard, {
+  // Distinct class hierarchy: `.bt-q-error` = card inline error bar (ui/deep-view.js),
+  // `.bt-card-error` = boundary alert container, `.bt-card-error-boundary` = fallback wrapper.
+  const wrapClass = ['bt-q-inline', 'bt-card-error', 'bt-card-error-boundary', className].filter(Boolean).join(' ')
+  const card = h(BlueprintCard, {
     title: title || t('View'),
     view,
-    raised,
     onSubmit: action ? () => action() : undefined,
   })
   const minimalFallback = () => h('div', { className: 'bt-card-error-min' },
@@ -70,7 +70,7 @@ export function renderCardErrorFallback({
     className: wrapClass,
     role: 'alert',
     'data-boundary': name,
-  }, HAS_COMPONENT ? h(SafeViewCardHost, { fallback: minimalFallback }, card) : card)
+  }, HAS_COMPONENT ? h(SafeDeepViewHost, { fallback: minimalFallback }, card) : card)
 }
 
 export function reportCardError(name, error, actions, componentStack = '') {
@@ -88,7 +88,7 @@ export function reportCardError(name, error, actions, componentStack = '') {
   } catch { /* telemetry must never crash recovery */ }
 }
 
-// Lightweight per-card / per-cell ErrorBoundary for chat cards in `cells.js`.
+// Lightweight per-card / per-cell ErrorBoundary for chat cards in `cells.js` and `transcript-tail.js`.
 // Isolates any throwing tool/question/view card to a compact fallback with Retry
 // instead of taking down the surrounding transcript or application window.
 export class CellErrorBoundary extends BaseComponent {
@@ -140,21 +140,20 @@ export class CellErrorBoundary extends BaseComponent {
       title: this.props?.title,
       message: this.props?.message,
       onRetry: this.retry,
-      raised: this.props?.raised === true,
     })
   }
 }
 
-export function safeRenderCard(render, { key, name = 'card', title, resetKey, raised = false, actions } = {}) {
+export function safeRenderCard(render, { key, name = 'card', title, resetKey, actions } = {}) {
   try {
-    return wrapCellBoundary(render(), { key, name, title, resetKey, raised, actions })
+    return wrapCellBoundary(render(), { key, name, title, resetKey, actions })
   } catch (error) {
     reportCardError(name, error, actions)
-    return renderCardErrorFallback({ key, name, title, raised })
+    return renderCardErrorFallback({ key, name, title })
   }
 }
 
-export function wrapCellBoundary(node, { key, name, title, resetKey, raised = false, actions } = {}) {
+export function wrapCellBoundary(node, { key, name, title, resetKey, actions } = {}) {
   if (node === null || node === undefined) return node
   if (!HAS_COMPONENT) return node
   return h(CellErrorBoundary, {
@@ -162,7 +161,6 @@ export function wrapCellBoundary(node, { key, name, title, resetKey, raised = fa
     name,
     title,
     resetKey,
-    raised,
     actions,
   }, node)
 }

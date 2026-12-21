@@ -85,14 +85,21 @@ export function install(rt) {
   // a change; undefined when nothing is there.
   const folderAt = (base, input) => realpath(resolve(base, input)).catch(() => undefined)
   // Where a Session works: the folder DSH has for it, else the one DS Bot made it for.
-  const sessionFolder = (session) => {
+  const sessionFolder = (session, observedWorkingDirectory) => {
     // A local Agent runs its CLI in the folder DS Bot gives it. DSH creates that Session with the
     // team folder, so the cwd it reports would outrank the Bot's own or the group's folder. An
     // archived segment is the exception: its cwd is where it really ran, and its files stay there.
     const archived = rt.pastOwners?.has?.(session?.id) === true
-    const reported = session?.header === undefined || (!archived && rt.isLocalAgentSession?.(session?.id) === true)
-      ? undefined
-      : ctx.get?.('workingDirectory')?.get?.(session) ?? session.header.cwd
+    let reported
+    if (session?.header !== undefined && (archived || rt.isLocalAgentSession?.(session?.id) !== true)) {
+      // Cold observations carry the folded value because they do not hand out a Session view.
+      const projected = observedWorkingDirectory !== undefined
+        ? observedWorkingDirectory?.workingDirectory ?? ctx.get?.('workingDirectory')?.defaultDirectory
+        : typeof session?.snapshotEvents === 'function'
+          ? ctx.get?.('workingDirectory')?.get?.(session)
+          : undefined
+      reported = projected ?? session.header.cwd
+    }
     if (reported !== undefined) return reported
     const id = session?.id
     const room = rt.roomOf(id)
@@ -210,6 +217,11 @@ export function install(rt) {
     return [{ preset: undefined }, ...sessions.map(sessionId => ({ sessionId }))]
   }
 
+  // "In the settings" left users hunting for the entry that allows a folder, so the refusal
+  // names it: a Bot's own Working folder menu and the team-wide one both end in Browse
+  // folders…, the two places a folder outside the team workspace is allowed by hand (#1384).
+  const FOLDER_SETTINGS_HINT = 'The user can allow it in Settings → Team → Bots → the Bot → Working folder → Browse folders…, or for the whole team in Settings → General → Team workspace.'
+
   // A folder outside the team workspace widens where a bounded Session may write, so a
   // bounded caller that sets one for Sessions bounded by their folder asks the user first.
   // Both existing Sessions and the presets their fresh parts inherit count; a caller on
@@ -225,10 +237,18 @@ export function install(rt) {
     if (policy !== undefined) {
       const presets = ctx.get?.('permissionPresets')
       if (agent?.session !== undefined && policy.resolve({ session: agent.session }).mode === 'danger-full-access') {
-        if (presets === undefined) return
-        try {
-          if (presets.current?.(agent.session) === 'danger-full-access') return
-        } catch { /* fail closed: keep checking affected places */ }
+        if (typeof rt.isFullAccessSession === 'function') {
+          if (rt.isFullAccessSession(agent)) {
+            if (exec.signal?.aborted) throw new Error('The approval was cancelled, so nothing changed.')
+            return
+          }
+        } else if (presets === undefined) {
+          return
+        } else {
+          try {
+            if (presets.current?.(agent.session) === 'danger-full-access') return
+          } catch { /* fail closed: keep checking affected places */ }
+        }
       }
       const fallback = policy.resolve().mode
       const presetMode = (name) => {
@@ -246,6 +266,14 @@ export function install(rt) {
           const inspected = await rt.inspectSession(id, session => policy.resolve({ session }).mode)
           if (inspected?.ok) return inspected.value
         }
+        if (typeof rt.observeSession === 'function') {
+          const observed = await rt.observeSession(id, (obs) => {
+            const proj = obs?.projections?.values?.sandboxPolicy?.mode
+            if (typeof proj === 'string') return proj
+            return obs?.header !== undefined ? policy.resolve({ session: { id, header: obs.header } }).mode : undefined
+          }, { projectionMode: 'all' }).catch(() => undefined)
+          if (typeof observed === 'string') return observed
+        }
         const entry = await rt.resolveAgent(id)
         return policy.resolve({ session: entry.session }).mode
       }))
@@ -258,7 +286,7 @@ export function install(rt) {
     // With no policy service a Session's bounds cannot be checked, so a folder outside
     // the workspace asks like a bounded one would; when nobody can be asked it throws.
     const approval = ctx.get?.('approval')
-    if (approval === undefined || agent?.session === undefined) throw new Error(`Working in ${path} needs the user's approval, and there is no way to ask for it here, so nothing changed. The user can make this change in the settings.`)
+    if (approval === undefined || agent?.session === undefined) throw new Error(`Working in ${path} needs the user's approval, and there is no way to ask for it here, so nothing changed. ${FOLDER_SETTINGS_HINT}`)
     const outcome = await (rt.requestActionApproval ?? (request => approval.request(request)))({
       agent,
       toolName: exec.name,
@@ -269,9 +297,9 @@ export function install(rt) {
     }, { kind: 'folder', path, sessions, who, arguments: exec.arguments, persistent: true })
     if (outcome === 'allowed-once') return
     // An approval policy that never asks answers 'rejected' as well.
-    throw new Error(outcome === 'rejected' ? `Working in ${path} was not allowed, so nothing changed. The user can make this change in the settings.`
+    throw new Error(outcome === 'rejected' ? `Working in ${path} was not allowed, so nothing changed. ${FOLDER_SETTINGS_HINT}`
       : outcome === 'cancelled' ? 'The approval was cancelled, so nothing changed.'
-        : `Working in ${path} needs the user's approval, and no one could answer, so nothing changed. The user can make this change in the settings.`)
+        : `Working in ${path} needs the user's approval, and no one could answer, so nothing changed. ${FOLDER_SETTINGS_HINT}`)
   }
 
   const picker = () => {

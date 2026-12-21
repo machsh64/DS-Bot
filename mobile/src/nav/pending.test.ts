@@ -1,7 +1,21 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import type { TeamState } from '../connection.ts'
-import { botHasPending, chatTargetOf, computerAsksForChat, pendingCountOf, pendingItemsOf, questionsForChat, roomHasPending } from './pending.ts'
+import {
+  botHasPending,
+  chatTargetOf,
+  computerAsksForChat,
+  filterInboxItems,
+  formatInboxBadge,
+  formatInboxElapsed,
+  inboxSourcesOf,
+  inboxUnreadRepliesOf,
+  isInboxOnlySecret,
+  pendingCountOf,
+  pendingItemsOf,
+  questionsForChat,
+  roomHasPending,
+} from './pending.ts'
 import { setLang } from '../ui/i18n.ts'
 
 const baseTeam: TeamState = {
@@ -158,8 +172,8 @@ test('distinct group questions preserve separate focus targets and render all as
   }
   const rows = pendingItemsOf(team)
   assert.deepEqual(rows.map(row => chatTargetOf(row)), [
-    { kind: 'room', id: 'r1', focus: 'question-q-chief' },
-    { kind: 'room', id: 'r1', focus: 'question-q-coder' },
+    { kind: 'room', id: 'r1', focus: 'question:r1-b1:q-chief' },
+    { kind: 'room', id: 'r1', focus: 'question:r1-b2:q-coder' },
   ])
   const chatQuestions = questionsForChat(team, { room: baseTeam.rooms![0], sessionId: 'r1' })
   assert.deepEqual(chatQuestions.map(entry => ({ sessionId: entry.sessionId, id: entry.question.id, botName: entry.botName })), [
@@ -190,4 +204,116 @@ test('group computer-access asks route to the room chat instead of the member pr
   assert.deepEqual(roomAsks, [{ id: 'ask-group', botId: 'b2', roomId: 'r1', appName: 'Safari', botName: 'Coder' }])
   const botAsks = computerAsksForChat(team, { bot: baseTeam.bots[1] })
   assert.deepEqual(botAsks, [{ id: 'ask-direct', botId: 'b2', appName: 'Terminal', botName: 'Coder' }])
+})
+
+test('Inbox helpers format badge/elapsed, deduplicate sources, filter items, and sort unread replies', () => {
+  assert.equal(formatInboxBadge(1), '1')
+  assert.equal(formatInboxBadge(99), '99')
+  assert.equal(formatInboxBadge(100), '99+')
+
+  assert.equal(formatInboxElapsed(500), '1s')
+  assert.equal(formatInboxElapsed(45_000), '45s')
+  assert.equal(formatInboxElapsed(185_000), '3m')
+  assert.equal(formatInboxElapsed(2 * 3_600_000), '2h')
+  assert.equal(formatInboxElapsed(3 * 86_400_000), '3d')
+
+  const items = [
+    { key: 'a', botId: 'b1' },
+    { key: 'b', botId: 'b2', roomId: 'r1' },
+    { key: 'c', botId: 'b1', roomId: 'r1' },
+    { key: 'd', botId: 'b2' },
+  ]
+  assert.deepEqual(inboxSourcesOf(items), ['b1', 'r1', 'b2'])
+  assert.deepEqual(filterInboxItems(items, 'all').map(i => i.key), ['a', 'b', 'c', 'd'])
+  assert.deepEqual(filterInboxItems(items, 'r1').map(i => i.key), ['b', 'c'])
+  assert.deepEqual(filterInboxItems(items, 'b2').map(i => i.key), ['b', 'd'])
+
+  const team: TeamState = {
+    revision: 2,
+    bots: [
+      { id: 'b1', name: 'Chief', lastAt: 200, lastBotAt: 200, preview: 'Done' },
+      // Newer user message than Bot reply: not an unread Bot reply.
+      { id: 'b2', name: 'Coder', lastAt: 500, lastBotAt: 300, preview: 'Old' },
+      { id: 'b3', name: 'Hidden', hidden: true, lastAt: 900, lastBotAt: 900, preview: 'Secret' },
+    ],
+    rooms: [
+      { id: 'r1', name: 'Group', lastAt: 400, preview: 'Coder: Ready' },
+      { id: 'r2', name: 'Hidden Room', hidden: true, lastAt: 950, preview: 'Muted' },
+    ],
+  }
+  const unread = inboxUnreadRepliesOf(team, 'host-1', (_h, _id, lastAt) => (lastAt ?? 0) > 100)
+  assert.deepEqual(unread.map(entry => [entry.kind, entry.id, entry.at]), [
+    ['room', 'r1', 400],
+    ['bot', 'b1', 200],
+  ])
+})
+
+test('group-origin secret requests stay Inbox-only and legacy fromTeam covers mail, computer, and blocked', () => {
+  setLang('en')
+  const team: TeamState = {
+    ...baseTeam,
+    bots: [
+      baseTeam.bots[0],
+      { ...baseTeam.bots[1], blocked: { code: 'QUOTA', status: 429, provider: 'openrouter', at: 50 } },
+    ],
+    secretRequests: {
+      b1: [
+        { id: 'sec-group', name: 'DEPLOY_KEY', kind: 'allow', roomId: 'r1', status: 'pending' },
+      ],
+    },
+    mailRequests: {
+      b1: [{ id: 'mail-1', subject: 'Release', to: 'ops@example.com', status: 'pending' }],
+    },
+    computerLive: {
+      asks: { 'ask-1': { id: 'ask-1', botId: 'b1', appName: 'Safari' } },
+      holds: { b2: { id: 'hold-c', by: 'bot', note: 'Confirm 2FA' } },
+    },
+  }
+  const items = pendingItemsOf(team)
+  const groupSecret = items.find(item => item.ref === 'sec-group')
+  assert.ok(groupSecret)
+  assert.equal(isInboxOnlySecret(team, groupSecret), true)
+  assert.equal(chatTargetOf(groupSecret), null, 'group-origin secret must not route into a chat tail')
+  assert.equal(items.some(item => item.kind === 'mail' && item.ref === 'mail-1'), true)
+  assert.equal(items.some(item => item.kind === 'computer' && item.ref === 'ask-1'), true)
+  assert.equal(items.some(item => item.kind === 'handoff' && item.surface === 'computer'), true)
+  assert.equal(items.some(item => item.kind === 'blocked' && item.group === 'fix' && item.botId === 'b2'), true)
+
+  // Bot with ONLY a group-origin secret does not show a DM pending mark.
+  const onlyGroupSecret: TeamState = {
+    ...baseTeam,
+    secretRequests: { b1: [{ id: 'sec-group', name: 'DEPLOY_KEY', roomId: 'r1', status: 'pending' }] },
+    inbox: {
+      count: 1,
+      counts: { decide: 1, fix: 0, suggest: 0 },
+      items: [{ id: 'secret:sec-group', kind: 'secret', group: 'decide', ref: 'sec-group', at: 12, botId: 'b1', text: 'DEPLOY_KEY' }],
+    },
+  }
+  assert.equal(pendingCountOf(onlyGroupSecret), 1)
+  assert.equal(botHasPending(onlyGroupSecret, baseTeam.bots[0]), false)
+  assert.equal(chatTargetOf(pendingItemsOf(onlyGroupSecret)[0]), null)
+  setLang('system')
+})
+
+test('chatFocusKeyOf covers every tail card kind with session-namespaced question and view keys', () => {
+  const chatFocusKeyOf = (item: Parameters<typeof chatTargetOf>[0]): string | undefined => chatTargetOf(item)?.focus
+  assert.equal(chatFocusKeyOf({ kind: 'question', group: 'decide', key: 'x', ref: 'q1', sessionId: 's1', botId: 'b1', summary: '' }), 'question:s1:q1')
+  assert.equal(chatFocusKeyOf({ kind: 'question', group: 'decide', key: 'x', ref: 'q1', botId: 'b1', summary: '' }), 'question::q1')
+  assert.equal(chatFocusKeyOf({ kind: 'view', group: 'decide', key: 'x', ref: 'v1', sessionId: 's1', botId: 'b1', summary: '' }), 'view:s1:v1')
+  assert.equal(chatFocusKeyOf({ kind: 'approval', group: 'decide', key: 'x', ref: 'a1', botId: 'b1', summary: '' }), 'approval:a1')
+  assert.equal(chatFocusKeyOf({ kind: 'secret', group: 'decide', key: 'x', ref: 'sec1', botId: 'b1', summary: '' }), 'secret:sec1')
+  assert.equal(chatFocusKeyOf({ kind: 'connector', group: 'decide', key: 'x', ref: 'c1', botId: 'b1', summary: '' }), 'connector:c1')
+  assert.equal(chatFocusKeyOf({ kind: 'mail', group: 'decide', key: 'x', ref: 'm1', botId: 'b1', summary: '' }), 'mail:m1')
+  assert.equal(chatFocusKeyOf({ kind: 'learning', group: 'suggest', key: 'x', ref: 'p1', botId: 'b1', summary: '' }), 'learning:p1')
+  assert.equal(chatFocusKeyOf({ kind: 'computer', group: 'decide', key: 'x', ref: 'ask-1', botId: 'b1', summary: '' }), 'computer-ask:ask-1')
+  assert.equal(chatFocusKeyOf({ kind: 'blocked', group: 'fix', key: 'x', ref: 'b1', botId: 'b1', summary: '' }), 'blocked')
+  // The two handoffs are told apart: the computer's and the browser's (including through fromInbox).
+  assert.equal(chatFocusKeyOf({ kind: 'handoff', group: 'decide', key: 'x', ref: 'h1', botId: 'b1', summary: '', surface: 'browser' }), 'handoff:browser')
+  assert.equal(chatFocusKeyOf({ kind: 'handoff', group: 'decide', key: 'x', ref: 'h1', botId: 'b1', summary: '', surface: 'computer' }), 'handoff:computer')
+  const inboxHandoffs = pendingItemsOf(inboxTeam([
+    { id: 'handoff:c1', kind: 'handoff', group: 'decide', ref: 'c1', at: 10, botId: 'b1', surface: 'computer' },
+    { id: 'handoff:b1', kind: 'handoff', group: 'decide', ref: 'b1', at: 20, botId: 'b1', surface: 'browser' },
+  ]))
+  assert.deepEqual(inboxHandoffs.map(row => chatTargetOf(row)?.focus), ['handoff:computer', 'handoff:browser'])
+  assert.equal(chatFocusKeyOf({ kind: 'paused', group: 'fix', key: 'x', ref: 'w1', botId: 'b1', summary: '' }), undefined)
 })

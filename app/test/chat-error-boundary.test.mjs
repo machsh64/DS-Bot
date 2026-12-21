@@ -269,11 +269,12 @@ test('CardErrorBoundary and ToolCallCard isolate a single throwing card while si
   }
 })
 
-test('ClassicQuestionDock tolerates malformed/null options without crashing', async () => {
+test('ClassicQuestionTail tolerates malformed/null options without crashing', async () => {
   installMiniDom()
   globalThis.IS_REACT_ACT_ENVIRONMENT = true
-  const { ClassicQuestionDock } = await loadBundledUi(`
-    export { ClassicQuestionDock } from './app/ui/src/classic-questions.js'
+  const { ClassicQuestionTail, makeTailContext } = await loadBundledUi(`
+    export { ClassicQuestionTail } from './app/ui/src/classic-questions.js'
+    export { makeTailContext } from './ds-bot/src/client/request-registry.js'
   `)
 
   const container = document.createElement('div')
@@ -295,11 +296,15 @@ test('ClassicQuestionDock tolerates malformed/null options without crashing', as
       ],
     }
     await React.act(async () => {
-      root.render(React.createElement(ClassicQuestionDock, {
-        sessionId: 's-win',
-        useUserQuestions: sel => sel([entry]),
-        useRoster: sel => sel({ prefs: {} }),
-        actions: { answerUserQuestion: async () => {}, dismissUserQuestion: async () => {} },
+      root.render(React.createElement(ClassicQuestionTail, {
+        ctx: makeTailContext({
+          sessionId: 's-win',
+          hooks: {
+            useUserQuestions: sel => sel([entry]),
+            useRoster: sel => sel({ prefs: {} }),
+          },
+          actions: { answerUserQuestion: async () => {}, dismissUserQuestion: async () => {} },
+        }),
       }))
     })
     assert.match(container.textContent, /Pick a path/)

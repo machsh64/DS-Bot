@@ -177,6 +177,22 @@ function statusFromHead(message) {
   return { status: match === null ? undefined : Number(match[1]), bodyStart: 0 }
 }
 
+// DeepSeek passes the message and status separately. pi-ai flattens the HTTP
+// status and provider error object into a single string.
+function isInternalMaasFailure(message) {
+  if (!message.includes('[400001]')) return false
+  const { status, bodyStart } = statusFromHead(message)
+  if (status !== undefined && status !== 400) return false
+  let text = message.slice(bodyStart).trim()
+  if (text.startsWith('{')) {
+    let body
+    try { body = JSON.parse(text) } catch { return false }
+    if (body.type !== 'invalid_request_error') return false
+    text = body.message
+  }
+  return text === 'Upstream request failed: [400001] The request is invalid: the request was rejected by an internal MaaS component. Please check the request body, required fields, and request format.'
+}
+
 // The pinned OpenAI-compatible adapter preserves the provider JSON in the failure message.
 function inputContentBlocked(error, message) {
   const { status: inferredStatus, bodyStart } = statusFromHead(message)
@@ -257,6 +273,160 @@ export function isOutputConfigLimitMessage(message) {
   return OUTPUT_CONFIG_LIMIT.test(text)
 }
 
+// A structured 400 whose `param` (or an equivalent path field) points into the
+// request's tool list or the conversation history is evidence about that tool or that
+// message, never about the request-level thinking/reasoning switch: a tool schema that
+// happens to declare a parameter NAMED `effort`, or a historical assistant thinking
+// block the endpoint rejects inside `messages`, fails identically no matter which
+// reasoning level the new request asks for, so dropping `off` for it would heal nothing
+// (#4057 review). Such failures are excluded before any positive match is read.
+const OFF_REFUSAL_PATH_EXCLUSION = /\btools\s*(?:\[\s*\d+\s*\]|\.\s*[\w\d])|\bmessages\s*(?:\[\s*\d+\s*\]|\.\s*[\w\d]|\s*:)|(?:^|[\s"'`(])\/(?:tools|messages)\/\s*[\w\d]/i
+const OFF_REFUSAL_TOOL_WORDING = /\btool_use\b|\btool_calls?\b|\btool\s+(?:schema|definition)s?\b/i
+const OFF_REFUSAL_PARAM_PREFIX = /^\/?(?:tools|messages)(?:\b|[.[\]/]|$)/i
+// The request-level reasoning parameters a refusal may legitimately accuse: pi-ai's
+// anthropic-messages wire writes `thinking` (+ `output_config.effort`) or nothing,
+// OpenAI-compatible wires write `reasoning_effort`/`reasoning`, and older Anthropic
+// wires write `thinking.budget_tokens` — all bare top-level parameter names or direct
+// children of them (`output_config` narrowed to `output_config.effort` so unrelated
+// `output_config.format` / `output_config.schema` 400s never misclassify).
+const OFF_REFUSAL_PARAM = /^\/?(?:(?:thinking|reasoning|reasoning_effort)(?:\s*(?:[[./]|$))|output_config(?:\s*\.\s*effort|\s*\[\s*['"]?effort['"]?\s*\]|\/effort)(?:\s*(?:[[./]|$)))/i
+function offRefusalParamOf(value) {
+  if (typeof value !== 'string' || value.trim() === '') return false
+  const param = value.trim()
+  if (OFF_REFUSAL_PARAM_PREFIX.test(param)) return false
+  return OFF_REFUSAL_PARAM.test(param)
+}
+function structuredRefusalParams(detail, seen = new Set(), depth = 0) {
+  if (detail === null || typeof detail !== 'object' || depth >= 4 || seen.has(detail)) return []
+  seen.add(detail)
+  const params = []
+  for (const field of [detail.param, detail.parameter, detail.path, detail.pointer, detail.field]) {
+    if (typeof field === 'string' && field.trim() !== '') params.push(field.trim())
+  }
+  for (const nested of [detail.error, detail.details]) {
+    if (nested !== null && typeof nested === 'object') params.push(...structuredRefusalParams(nested, seen, depth + 1))
+  }
+  return params
+}
+
+// Sentences in which the thinking/reasoning words name a tool or the conversation
+// history rather than the request-level switch. `hasThought` sits on the error's own
+// scanner because even the positive patterns must not match past them.
+function hasOffRefusalExclusion(text) {
+  if (OFF_REFUSAL_PATH_EXCLUSION.test(text)) return true
+  if (OFF_REFUSAL_TOOL_WORDING.test(text)) return true
+  return false
+}
+
+// Positive text evidence: only sentences that unmistakably refuse the request-level
+// thinking/reasoning switch itself. Bare keyword presence is NOT evidence — it is how
+// an unrelated tool-parameter or history-shape 400 used to wipe a healthy `off` (#4057).
+const OFF_REFUSAL_ADAPTIVE = /\badaptive[\s_-]+(?:thinking|reasoning)\b|\badaptive\b(?=[^.\n]{0,20}\bthinking\b)|\bthinking[\s_.=-]+(?:type[\s_.:=/ -]*?)?adaptive\b|\buse\s+thinking\b[^.\n]{0,30}\badaptive\b/i
+// The wire spellings whose refusal proves the request-level switch: `output_config`
+// counts only qualified as `output_config.effort` — the block also carries
+// `max_tokens`, and a 400 about the output cap must never read as reasoning evidence.
+// Bare `effort` never counts at all: no wire writes a top-level `effort` parameter, so
+// a bare `effort` sentence is a tool schema's own parameter, not the switch (#4057).
+const OFF_REFUSAL_SWITCH = /(?:\bthinking\b|\breasoning\b|\breasoning_effort\b|\bbudget_tokens\b|\boutput_config\s*[._[\]-]*\s*effort\b)/i
+const OFF_REFUSAL_NEGATED = new RegExp(
+  `${OFF_REFUSAL_SWITCH.source}[^.\\n]{0,70}\\b(?:not\\s+supported|unsupported|not\\s+allowed|must\\s+not\\s+be\\s+(?:set|present|used)|invalid|unknown|unrecognized|forbidden|disabled\\s+here)\\b`
+    + `|\\b(?:not\\s+supported|unsupported|not\\s+allowed|invalid|unknown|unrecognized|forbidden)\\b[^.\\n]{0,70}${OFF_REFUSAL_SWITCH.source}`,
+  'i',
+)
+const OFF_REFUSAL_REQUIRED = new RegExp(
+  `\\b(?:requires?|only\\s+(?:accepts?|supports?)|must\\s+(?:use|be|have|enable))\\b[^.\\n]{0,80}${OFF_REFUSAL_SWITCH.source}`,
+  'i',
+)
+// The endpoint's own adaptive-only proof: it names adaptive thinking/reasoning AND a
+// requirement phrase, in either order within one message — the real gateway wording is
+// "requires adaptive thinking; omit thinking or use thinking.type=adaptive and
+// output_config.effort". Compat repair is justified by this shape alone: a refusal that
+// never demands adaptive thinking leaves budget-based thinking open, which forcing the
+// adaptive wire shape would break instead. A mention of adaptive thinking merely as
+// something UNSUPPORTED carries no requirement phrase and never reaches here.
+const ADAPTIVE_REQUIRED = /\b(?:requires?|required|only\s+(?:accepts?|supports?)|must\s+(?:use|be|have|enable)|only\b[^.\n]{0,30}\b(?:accepted|supported))\b/i
+function isAdaptiveOnlyRefusal(text) {
+  if (!OFF_REFUSAL_ADAPTIVE.test(text) || !ADAPTIVE_REQUIRED.test(text)) return false
+  // "does not require adaptive thinking" and friends are the one reading in which the
+  // requirement words sit on the adaptive mention without demanding it.
+  return !/\b(?:does?\s+not|don't|no\s+longer|not)\s+(?:require|need)[sd]?\b[^.\n]{0,40}\badaptive\b/i.test(text)
+}
+
+function offRefusalTextEvidence(message) {
+  const text = String(message ?? '')
+  if (text === '' || hasOffRefusalExclusion(text)) return { refusal: false, adaptive: false }
+  const refusal = OFF_REFUSAL_ADAPTIVE.test(text) || OFF_REFUSAL_NEGATED.test(text) || OFF_REFUSAL_REQUIRED.test(text)
+  return { refusal, adaptive: isAdaptiveOnlyRefusal(text) }
+}
+
+// Walk one failure level: the message text, the structured param fields of the error
+// object itself, and the provider JSON body many gateways echo inside the message
+// (`400 {"error":{"message":...,"type":"invalid_request_error","param":"thinking"}}`).
+function offRefusalEvidenceOf(error, message) {
+  const texts = []
+  if (typeof message === 'string' && message !== '') texts.push(message)
+  const body = typeof message === 'string' ? parseEmbeddedJsonObject(message) : undefined
+  const details = []
+  if (error !== null && typeof error === 'object') {
+    details.push(error)
+    if (error.error !== null && typeof error.error === 'object') details.push(error.error)
+    if (error.details !== null && typeof error.details === 'object') details.push(error.details)
+    if (error.failure !== null && typeof error.failure === 'object') details.push(error.failure)
+  }
+  if (body !== undefined) details.push(body, body.error)
+  let refusal = false
+  let adaptive = false
+  for (const detail of details) {
+    if (detail === null || typeof detail !== 'object') continue
+    if (typeof detail.message === 'string' && detail.message !== message) texts.push(detail.message)
+    for (const param of structuredRefusalParams(detail)) {
+      if (OFF_REFUSAL_PARAM_PREFIX.test(param)) return { refusal: false, adaptive: false, excluded: true }
+      if (offRefusalParamOf(param)) refusal = true
+    }
+  }
+  for (const text of texts) {
+    const evidence = offRefusalTextEvidence(text)
+    if (evidence.refusal) refusal = true
+    if (evidence.adaptive) adaptive = true
+  }
+  return { refusal, adaptive }
+}
+
+// Whether a plain 400 accuses the request-level thinking/reasoning parameter itself —
+// the only shape of evidence that re-asking a reasoning level is what broke (#4057).
+// Everything else a 400 can mean (content audit, image urls, output budget, bad tool
+// schema, tool parameter names, historical thinking blocks) stays the user's own input
+// problem: clearing `off` for it would heal nothing and silently rewrites the user's
+// explicit selection. Returns `{ refusal, adaptive }`; `adaptive` marks the endpoint's
+// own statement that it accepts ONLY adaptive thinking, which justifies the
+// forceAdaptiveThinking compat repair.
+export function offEffortRefusalOf(failure) {
+  const seen = new Set()
+  let current = failure
+  let refusal = false
+  let adaptive = false
+  for (let depth = 0; current !== undefined && current !== null && depth < 8; depth += 1) {
+    if (typeof current === 'object') {
+      if (seen.has(current)) break
+      seen.add(current)
+    }
+    if (isContentModerationFailure(current)) return { refusal: false, adaptive: false }
+    const message = typeof current?.message === 'string' ? current.message : ''
+    if (isImageUrlRejection(current, message)) return { refusal: false, adaptive: false }
+    if (isOutputConfigLimitMessage(message)) return { refusal: false, adaptive: false }
+    const evidence = offRefusalEvidenceOf(current, message)
+    if (evidence.excluded) return { refusal: false, adaptive: false }
+    if (evidence.refusal) refusal = true
+    if (evidence.adaptive) adaptive = true
+    current = typeof current === 'object' ? (current.cause ?? current.failure?.cause) : undefined
+  }
+  return { refusal, adaptive: refusal && adaptive }
+}
+
+export function isOffEffortRefusal(failure) {
+  return offEffortRefusalOf(failure).refusal
+}
+
 export function isContextOverflowMessage(message) {
   const text = String(message ?? '')
   if (text === '' || NON_CONTEXT_LIMIT.test(text) || isOutputConfigLimitMessage(text)) return false
@@ -295,7 +465,7 @@ const NON_OVERLOAD_CODES = new Set([
   'ACCOUNT_SIGN_IN_REQUIRED', 'ACCOUNT_SIGNED_OUT', 'ACCOUNT_TOKEN_INVALID',
   'LOCAL_AGENT_QUOTA', 'LOCAL_AGENT_SIGNIN', 'LOCAL_AGENT_MISSING',
   'CONTENT_POLICY', 'CONTENT_REFUSED', INPUT_CONTENT_BLOCKED, 'INVALID_REQUEST', 'INVALID_CONFIG',
-  'CONTEXT_WINDOW_EXCEEDED', REQUEST_TOO_LARGE, TOOL_HISTORY_INVALID,
+  'CONTEXT_WINDOW_EXCEEDED', 'IMAGE_REQUEST_TOO_LARGE', REQUEST_TOO_LARGE, TOOL_HISTORY_INVALID,
   'UNKNOWN_MODEL', 'MODEL_UNSUPPORTED', 'UNSUPPORTED_CONTENT',
 ])
 const OVERLOAD_STATUSES = new Set([503, 529])
@@ -345,6 +515,9 @@ export function normalizeFailureCode(error) {
   }
   if ((rawCode === 'CONTEXT_WINDOW_EXCEEDED' || GENERIC_REQUEST_CODES.has(rawCode) || rawCode === 'HTTP_400')
     && isImageUrlRejection(error, raw)) return 'INVALID_REQUEST'
+  // pi-ai 1.8+ classifies HTTP 413 payload-too-large responses as CONTEXT_WINDOW_EXCEEDED;
+  // map byte-size / 413 rejections back to REQUEST_TOO_LARGE so overflow compaction does not spin.
+  if (rawCode === 'CONTEXT_WINDOW_EXCEEDED' && isRequestTooLargeMessage(error, raw)) return REQUEST_TOO_LARGE
   if (rawCode === 'PI_AI_ERROR' && isOverloadFailure(error)) return 'SERVER'
   if (rawCode === 'LOCAL_AGENT_ERROR') {
     if (isOverloadFailure(error)) return 'LOCAL_AGENT_BUSY'
@@ -356,6 +529,7 @@ export function normalizeFailureCode(error) {
     if (isRequestTooLargeMessage(error, raw)) return REQUEST_TOO_LARGE
     if (isUnsupportedContentMessage(raw)) return 'UNSUPPORTED_CONTENT'
     if (isUnknownModelMessage(raw)) return 'UNKNOWN_MODEL'
+    if (rawCode === 'INVALID_REQUEST' && status === 400 && isInternalMaasFailure(raw)) return 'SERVER'
     if (rawCode === 'HTTP_400' || rawCode === 'HTTP_422' || rawCode === 'BAD_REQUEST') return 'INVALID_REQUEST'
   }
   return rawCode

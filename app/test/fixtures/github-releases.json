@@ -1,0 +1,383 @@
+[
+  {
+    "url": "https://api.github.com/repos/Fei-Craft/DS-Bot/releases/474631997",
+    "html_url": "https://github.com/Fei-Craft/DS-Bot/releases/tag/v0.4.9",
+    "id": 474631997,
+    "tag_name": "v0.4.9",
+    "target_commitish": "main",
+    "name": "v0.4.9",
+    "draft": false,
+    "prerelease": false,
+    "created_at": "2026-12-09T03:15:41Z",
+    "published_at": "2026-12-09T03:15:48Z",
+    "assets": [
+      {
+        "url": "https://api.github.com/repos/Fei-Craft/DS-Bot/releases/assets/853515446",
+        "id": 853515446,
+        "name": "builder-debug.yml",
+        "content_type": "application/yaml",
+        "size": 6751,
+        "browser_download_url": "https://github.com/Fei-Craft/DS-Bot/releases/download/v0.4.9/builder-debug.yml"
+      },
+      {
+        "url": "https://api.github.com/repos/Fei-Craft/DS-Bot/releases/assets/853514589",
+        "id": 853514589,
+        "name": "DS-Bot-0.4.9-android.apk",
+        "content_type": "application/vnd.android.package-archive",
+        "size": 61878333,
+        "browser_download_url": "https://github.com/Fei-Craft/DS-Bot/releases/download/v0.4.9/DS-Bot-0.4.9-android.apk"
+      },
+      {
+        "url": "https://api.github.com/repos/Fei-Craft/DS-Bot/releases/assets/853514586",
+        "id": 853514586,
+        "name": "DS-Bot-0.4.9-linux-amd64.deb",
+        "content_type": "application/x-debian-package",
+        "size": 330977728,
+        "browser_download_url": "https://github.com/Fei-Craft/DS-Bot/releases/download/v0.4.9/DS-Bot-0.4.9-linux-amd64.deb"
+      },
+      {
+        "url": "https://api.github.com/repos/Fei-Craft/DS-Bot/releases/assets/853514587",
+        "id": 853514587,
+        "name": "DS-Bot-0.4.9-linux-x86_64.AppImage",
+        "content_type": "application/vnd.appimage",
+        "size": 425147356,
+        "browser_download_url": "https://github.com/Fei-Craft/DS-Bot/releases/download/v0.4.9/DS-Bot-0.4.9-linux-x86_64.AppImage"
+      },
+      {
+        "url": "https://api.github.com/repos/Fei-Craft/DS-Bot/releases/assets/853514588",
+        "id": 853514588,
+        "name": "DS-Bot-0.4.9-mac-arm64.zip",
+        "content_type": "application/zip",
+        "size": 464982950,
+        "browser_download_url": "https://github.com/Fei-Craft/DS-Bot/releases/download/v0.4.9/DS-Bot-0.4.9-mac-arm64.zip"
+      },
+      {
+        "url": "https://api.github.com/repos/Fei-Craft/DS-Bot/releases/assets/853543927",
+        "id": 853543927,
+        "name": "DS-Bot-0.4.9-mac-x64.zip",
+        "content_type": "application/zip",
+        "size": 481668400,
+        "browser_download_url": "https://github.com/Fei-Craft/DS-Bot/releases/download/v0.4.9/DS-Bot-0.4.9-mac-x64.zip"
+      },
+      {
+        "url": "https://api.github.com/repos/Fei-Craft/DS-Bot/releases/assets/853514585",
+        "id": 853514585,
+        "name": "DS-Bot-0.4.9-win-x64.exe",
+        "content_type": "application/octet-stream",
+        "size": 364275395,
+        "browser_download_url": "https://github.com/Fei-Craft/DS-Bot/releases/download/v0.4.9/DS-Bot-0.4.9-win-x64.exe"
+      },
+      {
+        "url": "https://api.github.com/repos/Fei-Craft/DS-Bot/releases/assets/853514798",
+        "id": 853514798,
+        "name": "DS-Bot-0.4.9-win-x64.exe.blockmap",
+        "content_type": "application/octet-stream",
+        "size": 378419,
+        "browser_download_url": "https://github.com/Fei-Craft/DS-Bot/releases/download/v0.4.9/DS-Bot-0.4.9-win-x64.exe.blockmap"
+      },
+      {
+        "url": "https://api.github.com/repos/Fei-Craft/DS-Bot/releases/assets/853507567",
+        "id": 853507567,
+        "name": "ds-bot-0.4.9.tgz",
+        "content_type": "application/x-gtar",
+        "size": 8290530,
+        "browser_download_url": "https://github.com/Fei-Craft/DS-Bot/releases/download/v0.4.9/ds-bot-0.4.9.tgz"
+      },
+      {
+        "url": "https://api.github.com/repos/Fei-Craft/DS-Bot/releases/assets/853515650",
+        "id": 853515650,
+        "name": "DS-Bot-android.apk",
+        "content_type": "application/vnd.android.package-archive",
+        "size": 61878333,
+        "browser_download_url": "https://github.com/Fei-Craft/DS-Bot/releases/download/v0.4.9/DS-Bot-android.apk"
+      },
+      {
+        "url": "https://api.github.com/repos/Fei-Craft/DS-Bot/releases/assets/853515775",
+        "id": 853515775,
+        "name": "DS-Bot-linux-amd64.deb",
+        "content_type": "application/x-debian-package",
+        "size": 330977728,
+        "browser_download_url": "https://github.com/Fei-Craft/DS-Bot/releases/download/v0.4.9/DS-Bot-linux-amd64.deb"
+      },
+      {
+        "url": "https://api.github.com/repos/Fei-Craft/DS-Bot/releases/assets/853515887",
+        "id": 853515887,
+        "name": "DS-Bot-linux-x86_64.AppImage",
+        "content_type": "application/vnd.appimage",
+        "size": 425147356,
+        "browser_download_url": "https://github.com/Fei-Craft/DS-Bot/releases/download/v0.4.9/DS-Bot-linux-x86_64.AppImage"
+      },
+      {
+        "url": "https://api.github.com/repos/Fei-Craft/DS-Bot/releases/assets/853516044",
+        "id": 853516044,
+        "name": "DS-Bot-mac-arm64.zip",
+        "content_type": "application/zip",
+        "size": 464982950,
+        "browser_download_url": "https://github.com/Fei-Craft/DS-Bot/releases/download/v0.4.9/DS-Bot-mac-arm64.zip"
+      },
+      {
+        "url": "https://api.github.com/repos/Fei-Craft/DS-Bot/releases/assets/853543249",
+        "id": 853543249,
+        "name": "DS-Bot-mac-x64.zip",
+        "content_type": "application/zip",
+        "size": 481668400,
+        "browser_download_url": "https://github.com/Fei-Craft/DS-Bot/releases/download/v0.4.9/DS-Bot-mac-x64.zip"
+      },
+      {
+        "url": "https://api.github.com/repos/Fei-Craft/DS-Bot/releases/assets/853516048",
+        "id": 853516048,
+        "name": "DS-Bot-win-x64.exe",
+        "content_type": "application/octet-stream",
+        "size": 364275395,
+        "browser_download_url": "https://github.com/Fei-Craft/DS-Bot/releases/download/v0.4.9/DS-Bot-win-x64.exe"
+      },
+      {
+        "url": "https://api.github.com/repos/Fei-Craft/DS-Bot/releases/assets/853515523",
+        "id": 853515523,
+        "name": "latest-linux.yml",
+        "content_type": "application/yaml",
+        "size": 549,
+        "browser_download_url": "https://github.com/Fei-Craft/DS-Bot/releases/download/v0.4.9/latest-linux.yml"
+      },
+      {
+        "url": "https://api.github.com/repos/Fei-Craft/DS-Bot/releases/assets/853515586",
+        "id": 853515586,
+        "name": "latest.yml",
+        "content_type": "application/yaml",
+        "size": 345,
+        "browser_download_url": "https://github.com/Fei-Craft/DS-Bot/releases/download/v0.4.9/latest.yml"
+      },
+      {
+        "url": "https://api.github.com/repos/Fei-Craft/DS-Bot/releases/assets/853543263",
+        "id": 853543263,
+        "name": "SHA256SUMS.txt",
+        "content_type": "text/plain; charset=utf-8",
+        "size": 1088,
+        "browser_download_url": "https://github.com/Fei-Craft/DS-Bot/releases/download/v0.4.9/SHA256SUMS.txt"
+      }
+    ],
+    "body": "<!-- downloads -->\n## Download / 下载\n\n| System / 系统 | Download / 下载 | Size / 大小 |\n|---|---|---|\n| **Windows 10/11 (64-bit / 64 位)**<br>Double-click to install / 双击安装 | [DS-Bot-0.4.9-win-x64.exe](https://github.com/Fei-Craft/DS-Bot/releases/download/v0.4.9/DS-Bot-0.4.9-win-x64.exe) | 347 MB |\n| macOS, Apple chip / Apple 芯片 | [DS-Bot-0.4.9-mac-arm64.zip](https://github.com/Fei-Craft/DS-Bot/releases/download/v0.4.9/DS-Bot-0.4.9-mac-arm64.zip) | 443 MB |\n| macOS, Intel | [DS-Bot-0.4.9-mac-x64.zip](https://github.com/Fei-Craft/DS-Bot/releases/download/v0.4.9/DS-Bot-0.4.9-mac-x64.zip) | 459 MB |\n| Linux, AppImage | [DS-Bot-0.4.9-linux-x86_64.AppImage](https://github.com/Fei-Craft/DS-Bot/releases/download/v0.4.9/DS-Bot-0.4.9-linux-x86_64.AppImage) | 405 MB |\n| Linux, deb (Debian, Ubuntu) | [DS-Bot-0.4.9-linux-amd64.deb](https://github.com/Fei-Craft/DS-Bot/releases/download/v0.4.9/DS-Bot-0.4.9-linux-amd64.deb) | 316 MB |\n| Android (phone app / 手机 App) | [DS-Bot-0.4.9-android.apk](https://github.com/Fei-Craft/DS-Bot/releases/download/v0.4.9/DS-Bot-0.4.9-android.apk) | 59 MB |\n\nThe `.blockmap`, `latest*.yml` and `ds-bot-*.tgz` files and the source code archives are for updates and the plugin: you do not need to download them.\n\n`.blockmap`、`latest*.yml`、`ds-bot-*.tgz` 和源代码是给自动更新和插件用的，不用下载。\n\nTo check a download, compare its SHA-256 with [SHA256SUMS.txt](https://github.com/Fei-Craft/DS-Bot/releases/download/v0.4.9/SHA256SUMS.txt). / 下载后可以用 [SHA256SUMS.txt](https://github.com/Fei-Craft/DS-Bot/releases/download/v0.4.9/SHA256SUMS.txt) 核对 SHA-256。\n<!-- /downloads -->\n\n紧急修复 `v0.4.8` 重启后弹出异常暂停卡片挡住聊天区的问题。\n\n- 移除输入框上方、收件箱与 Bot 互聊中的暂停确认卡片，不再遮挡聊天界面（#3533）\n- 重启后若对话曾短暂挂起，再次给 Bot 发消息会自动恢复，且不重复执行旧任务（#3533）\n\n---\n\nHotfix removing unexpected pause cards blocking the chat view after restarting `v0.4.8`.\n\n- Removed paused-work confirmation cards from above the composer, Inbox, and Bot exchange view (#3533)\n- Sending a message now automatically resumes a paused Bot chat without replaying old tasks (#3533)\n"
+  },
+  {
+    "url": "https://api.github.com/repos/Fei-Craft/DS-Bot/releases/461830461",
+    "html_url": "https://github.com/Fei-Craft/DS-Bot/releases/tag/nightly",
+    "id": 461830461,
+    "tag_name": "nightly",
+    "target_commitish": "07d0a1149eca625278807939e8c4ba1a72675a8f",
+    "name": "Nightly (dev @ c3787d1f)",
+    "draft": false,
+    "prerelease": true,
+    "created_at": "2026-12-07T19:21:40Z",
+    "published_at": "2026-11-28T20:13:25Z",
+    "assets": [
+      {
+        "url": "https://api.github.com/repos/Fei-Craft/DS-Bot/releases/assets/847203377",
+        "id": 847203377,
+        "name": "DS-Bot-nightly-android.apk",
+        "content_type": "application/vnd.android.package-archive",
+        "size": 61869566,
+        "browser_download_url": "https://github.com/Fei-Craft/DS-Bot/releases/download/nightly/DS-Bot-nightly-android.apk"
+      },
+      {
+        "url": "https://api.github.com/repos/Fei-Craft/DS-Bot/releases/assets/847203375",
+        "id": 847203375,
+        "name": "DS-Bot-nightly-linux-amd64.deb",
+        "content_type": "application/x-debian-package",
+        "size": 330762928,
+        "browser_download_url": "https://github.com/Fei-Craft/DS-Bot/releases/download/nightly/DS-Bot-nightly-linux-amd64.deb"
+      },
+      {
+        "url": "https://api.github.com/repos/Fei-Craft/DS-Bot/releases/assets/847203373",
+        "id": 847203373,
+        "name": "DS-Bot-nightly-linux-x86_64.AppImage",
+        "content_type": "application/vnd.appimage",
+        "size": 425061476,
+        "browser_download_url": "https://github.com/Fei-Craft/DS-Bot/releases/download/nightly/DS-Bot-nightly-linux-x86_64.AppImage"
+      },
+      {
+        "url": "https://api.github.com/repos/Fei-Craft/DS-Bot/releases/assets/847203384",
+        "id": 847203384,
+        "name": "DS-Bot-nightly-mac-arm64.zip",
+        "content_type": "application/zip",
+        "size": 464906390,
+        "browser_download_url": "https://github.com/Fei-Craft/DS-Bot/releases/download/nightly/DS-Bot-nightly-mac-arm64.zip"
+      },
+      {
+        "url": "https://api.github.com/repos/Fei-Craft/DS-Bot/releases/assets/847203376",
+        "id": 847203376,
+        "name": "DS-Bot-nightly-win-x64.exe",
+        "content_type": "application/octet-stream",
+        "size": 397194602,
+        "browser_download_url": "https://github.com/Fei-Craft/DS-Bot/releases/download/nightly/DS-Bot-nightly-win-x64.exe"
+      },
+      {
+        "url": "https://api.github.com/repos/Fei-Craft/DS-Bot/releases/assets/847203848",
+        "id": 847203848,
+        "name": "ds-bot-nightly.tgz",
+        "content_type": "application/x-gtar",
+        "size": 8235742,
+        "browser_download_url": "https://github.com/Fei-Craft/DS-Bot/releases/download/nightly/ds-bot-nightly.tgz"
+      },
+      {
+        "url": "https://api.github.com/repos/Fei-Craft/DS-Bot/releases/assets/847203710",
+        "id": 847203710,
+        "name": "SHA256SUMS.txt",
+        "content_type": "text/plain; charset=utf-8",
+        "size": 566,
+        "browser_download_url": "https://github.com/Fei-Craft/DS-Bot/releases/download/nightly/SHA256SUMS.txt"
+      }
+    ],
+    "body": ""
+  },
+  {
+    "url": "https://api.github.com/repos/Fei-Craft/DS-Bot/releases/461323835",
+    "html_url": "https://github.com/Fei-Craft/DS-Bot/releases/tag/v0.4.2",
+    "id": 461323835,
+    "tag_name": "v0.4.2",
+    "target_commitish": "4a31316bb5c45aa7408c7157d09fd5ad26f7ee50",
+    "name": "v0.4.2",
+    "draft": false,
+    "prerelease": false,
+    "created_at": "2026-11-28T05:24:28Z",
+    "published_at": "2026-11-28T05:25:05Z",
+    "assets": [
+      {
+        "url": "https://api.github.com/repos/Fei-Craft/DS-Bot/releases/assets/803381261",
+        "id": 803381261,
+        "name": "DS-Bot-0.4.2-android.apk",
+        "content_type": "application/vnd.android.package-archive",
+        "size": 61864482,
+        "browser_download_url": "https://github.com/Fei-Craft/DS-Bot/releases/download/v0.4.2/DS-Bot-0.4.2-android.apk"
+      },
+      {
+        "url": "https://api.github.com/repos/Fei-Craft/DS-Bot/releases/assets/803381262",
+        "id": 803381262,
+        "name": "DS-Bot-0.4.2-linux-amd64.deb",
+        "content_type": "application/x-debian-package",
+        "size": 329553956,
+        "browser_download_url": "https://github.com/Fei-Craft/DS-Bot/releases/download/v0.4.2/DS-Bot-0.4.2-linux-amd64.deb"
+      },
+      {
+        "url": "https://api.github.com/repos/Fei-Craft/DS-Bot/releases/assets/803381260",
+        "id": 803381260,
+        "name": "DS-Bot-0.4.2-linux-x86_64.AppImage",
+        "content_type": "application/vnd.appimage",
+        "size": 423335280,
+        "browser_download_url": "https://github.com/Fei-Craft/DS-Bot/releases/download/v0.4.2/DS-Bot-0.4.2-linux-x86_64.AppImage"
+      },
+      {
+        "url": "https://api.github.com/repos/Fei-Craft/DS-Bot/releases/assets/803381264",
+        "id": 803381264,
+        "name": "DS-Bot-0.4.2-mac-arm64.zip",
+        "content_type": "application/zip",
+        "size": 463271628,
+        "browser_download_url": "https://github.com/Fei-Craft/DS-Bot/releases/download/v0.4.2/DS-Bot-0.4.2-mac-arm64.zip"
+      },
+      {
+        "url": "https://api.github.com/repos/Fei-Craft/DS-Bot/releases/assets/803400873",
+        "id": 803400873,
+        "name": "DS-Bot-0.4.2-mac-x64.zip",
+        "content_type": "application/zip",
+        "size": 479957405,
+        "browser_download_url": "https://github.com/Fei-Craft/DS-Bot/releases/download/v0.4.2/DS-Bot-0.4.2-mac-x64.zip"
+      },
+      {
+        "url": "https://api.github.com/repos/Fei-Craft/DS-Bot/releases/assets/803381258",
+        "id": 803381258,
+        "name": "DS-Bot-0.4.2-win-x64.exe",
+        "content_type": "application/octet-stream",
+        "size": 362217674,
+        "browser_download_url": "https://github.com/Fei-Craft/DS-Bot/releases/download/v0.4.2/DS-Bot-0.4.2-win-x64.exe"
+      },
+      {
+        "url": "https://api.github.com/repos/Fei-Craft/DS-Bot/releases/assets/803381382",
+        "id": 803381382,
+        "name": "DS-Bot-0.4.2-win-x64.exe.blockmap",
+        "content_type": "application/octet-stream",
+        "size": 376426,
+        "browser_download_url": "https://github.com/Fei-Craft/DS-Bot/releases/download/v0.4.2/DS-Bot-0.4.2-win-x64.exe.blockmap"
+      },
+      {
+        "url": "https://api.github.com/repos/Fei-Craft/DS-Bot/releases/assets/803367580",
+        "id": 803367580,
+        "name": "ds-bot-0.4.2.tgz",
+        "content_type": "application/x-gtar",
+        "size": 7042585,
+        "browser_download_url": "https://github.com/Fei-Craft/DS-Bot/releases/download/v0.4.2/ds-bot-0.4.2.tgz"
+      },
+      {
+        "url": "https://api.github.com/repos/Fei-Craft/DS-Bot/releases/assets/803381729",
+        "id": 803381729,
+        "name": "DS-Bot-android.apk",
+        "content_type": "application/vnd.android.package-archive",
+        "size": 61864482,
+        "browser_download_url": "https://github.com/Fei-Craft/DS-Bot/releases/download/v0.4.2/DS-Bot-android.apk"
+      },
+      {
+        "url": "https://api.github.com/repos/Fei-Craft/DS-Bot/releases/assets/803381777",
+        "id": 803381777,
+        "name": "DS-Bot-linux-amd64.deb",
+        "content_type": "application/x-debian-package",
+        "size": 329553956,
+        "browser_download_url": "https://github.com/Fei-Craft/DS-Bot/releases/download/v0.4.2/DS-Bot-linux-amd64.deb"
+      },
+      {
+        "url": "https://api.github.com/repos/Fei-Craft/DS-Bot/releases/assets/803381929",
+        "id": 803381929,
+        "name": "DS-Bot-linux-x86_64.AppImage",
+        "content_type": "application/vnd.appimage",
+        "size": 423335280,
+        "browser_download_url": "https://github.com/Fei-Craft/DS-Bot/releases/download/v0.4.2/DS-Bot-linux-x86_64.AppImage"
+      },
+      {
+        "url": "https://api.github.com/repos/Fei-Craft/DS-Bot/releases/assets/803381950",
+        "id": 803381950,
+        "name": "DS-Bot-mac-arm64.zip",
+        "content_type": "application/zip",
+        "size": 463271628,
+        "browser_download_url": "https://github.com/Fei-Craft/DS-Bot/releases/download/v0.4.2/DS-Bot-mac-arm64.zip"
+      },
+      {
+        "url": "https://api.github.com/repos/Fei-Craft/DS-Bot/releases/assets/803400045",
+        "id": 803400045,
+        "name": "DS-Bot-mac-x64.zip",
+        "content_type": "application/zip",
+        "size": 479957405,
+        "browser_download_url": "https://github.com/Fei-Craft/DS-Bot/releases/download/v0.4.2/DS-Bot-mac-x64.zip"
+      },
+      {
+        "url": "https://api.github.com/repos/Fei-Craft/DS-Bot/releases/assets/803382037",
+        "id": 803382037,
+        "name": "DS-Bot-win-x64.exe",
+        "content_type": "application/octet-stream",
+        "size": 362217674,
+        "browser_download_url": "https://github.com/Fei-Craft/DS-Bot/releases/download/v0.4.2/DS-Bot-win-x64.exe"
+      },
+      {
+        "url": "https://api.github.com/repos/Fei-Craft/DS-Bot/releases/assets/803381681",
+        "id": 803381681,
+        "name": "latest-linux.yml",
+        "content_type": "application/yaml",
+        "size": 549,
+        "browser_download_url": "https://github.com/Fei-Craft/DS-Bot/releases/download/v0.4.2/latest-linux.yml"
+      },
+      {
+        "url": "https://api.github.com/repos/Fei-Craft/DS-Bot/releases/assets/803381728",
+        "id": 803381728,
+        "name": "latest.yml",
+        "content_type": "application/yaml",
+        "size": 345,
+        "browser_download_url": "https://github.com/Fei-Craft/DS-Bot/releases/download/v0.4.2/latest.yml"
+      },
+      {
+        "url": "https://api.github.com/repos/Fei-Craft/DS-Bot/releases/assets/803400065",
+        "id": 803400065,
+        "name": "SHA256SUMS.txt",
+        "content_type": "text/plain; charset=utf-8",
+        "size": 1088,
+        "browser_download_url": "https://github.com/Fei-Craft/DS-Bot/releases/download/v0.4.2/SHA256SUMS.txt"
+      }
+    ],
+    "body": ""
+  }
+]

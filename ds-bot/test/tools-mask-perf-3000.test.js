@@ -154,7 +154,9 @@ function createFakeHost(botCount) {
     sessions: { flush: async () => {} },
   })
 
-  const rt = createRuntime(ctx, { home })
+  // Disable default Bot Browser so the test's synthetic global `browser_handoff`
+  // exercises task-hidden global masking without colliding with Bot-scoped tools.
+  const rt = createRuntime(ctx, { home, browserPlugin: false })
   const stop = async () => {
     await ctx.dispose()
     rmSync(home, { recursive: true, force: true, maxRetries: 5 })

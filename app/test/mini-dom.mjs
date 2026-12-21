@@ -302,6 +302,7 @@ class ElementMini extends NodeMini {
   set src(value) { this.setAttribute('src', value) }
   get title() { return this._attrs.get('title') ?? '' }
   set title(value) { this.setAttribute('title', value) }
+  get options() { return this.localName === 'select' ? this.querySelectorAll('option') : undefined }
   get tabIndex() {
     if (this._attrs.has('tabindex')) {
       const parsed = Number.parseInt(this._attrs.get('tabindex'), 10)

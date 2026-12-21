@@ -6,7 +6,7 @@
 // morphing glass surface rather than inventing ad-hoc top banners or popups.
 import { createElement as h, Fragment, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { ChevronDownIcon, ChevronLeftIcon, ChevronRightIcon } from '../icons.js'
-import { SPRING_SHAPE, SPRING_TAP, spring, useMorph } from '../motion.js'
+import { SPRING_SHAPE, SPRING_SLIDE, SPRING_TAP, reducedEffects, reducedMotion, spring, useMorph } from '../motion.js'
 import { ESCAPE_PRIORITY, useEscape } from '../overlay-hooks.js'
 import { t } from '../i18n.js'
 
@@ -26,6 +26,69 @@ export function IslandNotice({ shown, icon = null, label, className = '' }) {
   h('span', { className: 'bt-pill-mem-in', ref: inner },
     icon ? h('span', { className: 'bt-pill-mem-ico' }, icon) : null,
     label))
+}
+
+const ISLAND_EXIT_MS = 230
+const canAnimateExit = () => typeof Element !== 'undefined'
+  && typeof Element.prototype?.animate === 'function'
+  && !reducedEffects()
+  && !reducedMotion()
+
+// Keeps a closing panel mounted inside the SAME wrapper element (zero React unmount/remount,
+// so child entrance animations never replay) while collapsing its layout height to 0 so
+// DynamicIsland's useMorph glides smoothly shut without an empty-box flash or mid-air hover radius.
+export function useIslandExit(open, panel) {
+  const slotRef = useRef(null)
+  const widthRef = useRef(0)
+  const lastPanelRef = useRef(null)
+  const prevOpenRef = useRef(open)
+  const [exiting, setExiting] = useState(false)
+  if (open) {
+    lastPanelRef.current = panel ?? null
+  }
+  const canAnimate = canAnimateExit()
+  const closingNow = !open && prevOpenRef.current && lastPanelRef.current !== null && canAnimate
+  useLayoutEffect(() => {
+    if (!open || !slotRef.current) return
+    const width = slotRef.current.offsetWidth
+    if (width > 0 && (!exiting || width > widthRef.current)) {
+      widthRef.current = width
+    }
+  }, [open])
+  useEffect(() => {
+    const wasOpen = prevOpenRef.current
+    prevOpenRef.current = open
+    if (open) {
+      if (exiting) setExiting(false)
+      return undefined
+    }
+    if (wasOpen && lastPanelRef.current !== null && canAnimateExit() && typeof setTimeout === 'function') {
+      setExiting(true)
+      const timer = setTimeout(() => {
+        setExiting(false)
+        lastPanelRef.current = null
+      }, ISLAND_EXIT_MS)
+      return () => clearTimeout(timer)
+    }
+    lastPanelRef.current = null
+    if (exiting) setExiting(false)
+    return undefined
+  }, [open])
+
+  if (!canAnimate) return open ? panel : null
+  const closing = !open && (exiting || closingNow) && lastPanelRef.current !== null
+  const content = open ? panel : closing ? lastPanelRef.current : null
+  if (content === null || content === undefined) return null
+  return h('div', {
+    className: 'bt-island-slot',
+    'data-closing': closing || undefined,
+    'aria-hidden': closing || undefined,
+    style: closing && widthRef.current > 0 ? { '--bt-slot-w': `${widthRef.current}px` } : undefined,
+    ref: (node) => {
+      slotRef.current = node
+      if (node && 'inert' in node) node.inert = closing
+    },
+  }, content)
 }
 
 // One standardized compact row + optional expandable panel inside DynamicIsland.
@@ -66,7 +129,8 @@ export function IslandPod({
         ...barAttrs,
       }, ...content)
     : h('div', { className: barClasses, ...barAttrs }, ...content)
-  return h(Fragment, null, bar, open ? panel : null)
+  const panelSlot = useIslandExit(open, panel)
+  return h(Fragment, null, bar, panelSlot)
 }
 
 // Standardized expanded panel body inside DynamicIsland.
@@ -160,7 +224,7 @@ export function DynamicIsland({
   const anyOpen = expanded || visiblePods.some(entry => entry.open === true)
   const compact = hoverReveal && hasPods && !anyOpen && !hovered
   const resolvedMorphKey = compact ? `compact:${morphKey}` : morphKey
-  useMorph(island, resolvedMorphKey, { width: true })
+  useMorph(island, resolvedMorphKey, { width: true, curve: anyOpen ? SPRING_SHAPE : SPRING_SLIDE })
 
   useEffect(() => () => { if (leaveTimer.current) clearTimeout(leaveTimer.current) }, [])
   useEffect(() => {
@@ -200,7 +264,7 @@ export function DynamicIsland({
 }
 
 export const ISLAND_CSS = `
-:where(.bt-island-pod-bar){display:flex;align-items:center;gap:8px;width:100%;min-width:0;min-height:36px;padding:6px 12px 6px 14px;border:0;background:none;color:var(--bt-ink);font:inherit;font-size:13px;line-height:18px;text-align:left;box-sizing:border-box;cursor:pointer;transition:background-color .12s ease}
+:where(.bt-island-pod-bar){position:relative;z-index:1;display:flex;align-items:center;gap:8px;width:100%;min-width:0;min-height:36px;padding:6px 12px 6px 14px;border:0;background:none;color:var(--bt-ink);font:inherit;font-size:13px;line-height:18px;text-align:left;box-sizing:border-box;cursor:pointer;transition:background-color .12s ease}
 :where(div.bt-island-pod-bar){cursor:default}
 :where(button.bt-island-pod-bar:hover){background:color-mix(in srgb,var(--bt-ink) 5%,transparent)}
 :where(button.bt-island-pod-bar:focus-visible){outline:2px solid var(--bt-accent);outline-offset:-2px;border-radius:12px}
@@ -216,6 +280,10 @@ export const ISLAND_CSS = `
 :where(.bt-island-pod-meta){flex:none;font-size:12px;line-height:16px;color:var(--bt-ink-3);white-space:nowrap}
 :where(.bt-island-pod-count){flex:none;display:inline-flex;align-items:center;justify-content:center;min-width:18px;height:18px;padding:0 5px;border-radius:999px;background:var(--bt-hover);color:var(--bt-ink-2);font-size:11px;line-height:16px;font-weight:600;font-variant-numeric:tabular-nums}
 :where(.bt-island-panel){display:flex;flex-direction:column;border-top:.5px solid var(--bt-line);animation:bt-veil-in .22s ease-out backwards}
+:where(.bt-island-slot){--bt-slot-w:100%;display:flex;flex-direction:column;min-width:0;opacity:1;translate:none;transition:opacity .2s ease-out,translate .2s ease-out}
+:where(.bt-island-slot[data-closing]){position:relative;z-index:0;flex:none;height:0;overflow:visible;pointer-events:none;opacity:0;translate:0 -4px}
+:where(.bt-island-slot[data-closing]:not(:last-child)){display:none}
+:where(.bt-island-slot[data-closing])>*{position:absolute;left:0;top:0;width:var(--bt-slot-w)}
 :where(.bt-island-panel-body){display:flex;flex-direction:column;gap:8px;padding:10px 12px 12px;max-height:min(60vh,520px);overflow:auto}
 :where(.bt-island-panel-foot){display:flex;align-items:center;justify-content:space-between;gap:8px;min-height:40px;padding:6px 12px;border-top:.5px solid var(--bt-line);box-sizing:border-box}
 :where(.bt-island-pager){display:inline-flex;align-items:center;gap:4px;flex:none}
@@ -256,5 +324,5 @@ export const ISLAND_CSS = `
 :where(.bt-cgoal-island-btn:disabled){opacity:.4;cursor:default}
 :where(.bt-cgoal-island-btn:focus-visible){outline:2px solid var(--bt-accent);outline-offset:-2px}
 :where(.bt-cgoal-island-btn svg){width:13px;height:13px}
-@media (prefers-reduced-motion:reduce){:where(.bt-island-panel){animation:none}:where(.bt-island-page-btn,.bt-island-page-dot){transition:none}}
+@media (prefers-reduced-motion:reduce){:where(.bt-island-panel){animation:none}:where(.bt-island-slot,.bt-island-page-btn,.bt-island-page-dot){transition:none}}
 `

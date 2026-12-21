@@ -7,7 +7,8 @@ import { after, test } from 'node:test'
 import { apply } from '../index.js'
 import { RelayTransport, RpcClient, SecureTransport, deviceIdFor, generateKeyPair, parsePairingUri, randomToken } from '../link.js'
 import { startRelayServer } from '../../link/server/server.ts'
-import { fakeContext } from './fake-ctx.js'
+import { fakeAttachments, fakeContext } from './fake-ctx.js'
+import { PNG } from 'pngjs'
 import { makeFakeTailscale, rejectServeWrites } from './fake-tailscale.js'
 import { BROWSER_ALLOWED, DEFAULT_SERVER, install as installPhone, remoteAccessError, resolveRelayCloudIssuer } from '../src/host/phone.js'
 import { COMPUTER_ONLY_ENDPOINTS, COMPUTER_ONLY_PREFIXES, TEAM_COMPUTER_PREFIX_EXCEPTIONS, TEAM_ENDPOINTS, isClassifiedEndpoint, isComputerOnlyEndpoint, isTeamEndpoint } from '../src/shared/remote-endpoints.js'
@@ -23,7 +24,9 @@ const TEAM = {
   questions: {},
 }
 
-const server = await startRelayServer()
+// Every test pairs fresh devices off one shared loopback Server; the per-address
+// registration cap exists for the public relay, not for a test file's own pairings.
+const server = await startRelayServer({ maxNewDevicesPerHour: 1000 })
 after(() => server.close())
 
 function open(home) {
@@ -266,7 +269,7 @@ test('the host enforces a default-deny browser allowlist across every channel ro
     ...gatedRoutes,
     'connector-add', 'connector-remove', 'connector-set', 'connector-import', 'connector-import-scan', 'connector-cancel',
     'secret-encrypt', 'secret-decrypt', 'secret-unlock', 'secret-store',
-    'provider-models', 'provider-save', 'provider-detail', 'provider-add', 'provider-key', 'provider-remove',
+    'provider-models', 'provider-save', 'provider-detail', 'provider-add', 'provider-key', 'provider-remove', 'provider-test',
     'im-add', 'im-update', 'im-remove', 'im-pair', 'im-unpair', 'im-chat', 'im-retry', 'im-login-start', 'im-login-wait',
     'local-agents', 'local-agent-models', 'local-agent-quota', 'local-agent-quotas', 'local-agent-refresh', 'local-agent-add', 'local-agent-update', 'local-agent-remove',
     'mail-account-add', 'mail-account-remove', 'mail-rule-set', 'mail-send-answer', 'mail-sign-in-code',
@@ -627,6 +630,261 @@ test('paired phones and browsers cannot opt into IM-only Antigravity artifacts (
     assert.equal(result.error?.message, 'Image outside workspace', key)
     await client.close()
   }
+})
+
+test('paired phones and browsers transfer images and files over binary relay + DSBB without base64', async (t) => {
+  const relay = await startRelayServer()
+  const root = mkdtempSync(join(tmpdir(), 'dsb-phone-media-e2e-'))
+  const home = join(root, 'home')
+  const workDir = join(root, 'work')
+  mkdirSync(home)
+  mkdirSync(workDir)
+  // Valid 4x4 PNG for workspace markdown-image preview and upload tests.
+  const png = new PNG({ width: 4, height: 4 })
+  for (let i = 0; i < png.data.length; i += 4) {
+    png.data[i] = 40; png.data[i + 1] = 120; png.data[i + 2] = 220; png.data[i + 3] = 255
+  }
+  const pngBytes = PNG.sync.write(png)
+  writeFileSync(join(workDir, 'chart.png'), pngBytes)
+  writeFileSync(join(home, 'state.json'), JSON.stringify({
+    ...TEAM,
+    bots: { m1: { ...TEAM.bots.m1, workDir } },
+  }))
+
+  const attachments = fakeAttachments()
+  const uploadedReceipts = new Map()
+  const fileUploads = {
+    async uploadStream({ name, data }) {
+      const chunks = []
+      for await (const chunk of data) chunks.push(Buffer.from(chunk))
+      const saved = await attachments.saveFile({ data: Buffer.concat(chunks), name })
+      const receiptId = `rcpt-${uploadedReceipts.size + 1}`
+      uploadedReceipts.set(receiptId, saved)
+      return { receiptId }
+    },
+  }
+  const prompts = []
+  const sessionEvents = new Map()
+  const ctx = fakeContext({ services: { attachments, fileUploads } })
+  ctx.workspaceRegistry = { get: () => undefined, list: () => [] }
+  ctx.sessionController = {
+    prompt: async (request) => {
+      prompts.push(request)
+      const list = sessionEvents.get(request.sessionId) ?? []
+      const materialized = await Promise.all((request.content ?? []).map(async (block) => {
+        if (block?.type === 'file' && uploadedReceipts.has(block.receiptId)) {
+          return { type: 'file', attachment: uploadedReceipts.get(block.receiptId) }
+        }
+        if (block?.type === 'image' && typeof block.data === 'string') {
+          const ref = await attachments.saveImage({
+            data: Buffer.from(block.data, 'base64'),
+            mediaType: block.mediaType ?? 'image/png',
+            width: 4,
+            height: 4,
+          })
+          return { type: 'image', attachment: ref }
+        }
+        return block
+      }))
+      list.push({ type: 'user/message', seq: list.length + 1, data: { id: `u-${list.length + 1}`, content: materialized, source: { kind: 'user', rpcId: request.requestId } } })
+      sessionEvents.set(request.sessionId, list)
+      return { accepted: true }
+    },
+    page: async ({ address, beforeSeq, maxMessages }) => {
+      const all = (sessionEvents.get(address.sessionId) ?? []).filter(event => beforeSeq === undefined || event.seq < beforeSeq)
+      const events = maxMessages === undefined ? all : all.slice(-maxMessages)
+      return { records: events.map(event => ({ event })), hasMore: events.length < all.length }
+    },
+  }
+  ctx.sessions = { get: (id) => ({ id, snapshotEvents: () => [...(sessionEvents.get(id) ?? [])] }), flush: async () => true }
+  const register = ctx.connection.fetch.register
+  ctx.connection.fetch.register = (route) => { ctx.route = route; return register(route) }
+  apply(ctx, { home, github: false })
+  const call = async (endpoint, payload) => (await (await ctx.route.fetch(new Request('http://localhost/api/bot', { method: 'POST', body: JSON.stringify({ endpoint, payload }) }))).json())
+  t.after(async () => { await ctx.dispose(); await relay.close(); rmSync(root, { recursive: true, force: true, maxRetries: 5 }) })
+
+  await call('phone-set', { server: relay.url, on: true })
+  await until(() => call('state', {}), state => state.value.phone.status === 'online')
+
+  for (const key of ['uri', 'browserUri']) {
+    const paired = await call('phone-pair', {})
+    const offer = parsePairingUri(paired.value.pairing[key])
+    const { client } = phone(offer, { pairingCode: offer.code, name: key === 'uri' ? 'Phone' : 'Web' })
+    await client.connect()
+    assert.equal(client.supportsBinary(), true, `${key} should negotiate binary RPC + binary relay`)
+
+    const hello = await client.rpc('bot', { endpoint: 'hello', payload: {} })
+    assert.equal(hello.ok, true)
+    for (const cap of ['send-images', 'send-files', 'stage-upload-chunks', 'markdown-image-preview']) {
+      assert.ok(hello.value.capabilities.includes(cap), `${key} hello missing capability ${cap}`)
+    }
+
+    // 1. Multi-chunk binary file upload + 1-RTT binary image upload -> send.
+    const chunkA = Uint8Array.from({ length: 256 * 1024 }, (_, i) => (i * 11) & 0xff)
+    const chunkB = Uint8Array.from({ length: 12_345 }, (_, i) => (i * 5 + 9) & 0xff)
+    const totalFileBytes = chunkA.byteLength + chunkB.byteLength
+    const started = await client.rpcBinary('bot', {
+      endpoint: 'stage-upload-start',
+      payload: { kind: 'file', name: `bundle-${key}.bin`, size: totalFileBytes },
+    }, chunkA)
+    assert.equal(started.result.ok, true, `${key} stage-upload-start failed: ${JSON.stringify(started.result)}`)
+    assert.equal(started.result.value.done, false)
+
+    const finished = await client.rpcBinary('bot', {
+      endpoint: 'stage-upload-chunk',
+      payload: { uploadId: started.result.value.uploadId, offset: chunkA.byteLength, final: true },
+    }, chunkB)
+    assert.equal(finished.result.ok, true)
+    assert.equal(finished.result.value.done, true)
+
+    const stagedImg = await client.rpcBinary('bot', {
+      endpoint: 'stage-upload-start',
+      payload: { kind: 'image', mediaType: 'image/png', name: 'snap.png', size: pngBytes.length, final: true },
+    }, new Uint8Array(pngBytes))
+    assert.equal(stagedImg.result.ok, true)
+    assert.equal(stagedImg.result.value.done, true)
+
+    const sent = await client.rpc('bot', {
+      endpoint: 'send',
+      payload: { sessionId: 'm1', text: `media from ${key}`, files: [finished.result.value.id], images: [stagedImg.result.value.id] },
+    })
+    assert.equal(sent.ok, true, `${key} send failed: ${JSON.stringify(sent)}`)
+
+    const lastPrompt = prompts.at(-1)
+    const fileBlock = lastPrompt.content.find(b => b.type === 'file')
+    assert.ok(fileBlock?.receiptId, `${key} should attach file block with receiptId`)
+    const savedRef = uploadedReceipts.get(fileBlock.receiptId)
+    assert.ok(savedRef, `${key} receipt should resolve to saved attachment`)
+    const savedFile = attachments.files.get(savedRef.attachmentId)
+    assert.equal(savedFile.length, totalFileBytes)
+    assert.deepEqual(savedFile.subarray(0, chunkA.byteLength), Buffer.from(chunkA))
+    assert.deepEqual(savedFile.subarray(chunkA.byteLength), Buffer.from(chunkB))
+
+    // 2. Binary file-download (zero base64).
+    const downloaded = await client.rpcBinary('bot', {
+      endpoint: 'file-download',
+      payload: { attachmentId: savedRef.attachmentId, sessionId: 'm1', offset: 0, binary: true },
+    })
+    assert.equal(downloaded.result.ok, true)
+    assert.equal(downloaded.result.value.bytes, undefined, 'binary file-download must omit base64 bytes')
+    assert.ok(downloaded.binary instanceof Uint8Array && downloaded.binary.byteLength > 0)
+    assert.deepEqual(Buffer.from(downloaded.binary), savedFile.subarray(0, downloaded.binary.byteLength))
+
+    // 3. Binary chat image endpoint (zero base64).
+    const imgEvent = sessionEvents.get('m1').at(-1)
+    const imgAttachmentId = imgEvent.data.content.find(b => b.type === 'image')?.attachment?.attachmentId
+    assert.ok(imgAttachmentId, `${key} should materialize image attachment`)
+    const fetchedImg = await client.rpcBinary('bot', {
+      endpoint: 'image',
+      payload: { sessionId: 'm1', attachmentId: imgAttachmentId, preview: true, binary: true },
+    })
+    assert.equal(fetchedImg.result.ok, true, `${key} image failed: ${JSON.stringify(fetchedImg.result)}`)
+    assert.equal(fetchedImg.result.value.data, undefined, 'binary image must omit base64 data')
+    assert.ok(fetchedImg.binary instanceof Uint8Array && fetchedImg.binary.byteLength > 0)
+
+    // 4. Binary markdown-image with preview: true (zero base64).
+    const mdImg = await client.rpcBinary('bot', {
+      endpoint: 'markdown-image',
+      payload: { sessionId: 'm1', path: 'chart.png', preview: true, binary: true },
+    })
+    assert.equal(mdImg.result.ok, true, `${key} markdown-image failed: ${JSON.stringify(mdImg.result)}`)
+    assert.equal(mdImg.result.value.bytes, undefined, 'binary markdown-image must omit base64 bytes')
+    assert.ok(mdImg.binary instanceof Uint8Array && mdImg.binary.byteLength > 0)
+
+    // 5. Full-resolution >4 MiB markdown image streams in 512 KiB chunks over the 4 MiB tunnel without dropping it.
+    if (key === 'uri') {
+      const bigBytes = Buffer.alloc(5 * 1024 * 1024, 0x42)
+      pngBytes.copy(bigBytes, 0)
+      writeFileSync(join(workDir, 'huge.png'), bigBytes)
+      const assembled = []
+      let first = await client.rpcBinary('bot', {
+        endpoint: 'markdown-image',
+        payload: { sessionId: 'm1', path: 'huge.png', preview: false, binary: true, chunkable: true },
+      })
+      assert.equal(first.result.ok, true)
+      assert.equal(first.result.value.done, false)
+      assert.equal(first.result.value.bytes, undefined)
+      assert.ok(first.binary instanceof Uint8Array && first.binary.byteLength > 0)
+      assembled.push(Buffer.from(first.binary))
+      let offset = first.result.value.nextOffset
+      const version = first.result.value.rev
+      while (offset < bigBytes.length) {
+        const next = await client.rpcBinary('bot', {
+          endpoint: 'markdown-image',
+          payload: { sessionId: 'm1', path: 'huge.png', preview: false, binary: true, offset, version },
+        })
+        assert.equal(next.result.ok, true)
+        assert.equal(next.result.value.bytes, undefined)
+        assembled.push(Buffer.from(next.binary))
+        offset = next.result.value.nextOffset
+        if (next.result.value.done) break
+      }
+      assert.deepEqual(Buffer.concat(assembled), bigBytes)
+    }
+
+    await client.close()
+  }
+})
+
+test('a phone reconnecting mid-stream replays the in-flight reply baseline', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'dsb-stream-replay-'))
+  const ctx = fakeContext()
+  let tap
+  let replay
+  const rt = {
+    home,
+    ctx,
+    state: { revision: 0 },
+    load: async () => {},
+    readOnly: () => undefined,
+    feedTap: listener => { tap = listener; return () => { tap = undefined } },
+    replayFeed: listener => { replay = listener },
+  }
+  installPhone(rt)
+  rt.phoneServe(async () => ({ ok: true, value: { revision: 0 } }))
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) })
+  await rt.phoneEndpoint('phone-set', { server: server.url, on: true })
+  await until(async () => rt.phoneView(), view => view.status === 'online')
+
+  const paired = await rt.phoneEndpoint('phone-pair', {})
+  const offer = parsePairingUri(paired.pairing.uri)
+  const first = phone(offer, { pairingCode: offer.code, name: 'Pixel' })
+  await first.client.connect()
+  await until(async () => tap, callback => typeof callback === 'function')
+
+  // The turn starts while the phone is connected: it sees the live frames.
+  const firstEvents = []
+  const offFirst = first.client.onEvent(event => firstEvents.push(event))
+  tap('stream', { botId: 'm1', sessionId: 'm1c', attemptId: 'a1', phase: 'start' })
+  tap('stream', { botId: 'm1', sessionId: 'm1c', attemptId: 'a1', text: 'Hel' })
+  await until(async () => firstEvents.length >= 2, Boolean)
+  offFirst()
+  await first.client.close()
+
+  // The link drops mid-reply: everything streamed meanwhile is invisible to the phone.
+  tap('stream', { botId: 'm1', sessionId: 'm1c', attemptId: 'a1', text: 'lo, ' })
+
+  // Reconnecting replays the accumulated reply, so the phone sees the whole text so far.
+  const second = phone(offer, { name: 'Pixel' }, first.keys, first.token)
+  const events = []
+  const offSecond = second.client.onEvent(event => events.push(event))
+  await second.client.connect()
+  const replayed = []
+  if (typeof replay === 'function') {
+    replay('hello', { revision: 0 })
+    replay('stream', { botId: 'm1', sessionId: 'm1c', attemptId: 'a1', phase: 'start' })
+    replay('stream', { botId: 'm1', sessionId: 'm1c', attemptId: 'a1', text: 'Hel' })
+    replay('stream', { botId: 'm1', sessionId: 'm1c', attemptId: 'a1', text: 'lo, ' })
+    replayed.push('done')
+  }
+  assert.equal(replayed.length, 1, 'the link must invite a feed replay when a device connects')
+  await until(async () => events.filter(entry => entry.event === 'stream').length >= 3, Boolean)
+  const streams = events.filter(entry => entry.event === 'stream')
+  assert.deepEqual(streams[0].data, { botId: 'm1', sessionId: 'm1c', attemptId: 'a1', phase: 'start' })
+  assert.deepEqual(streams[1].data.text, 'Hel')
+  assert.deepEqual(streams[2].data.text, 'lo, ')
+  offSecond()
+  await second.client.close()
 })
 
 // Minimal harness around install() for Tailscale Serve persistence tests: the phone

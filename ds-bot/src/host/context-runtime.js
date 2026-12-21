@@ -347,11 +347,10 @@ export function install(rt) {
     return false
   }
 
-  const snapshotSettingsProviders = (described = describeSettingsSections()) => {
+  const snapshotSettingsProviders = (described = describeSettingsSections(), rawInherited = rawPiAiInheritedOf()) => {
     if (!Array.isArray(described)) return { hasSettings: false, piAi: new Map(), deepseek: undefined }
     const piAi = new Map()
     const piAiSection = piAiSectionOf(described)
-    const rawInherited = rawPiAiInheritedOf()
     if (piAiSection && typeof piAiSection === 'object') {
       const names = new Set([
         ...Object.keys(piAiSection.value?.providers ?? {}),
@@ -378,9 +377,9 @@ export function install(rt) {
     return { hasSettings: true, piAi, deepseek }
   }
 
-  const rememberSettingsSnapshot = (provider) => {
+  const rememberSettingsSnapshot = (provider, described, rawInherited) => {
     if (typeof provider !== 'string' || provider === '') return
-    const snap = snapshotSettingsProviders()
+    const snap = snapshotSettingsProviders(described, rawInherited)
     if (!snap.hasSettings) return
     if (snap.piAi.has(provider)) {
       if (!providerSnapshots.has(provider)) providerSnapshots.set(provider, snap.piAi.get(provider))
@@ -392,18 +391,17 @@ export function install(rt) {
     }
   }
 
-  const providerFingerprint = (provider, model, route) => {
+  const providerFingerprint = (provider, model, route, described = describeSettingsSections(), rawInherited = undefined) => {
     const parts = []
     if (typeof route?.baseURL === 'string' && route.baseURL !== '') parts.push(`route:${route.baseURL}`)
-    const described = describeSettingsSections()
     if (Array.isArray(described)) {
       const piAiSection = piAiSectionOf(described)
       const piAi = piAiSection?.value?.providers?.[provider]
       const piAiUser = piAiSection?.user?.providers?.[provider]
       const piAiBase = piAiSection?.base?.providers?.[provider]
       if (piAi && typeof piAi === 'object') {
-        const rawInherited = rawPiAiInheritedOf()
-        const explicitBaseDefaultWindow = allowExplicitBaseDefaultWindow(provider, piAiBase, rawInherited)
+        const inherited = rawInherited !== undefined ? rawInherited : rawPiAiInheritedOf()
+        const explicitBaseDefaultWindow = allowExplicitBaseDefaultWindow(provider, piAiBase, inherited)
           ? (piAiBase?.defaultContextWindow ?? null)
           : null
         const entry = Array.isArray(piAi.models) ? piAi.models.find(m => (typeof m === 'string' ? m : m?.id) === model) : undefined
@@ -440,10 +438,12 @@ export function install(rt) {
 
   function captureRouteEpoch(route) {
     if (!route?.provider || !route?.model) return undefined
-    rememberSettingsSnapshot(route.provider)
+    const described = describeSettingsSections()
+    const rawInherited = rawPiAiInheritedOf()
+    rememberSettingsSnapshot(route.provider, described, rawInherited)
     return {
       generation: routeGenerationOf(route.provider, route.model),
-      fingerprint: providerFingerprint(route.provider, route.model, route),
+      fingerprint: providerFingerprint(route.provider, route.model, route, described, rawInherited),
     }
   }
 

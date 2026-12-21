@@ -54,8 +54,6 @@ const DSH_SLOT_HOOK_REASONS = {
 
 const DESKTOP_HOOK_ALLOWLIST = {
   ...DSH_SLOT_HOOK_REASONS,
-  useFrame: 'Supplied by app/ui/src/app.js as useOwnFrame rather than createTeam().hooks.',
-  useSidebarPref: 'Supplied by app/ui/src/app.js as useOwnSidebarPref rather than createTeam().hooks.',
   useSettingsShellHeld: 'Plugin-only DSH SettingsShell seat state; desktop renders SettingsDialog directly in Overlays.',
   useDisclosure: 'Local prop passed by ToolCallCard to built-in tool views, not a team store hook.',
   useAccount: 'Injected by SignInHost (model-menu.js) from signInEntry().inject().hooks.account into DesktopDeepSeekSignInModal, not a team store hook.',
@@ -342,6 +340,21 @@ async function createDesktopHarness({ callHandler, storageData = {}, dshUpdates 
   }
   let emitFeed = () => {}
   const calls = []
+  const winListeners = new Map()
+  const fakeWindow = {
+    innerWidth: 1280,
+    innerHeight: 800,
+    location: { origin: 'http://127.0.0.1:4123' },
+    addEventListener: (name, fn) => {
+      let set = winListeners.get(name)
+      if (!set) { set = new Set(); winListeners.set(name, set) }
+      set.add(fn)
+    },
+    removeEventListener: (name, fn) => { winListeners.get(name)?.delete(fn) },
+    dispatchEvent: (event) => {
+      for (const fn of [...(winListeners.get(event.type) ?? [])]) fn(event)
+    },
+  }
   const sandbox = {
     module: mod,
     exports: mod.exports,
@@ -363,13 +376,7 @@ async function createDesktopHarness({ callHandler, storageData = {}, dshUpdates 
     },
     __vcSetFeed: (cb) => { emitFeed = cb },
     localStorage: storage,
-    window: {
-      innerWidth: 1280,
-      innerHeight: 800,
-      location: { origin: 'http://127.0.0.1:4123' },
-      addEventListener: () => {},
-      removeEventListener: () => {},
-    },
+    window: fakeWindow,
     document: { hidden: false, body: { hasAttribute: () => false }, addEventListener: () => {}, removeEventListener: () => {} },
     navigator: { platform: 'MacIntel', userAgent: '' },
     dsBotApp: {
@@ -415,6 +422,12 @@ async function createDesktopHarness({ callHandler, storageData = {}, dshUpdates 
     team,
     calls,
     kv,
+    window: fakeWindow,
+    resizeViewport: (width, height = 800) => {
+      fakeWindow.innerWidth = width
+      fakeWindow.innerHeight = height
+      fakeWindow.dispatchEvent({ type: 'resize' })
+    },
     emitFeed: (event, data) => emitFeed(event, data),
     publishDesktopAccountState: mod.exports.publishDesktopAccountState,
     subscribeDesktopAccountState: mod.exports.subscribeDesktopAccountState,
@@ -651,6 +664,177 @@ test('view contract: desktop and plugin faces supply every action and hook used 
     provided: pluginFace.hooks,
     allowlist: PLUGIN_HOOK_ALLOWLIST,
   })
+})
+
+function extractObjectLiteralKeys(objExpr, label, externalSpreadMap) {
+  assert.equal(objExpr?.type, 'ObjectExpression', `${label}: assembleTeamActions extra must be an object literal`)
+  const keys = new Set()
+  for (const prop of objExpr.properties) {
+    if (prop.type === 'SpreadElement') {
+      const arg = prop.argument
+      const spreadName = arg?.type === 'MemberExpression' && !arg.computed && arg.object?.type === 'Identifier' && arg.property?.type === 'Identifier'
+        ? `${arg.object.name}.${arg.property.name}`
+        : (arg?.type === 'Identifier' ? arg.name : null)
+      const resolved = spreadName && externalSpreadMap?.get(spreadName)
+      assert.ok(resolved, `${label}: unresolvable spread "...${spreadName ?? 'expr'}" inside assembleTeamActions extra`)
+      for (const k of resolved) keys.add(k)
+      continue
+    }
+    assert.equal(prop.type, 'Property', `${label}: unsupported property node in assembleTeamActions extra`)
+    assert.equal(prop.computed, false, `${label}: computed property keys are forbidden in assembleTeamActions extra`)
+    const name = prop.key?.type === 'Identifier' ? prop.key.name : (prop.key?.type === 'Literal' ? String(prop.key.value) : null)
+    assert.ok(name, `${label}: unreadable key in assembleTeamActions extra`)
+    keys.add(name)
+  }
+  return keys
+}
+
+function collectNamedObjectKeys(source, varName, label) {
+  const ast = acorn.parse(source, { ecmaVersion: 'latest', sourceType: 'module', locations: true })
+  let found = null
+  walkAst(ast, (node) => {
+    if (node.type === 'VariableDeclarator' && node.id?.type === 'Identifier' && node.id.name === varName && node.init?.type === 'ObjectExpression') {
+      found = extractObjectLiteralKeys(node.init, `${label}:${varName}`, null)
+    }
+  })
+  assert.ok(found, `${label}: expected object literal "${varName}"`)
+  return found
+}
+
+function isCallNamed(node, fnName) {
+  if (node?.type !== 'CallExpression') return false
+  if (node.callee?.type === 'Identifier') return node.callee.name === fnName
+  if (node.callee?.type === 'MemberExpression' && !node.callee.computed && node.callee.property?.type === 'Identifier') {
+    return node.callee.property.name === fnName
+  }
+  return false
+}
+
+function assertAdapterBoundary({ source, label, externalSpreadMap = null, sharedViewActions, oppositeAllowlist }) {
+  const ast = acorn.parse(source, { ecmaVersion: 'latest', sourceType: 'module', locations: true })
+  const assembleCalls = []
+  walkAst(ast, (node) => {
+    if (isCallNamed(node, 'assembleTeamActions')) assembleCalls.push(node)
+    if (isCallNamed(node, 'teamActions')) {
+      assert.fail(`${label}:${node.loc.start.line} must not invoke raw teamActions() directly outside team-core`)
+    }
+    if (node.type === 'AssignmentExpression' && node.left?.type === 'MemberExpression' && node.left.object?.type === 'Identifier' && node.left.object.name === 'actions') {
+      assert.fail(`${label}:${node.loc.start.line} must not mutate actions.* directly`)
+    }
+    if (
+      node.type === 'CallExpression'
+      && node.callee?.type === 'MemberExpression'
+      && !node.callee.computed
+      && node.callee.object?.type === 'Identifier'
+      && node.callee.object.name === 'Object'
+      && node.callee.property?.type === 'Identifier'
+      && node.callee.property.name === 'assign'
+      && node.arguments?.[0]
+      && ((node.arguments[0].type === 'Identifier' && node.arguments[0].name === 'actions') || isCallNamed(node.arguments[0], 'assembleTeamActions'))
+    ) {
+      assert.fail(`${label}:${node.loc.start.line} must not mutate assembled actions via Object.assign`)
+    }
+    if (node.type === 'ObjectExpression') {
+      const spreadsAssembled = node.properties.some(prop => prop.type === 'SpreadElement' && isCallNamed(prop.argument, 'assembleTeamActions'))
+      if (spreadsAssembled && node.properties.length > 1) {
+        assert.fail(`${label}:${node.loc.start.line} must not wrap or override assembleTeamActions() via object spread`)
+      }
+    }
+  })
+
+  assert.equal(assembleCalls.length >= 1, true, `${label} must build its action surface through team-core assembleTeamActions()`)
+  for (const callNode of assembleCalls) {
+    const arg = callNode.arguments?.[0]
+    assert.equal(arg?.type, 'ObjectExpression', `${label}: assembleTeamActions() must receive an options object literal`)
+    const extraProp = arg.properties.find(prop => prop.type === 'Property' && !prop.computed && prop.key?.type === 'Identifier' && prop.key.name === 'extra')
+    if (!extraProp) continue
+    const extraKeys = extractObjectLiteralKeys(extraProp.value, label, externalSpreadMap)
+    const illegal = [...extraKeys].filter(key => sharedViewActions.has(key) && !Object.hasOwn(oppositeAllowlist, key))
+    assert.equal(
+      illegal.length,
+      0,
+      `${label} defines shared-view action(s) in assembleTeamActions extra: ${illegal.join(', ')}. Move them into team-core or declare a justified host-only allowlist entry.`,
+    )
+  }
+}
+
+test('team-core adapter boundary: AST guard blocks direct/extra/mutation/spread overrides of shared-view actions, and desktop exposes W8 classic adapter', async () => {
+  const clientFiles = walkJsFiles(CLIENT_DIR).filter((file) => {
+    const normalized = file.replace(/\\/g, '/')
+    return !normalized.endsWith('/index.js') && !normalized.includes('/locales/')
+  })
+  const sharedViewActions = collectReferences(clientFiles).actions
+
+  const pluginSrc = fs.readFileSync(path.join(CLIENT_DIR, 'index.js'), 'utf8')
+  const desktopSrc = fs.readFileSync(path.join(APP_UI_DIR, 'team.js'), 'utf8')
+  const classicSrc = fs.readFileSync(path.join(APP_UI_DIR, 'classic-adapter.js'), 'utf8')
+  const desktopSpreads = new Map([
+    ['classic.extraActions', collectNamedObjectKeys(classicSrc, 'sessionControlActions', 'app/ui/src/classic-adapter.js')],
+  ])
+
+  assertAdapterBoundary({
+    source: pluginSrc,
+    label: 'ds-bot/src/client/index.js',
+    sharedViewActions,
+    oppositeAllowlist: DESKTOP_ACTION_ALLOWLIST,
+  })
+  assertAdapterBoundary({
+    source: desktopSrc,
+    label: 'app/ui/src/team.js',
+    externalSpreadMap: desktopSpreads,
+    sharedViewActions,
+    oppositeAllowlist: PLUGIN_ACTION_ALLOWLIST,
+  })
+
+  // Negative violation tests: each bypass attempt MUST be caught by the AST guard.
+  assert.throws(() => assertAdapterBoundary({
+    source: `const actions = assembleTeamActions({ host: {}, extra: { openSettings: () => {} } })`,
+    label: 'desktop-extra-violation',
+    sharedViewActions,
+    oppositeAllowlist: PLUGIN_ACTION_ALLOWLIST,
+  }), /openSettings/)
+
+  assert.throws(() => assertAdapterBoundary({
+    source: `const actions = assembleTeamActions({ host: {}, extra: { toggleDetails: () => {} } })`,
+    label: 'plugin-extra-violation',
+    sharedViewActions,
+    oppositeAllowlist: DESKTOP_ACTION_ALLOWLIST,
+  }), /toggleDetails/)
+
+  assert.throws(() => assertAdapterBoundary({
+    source: `const actions = assembleTeamActions({ host: {} }); Object.assign(actions, { openSettings: () => {} })`,
+    label: 'object-assign-violation',
+    sharedViewActions,
+    oppositeAllowlist: PLUGIN_ACTION_ALLOWLIST,
+  }), /Object\.assign/)
+
+  assert.throws(() => assertAdapterBoundary({
+    source: `const actions = { ...assembleTeamActions({ host: {} }), openSettings: () => {} }`,
+    label: 'spread-override-violation',
+    sharedViewActions,
+    oppositeAllowlist: PLUGIN_ACTION_ALLOWLIST,
+  }), /object spread/)
+
+  // Verify the W8 Classic Agent adapter interface is exposed cleanly on createTeam().classic.
+  const { team } = await createDesktopHarness()
+  assert.ok(team.classic && typeof team.classic === 'object', 'createTeam() must expose classic adapter for W8 (#2515)')
+  const requiredClassicMethods = [
+    'isAgentSession',
+    'latestAgentSession',
+    'noteShown',
+    'noteTeamSession',
+    'onHydrated',
+    'initialLandingSession',
+    'refreshClassicSessions',
+    'setSurface',
+    'openAgentSession',
+  ]
+  for (const name of requiredClassicMethods) {
+    assert.equal(typeof team.classic[name], 'function', `team.classic.${name} must be a function`)
+  }
+  assert.equal(typeof team.classic.actions.createClassicSession, 'function')
+  assert.equal(typeof team.classic.actions.sessionControls, 'function')
+  assert.equal(typeof team.classic.actions.steerSessionQueue, 'function')
 })
 
 test('desktop team keeps monotonic turnOutline across two voice rounds and serves closingReply', async () => {
@@ -1345,6 +1529,98 @@ test('duplicate or replayed feed confirm pops only once and never removes a subs
     assert.equal(pendingOf().length, 1)
     emitFeed('message', { sessionId: 'sess-a', item: { kind: 'user', text: 'bare 2', seq: 22, block: 0, time: 4100 } })
     assert.equal(pendingOf().length, 0)
+  } finally {
+    stop()
+  }
+})
+
+test('desktop createTeam().hooks.useFrame and useSidebarPref reactively track resize, leftDrawer, and Classic mode', async () => {
+  const { team, resizeViewport } = await createDesktopHarness()
+  const stop = team.start()
+  try {
+    assert.equal(team.hooks.useFrame(f => f.viewport), 1280)
+    assert.equal(team.hooks.useFrame(f => f.collapsedWidth), 0)
+
+    // Narrow viewport (<= 768) clamps viewport to <= 680 and maps sidebarPref via leftDrawer.
+    resizeViewport(640)
+    assert.equal(team.hooks.useFrame(f => f.viewport), 640)
+    assert.equal(team.hooks.useFrame(f => f.collapsedWidth), 0)
+    assert.equal(team.hooks.useSidebarPref(p => p), 'hidden')
+
+    team.actions.setLeftDrawer(true)
+    assert.equal(team.hooks.useFrame(f => f.collapsedWidth), 88)
+    assert.equal(team.hooks.useSidebarPref(p => p), 'open')
+
+    // Back to desktop width restores full viewport, collapsedWidth 0, and stored pref.
+    team.actions.setLeftDrawer(false)
+    resizeViewport(1100)
+    assert.equal(team.hooks.useFrame(f => f.viewport), 1100)
+    assert.equal(team.hooks.useFrame(f => f.collapsedWidth), 0)
+
+    // Classic mode ('agent') maps stored 'rail' pref to 'open' in useSidebarPref.
+    team.actions.setSidebarPref('rail')
+    assert.equal(team.hooks.useSidebarPref(p => p), 'rail')
+    await team.actions.setSurface('agent')
+    assert.equal(team.hooks.useSidebarPref(p => p), 'open')
+    await team.actions.setSurface('bot')
+    assert.equal(team.hooks.useSidebarPref(p => p), 'rail')
+  } finally {
+    stop()
+  }
+})
+
+test('desktop classic adapter archiveAgentSession and removeAgent clear retainedBy.mainView via clearShown', async () => {
+  let stateReply = {
+    revision: 1,
+    modelsKey: 'm1',
+    bots: [{ id: 'bot-a', sessionId: 'sess-a', name: 'Alpha' }],
+    rooms: [],
+    agents: [
+      { id: 'agent-1', name: 'Agent One', sessions: ['cs-1'] },
+      { id: 'agent-2', name: 'Agent Two', sessions: ['cs-2'] },
+    ],
+  }
+  const { team } = await createDesktopHarness({
+    callHandler: async (endpoint, body) => {
+      if (endpoint === 'state') return stateReply
+      if (endpoint === 'agent-archive') {
+        stateReply = {
+          ...stateReply,
+          revision: stateReply.revision + 1,
+          agents: stateReply.agents.map(a => (a.id === body.agentId ? { ...a, sessions: a.sessions.filter(s => s !== body.sessionId) } : a)),
+        }
+        return { ok: true }
+      }
+      if (endpoint === 'remove-agent') {
+        stateReply = {
+          ...stateReply,
+          revision: stateReply.revision + 1,
+          agents: stateReply.agents.filter(a => a.id !== body.agentId),
+        }
+        return { ok: true }
+      }
+      return {}
+    },
+  })
+  const stop = team.start()
+  try {
+    await new Promise(resolve => setImmediate(resolve))
+    await team.actions.setSurface('agent')
+    team.actions.openAgentSession('cs-1')
+    assert.equal(team.snapshots.shown(), 'cs-1')
+    assert.equal(team.snapshots.sessions().byId['cs-1']?.retainedBy?.mainView, 1)
+
+    await team.actions.archiveAgentSession('agent-1', 'cs-1')
+    assert.equal(team.snapshots.shown(), null)
+    assert.equal(team.snapshots.sessions().byId['cs-1']?.retainedBy?.mainView ?? 0, 0, 'archiveAgentSession must clear retainedBy.mainView')
+
+    team.actions.openAgentSession('cs-2')
+    assert.equal(team.snapshots.shown(), 'cs-2')
+    assert.equal(team.snapshots.sessions().byId['cs-2']?.retainedBy?.mainView, 1)
+
+    await team.actions.removeAgent('agent-2')
+    assert.equal(team.snapshots.shown(), null)
+    assert.equal(team.snapshots.sessions().byId['cs-2']?.retainedBy?.mainView ?? 0, 0, 'removeAgent must clear retainedBy.mainView')
   } finally {
     stop()
   }

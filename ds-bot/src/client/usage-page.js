@@ -9,6 +9,7 @@ import { dateLocale, language, t } from './i18n.js'
 import { PROVIDER_LOGO_CSS, ProviderLogo, matchProviderId } from './provider-logos.js'
 import { ownedPopups } from './popup-ownership.js'
 import { ESCAPE_PRIORITY, useEscape } from './overlay-hooks.js'
+import { Dialog } from './ui/dialog.js'
 import { SelectMenu } from './select-menu.js'
 import { DAY_MS, HOUR, HOUR_MS, MODEL, OWNER, RANGES, compact, dayKey, hourMs, mondayOf, percent, spanRange, summarize, tokensOf } from './usage-data.js'
 import { memo } from './memo.js'
@@ -453,7 +454,7 @@ function SpanPicker({ span, today, oldest, active, near, onPick, onClose }) {
     ['year', t('This year'), `${today.slice(0, 4)}-01-01`, today],
   ]
   const count = low === null ? 0 : Math.round((hourMs(high) - hourMs(low)) / DAY_MS) + 1
-  return h('div', { ref: box, className: 'bt-us-pick', role: 'dialog', 'aria-label': t('Custom range') },
+  return h(Dialog, { variant: 'anchored', local: true, dismiss: 'none', dialogRef: box, label: t('Custom range'), className: 'bt-us-pick' },
     h('div', { className: 'bt-us-pick-quick' },
       shortcuts.map(([id, label, from, to]) => h('button', {
         key: id, type: 'button', 'aria-pressed': span?.from === from && span?.to === to, onClick: () => onPick(from, to),

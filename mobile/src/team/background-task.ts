@@ -1,8 +1,15 @@
 import { AppState, Platform } from 'react-native'
 import { openPushEnvelope, parsePushEnvelope } from '../../../link/src/index.ts'
-import { callBot, openLink } from '../connection.ts'
+import { callBot, openLink, type TeamState } from '../connection.ts'
 import { listComputers, loadComputer, loadIdentity, readPrefs } from '../store.ts'
-import { setLang, t } from '../ui/i18n.ts'
+import { resolvedLang, setLang, t } from '../ui/i18n.ts'
+import {
+  emptyLiveActivitySnapshot,
+  reduceLiveActivity,
+  type LiveActivitySnapshot,
+} from './live-activity.ts'
+import { clearNativeLiveActivity, updateNativeLiveActivity } from './live-activity-native'
+import { mergeTeamState } from './mark-state.ts'
 import { createNoticeCursor, type NoticeCursorAnswer } from './notices.ts'
 import { loadNoticeCursor, saveNoticeCursor } from './notice-cursor-store.ts'
 import { deliverSystemNotice, isForegroundLinkOnline } from './notification-bridge.ts'
@@ -10,6 +17,7 @@ import { readNotifyPrefsFromRecord, type NoticeEntry } from './notifications.ts'
 import { onStopKeepalive, updateBackgroundStatusText } from './notifications-native'
 
 const DEMO = process.env.EXPO_PUBLIC_DSB_DEMO === '1'
+export const BG_LIVE_DEBOUNCE_MS = 800
 
 function isValidWsServerUrl(server: string | undefined): boolean {
   if (!server) return false
@@ -172,167 +180,316 @@ async function handleKeepalive(): Promise<void> {
   keepaliveAbort = controller
   const signal = controller.signal
 
-  while (!signal.aborted) {
-    if (DEMO || isForegroundLinkOnline() || AppState.currentState === 'active') break
-    const prefs = readNotifyPrefsFromRecord(await readPrefs().catch(() => ({} as Record<string, string>)))
-    if (signal.aborted || !prefs.enabled || prefs.bgMode !== 'instant') break
-    const [identity, computer] = await Promise.all([loadIdentity(), loadComputer()])
-    if (signal.aborted || computer === undefined || !isValidWsServerUrl(computer.server)) break
+  let bgLiveSnapshot: LiveActivitySnapshot = emptyLiveActivitySnapshot()
+  let bgLastLiveJson: string | null = null
+  let bgLivePosted = false
+  let bgHostId = ''
+  let bgLiveQueue: Promise<unknown> = Promise.resolve()
+  const enqueueBgLive = <T>(fn: () => Promise<T>): Promise<T> => {
+    const next = bgLiveQueue.then(fn, fn)
+    bgLiveQueue = next.then(() => {}, () => {})
+    return next
+  }
 
-    const cursor = createNoticeCursor()
-    const saved = await loadNoticeCursor(computer.hostDeviceId)
-    if (signal.aborted) break
-    if (saved !== null) {
-      cursor.connect({ boot: saved.boot, seq: saved.seq })
-    }
+  try {
+    while (!signal.aborted) {
+      if (DEMO || isForegroundLinkOnline() || AppState.currentState === 'active') break
+      const prefs = readNotifyPrefsFromRecord(await readPrefs().catch(() => ({} as Record<string, string>)))
+      if (signal.aborted || !prefs.enabled || prefs.bgMode !== 'instant') break
+      const [identity, computer] = await Promise.all([loadIdentity(), loadComputer()])
+      if (signal.aborted || computer === undefined || !isValidWsServerUrl(computer.server)) break
 
-    let client: Awaited<ReturnType<typeof openLink>> | undefined
-    let offClose: (() => void) | undefined
-    let offEvent: (() => void) | undefined
-    let onAbort: (() => void) | undefined
-    try {
-      await updateBackgroundStatusText(t('Connecting…'))
+      if (bgHostId !== computer.hostDeviceId) {
+        bgHostId = computer.hostDeviceId
+        bgLiveSnapshot = emptyLiveActivitySnapshot()
+        bgLastLiveJson = null
+      }
+
+      const cursor = createNoticeCursor()
+      const saved = await loadNoticeCursor(computer.hostDeviceId)
       if (signal.aborted) break
-      client = await openLink(computer, identity, undefined, { signal })
-
-      // Bind close, abort, and event listeners immediately after openLink() so an early
-      // socket drop or stopKeepalive signal during hello/notices can never leave await closed hung.
-      let resolveClosed!: () => void
-      const closed = new Promise<void>(resolve => { resolveClosed = resolve })
-      let socketClosed = false
-      const markClosed = () => {
-        if (socketClosed) return
-        socketClosed = true
-        resolveClosed()
-      }
-      onAbort = () => {
-        markClosed()
-        void client?.close().catch(() => {})
-      }
-      offClose = client.onClose(markClosed)
-      if (signal.aborted) {
-        onAbort()
-        break
-      }
-      signal.addEventListener('abort', onAbort, { once: true })
-
-      let catchingUp = true
-      let activeBoot = ''
-      const bufferedLive: NoticeEntry[] = []
-
-      const deliverLive = (entry: NoticeEntry) => {
-        if (!cursor.acceptLive(activeBoot, entry)) return
-        void deliverSystemNotice(entry, {
-          hostId: computer.hostDeviceId,
-          hostName: computer.name,
-          boot: activeBoot,
-          appActive: false,
-          dedupe: true,
-        })
+      if (saved !== null) {
+        cursor.connect({ boot: saved.boot, seq: saved.seq })
       }
 
-      offEvent = client.onEvent(({ event, data }: { event: string; data: unknown }) => {
-        if (signal.aborted || socketClosed || event !== 'notice') return
-        const entry = data as NoticeEntry
-        if (catchingUp) {
-          bufferedLive.push(entry)
-          return
+      let client: Awaited<ReturnType<typeof openLink>> | undefined
+      let offClose: (() => void) | undefined
+      let offEvent: (() => void) | undefined
+      let onAbort: (() => void) | undefined
+      let livePollTimer: ReturnType<typeof setTimeout> | null = null
+      let liveSettleTimer: ReturnType<typeof setTimeout> | null = null
+      const clearLiveTimers = () => {
+        if (livePollTimer !== null) {
+          clearTimeout(livePollTimer)
+          livePollTimer = null
         }
-        deliverLive(entry)
-      })
-
-      const hello = await callBot<{ api: number | null; boot: string; seq: number }>(client, 'hello', {})
-      if (signal.aborted || hello.api === null) break
-      if (!socketClosed) {
-        activeBoot = hello.boot
-        await updateBackgroundStatusText(computer.name ? t('Connected to {name}', { name: computer.name }) : t('Connected'))
-        if (signal.aborted) break
+        if (liveSettleTimer !== null) {
+          clearTimeout(liveSettleTimer)
+          liveSettleTimer = null
+        }
       }
+      try {
+        await updateBackgroundStatusText(t('Connecting…'))
+        if (signal.aborted) break
+        client = await openLink(computer, identity, undefined, { signal })
 
-      if (!socketClosed) {
-        if (saved === null) {
-          cursor.connect(hello)
-          await saveNoticeCursor(computer.hostDeviceId, hello.boot, hello.seq)
-          while (bufferedLive.length > 0 && !signal.aborted) {
-            const entry = bufferedLive.shift()!
-            if (!cursor.acceptLive(activeBoot, entry)) continue
-            await deliverSystemNotice(entry, {
-              hostId: computer.hostDeviceId,
-              hostName: computer.name,
-              boot: activeBoot,
-              appActive: false,
-              dedupe: true,
-            })
+        // Bind close, abort, and event listeners immediately after openLink() so an early
+        // socket drop or stopKeepalive signal during hello/notices can never leave await closed hung.
+        let resolveClosed!: () => void
+        const closed = new Promise<void>(resolve => { resolveClosed = resolve })
+        let socketClosed = false
+        const markClosed = () => {
+          if (socketClosed) return
+          socketClosed = true
+          resolveClosed()
+        }
+        onAbort = () => {
+          markClosed()
+          void client?.close().catch(() => {})
+        }
+        offClose = client.onClose(markClosed)
+        if (signal.aborted) {
+          onAbort()
+          break
+        }
+        signal.addEventListener('abort', onAbort, { once: true })
+
+        let catchingUp = true
+        let activeBoot = ''
+        const bufferedLive: NoticeEntry[] = []
+
+        let bgTeam: TeamState | null = null
+        let bgRevision = -1
+        let bgLiveKey: string | undefined
+        let statePolling = false
+        let statePollAgain = false
+
+        const pushBgLiveActivity = (force = false): Promise<void> => enqueueBgLive(async () => {
+          if (signal.aborted || socketClosed) return
+          const latestPrefs = readNotifyPrefsFromRecord(await readPrefs().catch(() => ({} as Record<string, string>)))
+          if (signal.aborted || socketClosed) return
+          if (!latestPrefs.enabled || !latestPrefs.liveActivity) {
+            if (bgLivePosted) {
+              bgLivePosted = false
+              bgLastLiveJson = null
+              bgLiveSnapshot = emptyLiveActivitySnapshot()
+              await clearNativeLiveActivity().catch(() => {})
+            }
+            return
           }
-          catchingUp = false
-        } else {
-          const answer = await callBot<NoticeCursorAnswer>(client, 'notices', { boot: saved.boot, since: saved.seq }).catch(() => null)
-          if (answer !== null && !signal.aborted) {
-            const { sameBoot } = cursor.connect(hello)
-            const nextBoot = typeof answer.boot === 'string' && answer.boot.length > 0 ? answer.boot : hello.boot
-            activeBoot = nextBoot
-            const list = Array.isArray(answer.notices) ? (answer.notices as NoticeEntry[]) : []
-            let completedBatch = true
-            for (const entry of list) {
-              if (signal.aborted) {
-                completedBatch = false
-                break
+          const result = reduceLiveActivity(bgTeam, {
+            hostId: computer.hostDeviceId,
+            prefs: latestPrefs,
+            locale: resolvedLang(),
+            isForeground: false,
+            activeChat: null,
+            prevSnapshot: bgLiveSnapshot,
+            nowMs: Date.now(),
+          })
+          bgLiveSnapshot = result.nextSnapshot
+          if (liveSettleTimer !== null) {
+            clearTimeout(liveSettleTimer)
+            liveSettleTimer = null
+          }
+          if (result.settleDelayMs !== undefined && result.settleDelayMs > 0) {
+            liveSettleTimer = setTimeout(() => {
+              liveSettleTimer = null
+              void pushBgLiveActivity()
+            }, result.settleDelayMs + 50)
+          }
+          const nextJson = JSON.stringify(result.payload)
+          if (!force && nextJson === bgLastLiveJson) return
+          bgLastLiveJson = nextJson
+          bgLivePosted = result.payload.active
+          const outgoing = force ? { ...result.payload, forceRefresh: true } : result.payload
+          await updateNativeLiveActivity(outgoing).catch(() => {})
+        })
+
+        const pollBgState = async (): Promise<void> => {
+          const activeClient = client
+          if (signal.aborted || socketClosed || activeClient === undefined) return
+          if (statePolling) {
+            statePollAgain = true
+            return
+          }
+          statePolling = true
+          try {
+            const latestPrefs = readNotifyPrefsFromRecord(await readPrefs().catch(() => ({} as Record<string, string>)))
+            if (signal.aborted || socketClosed || !latestPrefs.enabled || !latestPrefs.liveActivity) {
+              if (!latestPrefs.enabled || !latestPrefs.liveActivity) {
+                await pushBgLiveActivity()
               }
+              return
+            }
+            const next = await callBot<TeamState>(activeClient, 'state', {
+              since: bgRevision,
+              avatars: 'ref',
+              live: bgLiveKey,
+            }).catch(() => null)
+            if (signal.aborted || socketClosed || next === null || typeof next !== 'object') return
+            if (!Array.isArray(next.bots) && next.unchanged !== true) return
+            if (typeof next.revision === 'number' && next.revision >= bgRevision) {
+              bgRevision = next.revision
+            }
+            if (typeof next.liveKey === 'string') bgLiveKey = next.liveKey
+            bgTeam = mergeTeamState(bgTeam, next)
+            await pushBgLiveActivity()
+          } finally {
+            statePolling = false
+            if (statePollAgain && !signal.aborted && !socketClosed) {
+              statePollAgain = false
+              void pollBgState()
+            }
+          }
+        }
+
+        const scheduleBgStatePoll = (delayMs = BG_LIVE_DEBOUNCE_MS) => {
+          if (signal.aborted || socketClosed) return
+          if (livePollTimer !== null) return
+          livePollTimer = setTimeout(() => {
+            livePollTimer = null
+            void pollBgState()
+          }, delayMs)
+        }
+
+        const deliverLive = (entry: NoticeEntry) => {
+          if (!cursor.acceptLive(activeBoot, entry)) return
+          void deliverSystemNotice(entry, {
+            hostId: computer.hostDeviceId,
+            hostName: computer.name,
+            boot: activeBoot,
+            appActive: false,
+            dedupe: true,
+          })
+        }
+
+        offEvent = client.onEvent(({ event, data }: { event: string; data: unknown }) => {
+          if (signal.aborted || socketClosed) return
+          if (event === 'live' || event === 'revision') {
+            if (!catchingUp) scheduleBgStatePoll()
+            return
+          }
+          if (event !== 'notice') return
+          const entry = data as NoticeEntry
+          if (catchingUp) {
+            bufferedLive.push(entry)
+            return
+          }
+          deliverLive(entry)
+        })
+
+        const hello = await callBot<{ api: number | null; boot: string; seq: number }>(client, 'hello', {})
+        if (signal.aborted || hello.api === null) break
+        if (!socketClosed) {
+          activeBoot = hello.boot
+          await updateBackgroundStatusText(computer.name ? t('Connected to {name}', { name: computer.name }) : t('Connected'))
+          if (signal.aborted) break
+        }
+
+        if (!socketClosed) {
+          if (saved === null) {
+            cursor.connect(hello)
+            await saveNoticeCursor(computer.hostDeviceId, hello.boot, hello.seq)
+            while (bufferedLive.length > 0 && !signal.aborted) {
+              const entry = bufferedLive.shift()!
+              if (!cursor.acceptLive(activeBoot, entry)) continue
               await deliverSystemNotice(entry, {
                 hostId: computer.hostDeviceId,
                 hostName: computer.name,
-                boot: nextBoot,
+                boot: activeBoot,
                 appActive: false,
                 dedupe: true,
               })
             }
-            if (completedBatch && !signal.aborted) {
-              cursor.acceptCatchUp(hello.boot, sameBoot, answer)
-              const finalSeq = typeof answer.seq === 'number' ? answer.seq : hello.seq
-              await saveNoticeCursor(computer.hostDeviceId, nextBoot, finalSeq)
-              while (bufferedLive.length > 0 && !signal.aborted) {
-                const entry = bufferedLive.shift()!
-                if (!cursor.acceptLive(activeBoot, entry)) continue
+            catchingUp = false
+          } else {
+            const answer = await callBot<NoticeCursorAnswer>(client, 'notices', { boot: saved.boot, since: saved.seq }).catch(() => null)
+            if (answer !== null && !signal.aborted) {
+              const { sameBoot } = cursor.connect(hello)
+              const nextBoot = typeof answer.boot === 'string' && answer.boot.length > 0 ? answer.boot : hello.boot
+              activeBoot = nextBoot
+              const list = Array.isArray(answer.notices) ? (answer.notices as NoticeEntry[]) : []
+              let completedBatch = true
+              for (const entry of list) {
+                if (signal.aborted) {
+                  completedBatch = false
+                  break
+                }
                 await deliverSystemNotice(entry, {
                   hostId: computer.hostDeviceId,
                   hostName: computer.name,
-                  boot: activeBoot,
+                  boot: nextBoot,
                   appActive: false,
                   dedupe: true,
                 })
               }
-              catchingUp = false
+              if (completedBatch && !signal.aborted) {
+                cursor.acceptCatchUp(hello.boot, sameBoot, answer)
+                const finalSeq = typeof answer.seq === 'number' ? answer.seq : hello.seq
+                await saveNoticeCursor(computer.hostDeviceId, nextBoot, finalSeq)
+                while (bufferedLive.length > 0 && !signal.aborted) {
+                  const entry = bufferedLive.shift()!
+                  if (!cursor.acceptLive(activeBoot, entry)) continue
+                  await deliverSystemNotice(entry, {
+                    hostId: computer.hostDeviceId,
+                    hostName: computer.name,
+                    boot: activeBoot,
+                    appActive: false,
+                    dedupe: true,
+                  })
+                }
+                catchingUp = false
+              }
             }
           }
-        }
 
-        if (!signal.aborted && !socketClosed && !catchingUp) {
-          await closed
+          if (!signal.aborted && !socketClosed && !catchingUp) {
+            if (prefs.liveActivity) {
+              void pollBgState()
+            }
+            await closed
+          }
         }
+      } catch (failure) {
+        if ((failure as { code?: unknown })?.code === 'ANDROID_RELAY_TLS_REQUIRED') {
+          break
+        }
+        /* backoff before retry */
+      } finally {
+        clearLiveTimers()
+        if (onAbort !== undefined) signal.removeEventListener('abort', onAbort)
+        offClose?.()
+        offEvent?.()
+        await client?.close().catch(() => {})
+        await bgLiveQueue
       }
-    } catch {
-      /* backoff before retry */
-    } finally {
-      if (onAbort !== undefined) signal.removeEventListener('abort', onAbort)
-      offClose?.()
-      offEvent?.()
-      await client?.close().catch(() => {})
+
+      if (signal.aborted) break
+      await updateBackgroundStatusText(t('Reconnecting…'))
+      if (signal.aborted) break
+      await new Promise<void>(resolve => {
+        const done = () => {
+          clearTimeout(timer)
+          signal.removeEventListener('abort', done)
+          resolve()
+        }
+        const timer = setTimeout(done, 5_000)
+        signal.addEventListener('abort', done, { once: true })
+      })
     }
-
-    if (signal.aborted) break
-    await updateBackgroundStatusText(t('Reconnecting…'))
-    if (signal.aborted) break
-    await new Promise<void>(resolve => {
-      const done = () => {
-        clearTimeout(timer)
-        signal.removeEventListener('abort', done)
-        resolve()
+  } finally {
+    // Clear live island if keepalive exited permanently (e.g. disabled or unpaired),
+    // but leave it intact when handing off to the foreground UI.
+    await enqueueBgLive(async () => {
+      if (bgLivePosted && !isForegroundLinkOnline() && AppState.currentState !== 'active') {
+        bgLivePosted = false
+        bgLastLiveJson = null
+        bgLiveSnapshot = emptyLiveActivitySnapshot()
+        await clearNativeLiveActivity().catch(() => {})
       }
-      const timer = setTimeout(done, 5_000)
-      signal.addEventListener('abort', done, { once: true })
     })
+    if (keepaliveAbort === controller) keepaliveAbort = null
   }
-  if (keepaliveAbort === controller) keepaliveAbort = null
 }
 
 export async function runBackgroundTask(params: BackgroundTaskParams = {}): Promise<void> {

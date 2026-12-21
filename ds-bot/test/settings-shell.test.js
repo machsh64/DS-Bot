@@ -86,7 +86,7 @@ function dshShellDeclarations() {
   const stub = () => new Proxy(function () {}, { get: (_, key) => (key === 'then' ? undefined : key === Symbol.toPrimitive ? () => '' : stub()), apply: () => stub(), construct: () => stub() })
   const module = factory((name) => {
     if (name === 'react' || name === 'react/jsx-runtime') return react
-    if (name === '@deepseek-ai/dsh-client-store') {
+    if (name === '@deepseek-ai/dsh-client-store' || name === '@deepseek-ai/dsh-client-store/client') {
       // defineStore is real so the shell store behaves; the rest of the package stays a stub.
       return new Proxy({ defineStore: fakeDefineStore }, { get: (target, key) => (key in target ? target[key] : stub()) })
     }
@@ -114,7 +114,16 @@ function dshShellDeclarations() {
 
 // Slots a newer DSH's shell declares than the oldest DSH DS Bot runs on. Declaring one
 // an older shell lacks is harmless: nothing registers into it there.
-const NEWER_SLOTS = new Set(['settings.section.icon'])
+const NEWER_SLOTS = new Set([
+  'settings.section.icon',
+  'settings.notice',
+  'settings.general.group',
+  'settings.general.group.display.item',
+  'settings.general.group.interaction.item',
+  'settings.general.group.notifications.item',
+  'settings.general.group.data.item',
+  'settings.general.group.updates.item',
+])
 
 // Settings in Agent mode carries DS Bot's own rules only: the DSH page around it keeps its look.
 const styles = load(await bundle("export { botOwnCss, SHELL_CSS } from './src/client/styles.js'\nexport { DSH_SHELL_CSS } from './src/client/styles-dsh.js'"))
@@ -126,6 +135,26 @@ test('the seat declares every child slot DSH\'s own settings shell declares, ali
   const dsh = plain(dshShellDeclarations().children)
   for (const [name, spec] of Object.entries(dsh)) assert.deepEqual(ours[name], spec, name)
   assert.deepEqual(Object.keys(ours).filter(name => !(name in dsh) && !NEWER_SLOTS.has(name)), [])
+  for (const slot of ['settings.notice', 'settings.general.group', ...shell.GENERAL_ITEM_SLOTS]) {
+    assert.ok(ours[slot], `SETTINGS_CHILDREN must declare ${slot}`)
+  }
+})
+
+test('the settings trigger row keeps the host anchor third-party sidebar entries look for (#1238)', () => {
+  // A third-party sidebar entry ports itself into DSH's settings trigger row via
+  // `[class*="settingsArea"] [class*="triggerRow"]`. `triggerRow` came from
+  // ui-settings-general, which DS Bot's bundle patch turns off, so the row DS Bot draws
+  // in its place has to keep a class that still contains it or such an entry falls back
+  // to its standard place without saying anything.
+  assert.match(shell.SETTINGS_ROW_CLASS, /(^|\s)[^\s]*triggerRow[^\s]*(\s|$)/)
+  // It stays DS Bot's own row: the class our stylesheet targets is still there and the
+  // marker adds no rule of its own.
+  assert.match(shell.SETTINGS_ROW_CLASS, /(^|\s)bt-settings-row(\s|$)/)
+  assert.doesNotMatch(shell.SETTINGS_SHELL_CSS, /triggerRow/)
+  // The row itself uses that class, so the anchor is on the live DOM and not just declared.
+  const source = readFileSync(`${plugin}/src/client/settings-shell.js`, 'utf8')
+  assert.match(source, /className: SETTINGS_ROW_CLASS/)
+  assert.doesNotMatch(source, /className: 'bt-settings-row'/)
 })
 
 test('the bundle patch turns off the DSH settings shell row that dsh-web-app mounts', () => {
@@ -182,14 +211,31 @@ function settingsInstall({ dsh = false, ready = true } = {}) {
       rows.get(name).push(row)
       bump(name)
       for (const [child, spec] of Object.entries(children)) declare(child, spec)
-      return () => {
+      const off = () => {
+        if (!entries.has(id)) return
         entries.delete(id)
         const list = rows.get(name)
-        if (list) list.splice(list.indexOf(row), 1)
+        if (list) {
+          const at = list.indexOf(row)
+          if (at !== -1) list.splice(at, 1)
+        }
         bump(name)
-        for (const child of Object.keys(children)) declared.delete(child)
+        for (const child of Object.keys(children)) {
+          declared.delete(child)
+          for (const wait of waits) {
+            if (wait.name === child && wait.active) {
+              wait.active = false
+              const waitOff = wait.off
+              wait.off = undefined
+              waitOff?.()
+            }
+          }
+        }
       }
+      row.off = off
+      return off
     },
+    spec: name => declared.get(name),
     entries: name => [...(rows.get(name) ?? [])],
     getVersion: name => versions.get(name) ?? 0,
     subscribe(name, listener) {
@@ -867,7 +913,10 @@ test('the installer hands SettingsShell the hold through the seat\'s face', () =
 
 test('settings slot icons take precedence over legacy plugin nav decorators', () => {
   assert.match(styles.SHELL_CSS, /\.bt-settings-item:has\(>\.bt-settings-icon\)::before\{content:none!important\}/)
-  assert.match(styles.DSH_SHELL_CSS, /\.bt-settings-icon>\[data-slot="settings\.section\.icon"\]>svg\{display:block!important\}/)
+  assert.match(
+    styles.DSH_SHELL_CSS,
+    /\.bt-settings-icon>\[data-slot="settings\.section\.icon"\]>svg,\.bt-settings-icon>\[data-slot="settings\.section\.icon"\]>\[data-slot-item\]>svg\{display:block!important\}/,
+  )
 })
 
 test('the Agent-mode sheet keeps DS Bot\'s own rules and drops the shell overrides', () => {
@@ -900,4 +949,74 @@ test('in Agent mode, General offers the way back to Bot mode', () => {
   const [row] = walk(general.type(general.props), node => node.props?.label === 'Bot mode')
   walk(row, node => node.type === 'button' && textOf(node) === 'Switch')[0].props.onClick()
   assert.deepEqual(calls, ['bot'])
+})
+
+test('notifications and developer-tools survive 0.2.2 Bot->Agent mode switch and 0.3.0 late Agent-mode slot declaration', () => {
+  const makeRig = ({ ready }) => {
+    const rig = settingsInstall({ ready })
+    const configForms = {
+      developerTools: { enabled: shell.snapshotStore(false), setEnabled: async () => {} },
+      get: () => shell.snapshotStore({ value: { enabled: false } }),
+    }
+    const disposers = []
+    const ctx = {
+      slots: rig.slots,
+      get: () => undefined,
+      inject: (deps, fn) => {
+        if (deps.includes('configForms') && deps.length === 1) {
+          const scope = { configForms, effect: (ef) => { const off = ef(); disposers.push(off); return off } }
+          fn(scope)
+        }
+        return { dispose: () => { while (disposers.length) disposers.pop()?.() } }
+      },
+      effect: (fn) => { const off = fn(); return { dispose: off } },
+    }
+    const installed = shell.installSettingsShell(ctx, {
+      face: () => ({}), actions: rig.actions, ui: rig.ui, held: { set: () => {} },
+    })
+    return { ...rig, installed }
+  }
+
+  // Case 1: DSH 0.2.2 starts in Bot mode (SETTINGS_CHILDREN declares grouped slots, so slots.spec() sees them),
+  // then switches to native Agent mode where 0.2.2 only declares `settings.general.item`.
+  const r022 = makeRig({ ready: true })
+  assert.ok(r022.slots.spec('settings.general.group.notifications.item'), 'Bot mode declares 0.3.0 group slots')
+  assert.ok(r022.entries.has('settings.general.group.notifications.item:notifications'))
+  assert.ok(r022.entries.has('settings.general.item:notifications'))
+  assert.ok(r022.entries.has('settings.general.group.display.item:developer-tools'))
+  assert.ok(r022.entries.has('settings.general.item:developer-tools'))
+  // DS Bot shell ledger deduplicates both rows to one entry per id (preferring the grouped slot).
+  const seatEntry = r022.slots.entries('sidebar.settings')[0]
+  const deduped = seatEntry.options.inject().hooks.generalItems.getSnapshot()
+  assert.deepEqual(Array.from(deduped, row => `${row.id}@${row.slot}`), [
+    'notifications@settings.general.group.notifications.item',
+    'developer-tools@settings.general.group.display.item',
+  ])
+  // Unmount DS Bot's seat (simulating switch to 0.2.2 native Agent shell): all SETTINGS_CHILDREN
+  // and previously mounted rows tear down cleanly, then 0.2.2 declares only `settings.general.item`
+  // and both notifications and developer-tools re-mount once on the legacy slot.
+  seatEntry.off()
+  assert.equal(r022.entries.has('settings.general.group.notifications.item:notifications'), false)
+  assert.equal(r022.entries.has('settings.general.item:notifications'), false)
+  assert.equal(r022.entries.has('settings.general.group.display.item:developer-tools'), false)
+  assert.equal(r022.entries.has('settings.general.item:developer-tools'), false)
+  r022.declare('settings.general.item', { kind: 'list', scope: 'root' })
+  assert.deepEqual(
+    r022.slots.entries('settings.general.item').map(entry => entry.options.id).sort(),
+    ['developer-tools', 'notifications'],
+    '0.2.2 native Agent shell re-mounts both notifications and developer-tools once on settings.general.item',
+  )
+  assert.equal(r022.entries.has('settings.general.group.notifications.item:notifications'), false)
+  assert.equal(r022.entries.has('settings.general.group.display.item:developer-tools'), false)
+  r022.installed.dispose()
+
+  // Case 2: DSH 0.3.0 starts in Agent mode BEFORE ui-settings-general declares group slots (slots.spec() is initially undefined).
+  const r030 = makeRig({ ready: false })
+  assert.equal(r030.slots.spec('settings.general.group.notifications.item'), undefined)
+  r030.declare('settings.general.group.notifications.item', { kind: 'list', scope: 'root' })
+  r030.declare('settings.general.group.display.item', { kind: 'list', scope: 'root' })
+  assert.ok(r030.entries.has('settings.general.group.notifications.item:notifications'), '0.3.0 late declaration mounts notifications')
+  assert.ok(r030.entries.has('settings.general.group.display.item:developer-tools'), '0.3.0 late declaration mounts developer-tools')
+  assert.equal(r030.entries.has('settings.general.item:notifications'), false, '0.3.0 host without legacy slot does not mount duplicate')
+  r030.installed.dispose()
 })

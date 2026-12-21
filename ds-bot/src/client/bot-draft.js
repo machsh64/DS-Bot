@@ -19,7 +19,7 @@ export function startModel(roster) {
 
 // A chosen model is always sent: the host fixes it on the Bot at creation.
 // An omitted Agent preset inherits the team default; null opts out of inheritance.
-export function createPayload({ name, look, image, model, effort, brief, role, instructions, agentPreset, ownLook = false, sectionId }) {
+export function createPayload({ name, look, image, model, effort, brief, role, instructions, workDir, extraDirs, agentPreset, ownLook = false, sectionId }) {
   // An abot with no character of its own starts with its engine's badge.
   const badge = !image && !ownLook && isLocalRoute(model) ? agentAvatar(String(model).split('/')[0]) : undefined
   const payload = { name, color: look.color, avatar: image ? { shape: look.shape, image } : badge !== undefined ? { shape: look.shape, image: badge.image } : { shape: look.shape } }
@@ -30,6 +30,17 @@ export function createPayload({ name, look, image, model, effort, brief, role, i
   if (cleanRole) payload.role = cleanRole
   const cleanInstructions = String(instructions ?? '').trim()
   if (cleanInstructions) payload.instructions = cleanInstructions
+  const cleanWorkDir = String(workDir ?? '').trim()
+  if (cleanWorkDir) payload.workDir = cleanWorkDir
+  const seenExtras = new Set(cleanWorkDir ? [cleanWorkDir] : [])
+  const cleanExtraDirs = []
+  for (const dir of extraDirs ?? []) {
+    const clean = String(dir ?? '').trim()
+    if (!clean || seenExtras.has(clean)) continue
+    seenExtras.add(clean)
+    cleanExtraDirs.push(clean)
+  }
+  if (cleanExtraDirs.length > 0) payload.extraDirs = cleanExtraDirs
   if (agentPreset !== undefined) payload.agentPreset = agentPreset
   if (sectionId) payload.sectionId = sectionId
   return payload

@@ -11,7 +11,7 @@ const source = ts.transpileModule(readFileSync(new URL('../screens/manage.tsx', 
   compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX },
 }).outputText
 
-function screen(room: Record<string, unknown>, call = async (_name: string, _body: any): Promise<unknown> => ({}), runEffects = false) {
+function screen(room: Record<string, unknown>, call = async (_name: string, _body: any): Promise<unknown> => ({}), runEffects = false, live: { readOnly?: string | null } = {}) {
   const states: unknown[] = []
   const effects: (() => void)[] = []
   let mounted = false
@@ -33,7 +33,7 @@ function screen(room: Record<string, unknown>, call = async (_name: string, _bod
       useEffect: (effect: () => void) => { if (runEffects && !mounted) effects.push(effect) },
     },
     'react-native': { StyleSheet: { create: (styles: unknown) => styles }, Platform: { OS: 'android' } },
-    '../team/context.tsx': { useTeam: () => ({ team: { rooms: [room], bots: [] }, call }) },
+    '../team/context.tsx': { useTeam: () => ({ team: { rooms: [room], bots: [], readOnly: live.readOnly }, call }) },
     '../ui/tokens.ts': { useTheme: () => ({ p: {}, dark: false }), type: {}, radius: {}, shadow: () => ({}) },
     '../ui/i18n.ts': { t: (value: string) => value },
     '../ui/phrases.ts': { roomTitle },
@@ -324,4 +324,41 @@ test('folder listing errors clear on retry and stale failures are ignored', asyn
   replies[1].reject(new Error('Stale failure'))
   await new Promise(setImmediate)
   assert.equal(nodes(render('Folder', props)).some(node => node.props.children === 'Stale failure' || node.props.children === 'Pick a folder from Folders.'), false)
+})
+
+test('an open group folder page stops saving once the computer turns read-only', async () => {
+  const writes: unknown[] = []
+  let back = 0
+  const live: { readOnly?: string | null } = {}
+  const { render } = screen({}, async (name, body) => {
+    if (name === 'folders') return { folders: [] }
+    if (name === 'folder-list') return { path: '/work/project', crumbs: [], entries: [] }
+    writes.push([name, body]); return {}
+  }, true, live)
+  const props = { route: { params: { current: '/work/project', onPick: 'room', roomId: 'room-1' } }, navigation: { goBack: () => { back++ } } }
+  render('Folder', props)
+  await new Promise(setImmediate)
+  const use = (tree: unknown) => nodes(tree).find(node => node.props.accessibilityRole === 'button')!
+  const own = (tree: unknown) => nodes(tree).find(node => node.props.label === "Each Bot's own folder")!
+  const open = render('Folder', props)
+  assert.equal(use(open).props.disabled, false)
+  assert.notEqual(own(open).props.disabled, true)
+  // The page stays open while another window takes the computer's state.
+  live.readOnly = 'Opened in another window'
+  const locked = render('Folder', props)
+  assert.equal(use(locked).props.disabled, true)
+  assert.equal(use(locked).props.accessibilityState.disabled, true)
+  assert.equal(own(locked).props.disabled, true)
+  // A tap that still lands writes nothing and keeps the page open.
+  use(locked).props.onPress()
+  own(locked).props.onPress()
+  await new Promise(setImmediate)
+  assert.deepEqual(writes, [])
+  assert.equal(back, 0)
+  // Writable again: the same page saves.
+  live.readOnly = null
+  use(render('Folder', props)).props.onPress()
+  await new Promise(setImmediate)
+  assert.deepEqual(JSON.parse(JSON.stringify(writes)), [['update-room', { id: 'room-1', workDir: '/work/project' }]])
+  assert.equal(back, 1)
 })

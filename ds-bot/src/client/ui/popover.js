@@ -1,13 +1,15 @@
 // Canonical anchored popover / menu carrier (`PopoverMenu`, `useAnchoredMenu`,
-// `useInlineMenu`, `Collapse`).
-//
-// Consolidates viewport-aware anchor placement, portal rendering, spring exit linger,
-// Escape priority, outside-click dismissal, and keyboard menu stepping into one module.
+// `useInlineMenu`, `Collapse`), re-exporting lightweight hover & scroll-fade
+// primitives from `ui/hover.js` and `ui/scroll-fade.js`.
 import { createElement as h, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { SPRING_SHAPE, stepMenuFocus, useLinger, useViewport, viewBottom } from '../motion.js'
+import { SPRING_SLIDE, stepMenuFocus, useLinger, useViewport, viewBottom } from '../motion.js'
 import { ESCAPE_PRIORITY, useEscape } from '../overlay-hooks.js'
 import { registerPopupOwner } from '../popup-ownership.js'
+import { measureScrollFade, useScrollFade } from './scroll-fade.js'
+
+export { HOVER_TIMING, HoverTip, TIP_EXIT_MS, createHoverGroup, measureTipPlace, useHoverIntent } from './hover.js'
+export { measureScrollFade, useScrollFade }
 
 export const MENU_EXIT_MS = 120
 
@@ -92,9 +94,9 @@ export function useInlineMenu() {
   return { isOpen, root, button, menu, open: () => setOpen(true), close }
 }
 
-// Content that grows from nothing and shrinks back to nothing in the flow on SPRING_SHAPE.
+// Content that grows from nothing and shrinks back to nothing in the flow on SPRING_SLIDE (zero overshoot).
 export function Collapse({ open, children }) {
-  const [shown] = useLinger(open, SPRING_SHAPE.duration)
+  const [shown] = useLinger(open, SPRING_SLIDE.duration)
   const [expanded, setExpanded] = useState(open)
   const box = useRef(null)
   const last = useRef(children)
@@ -108,7 +110,8 @@ export function Collapse({ open, children }) {
     h('div', { className: 'bt-collapse-in' }, open ? children : last.current))
 }
 
-// Declarative portal popover menu backed by `useAnchoredMenu`.
+// Declarative portal popover menu backed by `useAnchoredMenu`, with scroll-edge fades
+// when capped height clips overflow items.
 export function PopoverMenu({
   menuRef,
   place,
@@ -119,6 +122,8 @@ export function PopoverMenu({
   style = null,
   children,
 }) {
+  const scrollRef = useRef(null)
+  useScrollFade(scrollRef, { axis: 'y', active: Boolean(place) && !leaving })
   if (!place || typeof document === 'undefined') return null
   const up = place.bottom !== undefined
   const classes = ['bt-menu', up ? 'bt-menu-up' : '', className].filter(Boolean).join(' ')
@@ -129,5 +134,5 @@ export function PopoverMenu({
     'aria-label': label,
     'data-leaving': leaving ? '' : undefined,
     style: style ? { ...place, ...style } : place,
-  }, children), document.body)
+  }, h('div', { ref: scrollRef, className: 'bt-menu-scroll', role: 'none' }, children)), document.body)
 }

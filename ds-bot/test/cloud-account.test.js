@@ -141,3 +141,145 @@ test('CloudAccountPage respects empty providers array when auth server is reacha
   assert.doesNotMatch(textOf(tree), /Loading…/)
   assert.doesNotMatch(textOf(tree), /Google|GitHub|Zhihu/)
 })
+
+test('CloudAccountPage requests remote sign-in when accessed from a non-loopback origin and shows device confirmation code', async () => {
+  const { render } = loadCloudAccount()
+  const prevWindow = globalThis.window
+  const calls = []
+  const opened = []
+  globalThis.window = {
+    location: { protocol: 'http:', hostname: '192.168.1.50' },
+    open: (url) => opened.push(url),
+  }
+  try {
+    const props = {
+      roster: {
+        cloudAuth: {
+          signedIn: false,
+          user: null,
+          providers: [{ id: 'github', label: 'GitHub' }],
+        },
+      },
+      actions: {
+        cloudAuthStatus: () => new Promise(() => {}),
+        cloudAuthStart: async (provider, opts) => {
+          calls.push({ provider, opts })
+          return {
+            signedIn: false,
+            user: null,
+            providers: [{ id: 'github', label: 'GitHub' }],
+            pending: {
+              mode: 'device',
+              provider: 'github',
+              authorizeUrl: 'https://auth.dsbot.app/v1/device/verify?id=dtx_1',
+              userCode: 'K7M2-P9Q4',
+              startedAt: 1,
+            },
+            authorizeUrl: 'https://auth.dsbot.app/v1/device/verify?id=dtx_1',
+          }
+        },
+        cloudAuthComplete: async () => ({ signedIn: true }),
+      },
+    }
+
+    const tree = render(props)
+    const btn = findAll(tree, n => n.type === 'button' && String(n.props?.className ?? '').includes('bt-cloud-provider-btn'))[0]
+    await btn.props.onClick()
+    await Promise.resolve()
+
+    assert.deepEqual(calls, [{ provider: 'github', opts: { remote: true } }])
+    assert.deepEqual(opened, ['https://auth.dsbot.app/v1/device/verify?id=dtx_1'])
+
+    const pendingTree = render(props)
+    const row = findAll(pendingTree, n => n.props?.['data-row'])[0]
+    assert.match(textOf(row.props['data-hint']), /K7M2-P9Q4/)
+    assert.match(textOf(row.props['data-hint']), /Copy/)
+    assert.equal(findAll(pendingTree, n => n.type === 'input').length, 0)
+
+    // Custom desktop app scheme (dsh-app://) must stay local (no remote flag).
+    globalThis.window.location = { protocol: 'dsh-app:', hostname: 'app' }
+    const localCalls = []
+    const localDesktop = loadCloudAccount()
+    const desktopTree = localDesktop.render({
+      roster: { cloudAuth: { signedIn: false, user: null, providers: [{ id: 'github', label: 'GitHub' }] } },
+      actions: {
+        cloudAuthStatus: () => new Promise(() => {}),
+        cloudAuthStart: async (provider, opts) => {
+          localCalls.push({ provider, opts })
+          return { signedIn: false }
+        },
+      },
+    })
+    const desktopBtn = findAll(desktopTree, n => n.type === 'button' && String(n.props?.className ?? '').includes('bt-cloud-provider-btn'))[0]
+    await desktopBtn.props.onClick()
+    assert.deepEqual(localCalls, [{ provider: 'github', opts: undefined }])
+  } finally {
+    if (prevWindow === undefined) delete globalThis.window
+    else globalThis.window = prevWindow
+  }
+})
+
+test('CloudAccountPage opens manual callback URL paste automatically on remote fallback and on demand for loopback', async () => {
+  const { render } = loadCloudAccount()
+  const completed = []
+  const baseActions = {
+    cloudAuthStatus: () => new Promise(() => {}),
+    cloudAuthStart: async () => ({ signedIn: false }),
+    cloudAuthComplete: async (url) => {
+      completed.push(url)
+      return { signedIn: true, user: { displayName: 'NAS User', providers: ['google'] }, pending: null }
+    },
+  }
+
+  // Remote fallback (manualCallback: true) shows the input immediately.
+  const fallbackProps = {
+    roster: {
+      cloudAuth: {
+        signedIn: false,
+        user: null,
+        pending: {
+          mode: 'loopback',
+          provider: 'google',
+          authorizeUrl: 'https://auth.dsbot.app/v1/oauth/google/start',
+          manualCallback: true,
+          startedAt: 10,
+        },
+      },
+    },
+    actions: baseActions,
+  }
+  const fallbackTree = render(fallbackProps)
+  const input = findAll(fallbackTree, n => n.type === 'input')[0]
+  assert.ok(input)
+  input.props.onChange({ target: { value: 'http://127.0.0.1:41234/callback?code=c1&state=s1' } })
+  const updatedTree = render(fallbackProps)
+  const form = findAll(updatedTree, n => n.type === 'form')[0]
+  await form.props.onSubmit({ preventDefault() {} })
+  await Promise.resolve()
+  assert.deepEqual(completed, ['http://127.0.0.1:41234/callback?code=c1&state=s1'])
+
+  // Local loopback keeps the manual paste collapsed behind "Did not come back here?".
+  const local = loadCloudAccount()
+  const localProps = {
+    roster: {
+      cloudAuth: {
+        signedIn: false,
+        user: null,
+        pending: {
+          mode: 'loopback',
+          provider: 'google',
+          authorizeUrl: 'https://auth.dsbot.app/v1/oauth/google/start',
+          startedAt: 20,
+        },
+      },
+    },
+    actions: baseActions,
+  }
+  const localTree = local.render(localProps)
+  assert.equal(findAll(localTree, n => n.type === 'input').length, 0)
+  const toggleBtn = findAll(localTree, n => n.type === 'button' && textOf(n) === 'Did not come back here?')[0]
+  assert.ok(toggleBtn)
+  toggleBtn.props.onClick()
+  const expandedTree = local.render(localProps)
+  assert.equal(findAll(expandedTree, n => n.type === 'input').length, 1)
+})

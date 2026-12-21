@@ -13,9 +13,10 @@ import { releasedV4SessionFormatCodec } from '@deepseek-ai/dsh-session-format-v3
 import { apply as applyJsonlPersistence } from '@deepseek-ai/dsh-session-persistence-jsonl'
 import { TokenMeter } from '@deepseek-ai/dsh-token-meter'
 import { defineTool } from '@deepseek-ai/dsh-tools'
-import { createRuntime } from '../index.js'
+import { createRuntime, inject as dsBotInject } from '../index.js'
 import { SOURCE_KIND } from '../src/host/constants.js'
-import { findMalformedToolHistory, isOrphanToolUseError } from '../src/host/parts.js'
+import { findMalformedToolHistory, isOrphanToolUseError, resolveHeldBackStartupDelayMs } from '../src/host/parts.js'
+import { RESUME_DELAY_MS } from '../src/host/resume.js'
 import {
   deriveVisibleMessages,
   diagnoseV4Log,
@@ -39,8 +40,10 @@ const NOTE_SECTIONS = [
 ]
 const validNote = marker => NOTE_SECTIONS.map(name => `## ${name}\n- ${marker}`).join('\n\n')
 
-async function waitFor(predicate, timeoutMs = 5_000) {
-  const deadline = Date.now() + timeoutMs
+const WAIT_TIMEOUT_FLOOR_MS = process.platform === 'win32' ? 25_000 : 10_000
+
+async function waitFor(predicate, timeoutMs = WAIT_TIMEOUT_FLOOR_MS) {
+  const deadline = Date.now() + Math.max(timeoutMs, WAIT_TIMEOUT_FLOOR_MS)
   while (Date.now() < deadline) {
     if (predicate()) return true
     await new Promise(resolve => setTimeout(resolve, 15))
@@ -64,6 +67,8 @@ async function bootRealBotRuntime(t, {
   withGroup = false,
   withRetryPlugin = false,
   retryPolicy,
+  heldBackStartupDelayMs,
+  asPluginFiber = false,
   onTurn,
   onNote,
   onCreate,
@@ -89,7 +94,7 @@ async function bootRealBotRuntime(t, {
 
   class ContractAdapter extends LlmAdapter {
     providerInfo() { return { id: 'mock', name: 'mock' } }
-    async listModels() { return [{ id: 'm', name: 'm', inputModalities: ['text'] }] }
+    async listModels(provider) { return [{ provider: provider ?? 'mock', id: 'm', name: 'm', inputModalities: ['text'] }] }
     async resolveModel(provider, id) {
       return {
         provider,
@@ -224,7 +229,26 @@ async function bootRealBotRuntime(t, {
     questions: {},
   }))
 
-  const rt = createRuntime(root, { home, scheduleAttachWaitMs: 0 })
+  const runtimeConfig = {
+    home,
+    memory: false,
+    scheduleAttachWaitMs: 0,
+    ...(heldBackStartupDelayMs !== undefined ? { heldBackStartupDelayMs } : {}),
+  }
+  let rt
+  let pluginFiber
+  if (asPluginFiber) {
+    pluginFiber = root.plugin({
+      name: 'ds-bot',
+      inject: dsBotInject,
+      apply(pluginCtx) {
+        rt = createRuntime(pluginCtx, runtimeConfig)
+      },
+    })
+    await pluginFiber
+  } else {
+    rt = createRuntime(root, runtimeConfig)
+  }
   const origWarn = rt.warn
   rt.warn = (...args) => {
     warnings.push(args.map(String).join(' '))
@@ -246,12 +270,18 @@ async function bootRealBotRuntime(t, {
     }))
   }
 
-  t.after(async () => {
-    await root.fiber.dispose()
-    rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
-  })
+  let disposePromise
+  const dispose = () => (disposePromise ??= (async () => {
+    try {
+      await pluginFiber?.dispose?.()
+      await root.fiber.dispose()
+    } finally {
+      rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
+    }
+  })())
+  t.after(dispose)
 
-  return { root, rt, agents, dmAgent, groupAgent, calls, noteCalls, archived, warnings, home }
+  return { root, rt, pluginFiber, agents, dmAgent, groupAgent, calls, noteCalls, archived, warnings, home, dispose }
 }
 
 test('isOrphanToolUseError matches Anthropic, OpenAI, DeepSeek, Bedrock, and Gemini pairing 400s without false positives', () => {
@@ -418,16 +448,24 @@ test('Layer 1 real-runtime contract (DM): orphan tool_use in session history pro
 
   // Turn 3: user sends a normal message; Layer 1 detects orphan tool_use before hitting the provider.
   dmAgent.followup(createUserMessage({ content: [{ type: 'text', text: 'Check API status now' }], source: { kind: 'user' } }))
-  const rotated = await waitFor(() => rt.chatOf('b1') !== 'dm-b1', 5_000)
-  assert.equal(rotated, true, 'Bot must proactively rotate off broken DM part')
+  const rotated = await waitFor(() => rt.chatOf('b1') !== 'dm-b1')
+  assert.equal(
+    rotated,
+    true,
+    `Bot must proactively rotate off broken DM part (chat=${rt.chatOf('b1')}, dmStatus=${dmAgent.status}, switching=${rt.isSwitchingPart('dm-b1')}, calls=${calls.length}, noteCalls=${noteCalls.length}, warnings=${JSON.stringify(warnings)})`,
+  )
   const freshId = rt.chatOf('b1')
   const freshAgent = agents.get(freshId)
   assert.ok(freshAgent, 'fresh part agent must exist')
 
   const answered = await waitFor(() => freshAgent.session.deriveMessages().some(
     m => m.role === 'assistant' && m.content.some(b => b.type === 'text' && b.text.includes('All systems recovered and green.')),
-  ), 5_000)
-  assert.equal(answered, true, 'fresh part must complete the user turn cleanly')
+  ))
+  assert.equal(
+    answered,
+    true,
+    `fresh part must complete the user turn cleanly (freshStatus=${freshAgent.status}, calls=${calls.length}, warnings=${JSON.stringify(warnings)})`,
+  )
   await freshAgent.whenIdle()
 
   // Old broken part was NEVER sent to the LLM on Turn 3 (only Turn 1 ran on dm-b1).
@@ -1093,7 +1131,7 @@ test('R2 P1-1 rollback loop guard: failed new-part creation arms rollback guard 
   {
     let createAttempts = 0
     let failCreate = true
-    const { rt, agents, dmAgent, calls, warnings } = await bootRealBotRuntime(t, {
+    const { rt, agents, dmAgent, calls, warnings, dispose } = await bootRealBotRuntime(t, {
       onCreate: async () => {
         createAttempts += 1
         if (failCreate) throw new Error('persistent sessionController.create failure')
@@ -1111,30 +1149,33 @@ test('R2 P1-1 rollback loop guard: failed new-part creation arms rollback guard 
         return { text: 'Recovered after new human input!' }
       },
     })
+    try {
+      dmAgent.followup(createUserMessage({ content: [{ type: 'text', text: 'First prompt with failing create' }], source: { kind: 'user' } }))
+      const stoppedOnOldPart = await waitFor(() => warnings.some(w => w.includes('stopping recovery to avoid a loop')))
+      assert.equal(stoppedOnOldPart, true, 'rolled-back old part must hit rollback guard and stop looping')
+      await dmAgent.whenIdle()
+      await new Promise(resolve => setTimeout(resolve, 80))
 
-    dmAgent.followup(createUserMessage({ content: [{ type: 'text', text: 'First prompt with failing create' }], source: { kind: 'user' } }))
-    const stoppedOnOldPart = await waitFor(() => warnings.some(w => w.includes('stopping recovery to avoid a loop')), 5_000)
-    assert.equal(stoppedOnOldPart, true, 'rolled-back old part must hit rollback guard and stop looping')
-    await dmAgent.whenIdle()
-    await new Promise(resolve => setTimeout(resolve, 80))
+      assert.equal(createAttempts, 1, `must stop after exactly 1 failed create attempt instead of looping; got ${createAttempts}`)
+      assert.equal(rt.chatOf('b1'), 'dm-b1', 'session must remain on old part after failed create')
+      assert.equal(calls.filter(c => c.sessionId === 'dm-b1').length, 2, 'old part runs initial failed turn + 1 rolled-back turn, then stops')
 
-    assert.equal(createAttempts, 1, `must stop after exactly 1 failed create attempt instead of looping; got ${createAttempts}`)
-    assert.equal(rt.chatOf('b1'), 'dm-b1', 'session must remain on old part after failed create')
-    assert.equal(calls.filter(c => c.sessionId === 'dm-b1').length, 2, 'old part runs initial failed turn + 1 rolled-back turn, then stops')
-
-    // Once create recovers, a fresh human message clears the rollback guard and rotates cleanly.
-    failCreate = false
-    dmAgent.followup(createUserMessage({ content: [{ type: 'text', text: 'Fresh human follow-up after rollback' }], source: { kind: 'user' } }))
-    const rotated = await waitFor(() => rt.chatOf('b1') !== 'dm-b1', 5_000)
-    assert.equal(rotated, true, 'fresh human input must clear rollback guard and rotate to a clean part')
-    assert.equal(createAttempts, 2)
-    const freshId = rt.chatOf('b1')
-    const freshAgent = agents.get(freshId)
-    const answered = await waitFor(() => freshAgent.session.deriveMessages().some(
-      m => m.role === 'assistant' && m.content.some(b => b.type === 'text' && b.text.includes('Recovered after new human input!')),
-    ), 5_000)
-    assert.equal(answered, true)
-    await freshAgent.whenIdle()
+      // Once create recovers, a fresh human message clears the rollback guard and rotates cleanly.
+      failCreate = false
+      dmAgent.followup(createUserMessage({ content: [{ type: 'text', text: 'Fresh human follow-up after rollback' }], source: { kind: 'user' } }))
+      const rotated = await waitFor(() => rt.chatOf('b1') !== 'dm-b1')
+      assert.equal(rotated, true, 'fresh human input must clear rollback guard and rotate to a clean part')
+      assert.equal(createAttempts, 2)
+      const freshId = rt.chatOf('b1')
+      const freshAgent = agents.get(freshId)
+      const answered = await waitFor(() => freshAgent.session.deriveMessages().some(
+        m => m.role === 'assistant' && m.content.some(b => b.type === 'text' && b.text.includes('Recovered after new human input!')),
+      ))
+      assert.equal(answered, true)
+      await freshAgent.whenIdle()
+    } finally {
+      await dispose()
+    }
   }
 
   // Part B: resumeBot also clears the rollback guard and recovers cleanly.
@@ -1462,7 +1503,10 @@ test('R3 P1-1 heldBack() re-enqueue: new-part init failure re-enqueues original 
   for (const simulateRestartBeforeHeldBack of [false, true]) {
     let failFirstPart1Init = true
     let allowPart2Success = false
-    const { rt, agents, dmAgent, calls, warnings } = await bootRealBotRuntime(t, {
+    const { rt, agents, dmAgent, calls, warnings, dispose } = await bootRealBotRuntime(t, {
+      // Disable the unrelated 3s startup heldBack() timer so slow CI never runs heldBack()
+      // before pre-recovery assertions or simulateRestartBeforeHeldBack clears the guard.
+      heldBackStartupDelayMs: null,
       onTurn: (_index, req) => {
         const lastMsg = req.messages.at(-1)
         const isHandoffAckTurn = lastMsg?.role === 'user'
@@ -1485,85 +1529,90 @@ test('R3 P1-1 heldBack() re-enqueue: new-part init failure re-enqueues original 
       },
     })
 
-    // Fail new-part initialization once AFTER bot.sessionId moves to part-1 so moveOn
-    // keeps the original user message in dm-b1's inbox and defers forwarding to heldBack().
-    const origEnsureCapabilities = rt.ensureCapabilities
-    rt.ensureCapabilities = async (sessionId, ...rest) => {
-      if (sessionId === 'part-1' && failFirstPart1Init) {
-        failFirstPart1Init = false
-        throw new Error('simulated transient part-1 init failure')
+    try {
+      // Fail new-part initialization once AFTER bot.sessionId moves to part-1 so moveOn
+      // keeps the original user message in dm-b1's inbox and defers forwarding to heldBack().
+      const origEnsureCapabilities = rt.ensureCapabilities
+      rt.ensureCapabilities = async (sessionId, ...rest) => {
+        if (sessionId === 'part-1' && failFirstPart1Init) {
+          failFirstPart1Init = false
+          throw new Error('simulated transient part-1 init failure')
+        }
+        return origEnsureCapabilities(sessionId, ...rest)
       }
-      return origEnsureCapabilities(sessionId, ...rest)
+
+      // Seed dm-b1 with an orphan tool-call in history so Layer 1 pre-step parks the user
+      // message in dm-b1's inbox and triggers a toolHistoryRepair rotation to part-1.
+      const orphanAssistant = createAssistantMessage({
+        content: [{ type: 'tool-call', id: 'call_seed_orphan', name: 'inspect_status', arguments: '{}' }],
+        source: { provider: 'mock', model: 'm' },
+      })
+      dmAgent.session.append('turn/start', { turn: 1 })
+      dmAgent.session.append('step/start', { turn: 1, step: 1 })
+      dmAgent.session.append('user/message', createUserMessage({ content: [{ type: 'text', text: 'Earlier turn' }], source: { kind: 'user' } }), { surfaceOp: 'append' })
+      dmAgent.session.append('assistant/message', { turn: 1, step: 1, message: orphanAssistant, stream: [] }, { surfaceOp: 'append' })
+      dmAgent.session.append('step/end', { turn: 1, step: 1 })
+      dmAgent.session.append('turn/end', { turn: 1, reason: { kind: 'aborted' } })
+
+      // Send the user prompt that triggers Layer 1 rotation; moveOn creates part-1, flips
+      // bot.sessionId to part-1, then fails inside new-part init (ensureCapabilities('part-1')),
+      // leaving the original prompt held in dm-b1's inbox for heldBack().
+      dmAgent.followup(createUserMessage({ content: [{ type: 'text', text: 'Original user prompt before init failure' }], source: { kind: 'user' } }))
+      assert.equal(await waitFor(() => rt.chatOf('b1') === 'part-1'), true, 'must move pointer to part-1')
+      assert.equal(
+        await waitFor(() => warnings.some(w => w.includes('simulated transient part-1 init failure')) && !rt.isSwitchingPart('dm-b1')),
+        true,
+        'must observe simulated new-part init failure and finish switch cleanup',
+      )
+      await dmAgent.whenIdle()
+      assert.equal(
+        [...dmAgent.inbox.nextStep, ...dmAgent.inbox.nextTurn].some(m => m.content?.some(b => b.text?.includes('Original user prompt before init failure'))),
+        true,
+        'original prompt must remain parked in dm-b1 inbox for heldBack()',
+      )
+
+      // Optionally clear in-memory guard to simulate a host restart before heldBack() runs.
+      if (simulateRestartBeforeHeldBack) {
+        rt.clearToolHistoryRecovery('part-1')
+      }
+
+      // Now run heldBack(): even when part-1 immediately claims HANDOFF_ACK mid-flush,
+      // parts.js re-runs heldBack() as soon as part-1 returns to idle (without stalling
+      // on HELD_RETRY_MS = 5s) and forwards the original message with its recovery guard intact.
+      await rt.heldBack()
+      const part1 = agents.get('part-1')
+      assert.ok(part1, 'part-1 agent must exist')
+      assert.equal(
+        await waitFor(() => warnings.some(w => w.includes('stopping recovery to avoid a loop'))),
+        true,
+        `heldBack() re-enqueued prompt must NOT clear guard or roll over to part-2 (restart=${simulateRestartBeforeHeldBack}, chat=${rt.chatOf('b1')}, part1Status=${part1.status}, dmInbox=${dmAgent.inbox.nextTurn.length}, switching=${JSON.stringify(rt.state.switching)}, warnings=${JSON.stringify(warnings)})`,
+      )
+      await part1.whenIdle()
+      await new Promise(resolve => setTimeout(resolve, 60))
+
+      assert.equal(rt.chatOf('b1'), 'part-1', `must stay on part-1 without rolling over to part-2 (restart=${simulateRestartBeforeHeldBack})`)
+      assert.equal(agents.get('part-2'), undefined, `part-2 must not be created by re-enqueued original prompt (restart=${simulateRestartBeforeHeldBack})`)
+      assert.equal(
+        part1.session.deriveMessages().some(
+          m => m.role === 'user' && m.content.some(b => b.type === 'text' && b.text.includes('an interrupted tool call in the previous part left the history incomplete')),
+        ),
+        true,
+        'planPendingHandoffs must preserve toolHistoryRepair handoff reason',
+      )
+
+      // A genuinely fresh user message sent afterwards must still clear the guard and recover cleanly on part-2.
+      allowPart2Success = true
+      part1.followup(createUserMessage({ content: [{ type: 'text', text: 'Brand-new user prompt after heldBack stop' }], source: { kind: 'user' } }))
+      assert.equal(await waitFor(() => rt.chatOf('b1') === 'part-2'), true, 'fresh user prompt must clear guard and rotate to part-2')
+      const part2 = agents.get('part-2')
+      assert.equal(await waitFor(() => part2.session.deriveMessages().some(
+        m => m.role === 'assistant' && m.content.some(b => b.type === 'text' && b.text.includes('Recovered on part-2 after fresh human message!')),
+      )), true)
+      await part2.whenIdle()
+      assert.ok(calls.some(c => c.sessionId === 'part-2'))
+    } finally {
+      await dispose()
     }
-
-    // Seed dm-b1 with an orphan tool-call in history so Layer 1 pre-step parks the user
-    // message in dm-b1's inbox and triggers a toolHistoryRepair rotation to part-1.
-    const orphanAssistant = createAssistantMessage({
-      content: [{ type: 'tool-call', id: 'call_seed_orphan', name: 'inspect_status', arguments: '{}' }],
-      source: { provider: 'mock', model: 'm' },
-    })
-    dmAgent.session.append('turn/start', { turn: 1 })
-    dmAgent.session.append('step/start', { turn: 1, step: 1 })
-    dmAgent.session.append('user/message', createUserMessage({ content: [{ type: 'text', text: 'Earlier turn' }], source: { kind: 'user' } }), { surfaceOp: 'append' })
-    dmAgent.session.append('assistant/message', { turn: 1, step: 1, message: orphanAssistant, stream: [] }, { surfaceOp: 'append' })
-    dmAgent.session.append('step/end', { turn: 1, step: 1 })
-    dmAgent.session.append('turn/end', { turn: 1, reason: { kind: 'aborted' } })
-
-    // Send the user prompt that triggers Layer 1 rotation; moveOn creates part-1, flips
-    // bot.sessionId to part-1, then fails inside new-part init (ensureCapabilities('part-1')),
-    // leaving the original prompt held in dm-b1's inbox for heldBack().
-    dmAgent.followup(createUserMessage({ content: [{ type: 'text', text: 'Original user prompt before init failure' }], source: { kind: 'user' } }))
-    assert.equal(await waitFor(() => rt.chatOf('b1') === 'part-1', 5_000), true, 'must move pointer to part-1')
-    assert.equal(
-      await waitFor(() => warnings.some(w => w.includes('simulated transient part-1 init failure')) && !rt.isSwitchingPart('dm-b1'), 5_000),
-      true,
-      'must observe simulated new-part init failure and finish switch cleanup',
-    )
-    await dmAgent.whenIdle()
-    assert.equal(
-      [...dmAgent.inbox.nextStep, ...dmAgent.inbox.nextTurn].some(m => m.content?.some(b => b.text?.includes('Original user prompt before init failure'))),
-      true,
-      'original prompt must remain parked in dm-b1 inbox for heldBack()',
-    )
-
-    // Optionally clear in-memory guard to simulate a host restart before heldBack() runs.
-    if (simulateRestartBeforeHeldBack) {
-      rt.clearToolHistoryRecovery('part-1')
-    }
-
-    // Now run heldBack(): it must deliver the tool-history handoff AND re-enqueue the
-    // original message with its forwarded ID registered so recovery guard stays intact!
-    await rt.heldBack()
-    const part1 = agents.get('part-1')
-    assert.ok(part1, 'part-1 agent must exist')
-    assert.equal(
-      await waitFor(() => warnings.some(w => w.includes('stopping recovery to avoid a loop')), 5_000),
-      true,
-      `heldBack() re-enqueued prompt must NOT clear guard or roll over to part-2 (restart=${simulateRestartBeforeHeldBack})`,
-    )
-    await part1.whenIdle()
-    await new Promise(resolve => setTimeout(resolve, 60))
-
-    assert.equal(rt.chatOf('b1'), 'part-1', `must stay on part-1 without rolling over to part-2 (restart=${simulateRestartBeforeHeldBack})`)
-    assert.equal(agents.get('part-2'), undefined, `part-2 must not be created by re-enqueued original prompt (restart=${simulateRestartBeforeHeldBack})`)
-    assert.equal(
-      part1.session.deriveMessages().some(
-        m => m.role === 'user' && m.content.some(b => b.type === 'text' && b.text.includes('an interrupted tool call in the previous part left the history incomplete')),
-      ),
-      true,
-      'planPendingHandoffs must preserve toolHistoryRepair handoff reason',
-    )
-
-    // A genuinely fresh user message sent afterwards must still clear the guard and recover cleanly on part-2.
-    allowPart2Success = true
-    part1.followup(createUserMessage({ content: [{ type: 'text', text: 'Brand-new user prompt after heldBack stop' }], source: { kind: 'user' } }))
-    assert.equal(await waitFor(() => rt.chatOf('b1') === 'part-2', 5_000), true, 'fresh user prompt must clear guard and rotate to part-2')
-    const part2 = agents.get('part-2')
-    assert.equal(await waitFor(() => part2.session.deriveMessages().some(
-      m => m.role === 'assistant' && m.content.some(b => b.type === 'text' && b.text.includes('Recovered on part-2 after fresh human message!')),
-    ), 5_000), true)
-    await part2.whenIdle()
-    assert.ok(calls.some(c => c.sessionId === 'part-2'))
   }
 })
 
@@ -1883,6 +1932,7 @@ test('R4 P1-1 pastOwners restore after reload: HANDOFF_ACK turn 1 must not clear
   let allowPart2Success = false
 
   const { rt, agents, dmAgent, calls, warnings } = await bootRealBotRuntime(t, {
+    heldBackStartupDelayMs: null,
     onTurn: (_index, req) => {
       if (req.logicalSessionId === 'part-1') {
         return {
@@ -2214,4 +2264,258 @@ test('R4 P1-2 late real tool/result after synthetic TOOL_OUTCOME_UNKNOWN or prio
     assert.equal(plan.status, 'unrepairable', 'out-of-turn replace referencing a normally closed tool/call via sourceEventSeqs must fail closed')
     assert.equal(plan.repaired, false)
   }
+})
+
+test('heldBackStartupDelayMs validates edge values without Node Timeout*Warning or 1ms collapse', async (t) => {
+  // Pure normalization contract
+  assert.equal(resolveHeldBackStartupDelayMs(null), null)
+  assert.equal(resolveHeldBackStartupDelayMs(Infinity), null)
+  assert.equal(resolveHeldBackStartupDelayMs(-Infinity), RESUME_DELAY_MS)
+  assert.equal(resolveHeldBackStartupDelayMs(undefined), RESUME_DELAY_MS)
+  assert.equal(resolveHeldBackStartupDelayMs(-1), RESUME_DELAY_MS)
+  assert.equal(resolveHeldBackStartupDelayMs(Number.NaN), RESUME_DELAY_MS)
+  assert.equal(resolveHeldBackStartupDelayMs('0'), RESUME_DELAY_MS)
+  assert.equal(resolveHeldBackStartupDelayMs(false), RESUME_DELAY_MS)
+  assert.equal(resolveHeldBackStartupDelayMs({}), RESUME_DELAY_MS)
+  assert.equal(Object.is(resolveHeldBackStartupDelayMs(0), 0), true)
+  assert.equal(Object.is(resolveHeldBackStartupDelayMs(-0), 0), true)
+  assert.equal(resolveHeldBackStartupDelayMs(250), 250)
+  assert.equal(resolveHeldBackStartupDelayMs(2_147_483_647), 2_147_483_647)
+  assert.equal(resolveHeldBackStartupDelayMs(2_147_483_648), 2_147_483_647)
+
+  const timeoutWarnings = []
+  const onWarning = (warning) => {
+    if (/Timeout.*Warning/i.test(warning?.name ?? '') || /Timeout/i.test(warning?.message ?? '')) {
+      timeoutWarnings.push(`${warning?.name}: ${warning?.message}`)
+    }
+  }
+  process.on('warning', onWarning)
+  t.after(() => process.off('warning', onWarning))
+
+  const tempHomes = []
+  const disposers = []
+  t.after(async () => {
+    for (const dispose of disposers.splice(0)) await dispose()
+    for (const dir of tempHomes.splice(0)) {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
+    }
+  })
+
+  const fired = []
+  const bootLight = (label, delay) => {
+    const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'dsb-delay-')))
+    tempHomes.push(home)
+    writeFileSync(join(home, 'state.json'), JSON.stringify({
+      version: 1,
+      workspaceId: 'ws-1',
+      mainBotIds: ['b1'],
+      revision: 1,
+      bots: { b1: { id: 'b1', sessionId: 'part-1', name: 'Alpha', role: 'Helper', instructions: '', createdAt: 1, model: 'mock/m' } },
+      rooms: {},
+      switching: { 'old-part': { botId: 'b1', archiveOnly: true } },
+      exchanges: [],
+      exchangeTurns: {},
+      questions: {},
+    }))
+    const ctx = fakeContext()
+    ctx.fiber = { uid: 1 }
+    ctx.workspaceRegistry = {
+      archiveSession: async () => { fired.push(label) },
+      unarchiveSession: async () => {},
+    }
+    const rtWarnings = []
+    const rt = createRuntime(ctx, { home, memory: false, heldBackStartupDelayMs: delay })
+    rt.warn = (...args) => { rtWarnings.push(args.map(String).join(' ')) }
+    disposers.push(() => ctx.dispose())
+    return { ctx, rt, rtWarnings }
+  }
+
+  const edgeCases = [
+    ['neg', -1],
+    ['nan', Number.NaN],
+    ['inf', Infinity],
+    ['null', null],
+    ['overflow', 2_147_483_648],
+    ['str', '1'],
+  ]
+  for (const [label, value] of edgeCases) bootLight(label, value)
+
+  // Wait long enough that a 1ms Node setTimeout collapse would have fired and flushed warnings.
+  await new Promise(resolve => setTimeout(resolve, 60))
+  assert.deepEqual(timeoutWarnings, [], 'edge values must not emit Node Timeout*Warning')
+  assert.deepEqual(fired, [], 'disabled/invalid heldBackStartupDelayMs values must not collapse to 1ms')
+
+  // Positive control: a valid finite non-negative delay fires startup heldBack().
+  bootLight('valid-5ms', 5)
+  assert.equal(await waitFor(() => fired.includes('valid-5ms'), 2_000), true, 'valid finite heldBackStartupDelayMs must fire startup heldBack()')
+
+  // Startup timer must skip heldBack() if ctx.fiber became inactive before firing.
+  const inactive = bootLight('inactive-fiber', 15)
+  inactive.ctx.fiber.uid = null
+  await new Promise(resolve => setTimeout(resolve, 50))
+  assert.equal(fired.includes('inactive-fiber'), false, 'startup timer must not invoke heldBack() after ctx.fiber becomes inactive')
+  assert.deepEqual(inactive.rtWarnings, [], 'inactive startup timer must emit no warnings')
+})
+
+test('handoffClaimedTargets cleans up on settlement, session release, empty switching, and inactive disposal', async (t) => {
+  const { root, rt, agents, warnings, home, dispose } = await bootRealBotRuntime(t, {
+    heldBackStartupDelayMs: null,
+    onTurn: () => ({ text: 'ok' }),
+  })
+
+  const { agent: part1 } = await agents.create({
+    sessionId: 'part-1',
+    agentOptions: { provider: 'mock', model: 'm', maxTokens: 4_000 },
+    meta: { cwd: home },
+  })
+  await agents.create({
+    sessionId: 'dm-b2',
+    agentOptions: { provider: 'mock', model: 'm', maxTokens: 4_000 },
+    meta: { cwd: home },
+  })
+  const { agent: part2 } = await agents.create({
+    sessionId: 'part-2',
+    agentOptions: { provider: 'mock', model: 'm', maxTokens: 4_000 },
+    meta: { cwd: home },
+  })
+
+  const handoff1 = createUserMessage({
+    content: [{ type: 'text', text: 'Part 2 starts' }],
+    source: { handoff: true, handoffFrom: 'dm-b1', exchangeId: 'ex-claimed-1' },
+  })
+  const handoff2 = createUserMessage({
+    content: [{ type: 'text', text: 'Part 2 starts' }],
+    source: { handoff: true, handoffFrom: 'dm-b2', exchangeId: 'ex-claimed-2' },
+  })
+  const seedClaimed = (agent, message) => {
+    agent.session.append('agent/inbox/spliced', { target: 'next-turn', start: 0, removedCount: 0, inserted: [message] })
+    agent.session.append('agent/inbox/spliced', { target: 'next-turn', start: 0, removedCount: 1, inserted: [] })
+  }
+  seedClaimed(part1, handoff1)
+  seedClaimed(part2, handoff2)
+
+  rt.state.bots.b1.sessionId = 'part-1'
+  rt.state.bots.b1.segments = [{ number: 1, sessionId: 'dm-b1' }, { number: 2, sessionId: 'part-1' }]
+  rt.state.bots.b2 = {
+    id: 'b2',
+    sessionId: 'part-2',
+    name: 'Beta',
+    role: 'Helper',
+    instructions: '',
+    createdAt: 2,
+    model: 'mock/m',
+    segments: [{ number: 1, sessionId: 'dm-b2' }, { number: 2, sessionId: 'part-2' }],
+  }
+  rt.state.switching = {
+    'dm-b1': { botId: 'b1', handoffPending: true, handoffMeta: { info: { exchangeId: 'ex-claimed-1' } } },
+    'dm-b2': { botId: 'b2', handoffPending: true, handoffMeta: { info: { exchangeId: 'ex-claimed-2' } } },
+  }
+  await rt.save()
+
+  const heldBackCalls = []
+  const origEnsureCapabilities = rt.ensureCapabilities
+  rt.ensureCapabilities = (...args) => {
+    heldBackCalls.push(`ensure:${args[0]}`)
+    return origEnsureCapabilities(...args)
+  }
+  const origResolveAgent = rt.resolveAgent
+  rt.resolveAgent = (...args) => {
+    if (args[0] === 'dm-b1' || args[0] === 'dm-b2') heldBackCalls.push(`source:${args[0]}`)
+    return origResolveAgent(...args)
+  }
+
+  // Positive control: claimed target records in handoffClaimedTargets and idle triggers heldBack().
+  await rt.heldBack()
+  heldBackCalls.length = 0
+  root.emit('agent/status', { agent: part1, status: 'idle' })
+  assert.equal(await waitFor(() => heldBackCalls.includes('ensure:part-1'), 2_000), true, 'positive control: claimed target idle must re-trigger heldBack()')
+  await new Promise(resolve => setTimeout(resolve, 25))
+
+  // 1) Settlement via confirmHandoffFlushed === true removes part-1 even while state.switching stays non-empty (dm-b2 still pending).
+  part1.session.append('user/message', handoff1, { surfaceOp: 'append' })
+  await rt.heldBack()
+  assert.equal(rt.state.switching['dm-b1'], undefined, 'dm-b1 must settle once handoff is logged')
+  assert.ok(rt.state.switching['dm-b2'], 'dm-b2 must stay pending so state.switching remains non-empty')
+  heldBackCalls.length = 0
+  root.emit('agent/status', { agent: part1, status: 'idle' })
+  await new Promise(resolve => setTimeout(resolve, 35))
+  assert.deepEqual(heldBackCalls, [], 'settled target must not retain stale handoffClaimedTargets entry')
+
+  // 2) Volatile unload (`idle-unload`) removes part-2 from handoffClaimedTargets.
+  assert.equal(rt.releaseSession('part-2', { reason: 'idle-unload', force: true }), true)
+  heldBackCalls.length = 0
+  root.emit('agent/status', { agent: part2, status: 'idle' })
+  await new Promise(resolve => setTimeout(resolve, 35))
+  assert.deepEqual(heldBackCalls, [], 'idle-unloaded target must not trigger stale heldBack()')
+
+  // 3) Permanent forget (`part-switched`) removes part-2 from handoffClaimedTargets.
+  await rt.heldBack()
+  assert.equal(rt.releaseSession('part-2', { reason: 'part-switched', force: true }), true)
+  heldBackCalls.length = 0
+  root.emit('agent/status', { agent: part2, status: 'idle' })
+  await new Promise(resolve => setTimeout(resolve, 35))
+  assert.deepEqual(heldBackCalls, [], 'permanently forgotten target must not trigger stale heldBack()')
+
+  // 4) Draining state.switching to empty in handOnHeld clears remaining handoffClaimedTargets.
+  await rt.heldBack()
+  rt.state.switching['dm-b2'] = { botId: 'b2', archiveOnly: true }
+  await rt.save()
+  await rt.heldBack()
+  assert.equal(Object.keys(rt.state.switching ?? {}).length, 0)
+  rt.state.switching['dm-b2'] = { botId: 'b2', handoffPending: true, handoffMeta: { info: { exchangeId: 'ex-claimed-2' } } }
+  await rt.save()
+  heldBackCalls.length = 0
+  root.emit('agent/status', { agent: part2, status: 'idle' })
+  await new Promise(resolve => setTimeout(resolve, 35))
+  assert.deepEqual(heldBackCalls, [], 'draining state.switching to empty must clear stale handoffClaimedTargets')
+
+  // 5) Root-context disposal racing a mid-flight idle->heldBack() pass must suppress "Plugin context is inactive" warnings.
+  await rt.heldBack()
+  root.emit('agent/status', { agent: part2, status: 'idle' })
+  await dispose()
+  await new Promise(resolve => setTimeout(resolve, 35))
+  assert.deepEqual(
+    warnings.filter(w => /Plugin context is inactive|handing on input kept in earlier parts failed/i.test(w)),
+    [],
+    `root dispose race must not warn Plugin context is inactive; got ${JSON.stringify(warnings)}`,
+  )
+
+  // 6) Plugin child-fiber disposal immediately after idle sets ctx.fiber.uid = null synchronously:
+  //    the queued microtask must skip heldBack() completely and emit no warnings.
+  const child = await bootRealBotRuntime(t, {
+    heldBackStartupDelayMs: null,
+    asPluginFiber: true,
+    onTurn: () => ({ text: 'ok' }),
+  })
+  const { agent: childPart1 } = await child.agents.create({
+    sessionId: 'part-1',
+    agentOptions: { provider: 'mock', model: 'm', maxTokens: 4_000 },
+    meta: { cwd: child.home },
+  })
+  seedClaimed(childPart1, handoff1)
+  child.rt.state.bots.b1.sessionId = 'part-1'
+  child.rt.state.bots.b1.segments = [{ number: 1, sessionId: 'dm-b1' }, { number: 2, sessionId: 'part-1' }]
+  child.rt.state.switching = {
+    'dm-b1': { botId: 'b1', handoffPending: true, handoffMeta: { info: { exchangeId: 'ex-claimed-1' } } },
+  }
+  await child.rt.save()
+
+  const childHeldBackCalls = []
+  const origChildEnsure = child.rt.ensureCapabilities
+  child.rt.ensureCapabilities = (...args) => {
+    childHeldBackCalls.push(`ensure:${args[0]}`)
+    return origChildEnsure(...args)
+  }
+  await child.rt.heldBack()
+  childHeldBackCalls.length = 0
+  child.root.emit('agent/status', { agent: childPart1, status: 'idle' })
+  await child.pluginFiber.dispose()
+  await new Promise(resolve => setTimeout(resolve, 35))
+  assert.deepEqual(childHeldBackCalls, [], 'queued idle microtask must not invoke heldBack() after plugin fiber dispose()')
+  assert.deepEqual(
+    child.warnings.filter(w => /Plugin context is inactive|handing on input kept in earlier parts failed/i.test(w)),
+    [],
+    `plugin fiber dispose race must not warn Plugin context is inactive; got ${JSON.stringify(child.warnings)}`,
+  )
+  await child.dispose()
 })

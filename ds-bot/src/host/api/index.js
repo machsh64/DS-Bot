@@ -13,6 +13,7 @@ import { createMcpHandler } from './mcp.js'
 import { createOpenAiHandler } from './openai.js'
 import { createApiRoutes, httpError, sendError } from './routes.js'
 import { createRunCoordinator } from './runs.js'
+import { createSseLeaseManager } from './sse-leases.js'
 
 const ENDPOINT_FILE = 'api-endpoint.json'
 
@@ -33,9 +34,14 @@ export function install(rt, deps = {}) {
 
   const auth = createApiAuth(rt)
   const runs = createRunCoordinator(rt, auth)
-  const routes = createApiRoutes(rt, { auth, runs, sseClients })
+  // One lease manager per gateway instance, shared by every SSE transport so
+  // the cap counts ALL active SSE connections of this server together. An
+  // invalid configured cap never blocks startup: it falls back to the default
+  // with a warning instead.
+  const sseLeases = createSseLeaseManager({ maxSseConnections: deps.maxSseConnections, warn: rt.warn })
+  const routes = createApiRoutes(rt, { auth, runs, sseClients, sseLeases })
   const mcp = createMcpHandler({ auth, service: routes.service })
-  const openai = createOpenAiHandler({ auth, service: routes.service, runs, sseClients, onStateChange: rt.onSaved })
+  const openai = createOpenAiHandler({ auth, service: routes.service, runs, sseClients, sseLeases, onStateChange: rt.onSaved })
 
   let server = null
   let boundHost = null
@@ -149,6 +155,10 @@ export function install(rt, deps = {}) {
     runs.detachListeners()
     for (const client of Array.from(sseClients)) client.close()
     sseClients.clear()
+    // The sockets behind the just-closed streams are torn down by the server
+    // close below; their connection leases must not survive into the next
+    // server generation even when a stalled socket never reports its close.
+    sseLeases.drain()
     const running = server
     server = null
     boundHost = null

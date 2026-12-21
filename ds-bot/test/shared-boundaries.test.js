@@ -44,14 +44,14 @@ const JS_EXTS = ['.js', '.mjs']
 const MOBILE_EXTS = ['.ts', '.tsx', '.js', '.mjs']
 
 // Remaining `ds-bot/src/client/` modules still imported by `mobile/src/` (deferred out of P1-3 slice 1:
-// avatar rendering closure, themes, and zh locale dictionary). This set may only shrink.
+// avatar rendering closure and zh locale dictionary; `themes.js` migrated to `src/shared/theme-palette.js`).
+// This set may only shrink.
 const ALLOWED_MOBILE_CLIENT_IMPORTS = new Set([
   'ds-bot/src/client/avatar/engine.js',
   'ds-bot/src/client/avatar/render.js',
   'ds-bot/src/client/avatar/rig.js',
   'ds-bot/src/client/avatar/stage.js',
   'ds-bot/src/client/locales/zh.js',
-  'ds-bot/src/client/themes.js',
 ])
 
 const FORBIDDEN_SHARED_PACKAGES = ['react', 'react-dom', 'electron']

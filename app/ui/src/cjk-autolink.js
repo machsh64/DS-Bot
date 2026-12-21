@@ -94,6 +94,7 @@ function withBoundedFallback(extension, parser) {
       visit(tree, (node, index, parent) => {
         if (node.type === 'link' || node.type === 'linkReference') return SKIP
         if (node.type !== 'text') return
+        if (!/(?:https?:\/\/|www\.)/i.test(node.value)) return
 
         const pieces = []
         let start = 0

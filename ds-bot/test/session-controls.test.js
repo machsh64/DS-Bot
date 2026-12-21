@@ -1432,19 +1432,63 @@ test('Batch 3 host: Chinese command aliases, todos/goal/context projections, ses
   assert.equal(h.uploadedFiles.length, beforeUploads + 1, 'claiming pre-uploaded receipt reuses it without re-uploading')
   assert.equal(h.executedCommands.at(-1).submittedAttachments.length, 1)
 
-  // Binary image upload also works through POST /api/bot/upload.
+  // Binary image upload also works through POST /api/bot/upload and honors X-Upload-Idempotency-Key
+  // so transport retries return the existing staged ID without duplicating or evicting sibling entries.
   const imgRes = await uploadRoute.fetch(new Request('http://localhost/api/bot/upload', {
     method: 'POST',
     headers: {
       'x-file-name': encodeURIComponent('snap.png'),
       'x-upload-kind': 'image',
       'x-media-type': 'image/png',
+      'x-upload-idempotency-key': 'idem-img-1',
     },
     body: new Uint8Array([0x89, 0x50, 0x4e, 0x47]),
   }))
   const imgBody = await imgRes.json()
   assert.equal(imgBody.ok, true)
   assert.equal(typeof imgBody.value.id, 'string')
+  const imgRetryRes = await uploadRoute.fetch(new Request('http://localhost/api/bot/upload', {
+    method: 'POST',
+    headers: {
+      'x-file-name': encodeURIComponent('snap.png'),
+      'x-upload-kind': 'image',
+      'x-media-type': 'image/png',
+      'x-upload-idempotency-key': 'idem-img-1',
+    },
+    body: new Uint8Array([0x89, 0x50, 0x4e, 0x47]),
+  }))
+  const imgRetryBody = await imgRetryRes.json()
+  assert.equal(imgRetryBody.ok, true)
+  assert.equal(imgRetryBody.value.id, imgBody.value.id, 'idempotent image retry must return existing staged ID')
+
+  // Idempotent file streaming retry also returns existing staged ID without a second uploadStream call.
+  const beforeIdemFileUploads = h.uploadedFiles.length
+  const fileFirst = await (await uploadRoute.fetch(new Request('http://localhost/api/bot/upload', {
+    method: 'POST',
+    headers: {
+      'x-file-name': encodeURIComponent('idem.txt'),
+      'x-upload-kind': 'file',
+      'x-media-type': 'text/plain',
+      'x-session-id': 'classic-1',
+      'x-upload-idempotency-key': 'idem-file-1',
+    },
+    body: payload,
+  }))).json()
+  const fileRetry = await (await uploadRoute.fetch(new Request('http://localhost/api/bot/upload', {
+    method: 'POST',
+    headers: {
+      'x-file-name': encodeURIComponent('idem.txt'),
+      'x-upload-kind': 'file',
+      'x-media-type': 'text/plain',
+      'x-session-id': 'classic-1',
+      'x-upload-idempotency-key': 'idem-file-1',
+    },
+    body: payload,
+  }))).json()
+  assert.equal(fileFirst.ok, true)
+  assert.equal(fileRetry.ok, true)
+  assert.equal(fileRetry.value.id, fileFirst.value.id, 'idempotent file retry must return existing staged ID')
+  assert.equal(h.uploadedFiles.length, beforeIdemFileUploads + 1, 'idempotent file retry must not re-stream into fileUploads')
 })
 
 test('session-question-hold pauses timed question expiry on the host, enforces ownership, and allows answering after hold', async (t) => {
@@ -1503,4 +1547,83 @@ test('session-question-hold pauses timed question expiry on the host, enforces o
   assert.deepEqual(await askPromise, {
     answers: [{ id: 'q1', selected: [], custom: 'yes, thanks' }],
   })
+})
+
+test('session-queue-update send and send-all wake idle sessions, preserve FIFO/unselected rows, cancel idle compaction, and respect hidden work when running', async (t) => {
+  const h = makeHarness({
+    inboxBySession: {
+      m1: [
+        { id: 'u1', content: [{ type: 'text', text: 'first queued' }], source: { kind: 'user' } },
+        { id: 'b1', content: [{ type: 'text', text: 'team relay' }], source: { kind: 'ds-bot', role: 'reply' } },
+        { id: 'u2', content: [{ type: 'text', text: 'second queued' }], source: { kind: 'user' } },
+      ],
+    },
+  })
+  t.after(h.stop)
+  await h.call('state')
+
+  const botAgent = h.liveAgents.get('m1')
+  const sentWakes = []
+  let cancelledIdleCompactionFor = null
+  h.rt.cancelIdleCompaction = (sid) => { cancelledIdleCompactionFor = sid; return true }
+  botAgent.send = (msg, target, wakeup) => {
+    sentWakes.push({ id: msg.id, target, wakeup, nextTurnBeforeWake: botAgent.inbox.nextTurn.map(m => m.id), nextStepBeforeWake: botAgent.inbox.nextStep.map(m => m.id) })
+    // Simulate DSH synchronous claim('next-turn') on idle wakeDriver(): consumes nextStep + tail.
+    botAgent.inbox.nextStep.length = 0
+  }
+
+  // 1. Single-item send on idle session wakes u2 ahead of u1 and b1, preserving [u1, b1] in next-turn.
+  const single = await h.call('session-queue-update', { sessionId: 'm1', itemId: 'u2', action: { kind: 'send' } })
+  assert.equal(single.body.ok, true)
+  assert.deepEqual(single.body.value, { accepted: true, sent: 1 })
+  assert.equal(cancelledIdleCompactionFor, 'm1', 'idle send must cancel any active idle compaction')
+  assert.deepEqual(sentWakes[0], { id: 'u2', target: 'next-turn', wakeup: true, nextTurnBeforeWake: [], nextStepBeforeWake: [] })
+  assert.deepEqual(botAgent.inbox.nextTurn.map(m => m.id), ['u1', 'b1'], 'unselected rows stay in FIFO order in next-turn')
+
+  // 2. Batch send-all on idle session batches multiple user rows in FIFO order and leaves non-user rows in next-turn.
+  botAgent.inbox.nextTurn.push({ id: 'u3', content: [{ type: 'text', text: 'third queued' }], source: { kind: 'user' } })
+  const batch = await h.call('session-queue-update', { sessionId: 'm1', itemIds: ['u1', 'u3'], action: { kind: 'send-all' } })
+  assert.equal(batch.body.ok, true)
+  assert.deepEqual(batch.body.value, { accepted: true, sent: 2 })
+  assert.deepEqual(sentWakes[1], { id: 'u3', target: 'next-turn', wakeup: true, nextTurnBeforeWake: [], nextStepBeforeWake: ['u1'] })
+  assert.deepEqual(botAgent.inbox.nextTurn.map(m => m.id), ['b1'], 'non-user bot relay remains queued in next-turn')
+
+  // 3. Race: when a hidden Bot work turn starts before send arrives, send delegates to running steer and preserves isolation.
+  botAgent.inbox.nextTurn.push({ id: 'u4', content: [{ type: 'text', text: 'fourth queued' }], source: { kind: 'user' } })
+  botAgent.status = 'running'
+  h.rt.isHiddenBotWorkTurn = () => true
+  const blocked = await h.call('session-queue-update', { sessionId: 'm1', itemId: 'u4', action: { kind: 'send' } })
+  assert.equal(blocked.body.ok, true)
+  assert.equal(blocked.body.value.accepted, false)
+  assert.equal(blocked.body.value.code, 'session/steer-unavailable')
+  assert.equal(sentWakes.length, 2, 'running hidden turn must not call idle send')
+  h.rt.isHiddenBotWorkTurn = () => false
+  const allowedRunning = await h.call('session-queue-update', { sessionId: 'm1', itemId: 'u4', action: { kind: 'send' } })
+  assert.equal(allowedRunning.body.ok, true)
+  assert.equal(allowedRunning.body.value.accepted, true, 'non-hidden running turn allows send to fall through to steer')
+
+  // 4. Non-foreground/group room sessions refuse idle send without mutating raw room inbox.
+  botAgent.status = 'idle'
+  h.rt.state.rooms.r1 = { id: 'r1', name: 'Room', sessionId: 'r1', members: ['m1'], sessions: { m1: 'r1-m1' } }
+  h.rt.roomOf = id => (id === 'r1' ? h.rt.state.rooms.r1 : undefined)
+  const roomSend = await h.call('session-queue-update', { sessionId: 'r1', itemId: 'rq1', action: { kind: 'send' } })
+  assert.equal(roomSend.body.ok, true)
+  assert.deepEqual(roomSend.body.value, { accepted: false, sent: 0, code: 'session/steer-unavailable' })
+
+  // 5. Switching / handing-off sessions refuse idle send cleanly.
+  botAgent.inbox.nextTurn.push({ id: 'u5', content: [{ type: 'text', text: 'fifth queued' }], source: { kind: 'user' } })
+  h.rt.isSwitchingPart = sid => sid === 'm1'
+  const switching = await h.call('session-queue-update', { sessionId: 'm1', itemId: 'u5', action: { kind: 'send' } })
+  assert.equal(switching.body.ok, true)
+  assert.deepEqual(switching.body.value, { accepted: false, sent: 0, code: 'session/steer-unavailable' })
+  h.rt.isSwitchingPart = () => false
+
+  // 6. Rollback on agent.send throw restores unclaimed rows in original FIFO order without losing them.
+  botAgent.inbox.nextTurn.push({ id: 'u6', content: [{ type: 'text', text: 'sixth queued' }], source: { kind: 'user' } })
+  const origSend = botAgent.send
+  botAgent.send = () => { throw new Error('boom') }
+  const failed = await h.call('session-queue-update', { sessionId: 'm1', itemId: 'u6', action: { kind: 'send' } })
+  assert.equal(failed.body.ok, false)
+  assert.deepEqual(botAgent.inbox.nextTurn.map(m => m.id), ['b1', 'u5', 'u6'], 'throw during wake restores all unclaimed rows in FIFO order')
+  botAgent.send = origSend
 })

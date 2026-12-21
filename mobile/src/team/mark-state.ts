@@ -60,8 +60,10 @@ export function mergeTeamState(prev: TeamState | null, next: TeamState): TeamSta
   return changed ? { ...merged, bots } : merged
 }
 
-type Requests = Record<string, { status?: string }[] | undefined> | undefined
-const hasPending = (list: { status?: string }[] | undefined) => Array.isArray(list) && list.some(request => request?.status === 'pending')
+type Requests = Record<string, { status?: string; roomId?: string }[] | undefined> | undefined
+const hasPending = (list: { status?: string; roomId?: string }[] | undefined, directOnly = false) => (
+  Array.isArray(list) && list.some(request => request?.status === 'pending' && (!directOnly || request.roomId === undefined))
+)
 
 export function directChatBlock(bot: Bot | undefined) {
   const blocked = bot?.blocked
@@ -78,7 +80,8 @@ export function botMarkState(
   // Group approvals show on the group, not on the Bot (#1623).
   const own = (team?.work?.approvals ?? []).filter(entry => entry?.roomId === undefined && entry?.botId === id && entry?.answerable !== false)
   const fgComputer = Object.values(team?.computerLive?.asks ?? {}).some(ask => ask?.roomId === undefined && ask?.botId === id)
-  const card = hasPending(team?.secretRequests?.[id]) || hasPending(team?.connectorRequests?.[id]) || hasPending((team?.mailRequests as Requests)?.[id])
+  // Group-origin secret requests (#2925) live only in the private Inbox, not the member's DM.
+  const card = hasPending(team?.secretRequests?.[id], true) || hasPending(team?.connectorRequests?.[id]) || hasPending((team?.mailRequests as Requests)?.[id])
   const question = team?.questions?.[part] !== undefined || team?.views?.[part] !== undefined
   const handoff = isBrowserHandoff(team?.browserHolds?.[id]) || isComputerHandoff(team?.computerLive?.holds?.[id])
   // Direct-chat background tasks (non-group, mirroring bot-tasks.js tasksForChat).

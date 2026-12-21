@@ -11,13 +11,14 @@ import { basename, dirname, resolve } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import { LlmAdapter, LlmError, isContextWindowExceededError, isQuotaExceededError, resolveImageAttachmentAccess, resolveRetryPolicy, textOnlyImageText } from '@deepseek-ai/dsh-llm'
 import { assistantAnsweredMessages, formatOffloadedImageBlock } from '../images.js'
+import { REPLY_KIND, SOURCE_KIND } from '../constants.js'
 import { isClockSource, isContextOnlyMessage, isSnapshotContextSource } from '../context-messages.js'
 import { buildCompactDigest, buildReplayPack } from '../context-pack.js'
 import { truncateUtf8Bytes, utf8Bytes } from '../handoff-budget.js'
 import { GROUP_MEMORY_SOURCE, MEMORY_RECALL_SOURCE, MEMORY_UPDATE_SOURCE, OWN_HEADING, OWN_MEMORY_SOURCE } from '../memory-copy.js'
 import { textOf } from '../text.js'
 import { httpStatusOfError, INPUT_CONTENT_BLOCKED, isLocalAgentInputBlockCode, isOutputConfigLimitMessage, isOverloadFailure, normalizeFailureCode } from '../overload.js'
-import { engineOf, cliMode, localTeamCall, signInFor, sortEfforts } from './engines.js'
+import { engineOf, cliMode, grokSocketIsolationAvailable, localTeamCall, MIN_GROK_SOCKET_VERSION, signInFor, sortEfforts, supportsSecretEnv } from './engines.js'
 import { PROBE_FORCE_KILL_AFTER_MS } from './discover.js'
 import { LoopbackMcp, toolSignature } from './mcp.js'
 
@@ -46,7 +47,12 @@ const MEMORY_UPDATE_REPLAY_BYTES = 8 * 1024
 // `session/prompt` is sent or trail a finished turn and must not suppress unread rollback.
 const TURN_CONFIRMING_EVENTS = new Set(['text', 'thought', 'activity', 'call', 'permission', 'usage', 'done'])
 
+// A running prompt with no active tool stalls after 10 minutes of silence; a
+// finished, idle CLI session stays warm for 45 minutes between turns so normal
+// breaks during real tasks do not trigger unnecessary cold starts.
 const IDLE_CLOSE_MS = 10 * 60_000
+const IDLE_SESSION_CLOSE_MS = 45 * 60_000
+const hasUnackedCancel = live => live?.engineSession !== undefined && live.engine?.hasPendingCancel?.(live.engineSession) === true
 // A turn whose CLI reports a tool call still running (a long build or test run)
 // is not idle; only one silent this long is treated as stalled.
 const ACTIVE_TOOL_CLOSE_MS = 60 * 60_000
@@ -63,6 +69,60 @@ const APPROVE_TOOL = 'approve_agent_action'
 // answered (even while the old SSE is still half-open), coalesce onto the
 // already-pending card instead of emitting a duplicate card (#2279).
 const DEDUP_OPEN_TOOLS = new Set(['ask_user'])
+// Bridged team tools that can conclude the DSH turn (card/handoff tools) leave
+// the local CLI suspended on its loopback MCP call until the next turn delivers
+// both the placeholder tool result ("card is on screen...") and the matching
+// card answer in the same delta. Match strictly by source/callId/role so plain
+// human steers on non-concluding calls (e.g. display-only show_view or already-
+// saved request_secret) still keep full mid-turn interrupt semantics.
+const REPLY_CARD_TOOLS = new Set(['ask_user', 'show_view', 'browser_handoff', 'computer_handoff'])
+// Tools that always wait on user text when left open in `live.pending` without
+// a tool result (unlike `show_view`, which can be display-only).
+const OPEN_TEXT_ANSWER_TOOLS = new Set(['ask_user', 'browser_handoff', 'computer_handoff'])
+const ROLE_CARD_TOOLS = {
+  secret: new Set(['request_secret']),
+  connector: new Set(['request_connector']),
+  mail: new Set(['mail_send']),
+  answer: new Set(['ask_back', 'browser_handoff']),
+}
+const allowedCardToolsFor = (source) => {
+  if (source?.kind === REPLY_KIND) return REPLY_CARD_TOOLS
+  if (source?.kind === SOURCE_KIND && typeof source.role === 'string') return ROLE_CARD_TOOLS[source.role]
+  return undefined
+}
+const hasImageBlock = message => Array.isArray(message?.content)
+  && message.content.some(block => block?.type === 'image')
+const isNonCardToolResult = entry => (entry.name === 'request_secret'
+  && /(?:is already saved|is already available|Saved .+ to a private temporary file)/.test(entry.text))
+  || (entry.name === 'mail_send' && /^Sent "/.test(entry.text))
+// A card receipt pins the call it answers by `source.callId` (the card tool's
+// own DSH call). Cards raised inside a bridged `run_code` program run as PTC
+// sub-calls whose callId is `<outer run_code id>:ptc:<n>` while the suspended
+// loopback call is keyed by the outer run_code id; the executor supplies the
+// outer call id as the sub-call's `rootCallId`, so the receipt carries it as
+// `source.rootCallId` and either id may identify the pending entry. Matching
+// stays strict equality on executor-supplied ids only — never a `:ptc:`
+// prefix carve-out — and a receipt without either id can never attach to a
+// newer unrelated card of the same role.
+const receiptCallIds = (source) => {
+  const ids = []
+  if (typeof source?.callId === 'string' && source.callId !== '') ids.push(source.callId)
+  if (typeof source?.rootCallId === 'string' && source.rootCallId !== '' && !ids.includes(source.rootCallId)) ids.push(source.rootCallId)
+  return ids
+}
+function matchCardAnswerTarget(message, resolvedPending, claimed) {
+  if (hasImageBlock(message)) return undefined
+  const source = message?.source
+  const allowed = allowedCardToolsFor(source)
+  if (allowed === undefined) return undefined
+  const ids = receiptCallIds(source)
+  if (ids.length === 0) return undefined
+  return resolvedPending.find(entry => !entry.isError
+    && !claimed.has(entry)
+    && ids.includes(entry.toolCallId)
+    && allowed.has(entry.name)
+    && !isNonCardToolResult(entry))
+}
 
 function stableCallArgs(value) {
   const canonical = (node, seen) => {
@@ -110,6 +170,10 @@ const LOCAL_BRIDGE_RULES = [
   '- Scheduled tasks, reminders and recurring automation for the user are created ONLY with the dsbot tools schedule_create / schedule_list / schedule_view / schedule_edit, or group_schedule_create to post to the current group. Never use your own built-in scheduler, cron, reminder, tasks or automation tools for them: those run outside the user\'s team, and the user can neither see nor manage what they create.',
 ].join('\n')
 const withBridgeRules = text => (typeof text !== 'string' || text === '' ? text : `${text}${LOCAL_BRIDGE_RULES}`)
+const NO_SECRET_ENV_RULE = '\n- Shell environment injection for DS Bot Secrets ($DSH_SECRET_* / $DSH_SECRET_FILE_*) is unavailable on this local agent; use request_secret with delivery="ref" for Bot host tools or delivery="file" for a private 0600 temporary file instead.'
+const GROUP_NO_SECRET_ENV_RULE = '\n- Shell environment injection for DS Bot Secrets ($DSH_SECRET_* / $DSH_SECRET_FILE_*) is unavailable for local agents in group sessions; use them in your own chat instead.'
+const hasSecretEnv = secrets => secrets !== undefined && secrets !== null && Object.keys(secrets).length > 0
+const usesSharedAcpPeer = live => live?.spec?.kind === 'acp' && !live.spec?.sessionPerProcess && !hasSecretEnv(live.secrets)
 
 // A title request never reaches the CLI.
 const TITLE_ARRAY_PREFIX = 'Generate the session title from this JSON array of human messages:'
@@ -174,6 +238,13 @@ const RESUME_RETRIED = Symbol('resume retried')
 // Marks the one reconnect of a warm ACP worker that died before confirming a turn.
 const EXIT_RETRIED = Symbol('exit retried')
 const EXIT_ORPHANED = Symbol('exit orphaned')
+// Carries cross-account quota failover state across recursive stream/ask attempts.
+const FAILOVER_ROUTE = Symbol('failover route')
+const FAILOVER_TRIED = Symbol('failover tried')
+const FAILOVER_IDENTITY_CHANGED = Symbol('failover identity changed')
+const FAILOVER_ORIGIN_EPOCH = Symbol('failover origin epoch')
+const FAILOVER_ORIGIN_GATED = Symbol('failover origin gated')
+const QUOTA_REPORTED = Symbol('quota reported')
 const positiveInt = value => (Number.isSafeInteger(value) && value > 0 ? value : undefined)
 const nonNegativeInt = value => (Number.isSafeInteger(value) && value >= 0 ? value : undefined)
 const nonNegativeMs = value => (typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : undefined)
@@ -192,6 +263,7 @@ export class LocalAgentAdapter extends LlmAdapter {
     super()
     this.deps = deps
     this.engines = new Map()   // route -> engine driver
+    this.engineSpecs = new Map() // route -> the spec args/env handed to spawnEngine
     this.live = new Map()      // sessionId -> live session
     this.modelCache = new Map()
     this.modelCatalogCwds = new Map()
@@ -201,6 +273,8 @@ export class LocalAgentAdapter extends LlmAdapter {
     this.globalModelEpoch = 0
     this.modelEpochs = new Map() // route -> monotonic epoch for modelCache writes
     this.closingRoutes = new Map() // route -> in-flight closeRoute promise
+    this.routeGates = new Map() // route -> [{gate, release}] identity-change holds
+    this.routeIdentityEpochs = new Map() // route -> monotonic epoch bumped on gateRoute / closeRoute
     this.closingSessions = new Map() // sessionId -> Set<Promise> of in-flight closeSession/closeLive barriers
     this.maintainingSessions = new Map() // sessionId -> Array<{ promise, route, isolated, controller, cancelError, cancel }> FIFO queue
     this.windows = new Map()   // route\0model -> the window the CLI reported for it
@@ -208,9 +282,92 @@ export class LocalAgentAdapter extends LlmAdapter {
     this.activeProbes = new Set() // active askModels runs, so superseding probes stay protected
     this.sideRequests = new Set()
     this.approvalDecisions = new Map() // sessionId -> Map(callId -> structured approval decision)
+    this.carriedSessionState = new Map() // sessionId -> { orphanedPending?: Map, pendingContext?: Array }
     this.forkUnsupportedRoutes = new Set()
     this.syncingSecrets = false
+    this.secretsChangedPending = false
+    this.secretsChangedPromise = undefined
     this.disposed = false
+  }
+
+  isGroupSession(sessionId) {
+    if (typeof this.deps.isGroupSession === 'function') return this.deps.isGroupSession(sessionId) === true
+    const rt = this.deps.rt
+    if (rt === undefined || rt === null) return false
+    const id = String(sessionId)
+    return rt.groupOwners?.has(id) === true
+      || rt.roomOwners?.has(id) === true
+      || rt.taskOwners?.get(id)?.roomId !== undefined
+      || rt.pastOwners?.get(id)?.roomId !== undefined
+  }
+
+  scopeSystem(live, sessionId, text) {
+    if (typeof text !== 'string' || text === '') return text
+    const scoped = live.spec.kind === 'acp' ? withBridgeRules(text) : text
+    if (!supportsSecretEnv(live.spec)) return `${scoped}${NO_SECRET_ENV_RULE}`
+    if (this.isGroupSession(sessionId)) return `${scoped}${GROUP_NO_SECRET_ENV_RULE}`
+    return scoped
+  }
+
+  stashCarriedState(live) {
+    if (live?.sessionId === undefined) return
+    const key = String(live.sessionId)
+    const prev = this.carriedSessionState.get(key)
+    const hasOrphaned = live.pending.size > 0 || (live.orphanedPending?.size ?? 0) > 0 || (prev?.orphanedPending?.size ?? 0) > 0
+    const orphanedPending = hasOrphaned
+      ? new Map([
+          ...(prev?.orphanedPending?.entries() ?? []),
+          ...(live.orphanedPending?.entries() ?? []),
+          ...[...live.pending.entries()].map(([id, entry]) => [id, { name: entry.name }]),
+        ])
+      : undefined
+    const contextList = []
+    const seenIds = new Set()
+    for (const source of [prev?.pendingContext, live.pendingContext]) {
+      if (!Array.isArray(source)) continue
+      for (const entry of source) {
+        if (entry?.id !== undefined && seenIds.has(entry.id)) continue
+        if (entry?.id !== undefined) seenIds.add(entry.id)
+        contextList.push({ ...entry })
+      }
+    }
+    if (orphanedPending !== undefined || contextList.length > 0) {
+      this.carriedSessionState.set(key, {
+        ...(orphanedPending !== undefined ? { orphanedPending } : {}),
+        ...(contextList.length > 0 ? { pendingContext: contextList } : {}),
+      })
+    }
+  }
+
+  takeCarriedState(sessionId) {
+    const key = String(sessionId)
+    const carried = this.carriedSessionState.get(key)
+    if (carried !== undefined) this.carriedSessionState.delete(key)
+    return carried
+  }
+
+  stashQueuedContext(sessionId, queuedItems, targetLive) {
+    if (sessionId === undefined || !Array.isArray(queuedItems) || queuedItems.length === 0) return
+    const extraContext = queuedItems.flatMap(entry => (Array.isArray(entry?.flushedContext) ? entry.flushedContext : []))
+    if (extraContext.length === 0) return
+    if (targetLive !== undefined && !targetLive.dead) {
+      const existing = targetLive.pendingContext ?? []
+      const seenIds = new Set(existing.map(entry => entry?.id).filter(Boolean))
+      const restored = extraContext.filter(entry => entry?.id === undefined || !seenIds.has(entry.id)).map(entry => ({ ...entry }))
+      if (restored.length > 0) targetLive.pendingContext = [...restored, ...existing]
+      return
+    }
+    const key = String(sessionId)
+    const prev = this.carriedSessionState.get(key)
+    const existing = prev?.pendingContext ?? []
+    const seenIds = new Set(existing.map(entry => entry?.id).filter(Boolean))
+    const restored = extraContext.filter(entry => entry?.id === undefined || !seenIds.has(entry.id)).map(entry => ({ ...entry }))
+    if (restored.length > 0) {
+      this.carriedSessionState.set(key, {
+        ...prev,
+        pendingContext: [...restored, ...existing],
+      })
+    }
   }
 
   specOf(route) {
@@ -233,11 +390,28 @@ export class LocalAgentAdapter extends LlmAdapter {
 
   engine(route) {
     let driver = this.engines.get(route)
+    if (driver !== undefined) {
+      // The shared engine bakes its spec at spawn. A spec change that arrives
+      // without closeRoute — a profile gaining a Grok leader-socket flag, for
+      // one — must recycle the cached process instead of reusing a process
+      // launched with the old arguments. The comparison reads the spec this
+      // adapter handed to spawnEngine, never the engine's own copy: tests and
+      // the secret-env merge legitimately reshape that one.
+      const spec = this.specOf(route)
+      const baked = this.engineSpecs.get(route)
+      if (spec === undefined || baked === undefined || !isDeepStrictEqual(baked.args ?? [], spec.args ?? []) || !isDeepStrictEqual(baked.env ?? {}, spec.env ?? {})) {
+        this.engines.delete(route)
+        this.engineSpecs.delete(route)
+        void driver.close?.().catch(() => {})
+        driver = undefined
+      }
+    }
     if (driver === undefined) {
       const spec = this.specOf(route)
       if (spec === undefined) throw new LlmError(`Unknown local agent ${route}`, 'NO_ADAPTER')
       driver = this.deps.spawnEngine(spec.kind, route, spec)
       this.engines.set(route, driver)
+      this.engineSpecs.set(route, { args: spec.args ?? [], env: spec.env ?? {} })
     }
     return driver
   }
@@ -270,6 +444,8 @@ export class LocalAgentAdapter extends LlmAdapter {
   recordDiscoveredModels(route, models, { epoch, cwd, liveModel } = {}) {
     const current = this.modelEpochOf(route)
     if (epoch !== undefined && epoch !== current) return false
+    const discovered = (models ?? []).filter(model => model.id !== 'default')
+    if (discovered.length === 0) return false
     const scoped = this.specOf(route)?.modelScopedThoughtLevels
     const sameWorkspace = cwd === undefined || cwd === this.modelCatalogCwds.get(route)
     if (scoped && cwd !== undefined) this.modelCatalogCwds.set(route, cwd)
@@ -278,17 +454,16 @@ export class LocalAgentAdapter extends LlmAdapter {
       this.bumpModelEpoch(route)
       this.probes.delete(route)
     }
-    const listed = (models ?? []).filter(model => model.id !== 'default')
-      .map(model => ({
-        provider: route,
-        id: model.id,
-        name: model.name ?? model.id,
-        // Every consumer of `reasoning.efforts` — the client's left-to-right
-        // effort bar and this adapter's cheapest-level pick in ask() — assumes a
-        // weak-to-strong list, while CLIs report their own order (Grok lists
-        // xhigh first). The list is normalized here, once, at the intake.
-        ...(model.reasoning ? { reasoning: { ...model.reasoning, efforts: sortEfforts(model.reasoning.efforts ?? []) } } : {}),
-      }))
+    const listed = discovered.map(model => ({
+      provider: route,
+      id: model.id,
+      name: model.name ?? model.id,
+      // Every consumer of `reasoning.efforts` — the client's left-to-right
+      // effort bar and this adapter's cheapest-level pick in ask() — assumes a
+      // weak-to-strong list, while CLIs report their own order (Grok lists
+      // xhigh first). The list is normalized here, once, at the intake.
+      ...(model.reasoning ? { reasoning: { ...model.reasoning, efforts: sortEfforts(model.reasoning.efforts ?? []) } } : {}),
+    }))
     this.modelCache.set(route, listed)
     if (scoped && cwd !== undefined && epoch === undefined) this.workspaceModelProbes.get(route)?.delete(`${cwd}\u0000default`)
     // Only the selected model's live options are authoritative; other entries
@@ -366,6 +541,13 @@ export class LocalAgentAdapter extends LlmAdapter {
   }
 
   async askModels(route, epoch = this.modelEpochOf(route), workspace, target, { publishWorkspaceModels } = {}) {
+    // A probe must not spawn its CLI while the route's identity is switching —
+    // but it must NOT wait on the gate either: the invalidation that holds it
+    // itself awaits the catalog, and the catalog of a used local model reaches
+    // back into exactly this probe. Waiting would deadlock the chain; the
+    // empty answer degrades to "models unknown" for the switch's duration,
+    // which is correct — no CLI starts against the identity being replaced.
+    if (this.hasRouteGate(route)) return []
     const engine = this.engine(route)
     const token = { route, engine, epoch }
     const cwd = workspace ?? this.deps.probeCwd()
@@ -483,6 +665,7 @@ export class LocalAgentAdapter extends LlmAdapter {
   // Any session with an in-flight turn or waiting reader fails explicitly so an
   // interrupted reply is never reported as completed and unread markers roll back.
   async closeRoute(route, reason = 'the local agent configuration changed', { code = 'LOCAL_AGENT_EXIT' } = {}) {
+    this.routeIdentityEpochs.set(route, (this.routeIdentityEpochs.get(route) ?? 0) + 1)
     const cancelError = new LlmError(reason, code)
     const cancelRouteMaintains = () => {
       for (const [sessionKey, queue] of this.maintainingSessions) {
@@ -501,12 +684,16 @@ export class LocalAgentAdapter extends LlmAdapter {
       this.dropWindows(route)
       const matching = [...this.live.values()].filter(live => live.route === route)
       for (const live of matching) {
+        this.carriedSessionState.delete(String(live.sessionId))
         const active = !live.started || live.state !== 'idle' || live.waiters.length > 0 || live.pending.size > 0 || live.queue.length > 0 || live.activeStreams > 0
         const error = active
           ? new LlmError(`${live.spec.name} stopped: ${reason}.`, code)
           : undefined
         if (error === undefined) this.stopTurn(live, reason)
         await this.closeLive(live, { idle: true, forceCloseMcp: true, error }).catch(() => {})
+      }
+      for (const sessionKey of this.carriedSessionState.keys()) {
+        if (this.deps.record(sessionKey)?.route === route) this.carriedSessionState.delete(sessionKey)
       }
       const routeRequests = [...this.sideRequests].filter(request => request.route === route)
       for (const request of routeRequests) {
@@ -519,6 +706,7 @@ export class LocalAgentAdapter extends LlmAdapter {
       const engine = this.engines.get(route)
       if (engine !== undefined) {
         this.engines.delete(route)
+        this.engineSpecs.delete(route)
         await engine.close?.().catch(() => {})
       }
     })()
@@ -528,6 +716,47 @@ export class LocalAgentAdapter extends LlmAdapter {
     } finally {
       if (this.closingRoutes.get(route) === run) this.closingRoutes.delete(route)
     }
+  }
+
+  // The account behind a route is switching: no new model session may start on
+  // it until the identity change has fully persisted, because a session begun
+  // in the gap would resume the OLD account's CLI threads. `liveFor` waits for
+  // the gate exactly like it waits for a closing route. The returned release
+  // function is idempotent.
+  gateRoute(route) {
+    this.routeIdentityEpochs.set(route, (this.routeIdentityEpochs.get(route) ?? 0) + 1)
+    let release
+    const gate = new Promise((resolve) => { release = resolve })
+    let waiters = this.routeGates.get(route)
+    if (waiters === undefined) {
+      waiters = []
+      this.routeGates.set(route, waiters)
+    }
+    let done = false
+    const entry = { gate }
+    waiters.push(entry)
+    entry.release = () => {
+      if (done) return
+      done = true
+      const list = this.routeGates.get(route)
+      if (list !== undefined) {
+        const index = list.indexOf(entry)
+        if (index !== -1) list.splice(index, 1)
+        if (list.length === 0) this.routeGates.delete(route)
+      }
+      release()
+    }
+    return entry.release
+  }
+
+  async gateOfRoute(route) {
+    const waiters = this.routeGates.get(route)
+    if (waiters === undefined || waiters.length === 0) return
+    await Promise.all(waiters.map(entry => entry.gate)).catch(() => {})
+  }
+
+  hasRouteGate(route) {
+    return (this.routeGates.get(route) ?? []).length > 0
   }
 
   registerClosingSession(sessionId, promise) {
@@ -580,6 +809,12 @@ export class LocalAgentAdapter extends LlmAdapter {
   }
 
   createLive({ sessionId, route, spec, engine, secrets = {}, record, effectivePreset, model, carriedContext, orphanedPending }) {
+    // A persisted CLI session belongs strictly to the account route that created
+    // it; when failing over to a sibling account of the same engine, keep the
+    // workspace folder and staged context but start a clean CLI thread so the
+    // failover account replays history instead of failing to resume another
+    // account's CLI session id.
+    const sameRouteRecord = record?.route === undefined || record.route === route ? record : undefined
     const pendingContext = Array.isArray(record?.pendingContext)
       ? record.pendingContext.filter(entry => !isDshOnlyContext(entry.kind ?? entry.key)).map(entry => ({ ...entry }))
       : []
@@ -591,13 +826,13 @@ export class LocalAgentAdapter extends LlmAdapter {
       }
     }
     const live = {
-      sessionId, route, spec, engine, secrets, dead: false,
-      record,
-      cliSessionId: record?.cliSessionId,
-      handed: record?.handedId,
-      promptHash: record?.promptHash,
-      defaultEffort: record?.model === model ? record?.defaultEffort : undefined,
-      effort: record?.effort,
+      sessionId, route, spec, engine, secrets, secretsStale: false, dead: false,
+      record: sameRouteRecord,
+      cliSessionId: sameRouteRecord?.cliSessionId,
+      handed: sameRouteRecord?.handedId,
+      promptHash: sameRouteRecord?.promptHash,
+      defaultEffort: sameRouteRecord?.model === model ? sameRouteRecord?.defaultEffort : undefined,
+      effort: sameRouteRecord?.effort,
       engineSession: undefined,
       mcp: undefined,
       pendingMcp: undefined,
@@ -625,23 +860,26 @@ export class LocalAgentAdapter extends LlmAdapter {
       pendingContext,
       flushedContext: undefined,
       turnConfirmed: true,
+      dispatched: true,
+      startPromptSeq: 0,
       handedRolledBack: false,
       idle: undefined,
       cwd: record?.cwd,
       model,
       preset: effectivePreset,
-      forkFrom: record?.forkFrom === true,
-      forkFallbackContext: typeof record?.forkFallbackContext === 'string' && record.forkFallbackContext !== '' ? record.forkFallbackContext : undefined,
+      forkFrom: sameRouteRecord?.forkFrom === true,
+      forkFallbackContext: typeof sameRouteRecord?.forkFallbackContext === 'string' && sameRouteRecord.forkFallbackContext !== '' ? sameRouteRecord.forkFallbackContext : undefined,
       // What the CLI reported of its own context ({used, size, stale}) and how often
       // it condensed in this Session; the parts module decides with them.
-      context: record?.context,
+      context: sameRouteRecord?.context,
       contextDirty: false,
-      compactions: record?.compactions ?? 0,
+      compactions: sameRouteRecord?.compactions ?? 0,
       // Output of a request DS Bot made for itself may trail its end (Devin's
       // "Context compacted"); until the next prompt, text, thoughts and activity drop.
       mute: false,
     }
     const idleCloseMs = this.deps.idleCloseMs ?? IDLE_CLOSE_MS
+    const idleSessionCloseMs = this.deps.idleSessionCloseMs ?? this.deps.idleCloseMs ?? IDLE_SESSION_CLOSE_MS
     const activeToolCloseMs = Math.max(idleCloseMs, this.deps.activeToolCloseMs ?? ACTIVE_TOOL_CLOSE_MS)
     // An engine whose CLI retries a dead model stream quietly (Antigravity waits
     // out its own ten-minute timeout, then backs off and retries without an ACP
@@ -658,6 +896,7 @@ export class LocalAgentAdapter extends LlmAdapter {
     const arm = (ms) => {
       const setClockTimeout = this.deps.setTimeout ?? setTimeout
       live.idle = setClockTimeout(() => {
+        live.idle = undefined
         if (live.dead) return
         quietMs += ms
         if (live.state === 'suspended') {
@@ -665,23 +904,36 @@ export class LocalAgentAdapter extends LlmAdapter {
           return
         }
         const running = live.state === 'running'
-        const toolRunning = running && live.engine.toolRunning?.(live.engineSession) === true
+        if (!running) {
+          if (live.openPromise !== undefined || live.mcpInitPromise !== undefined) {
+            live.scheduleIdle()
+            return
+          }
+          const deadlineMs = hasUnackedCancel(live) ? idleCloseMs : idleSessionCloseMs
+          if (!(deadlineMs > 0)) return
+          if (quietMs < deadlineMs) {
+            arm(deadlineMs - quietMs)
+            return
+          }
+          void this.closeLive(live, { idle: true })
+          return
+        }
+        if (!(idleCloseMs > 0)) return
+        const toolRunning = live.engine.toolRunning?.(live.engineSession) === true
         if (toolRunning && quietMs < activeToolCloseMs) {
           toolWasRunning = true
           arm(Math.min(idleCloseMs, activeToolCloseMs - quietMs))
           return
         }
-        if (running && !toolRunning && toolWasRunning) {
+        if (!toolRunning && toolWasRunning) {
           live.scheduleIdle()
           return
         }
-        if (running && !toolRunning && quietMs < turnIdleMs) {
+        if (!toolRunning && quietMs < turnIdleMs) {
           arm(Math.min(idleCloseMs, turnIdleMs - quietMs))
           return
         }
-        const error = running
-          ? new LlmError(`${live.spec.name} stalled: no activity before the local-agent idle timeout.`, 'LOCAL_AGENT_EXIT')
-          : undefined
+        const error = new LlmError(`${live.spec.name} stalled: no activity before the local-agent idle timeout.`, 'LOCAL_AGENT_EXIT')
         void this.closeLive(live, { idle: true, error })
       }, ms)
       live.idle.unref?.()
@@ -689,14 +941,19 @@ export class LocalAgentAdapter extends LlmAdapter {
     live.scheduleIdle = () => {
       const clearClockTimeout = this.deps.clearTimeout ?? clearTimeout
       clearClockTimeout(live.idle)
+      live.idle = undefined
       quietMs = 0
       toolWasRunning = false
-      if (live.dead || !(idleCloseMs > 0)) return
-      arm(idleCloseMs)
+      const deadlineMs = live.state === 'idle' && !hasUnackedCancel(live) ? idleSessionCloseMs : idleCloseMs
+      if (live.dead || !(deadlineMs > 0)) return
+      arm(deadlineMs)
     }
     live.push = (event) => {
       if (live.dead) return
-      if (TURN_CONFIRMING_EVENTS.has(event?.type)) {
+      const canConfirm = live.dispatched
+        || (live.spec.kind === 'acp' && (live.engineSession?.promptSeq ?? 0) > (live.startPromptSeq ?? 0))
+        || (live.spec.kind === 'codex' && (live.engineSession?.pendingStart !== undefined || live.engineSession?.turnId !== undefined))
+      if (canConfirm && TURN_CONFIRMING_EVENTS.has(event?.type)) {
         const hadFlushed = live.flushedContext !== undefined
         live.turnConfirmed = true
         live.flushedContext = undefined
@@ -708,7 +965,7 @@ export class LocalAgentAdapter extends LlmAdapter {
       this.observe(live, event)
       if (event?.type === 'models') return
       if (live.mute && live.state === 'idle' && (event?.type === 'text' || event?.type === 'thought' || event?.type === 'activity' || event?.type === 'status')) return
-      live.scheduleIdle()
+      if (live.state !== 'idle') live.scheduleIdle()
       const waiter = live.waiters.shift()
       if (waiter !== undefined) waiter(event)
       else live.events.push(event)
@@ -731,7 +988,26 @@ export class LocalAgentAdapter extends LlmAdapter {
     let orphanedPending
     let carriedContext
     const cleanedOtherEngines = new Set()
+    const absorbStashed = () => {
+      const stashed = this.takeCarriedState(sessionId)
+      if (stashed === undefined) return
+      if (Array.isArray(stashed.pendingContext) && stashed.pendingContext.length > 0) {
+        carriedContext ??= []
+        const seenIds = new Set(carriedContext.map(entry => entry.id).filter(Boolean))
+        for (const entry of stashed.pendingContext) {
+          if (entry.id !== undefined && seenIds.has(entry.id)) continue
+          carriedContext.push({ ...entry })
+        }
+      }
+      if (stashed.orphanedPending !== undefined && stashed.orphanedPending.size > 0) {
+        orphanedPending ??= new Map()
+        for (const [id, entry] of stashed.orphanedPending) {
+          if (!orphanedPending.has(id)) orphanedPending.set(id, entry)
+        }
+      }
+    }
     const mergeCarriedInto = (target) => {
+      absorbStashed()
       if (carriedContext !== undefined && carriedContext.length > 0) {
         target.pendingContext ??= []
         const seenIds = new Set(target.pendingContext.map(entry => entry.id).filter(Boolean))
@@ -757,7 +1033,7 @@ export class LocalAgentAdapter extends LlmAdapter {
         if (existing !== undefined) await this.closeLive(existing)
         throw new LlmError(`Unknown local agent ${route}`, 'LOCAL_AGENT_MISSING')
       }
-      if (!preparedSecrets && spec.kind === 'codex' && this.deps.prepareSecretEnvForSession !== undefined) {
+      if (!preparedSecrets && supportsSecretEnv(spec) && this.deps.prepareSecretEnvForSession !== undefined) {
         preparedSecrets = true
         await this.deps.prepareSecretEnvForSession(sessionId, options.signal)
         options.signal?.throwIfAborted()
@@ -767,8 +1043,13 @@ export class LocalAgentAdapter extends LlmAdapter {
         await closing.catch(() => {})
         options.signal?.throwIfAborted()
       }
+      // An identity change in progress bars entry entirely: a turn begun inside
+      // the gap would ride the OLD account's CLI threads. The gate is awaited
+      // first so a re-check below covers everything it waited behind.
+      await this.gateOfRoute(route)
+      options.signal?.throwIfAborted()
       await this.waitForSessionBarriers(sessionId, options.signal, { skipMaintainBarrier })
-      if (this.closingRoutes.get(route) !== undefined || this.hasSessionBarriers(sessionId, { skipMaintainBarrier })) {
+      if (this.closingRoutes.get(route) !== undefined || this.hasRouteGate(route) || this.hasSessionBarriers(sessionId, { skipMaintainBarrier })) {
         continue
       }
       spec = this.specOf(route)
@@ -778,7 +1059,7 @@ export class LocalAgentAdapter extends LlmAdapter {
         throw new LlmError(`Unknown local agent ${route}`, 'LOCAL_AGENT_MISSING')
       }
       if (this.disposed) throw new LlmError('the local agents adapter is disposed', 'NO_ADAPTER')
-      const resolveSecrets = () => spec.kind === 'codex' ? this.deps.secretEnvForSession?.(sessionId) ?? {} : {}
+      const resolveSecrets = () => (supportsSecretEnv(spec) ? this.deps.secretEnvForSession?.(sessionId) ?? {} : {})
       const existing = this.live.get(sessionId)
       if (existing !== undefined && !existing.dead && existing.route === route) {
         // An agent CLI can exit between the spawn and its first message (a failed
@@ -793,7 +1074,7 @@ export class LocalAgentAdapter extends LlmAdapter {
           existing.events.length = 0
         }
         // A CLI takes its model and permission mode when its session opens. A
-        // changed secret set also requires replacing the Codex process, even mid-turn.
+        // changed secret set also requires replacing the CLI process, even mid-turn.
         // When the tool set changed and the CLI has no open GET /mcp SSE stream to
         // receive `notifications/tools/list_changed` (codex app-server opens 0 GET
         // streams, #2565), recycle an idle resumable session so the next turn cold-
@@ -811,9 +1092,13 @@ export class LocalAgentAdapter extends LlmAdapter {
         const needsToolRefresh = canRecycleForTools
           && toolSignature(this.deps.toolsFor?.(options, sessionId)) !== servedSig
         const currentPreset = resolvePreset()
-        if (isDeepStrictEqual(existing.secrets, resolveSecrets()) && isDeepStrictEqual(existing.spec?.env ?? {}, spec.env ?? {})) {
+        const envOrArgsChanged = existing.secretsStale === true
+          || !isDeepStrictEqual(existing.secrets, resolveSecrets())
+          || !isDeepStrictEqual(existing.spec?.env ?? {}, spec.env ?? {})
+          || !isDeepStrictEqual(existing.spec?.args ?? [], spec.args ?? [])
+        if (!envOrArgsChanged) {
           if ((existing.model === options.model && existing.preset === currentPreset && !needsToolRefresh) || existing.state !== 'idle') {
-            if (this.closingRoutes.get(route) !== undefined || this.hasSessionBarriers(sessionId, { skipMaintainBarrier })) {
+            if (this.closingRoutes.get(route) !== undefined || this.hasRouteGate(route) || this.hasSessionBarriers(sessionId, { skipMaintainBarrier })) {
               continue
             }
             mergeCarriedInto(existing)
@@ -823,6 +1108,7 @@ export class LocalAgentAdapter extends LlmAdapter {
           if (Array.isArray(existing.pendingContext) && existing.pendingContext.length > 0) {
             carriedContext = existing.pendingContext.map(entry => ({ ...entry }))
           }
+          await this.closeLive(existing, { idle: true })
         } else {
           if (existing.pending.size > 0 || existing.orphanedPending?.size > 0) {
             orphanedPending = new Map([
@@ -836,8 +1122,8 @@ export class LocalAgentAdapter extends LlmAdapter {
           if (existing.state !== 'idle') {
             await Promise.resolve(this.stopTurn(existing, 'secret access changed for this conversation')).catch(() => {})
           }
+          await this.closeLive(existing, { idle: true, releaseMcp: true, retainOnUnloadFailure: false })
         }
-        await this.closeLive(existing, { idle: true })
         continue
       }
       if (existing !== undefined) {
@@ -845,18 +1131,25 @@ export class LocalAgentAdapter extends LlmAdapter {
         continue
       }
 
-      const routeEngine = spec.kind === 'codex' ? undefined : this.engines.get(route)
+      const pendingSecrets = resolveSecrets()
+      const sameRouteEngine = this.engines.get(route)
+      const isolateAcpForSecrets = spec.kind === 'acp' && !spec.sessionPerProcess && hasSecretEnv(pendingSecrets)
+      const routeEngine = spec.kind === 'codex' || isolateAcpForSecrets ? undefined : sameRouteEngine
       const otherEngines = [...this.engines.values()].filter(
         other => other !== routeEngine && other.closeRetainedSession !== undefined && !cleanedOtherEngines.has(other),
       )
       if (otherEngines.length > 0) {
         for (const other of otherEngines) cleanedOtherEngines.add(other)
-        await Promise.all(otherEngines.map(other => other.closeRetainedSession(sessionId).catch(() => {})))
+        await Promise.all(otherEngines.map(other => other.closeRetainedSession(
+          sessionId,
+          isolateAcpForSecrets && other === sameRouteEngine ? { forceRelease: true } : undefined,
+        ).catch(() => {})))
         options.signal?.throwIfAborted()
         // Re-check after awaiting cross-route cleanup so concurrent cold callers
         // reuse an already-published compatible live instead of clobbering it.
         if (this.live.get(sessionId) !== undefined
           || this.closingRoutes.get(route) !== undefined
+          || this.hasRouteGate(route)
           || this.hasSessionBarriers(sessionId, { skipMaintainBarrier })) {
           continue
         }
@@ -865,7 +1158,24 @@ export class LocalAgentAdapter extends LlmAdapter {
         if (this.disposed) throw new LlmError('the local agents adapter is disposed', 'NO_ADAPTER')
       }
 
+      // A named Grok account only exists on the `--leader-socket` isolation that
+      // version 1.0.97 introduced. Spawning an older CLI would silently share the
+      // global leader — fail closed exactly like the login flow does.
+      if (spec.profile === true && spec.id === 'grok-cli') {
+        const version = this.deps.versionForBase?.(spec.baseRoute)
+        if (!grokSocketIsolationAvailable(version)) {
+          throw new LlmError(`${spec.name} needs Grok ${MIN_GROK_SOCKET_VERSION} or newer to run isolated; this installation cannot isolate the leader socket a named account depends on`, 'LOCAL_AGENT_MISSING')
+        }
+      }
+
       const secrets = resolveSecrets()
+      if (spec.kind === 'acp'
+        && !spec.sessionPerProcess
+        && hasSecretEnv(secrets)
+        && sameRouteEngine?.closeRetainedSession !== undefined
+        && !cleanedOtherEngines.has(sameRouteEngine)) {
+        continue
+      }
       const effectivePreset = resolvePreset()
       // Codex warm-resumes a loaded thread with its old MCP address (#2110), and all
       // threads in one app-server share its process environment. Each live Session
@@ -874,6 +1184,7 @@ export class LocalAgentAdapter extends LlmAdapter {
         ? this.deps.spawnEngine(spec.kind, route, Object.keys(secrets).length === 0 ? spec : { ...spec, env: { ...spec.env, ...secrets } })
         : this.engine(route)
       const record = this.deps.record(sessionId)
+      absorbStashed()
       const live = this.createLive({
         sessionId,
         route,
@@ -1009,7 +1320,7 @@ export class LocalAgentAdapter extends LlmAdapter {
       || [...this.activeProbes].some(probe => probe !== except && probe.engine === engine)
   }
 
-  async closeLive(live, { idle = false, releaseMcp = false, forceCloseMcp = false, sessionClosed = false, error } = {}) {
+  async closeLive(live, { idle = false, releaseMcp = false, forceCloseMcp = false, retainOnUnloadFailure = true, sessionClosed = false, error } = {}) {
     if (live.dead) return
     const run = (async () => {
       // Synchronous teardown runs before the first await so concurrent stream(),
@@ -1035,7 +1346,7 @@ export class LocalAgentAdapter extends LlmAdapter {
       if (engineSession !== undefined) live.engine.abortSession?.(engineSession)
       if (error !== undefined && Object.hasOwn(live, 'handedBefore')) this.rollbackUnread(live, live.sessionId)
       const stillUsed = this.engineInUse(live.engine)
-      const isSharedAcp = live.spec?.kind === 'acp' && !live.spec?.sessionPerProcess
+      const isSharedAcp = usesSharedAcpPeer(live)
       const wantsRelease = !idle || releaseMcp || error !== undefined
       live._releaseMcpOnClose = wantsRelease
       if (idle) {
@@ -1044,80 +1355,90 @@ export class LocalAgentAdapter extends LlmAdapter {
         live.engineSession = undefined
         live.started = false
       }
-      for (const waiter of live.waiters.splice(0)) waiter(live.closeFailure ?? { type: 'done', reason: 'stop' })
-
-      if (isSharedAcp && !forceCloseMcp && stillUsed && live.mcp === undefined && mcpInitPromise !== undefined) {
-        await mcpInitPromise.catch(() => {})
-      }
-      if (isSharedAcp && !forceCloseMcp && stillUsed && engineSession === undefined && openPromise !== undefined) {
-        live._closeLiveAwaitsOpen = true
-        const lateSession = await openPromise.catch(() => undefined)
-        if (lateSession !== undefined) {
-          engineSession = lateSession
-          live.engine.abortSession?.(engineSession)
+      try {
+        if (isSharedAcp && !forceCloseMcp && stillUsed && live.mcp === undefined && mcpInitPromise !== undefined) {
+          await mcpInitPromise.catch(() => {})
         }
-      }
-      const pendingAttachMeta = live.pendingAttachMeta ?? live.claimedMcpMeta
-      live.pendingAttachMeta = undefined
-      live.claimedMcpMeta = undefined
-
-      let unloaded = sessionClosed
-      let unloadedTarget
-      if (isSharedAcp && wantsRelease && !forceCloseMcp && this.engineInUse(live.engine) && !unloaded) {
-        if (engineSession !== undefined) {
-          unloaded = await live.engine.closeSession?.(engineSession, { forget: true }).catch(() => false) === true
-          if (unloaded && engineSession._peer !== undefined) {
-            unloadedTarget = {
-              peer: engineSession._peer,
-              cliSessionId: engineSession.acpSessionId,
-              generation: engineSession._generation,
-            }
-          }
-        } else if (pendingAttachMeta !== undefined) {
-          unloaded = await live.engine.closeClaimedSession?.(pendingAttachMeta).catch(() => false) === true
-          if (unloaded && pendingAttachMeta.peer !== undefined) {
-            unloadedTarget = {
-              peer: pendingAttachMeta.peer,
-              cliSessionId: pendingAttachMeta.cliSessionId,
-              generation: pendingAttachMeta.generation,
-            }
+        if (isSharedAcp && !forceCloseMcp && stillUsed && engineSession === undefined && openPromise !== undefined) {
+          live._closeLiveAwaitsOpen = true
+          const lateSession = await openPromise.catch(() => undefined)
+          if (lateSession !== undefined) {
+            engineSession = lateSession
+            live.engine.abortSession?.(engineSession)
           }
         }
-      }
-      live.engine.forget?.(live.sessionId, { expectedSession: engineSession })
+        const pendingAttachMeta = live.pendingAttachMeta ?? live.claimedMcpMeta
+        live.pendingAttachMeta = undefined
+        live.claimedMcpMeta = undefined
 
-      const stillUsedAfter = this.engineInUse(live.engine)
-      let retainedCurrentMcp
-      if (live.mcp !== undefined) {
-        if (forceCloseMcp || !stillUsedAfter) {
-          live.mcp.close()
-        } else if (isSharedAcp && (!wantsRelease || !unloaded)) {
-          const servedToolSig = live.mcp.lastServedToolSig ?? live.servedToolSig
-          const retained = engineSession !== undefined
-            ? live.engine.retainMcp?.(live.sessionId, engineSession, live.mcp, {
-                cliSessionId: engineSession.acpSessionId ?? live.cliSessionId,
-                servedToolSig,
-              }) === true
-            : pendingAttachMeta !== undefined
-              ? live.engine.reRetainMcp?.(live.sessionId, pendingAttachMeta, live.mcp, {
+        let unloaded = sessionClosed
+        let unloadedTarget
+        if (isSharedAcp && wantsRelease && !forceCloseMcp && this.engineInUse(live.engine) && !unloaded) {
+          if (engineSession !== undefined) {
+            unloaded = await live.engine.closeSession?.(engineSession, { forget: true }).catch(() => false) === true
+            if (unloaded && engineSession._peer !== undefined) {
+              unloadedTarget = {
+                peer: engineSession._peer,
+                cliSessionId: engineSession.acpSessionId,
+                generation: engineSession._generation,
+              }
+            }
+          } else if (pendingAttachMeta !== undefined) {
+            unloaded = await live.engine.closeClaimedSession?.(pendingAttachMeta).catch(() => false) === true
+            if (unloaded && pendingAttachMeta.peer !== undefined) {
+              unloadedTarget = {
+                peer: pendingAttachMeta.peer,
+                cliSessionId: pendingAttachMeta.cliSessionId,
+                generation: pendingAttachMeta.generation,
+              }
+            }
+          }
+          if (!unloaded && !retainOnUnloadFailure && engineSession !== undefined) {
+            live.engine.markSessionStale?.(engineSession)
+          }
+        }
+        const forgotten = live.engine.forget?.(live.sessionId, { expectedSession: engineSession })
+
+        const stillUsedAfter = this.engineInUse(live.engine)
+        let retainedCurrentMcp
+        if (live.mcp !== undefined) {
+          if (forceCloseMcp || !stillUsedAfter) {
+            live.mcp.close()
+          } else if (isSharedAcp && (!wantsRelease || (!unloaded && retainOnUnloadFailure))) {
+            const servedToolSig = live.mcp.lastServedToolSig ?? live.servedToolSig
+            const retained = engineSession !== undefined
+              ? live.engine.retainMcp?.(live.sessionId, engineSession, live.mcp, {
+                  cliSessionId: engineSession.acpSessionId ?? live.cliSessionId,
                   servedToolSig,
                 }) === true
-              : false
-          if (retained) retainedCurrentMcp = live.mcp
-          else live.mcp.close()
-        } else {
-          live.mcp.close()
+              : pendingAttachMeta !== undefined
+                ? live.engine.reRetainMcp?.(live.sessionId, pendingAttachMeta, live.mcp, {
+                    servedToolSig,
+                  }) === true
+                : false
+            if (retained) retainedCurrentMcp = live.mcp
+            else live.mcp.close()
+          } else {
+            live.mcp.close()
+          }
         }
-      }
-      if (isSharedAcp && wantsRelease && !forceCloseMcp && stillUsedAfter) {
-        const opts = {}
-        if (unloadedTarget !== undefined) opts.unloadedTarget = unloadedTarget
-        if (retainedCurrentMcp !== undefined) opts.excludeMcp = retainedCurrentMcp
-        await live.engine.closeRetainedSession?.(live.sessionId, opts).catch(() => {})
-      }
+        if (isSharedAcp && wantsRelease && !forceCloseMcp && stillUsedAfter) {
+          const opts = {}
+          if (unloadedTarget !== undefined) opts.unloadedTarget = unloadedTarget
+          if (retainedCurrentMcp !== undefined) opts.excludeMcp = retainedCurrentMcp
+          if (!retainOnUnloadFailure) opts.forceRelease = true
+          await live.engine.closeRetainedSession?.(live.sessionId, opts).catch(() => {})
+        }
 
-      if (!stillUsedAfter) {
-        await live.engine.close?.().catch(() => {})
+        if (forgotten !== undefined) await Promise.resolve(forgotten).catch(() => {})
+        if (!this.engineInUse(live.engine)) {
+          await live.engine.close?.().catch(() => {})
+        }
+      } finally {
+        // Wake parked stream waiters only after child exit settles so callers
+        // awaiting closeLive/closeRoute before attaching a rejection handler
+        // never hit an unhandledRejection across the subprocess teardown turn.
+        for (const waiter of live.waiters.splice(0)) waiter(live.closeFailure ?? { type: 'done', reason: 'stop' })
       }
     })()
     live._closeLivePromise = run
@@ -1150,14 +1471,28 @@ export class LocalAgentAdapter extends LlmAdapter {
     return decision
   }
 
+  clearCancelledEvents(live) {
+    for (const event of live.events.splice(0)) {
+      if (event?.type === 'permission') event.reply?.(null)
+    }
+  }
+
   // The turn under way ends: the CLI stops, and a call it waits on gets an answer.
   stopTurn(live, reason) {
     live.state = 'idle'
     live.stopped = true
-    // A stopped turn may hold the longer running-tool deadline; idle again starts the idle one.
-    live.scheduleIdle?.()
     live.queue.length = 0
+    // Refuse late loopback calls the cancelled turn fires before it notices the
+    // stop: the tool result and the cancel travel on different channels, so
+    // anything the CLI posts in between belongs to the dead turn, never the
+    // next one. The gate lifts when the next prompt is dispatched.
+    this.gateLoopbackCalls(live, reason)
+    this.clearCancelledEvents(live)
     const stopped = live.engineSession === undefined ? undefined : live.engine.cancel?.(live.engineSession)
+    // A stopped turn may hold the longer running-tool deadline; idle again starts
+    // the idle one (staying on the shorter idleCloseMs while an ACP cancel is
+    // unacknowledged, then extending to idleSessionCloseMs in arm() once settled).
+    live.scheduleIdle?.()
     live.mcp?.failAll(new Error(reason))
     for (const pending of live.pending.values()) pending.resolve({ text: reason, isError: true })
     live.pending.clear()
@@ -1167,32 +1502,82 @@ export class LocalAgentAdapter extends LlmAdapter {
     return stopped
   }
 
-  // Close idle Codex app-servers whose secret environment changed so revoked or
-  // rotated values do not linger in a live process for the idle window. Active
-  // or suspended turns replace their process on the next step in liveFor().
-  async secretsChanged() {
-    if (this.disposed || this.syncingSecrets) return
-    this.syncingSecrets = true
-    try {
-      const closing = []
-      for (const live of Array.from(this.live.values())) {
-        if (live.dead || live.spec.kind !== 'codex') continue
-        if (live.state !== 'idle' || live.pending.size > 0) continue
-        const next = this.deps.secretEnvForSession?.(live.sessionId) ?? {}
-        if (!isDeepStrictEqual(live.secrets, next)) {
-          closing.push(this.closeLive(live, { idle: true }).catch(() => {}))
-        }
-      }
-      if (closing.length > 0) await Promise.all(closing)
-    } finally {
-      this.syncingSecrets = false
+  // Loopback admission is paused for the turn being cancelled. The gate binds
+  // to both the CLI session object and the LoopbackMcp admission epoch so any
+  // HTTP request whose headers arrived before cancel is rejected even if its
+  // body finishes streaming after the replacement prompt opens a new epoch, and
+  // the cancel-ack timeout recovery path (a fresh engine session) reopens
+  // admission on a fresh epoch as well.
+  gateLoopbackCalls(live, reason) {
+    live.activeTurnToken = undefined
+    if (live.engineSession === undefined) return
+    const text = String(reason ?? 'the turn was stopped')
+    live.mcpGate = { session: live.engineSession, reason: text }
+    live.mcp?.closeAdmission(text)
+  }
+
+  openLoopbackCalls(live) {
+    live.mcpGate = undefined
+    live.mcp?.openAdmission()
+  }
+
+  loopbackGateError(live, admissionEpoch) {
+    const gate = live.mcpGate
+    if (gate !== undefined && gate.session === live.engineSession) {
+      return { isError: true, text: `${gate.reason}. This tool call belongs to the cancelled turn and was not run; the replacement prompt starts over.` }
     }
+    if (admissionEpoch !== undefined && live.mcp !== undefined) {
+      return live.mcp.admissionError(admissionEpoch)
+    }
+    return undefined
+  }
+
+  // Close idle and suspended CLI sessions whose secret environment changed so
+  // revoked or rotated values do not linger in a live process. Active running
+  // turns are marked stale and recycled immediately upon completion (never
+  // delivering queued turns to the stale process).
+  secretsChanged() {
+    if (this.disposed) return Promise.resolve()
+    if (this.syncingSecrets) {
+      this.secretsChangedPending = true
+      return this.secretsChangedPromise
+    }
+    this.syncingSecrets = true
+    const { promise, resolve, reject } = Promise.withResolvers()
+    this.secretsChangedPromise = promise
+    void (async () => {
+      try {
+        do {
+          this.secretsChangedPending = false
+          const closing = []
+          for (const live of Array.from(this.live.values())) {
+            if (live.dead || !supportsSecretEnv(live.spec)) continue
+            const next = this.deps.secretEnvForSession?.(live.sessionId) ?? {}
+            if (isDeepStrictEqual(live.secrets, next)) continue
+            live.secretsStale = true
+            if (live.state === 'idle' && live.pending.size === 0) {
+              closing.push(this.closeLive(live, { idle: true, releaseMcp: true, retainOnUnloadFailure: false }).catch(() => {}))
+            } else if (live.state === 'suspended' || (live.state === 'idle' && live.activeStreams === 0)) {
+              this.stashCarriedState(live)
+              this.stopTurn(live, 'secret access changed for this conversation')
+              closing.push(this.closeLive(live, { idle: true, releaseMcp: true, retainOnUnloadFailure: false }).catch(() => {}))
+            }
+          }
+          if (closing.length > 0) await Promise.all(closing)
+        } while (!this.disposed && this.secretsChangedPending)
+      } finally {
+        this.syncingSecrets = false
+        if (this.secretsChangedPromise === promise) this.secretsChangedPromise = undefined
+      }
+    })().then(resolve, reject)
+    return promise
   }
 
   // The Session left this CLI: its part moved on. Its process leaves; the CLI session
   // and its record stay, so opening that part again resumes it.
   async closeSession(sessionId, reason = 'the conversation moved on') {
     const key = String(sessionId)
+    this.carriedSessionState.delete(key)
     const closeError = new LlmError(reason, 'LOCAL_AGENT_EXIT')
     const activeMaintains = [...(this.maintainingSessions.get(key) ?? [])]
     for (const item of activeMaintains) item.cancel(closeError)
@@ -1224,6 +1609,17 @@ export class LocalAgentAdapter extends LlmAdapter {
     if (prev.length > 0) await Promise.allSettled(prev)
   }
 
+  hasWarmSession(sessionId) {
+    const live = this.live.get(String(sessionId))
+    return live !== undefined
+      && !live.dead
+      && live.state === 'idle'
+      && live.engineSession !== undefined
+      && live.engineSession.dead !== true
+      && !hasUnackedCancel(live)
+      && live.idle !== undefined
+  }
+
   isForkUnsupported(route) {
     return this.forkUnsupportedRoutes.has(route) || this.engines.get(route)?.forkSupported === false
   }
@@ -1242,16 +1638,33 @@ export class LocalAgentAdapter extends LlmAdapter {
     if (!route || !sourceCliId) return undefined
     const spec = this.specOf(route)
     if (spec === undefined) return undefined
-    if (this.isForkUnsupported(route) || sourceLive?.engine?.forkSupported === false) {
+    // Forking continues the parent's thread chain under the route's account;
+    // during an identity switch that chain belongs to the old account, so the
+    // fork waits exactly like a new session would.
+    await this.gateOfRoute(route)
+    // Everything read above predates the gate. An identity change that landed
+    // while waiting closed the live session and dropped the persisted record:
+    // the source must be re-read afterwards, and a fork whose parent thread no
+    // longer exists (or no longer carries the same CLI session id) falls back
+    // to a fresh session instead of resuming the OLD account's thread under
+    // the new one.
+    const liveNow = this.live.get(fromId)
+    const recordNow = this.deps.record(fromId)
+    const routeNow = liveNow?.route ?? recordNow?.route
+    const cliIdNow = liveNow?.cliSessionId ?? recordNow?.cliSessionId
+    if (routeNow !== route || cliIdNow !== sourceCliId) return undefined
+    const specNow = this.specOf(route)
+    if (specNow === undefined) return undefined
+    if (this.isForkUnsupported(route) || liveNow?.engine?.forkSupported === false) {
       this.forkUnsupportedRoutes.add(route)
       return undefined
     }
-    const resolvedCwd = cwd ?? sourceLive?.cwd ?? sourceRecord?.cwd ?? await this.deps.cwdFor(toId)
-    const resolvedModel = model ?? sourceLive?.model ?? sourceRecord?.model
-    if (spec.kind === 'codex') {
+    const resolvedCwd = cwd ?? liveNow?.cwd ?? recordNow?.cwd ?? await this.deps.cwdFor(toId)
+    const resolvedModel = model ?? liveNow?.model ?? recordNow?.model
+    if (specNow.kind === 'codex') {
       // Prefer the live parent session's existing Codex app-server so we neither spawn
       // an extra persistent child process nor miss un-flushed in-memory thread state.
-      const engine = sourceLive?.engine ?? this.engine(route)
+      const engine = liveNow?.engine ?? this.engine(route)
       if (engine.forkSupported === false || typeof engine.fork !== 'function') {
         if (engine.forkSupported === false) this.forkUnsupportedRoutes.add(route)
         return undefined
@@ -1275,7 +1688,7 @@ export class LocalAgentAdapter extends LlmAdapter {
       })
       return forked
     }
-    if (spec.kind === 'claude') {
+    if (specNow.kind === 'claude') {
       // Claude forks lazily on first spawn via `--resume <sourceCliId> --fork-session`,
       // receiving a fresh `cliSessionId` on `system/init`. Retain optional `fallbackContext`
       // only until init succeeds so if `--fork-session` is rejected, we fall back to a
@@ -1413,7 +1826,13 @@ export class LocalAgentAdapter extends LlmAdapter {
     }
     if (live.mcpInitPromise !== undefined) return live.mcpInitPromise
     const init = (async () => {
-      const onCall = ({ name, arguments: args, callId }) => {
+      const onCall = ({ name, arguments: args, callId, admissionEpoch }) => {
+        // A cancelled turn's late tool calls are refused before they can become
+        // DSH work: admission stays closed from session/cancel until the
+        // replacement prompt is sent (or the wedged session is swapped out),
+        // and any HTTP request captured in an older admission epoch is refused.
+        const gated = this.loopbackGateError(live, admissionEpoch)
+        if (gated !== undefined) return gated
         const argsKey = stableCallArgs(args)
         if (argsKey !== undefined) {
           for (const entry of live.pending.values()) {
@@ -1490,16 +1909,18 @@ export class LocalAgentAdapter extends LlmAdapter {
         return true
       }
       let claimedAttached = false
-      const retained = await live.engine?.claimRetainedMcp?.(live.sessionId, {
-        cwd,
-        cliSessionId: live.cliSessionId,
-        signal,
-        canClaim: isLiveOwned,
-        onClaimed: (claimed) => {
-          claimedAttached = attachClaimed(claimed)
-          return claimedAttached
-        },
-      })
+      const retained = usesSharedAcpPeer(live)
+        ? await live.engine?.claimRetainedMcp?.(live.sessionId, {
+            cwd,
+            cliSessionId: live.cliSessionId,
+            signal,
+            canClaim: isLiveOwned,
+            onClaimed: (claimed) => {
+              claimedAttached = attachClaimed(claimed)
+              return claimedAttached
+            },
+          })
+        : undefined
       if (retained !== undefined) {
         if (claimedAttached) {
           if (!isLiveOwned()) {
@@ -1613,9 +2034,70 @@ export class LocalAgentAdapter extends LlmAdapter {
     }
     const sessionId = options.sessionId
     if (sessionId === undefined) throw new LlmError('a local agent request needs a session', 'INVALID_REQUEST')
+    const requestedRoute = options.provider
+    const triedRoutes = options[FAILOVER_TRIED] ?? new Set()
+    let effectiveRoute = options[FAILOVER_ROUTE] ?? requestedRoute
+    let resolution
+    if (options[FAILOVER_ROUTE] === undefined && typeof this.deps.resolveQuotaRoute === 'function') {
+      const existingLive = this.live.get(String(sessionId))
+      const warmRoute = existingLive !== undefined && !existingLive.dead && existingLive.engineSession !== undefined
+        ? existingLive.route
+        : undefined
+      resolution = this.deps.resolveQuotaRoute(requestedRoute, {
+        sessionId: String(sessionId),
+        exclude: triedRoutes,
+        warmRoute,
+      })
+      if (resolution?.route && resolution.route !== requestedRoute) {
+        effectiveRoute = resolution.route
+        if (resolution.switched === true && resolution.sticky !== true) {
+          this.deps.onQuotaFailover?.({
+            sessionId: String(sessionId),
+            requestedRoute,
+            fromRoute: requestedRoute,
+            toRoute: effectiveRoute,
+            fromCooldown: resolution.fromCooldown,
+            proactive: true,
+          })
+        }
+      }
+    }
+    // Fail fast when every signed-in account of the same-engine pool is cooling down:
+    // there is nothing healthy to run on, so starting a CLI against the very account
+    // that just proved rate-limited only burns quota telemetry and delays the answer.
+    // The error names the earliest known recovery moment. A route outside any
+    // multi-account pool (custom/ACP/unknown) never reaches this branch: its
+    // resolution is not `route: null` but its own name or nothing at all.
+    if (resolution?.route == null && resolution?.allExhausted === true) {
+      throw new LlmError(this.allExhaustedMessage(requestedRoute, resolution, triedRoutes), 'LOCAL_AGENT_QUOTA')
+    }
+    const effectiveOptions = effectiveRoute === options.provider ? options : { ...options, provider: effectiveRoute }
+    // The cooldown generation of the route this attempt runs on, noted before any CLI
+    // traffic starts. When the turn ends successfully much later, the healthy report
+    // may only clear the cooldown if no fresher exhaustion evidence landed meanwhile —
+    // otherwise a slow healthy turn finishing after a concurrent failure would erase
+    // the very cooldown that proves the account is rate-limited.
+    const quotaEpoch = typeof this.deps.quotaEpochOf === 'function' ? this.deps.quotaEpochOf(effectiveRoute) : undefined
     let claimedLive
+    let live
+    let yieldedFromDrain = false
+    const consumedPending = new Map()
+    const deferredInterruptPending = []
+    const settleDeferredInterruptPending = (reason = 'interrupted by user') => {
+      if (deferredInterruptPending.length === 0) return false
+      for (const entry of deferredInterruptPending.splice(0)) {
+        entry.pending.resolve({ text: reason, isError: true })
+      }
+      return true
+    }
+    const releaseClaim = () => {
+      if (claimedLive !== undefined) {
+        claimedLive.activeStreams = Math.max(0, claimedLive.activeStreams - 1)
+        claimedLive = undefined
+      }
+    }
     try {
-    const live = await this.liveFor(options, undefined, {
+    live = await this.liveFor(effectiveOptions, undefined, {
       checkTools: true,
       onClaim: (target) => {
         target.activeStreams += 1
@@ -1626,7 +2108,7 @@ export class LocalAgentAdapter extends LlmAdapter {
 
     // What the request carries past the last handed message. When the marker is
     // gone the CLI session is stale or new: it gets a replay instead of a delta.
-    const messages = options.messages ?? []
+    const messages = effectiveOptions.messages ?? []
     const queuedDelivery = live.queue.at(-1)?.delivery
     const handed = queuedDelivery?.id ?? live.handed
     const at = handed === undefined ? -1 : messages.findIndex(message => message.id === handed)
@@ -1634,13 +2116,21 @@ export class LocalAgentAdapter extends LlmAdapter {
     // The persisted handoff cursor can point at a filtered message from an older host.
     const delta = fresh ? [] : messages.slice(at + 1).filter(keepCliMessage)
 
+    // Time snapshots, memory context messages, and silent Bot notices
+    // are context, not input: keep the latest snapshot per source, fold them into the
+    // next real prompt or settled continuation, never start a standalone CLI turn on
+    // their own, and never hijack an open ask_user / bridged MCP call.
+    const contextMessages = delta.filter(isContextOnlyMessage)
+    if (!fresh && contextMessages.length > 0) stagePendingContext(live, contextMessages)
+    const users = delta.filter(message => message.role === 'user' && !isContextOnlyMessage(message))
+
     // Results of the calls the last step emitted answer the suspended CLI calls.
     // A user message never resolves an approve_agent_action pending: only that
     // tool's own result may. User text may answer a pending bridged MCP call
     // whose DSH tool concluded the turn (a question-type card).
     const settled = []
-    const consumedPending = new Map()
-    const extraOrphaned = options[EXIT_ORPHANED]
+    const resolvedPending = []
+    const extraOrphaned = effectiveOptions[EXIT_ORPHANED]
     for (const message of delta) {
       if (message.role !== 'tool') continue
       const pending = live.pending.get(message.toolCallId)
@@ -1648,8 +2138,9 @@ export class LocalAgentAdapter extends LlmAdapter {
         live.pending.delete(message.toolCallId)
         consumedPending.set(message.toolCallId, { name: pending.name })
         const text = textOf(message.content) || (message.isError ? 'the call failed' : '')
-        pending.resolve({ text, isError: message.isError === true })
-        settled.push({ name: pending.name, text, isError: message.isError === true })
+        const entry = { toolCallId: message.toolCallId, pending, name: pending.name, text, isError: message.isError === true }
+        resolvedPending.push(entry)
+        settled.push(entry)
         continue
       }
       const orphaned = live.orphanedPending?.get(message.toolCallId) ?? extraOrphaned?.get(message.toolCallId)
@@ -1660,20 +2151,50 @@ export class LocalAgentAdapter extends LlmAdapter {
       const text = textOf(message.content) || (message.isError ? 'the call failed' : '')
       settled.push({ name: orphaned.name, text, isError: message.isError === true })
     }
-    // Time snapshots, memory context messages, and silent Bot notices
-    // are context, not input: keep the latest snapshot per source, fold them into the
-    // next real prompt or settled continuation, never start a standalone CLI turn on
-    // their own, and never hijack an open ask_user / bridged MCP call.
-    const contextMessages = delta.filter(isContextOnlyMessage)
-    if (!fresh && contextMessages.length > 0) stagePendingContext(live, contextMessages)
-    const users = delta.filter(message => message.role === 'user' && !isContextOnlyMessage(message))
+    // When a turn-concluding card tool's placeholder result ("card is on screen...")
+    // and its matching card answer arrive in the same delta, fold each card answer
+    // directly into its own bridged tool result BEFORE falling back to `openCall`
+    // so an unrelated still-open MCP call can never steal another card's answer.
+    // Unmatched messages and plain human steers stay in `unmatchedUsers` so
+    // non-concluding tool calls keep immediate steer/cancel behavior.
+    const unmatchedUsers = []
+    if (users.length > 0 && resolvedPending.length > 0) {
+      const claimed = new Set()
+      for (const message of users) {
+        const target = matchCardAnswerTarget(message, resolvedPending, claimed)
+        const piece = target === undefined ? '' : textOf(message.content)
+        if (target !== undefined && piece !== '') {
+          claimed.add(target)
+          const heading = 'Update — the user has already responded:'
+          target.text = target.text === '' ? `${heading}\n\n${piece}` : `${target.text}\n\n${heading}\n\n${piece}`
+        } else {
+          unmatchedUsers.push(message)
+        }
+      }
+    } else {
+      unmatchedUsers.push(...users)
+    }
+
     // The first open bridged call that is not an approval may take the user's
-    // next message as its answer; the rest of the input is new.
+    // next message as its answer (when no conclusion tool result arrived in the
+    // step); never feed an unmatched card answer to an unrelated tool, and never
+    // swallow a plain human ACP steer while the CLI is suspended.
     const openCall = [...live.pending.entries()].find(([, entry]) => entry.name !== APPROVE_TOOL)
     const remaining = []
     let answered = openCall === undefined
-    for (const message of users) {
-      if (!answered && openCall !== undefined) {
+    for (const message of unmatchedUsers) {
+      const receiptIds = receiptCallIds(message.source)
+      const cardTools = allowedCardToolsFor(message.source)
+      const isCardAnswer = cardTools !== undefined
+      const cardAnswerMatchesOpen = isCardAnswer
+        && openCall !== undefined
+        && receiptIds.includes(openCall[0])
+        && cardTools.has(openCall[1].name)
+      const acpHumanSteer = live.spec.kind === 'acp'
+        && live.state !== 'idle'
+        && message.source?.kind === 'user'
+        && (resolvedPending.length > 0 || (openCall !== undefined && !OPEN_TEXT_ANSWER_TOOLS.has(openCall[1].name)))
+      if (!answered && openCall !== undefined && (!isCardAnswer || cardAnswerMatchesOpen) && !acpHumanSteer) {
         const [id, pending] = openCall
         live.pending.delete(id)
         const answer = textOf(message.content)
@@ -1684,6 +2205,23 @@ export class LocalAgentAdapter extends LlmAdapter {
         answered = true
       } else {
         remaining.push(message)
+      }
+    }
+
+    const willInterruptAcp = live.spec.kind === 'acp'
+      && live.state !== 'idle'
+      && live.engineSession !== undefined
+      && live.engine.canSteer?.(live.engineSession) !== false
+      && remaining.some(message => message.role === 'user' && message.source?.kind === 'user')
+      && !settled.some(entry => entry.name === APPROVE_TOOL)
+    for (const entry of resolvedPending) {
+      if (willInterruptAcp) {
+        // Defer waking the suspended ACP call until sendInput() cancels the turn
+        // synchronously after async prompt/image rendering finishes; resolving it
+        // early lets the child resume and emit stale output before session/cancel.
+        deferredInterruptPending.push(entry)
+      } else {
+        entry.pending.resolve({ text: entry.text, isError: entry.isError })
       }
     }
 
@@ -1740,7 +2278,7 @@ export class LocalAgentAdapter extends LlmAdapter {
     // The bridge rules join only the instructions an ACP session will read inside
     // its own prompt: every other kind passes the team's words verbatim through
     // its native channel, and the hash below always describes what that channel sent.
-    const withScope = text => (live.spec.kind === 'acp' ? withBridgeRules(text) : text)
+    const withScope = text => this.scopeSystem(live, sessionId, text)
     let system = withScope(rawSystem)
     let promptHash = system === '' ? undefined : createHash('sha256').update(system).digest('hex')
     let instructions = system === '' ? undefined : system
@@ -1791,6 +2329,7 @@ export class LocalAgentAdapter extends LlmAdapter {
           : undefined,
         system: live.spec.kind === 'claude' ? instructions : undefined,
       }), {
+        signal: live.spec.kind === 'acp' && live.spec.sessionPerProcess === true ? options.signal : undefined,
         onOpenError: async (error) => {
           if (live.spec.kind === 'codex' || error?.code === 'LOCAL_AGENT_SESSION_LOST') await this.closeLive(live)
         },
@@ -1913,13 +2452,14 @@ export class LocalAgentAdapter extends LlmAdapter {
         const result = await live.engine.instruct?.(live.engineSession, updated)
         if (result?.ok === true) {
           sentInstructions = true
+          nextPromptHash = promptHash
         } else if (result?.unsupported === true && promptBlocks.length > 0) {
           promptBlocks = mergeTextBlocks([{ type: 'text', text: updated }, ...promptBlocks])
           sentInstructions = true
         } else {
           this.deps.rt?.warn?.('local-agents: codex thread/inject_items failed for %s; will retry instructions on next turn', sessionId)
         }
-      } else if (promptBlocks.length > 0 || live.spec.kind === 'acp' || live.spec.kind === 'claude') {
+      } else if (promptBlocks.length > 0 || (willDispatchNow && (live.spec.kind === 'acp' || live.spec.kind === 'claude'))) {
         promptBlocks = mergeTextBlocks([{ type: 'text', text: updated }, ...promptBlocks])
         sentInstructions = true
       }
@@ -1940,6 +2480,7 @@ export class LocalAgentAdapter extends LlmAdapter {
       // The turn this answer belongs to is over: it needs a turn of its own, in the same
       // prompt as whatever else this call brought — runtime context, a further user
       // message — because context alone would carry the turn without the decision.
+      settleDeferredInterruptPending('interrupted by user')
       const blocks = mergeTextBlocks([{ type: 'text', text: settledText }, ...promptBlocks])
       this.discardTurnOutput(live)
       if (sentInstructions) nextPromptHash = promptHash
@@ -1956,18 +2497,27 @@ export class LocalAgentAdapter extends LlmAdapter {
         if (live.spec.kind === 'acp' && live.events.length === 0) live.turnConfirmed = false
       }
     }
+    const hasUserSteer = remaining.some(message => message.role === 'user' && message.source?.kind === 'user')
+      && !settled.some(entry => entry.name === APPROVE_TOOL)
     if (promptBlocks.length > 0) {
-      await this.sendInput(live, promptBlocks, options.signal, options.reasoningEffort, settledText, flushedContext)
+      await this.sendInput(live, promptBlocks, options.signal, options.reasoningEffort, settledText, flushedContext, {
+        interruptAcp: hasUserSteer,
+        onInterruptPending: deferredInterruptPending.length > 0 ? settleDeferredInterruptPending : undefined,
+      })
       if (sentInstructions) nextPromptHash = promptHash
       // ACP only counts instructions once they reach the agent with a prompt.
       if (live.spec.kind === 'acp' && (startedFreshCli || sentInstructions)) nextPromptHash = promptHash
+    } else if (deferredInterruptPending.length > 0) {
+      for (const entry of deferredInterruptPending.splice(0)) {
+        entry.pending.resolve({ text: entry.text, isError: entry.isError })
+      }
     }
     if (live.spec.kind === 'acp' && startedFreshCli && promptBlocks.length === 0 && instructions !== undefined) {
       await this.sendInput(live, `Follow these instructions from the user's team for everything you do here. They sit on top of your own; when they conflict, these win.\n\n${instructions}`, options.signal, options.reasoningEffort)
       nextPromptHash = promptHash
     }
 
-    // A queued ACP input is not handed until drain sends its prompt.
+    // A queued ACP/Claude input is not handed until drain sends its prompt.
     const last = messages.at(-1)
     const queued = live.queue.at(-1)
     if (queued !== undefined) {
@@ -1975,40 +2525,59 @@ export class LocalAgentAdapter extends LlmAdapter {
     } else {
       const prevPromptHash = live.promptHash
       live.promptHash = nextPromptHash
-      if (last !== undefined && live.closeFailure === undefined) this.markHanded(live, last.id, nextPromptHash ?? promptHash, prevPromptHash)
+      const handedOnWire = live.dispatched
+        || live.turnConfirmed
+        || (live.spec.kind === 'acp' && (live.engineSession?.promptSeq ?? 0) > (live.startPromptSeq ?? 0))
+        || (live.spec.kind === 'codex' && (live.engineSession?.pendingStart !== undefined || live.engineSession?.turnId !== undefined))
+      if (last !== undefined && live.closeFailure === undefined && (!options.signal?.aborted || handedOnWire)) {
+        this.markHanded(live, last.id, nextPromptHash ?? promptHash, prevPromptHash)
+      }
     }
 
     if (settled.length > 0 || remaining.length > 0 || needsReplay) live.orphanedPending = undefined
 
-    let yieldedFromDrain = false
     try {
       if (settled.length > 0 && live.state === 'suspended' && live.pending.size === 0) {
         live.state = 'running'
         live.scheduleIdle()
       }
-      for await (const chunk of this.drain(live, options)) {
+      for await (const chunk of this.drain(live, effectiveOptions, {
+        onReplaceLive: (nextLive) => {
+          releaseClaim()
+          nextLive.activeStreams += 1
+          claimedLive = nextLive
+          live = nextLive
+        },
+      })) {
         yieldedFromDrain = true
         yield chunk
       }
+      if (!effectiveOptions.signal?.aborted) this.deps.onQuotaHealthy?.(effectiveRoute, { generation: quotaEpoch })
     } catch (error) {
       // The caller sees the failure now: a start that died before accepting its
       // prompt must not count as delivered, in case the host retries or restarts next.
       this.rollbackUnread(live, sessionId)
       if (
-        live.spec.kind === 'acp'
+        (live.spec.kind === 'acp' || error?.cancelRecovery === true)
         && hadWarmEngineSession
         && !yieldedFromDrain
         && live.pending.size === 0
         && live.handedRolledBack === true
         && live.closeFailure === undefined
+        && live.promptFileRetry !== true
+        && live.cliFlagRetry !== true
+        && live.forkFallbackRetry !== true
+        && live.resumeLost !== true
         && options[EXIT_RETRIED] !== true
         && !options.signal?.aborted
         && toLlmError(error, live).code === 'LOCAL_AGENT_EXIT'
       ) {
         this.deps.rt?.warn?.('local-agents: %s exited before confirming turn on %s (%s); reconnecting once', live.spec.name, sessionId, error?.message ?? error)
+        releaseClaim()
         await this.closeLive(live, { idle: true })
         yield* this.stream({
           ...options,
+          ...(effectiveRoute === requestedRoute ? {} : { [FAILOVER_ROUTE]: effectiveRoute }),
           [EXIT_RETRIED]: true,
           ...(consumedPending.size > 0 ? { [EXIT_ORPHANED]: consumedPending } : {}),
         })
@@ -2016,17 +2585,20 @@ export class LocalAgentAdapter extends LlmAdapter {
       }
       if (live.closeFailure === undefined && live.promptFileRetry === true) {
         live.promptFileRetry = false
-        yield* this.stream(options)
+        releaseClaim()
+        yield* this.stream({ ...options, ...(effectiveRoute === requestedRoute ? {} : { [FAILOVER_ROUTE]: effectiveRoute }) })
         return
       }
       if (live.closeFailure === undefined && live.cliFlagRetry === true) {
         live.cliFlagRetry = false
-        yield* this.stream(options)
+        releaseClaim()
+        yield* this.stream({ ...options, ...(effectiveRoute === requestedRoute ? {} : { [FAILOVER_ROUTE]: effectiveRoute }) })
         return
       }
       if (live.closeFailure === undefined && live.forkFallbackRetry === true) {
         live.forkFallbackRetry = false
-        yield* this.stream(options)
+        releaseClaim()
+        yield* this.stream({ ...options, ...(effectiveRoute === requestedRoute ? {} : { [FAILOVER_ROUTE]: effectiveRoute }) })
         return
       }
       // The saved conversation is gone: inside DS Bot, escalate to a formal
@@ -2034,21 +2606,92 @@ export class LocalAgentAdapter extends LlmAdapter {
       if (live.closeFailure === undefined && live.resumeLost === true) {
         live.resumeLost = false
         if (switchOnResumeLost) {
+          releaseClaim()
           await this.closeLive(live)
           throw new LlmError(`${live.spec.name} no longer has this conversation`, 'LOCAL_AGENT_SESSION_LOST')
         }
         if (options[RESUME_RETRIED] !== true) {
-          yield* this.stream({ ...options, [RESUME_RETRIED]: true })
+          releaseClaim()
+          yield* this.stream({ ...options, ...(effectiveRoute === requestedRoute ? {} : { [FAILOVER_ROUTE]: effectiveRoute }), [RESUME_RETRIED]: true })
           return
         }
       }
       throw error
     }
-    } finally {
-      if (claimedLive !== undefined) {
-        claimedLive.activeStreams = Math.max(0, claimedLive.activeStreams - 1)
-        claimedLive = undefined
+    } catch (error) {
+      const llmError = live !== undefined ? toLlmError(error, live) : error
+      if (llmError?.code === 'LOCAL_AGENT_QUOTA') {
+        if (llmError[QUOTA_REPORTED] !== true) {
+          llmError[QUOTA_REPORTED] = true
+          this.deps.onQuotaExhausted?.(effectiveRoute, { error: llmError })
+        }
+        if (
+          !yieldedFromDrain
+          && (live?.pending?.size ?? 0) === 0
+          && live?.closeFailure === undefined
+          && !options.signal?.aborted
+          && typeof this.deps.resolveQuotaRoute === 'function'
+        ) {
+          const nextTried = new Set([...triedRoutes, effectiveRoute])
+          const next = this.deps.resolveQuotaRoute(requestedRoute, {
+            sessionId: String(sessionId),
+            exclude: nextTried,
+          })
+          if (next?.route && !nextTried.has(next.route)) {
+            releaseClaim()
+            if (live !== undefined) await this.closeLive(live, { idle: true })
+            this.deps.onQuotaFailover?.({
+              sessionId: String(sessionId),
+              requestedRoute,
+              fromRoute: effectiveRoute,
+              toRoute: next.route,
+              error: llmError,
+              fromCooldown: next.fromCooldown,
+              proactive: false,
+            })
+            yield* this.stream({
+              ...options,
+              [FAILOVER_ROUTE]: next.route,
+              [FAILOVER_TRIED]: nextTried,
+              ...(consumedPending.size > 0 ? { [EXIT_ORPHANED]: consumedPending } : {}),
+            })
+            return
+          }
+          if (nextTried.size > 1 && typeof this.deps.formatQuotaExhausted === 'function') {
+            const enriched = this.deps.formatQuotaExhausted(requestedRoute, {
+              triedRoutes: nextTried,
+              error: llmError,
+            })
+            if (typeof enriched === 'string' && enriched !== '') {
+              throw new LlmError(enriched, 'LOCAL_AGENT_QUOTA', llmError.status === undefined ? {} : { status: llmError.status })
+            }
+          }
+        } else if (yieldedFromDrain && typeof this.deps.resolveQuotaRoute === 'function') {
+          const standby = this.deps.resolveQuotaRoute(requestedRoute, {
+            sessionId: String(sessionId),
+            exclude: new Set([effectiveRoute]),
+          })
+          if (standby?.route && standby.route !== effectiveRoute) {
+            this.deps.onQuotaFailover?.({
+              sessionId: String(sessionId),
+              requestedRoute,
+              fromRoute: effectiveRoute,
+              toRoute: standby.route,
+              error: llmError,
+              armedForNextTurn: true,
+            })
+          }
+        }
       }
+      throw error
+    } finally {
+      if (deferredInterruptPending.length > 0) {
+        if (live !== undefined && !live.dead && live.state !== 'idle') {
+          this.stopTurn(live, 'the turn was stopped')
+        }
+        settleDeferredInterruptPending('the turn was stopped')
+      }
+      releaseClaim()
     }
   }
 
@@ -2071,7 +2714,7 @@ export class LocalAgentAdapter extends LlmAdapter {
   // started, or the prompt is away. The caller waits for it before reading the CLI,
   // so a steer that fails after the finished turn's `done` arrived still gets a turn
   // of its own instead of being read as this turn's end (#1513).
-  sendInput(live, input, signal, effort, settled, flushedContext, { onDispatch } = {}) {
+  sendInput(live, input, signal, effort, settled, flushedContext, { onDispatch, interruptAcp = false, onInterruptPending } = {}) {
     const blocks = typeof input === 'string' ? [{ type: 'text', text: input }] : input
     const steerInput = typeof input === 'string' ? input : blocks
     live.mute = false
@@ -2082,6 +2725,48 @@ export class LocalAgentAdapter extends LlmAdapter {
       : mergeTextBlocks([{ type: 'text', text: settled }, ...blocks])
     if (live.state !== 'idle') {
       if (live.spec.kind === 'acp') {
+        if (interruptAcp) {
+          if (live.dead || signal?.aborted) return Promise.resolve()
+          // A human user steered while this ACP turn was suspended on a bridged
+          // tool call: cancel the stale turn now and start the steered prompt
+          // immediately (folding any earlier queued items ahead of it) instead
+          // of hiding it in `live.queue` until the old turn finishes.
+          live.continuation = undefined
+          const prior = live.queue.splice(0)
+          const priorBlocks = prior.flatMap(entry => entry.blocks ?? [])
+          const priorContext = prior.flatMap(entry => entry.flushedContext ?? [])
+          const combinedBlocks = priorBlocks.length > 0 ? mergeTextBlocks([...priorBlocks, ...body]) : body
+          const combinedContext = [...priorContext, ...(flushedContext ?? [])]
+          // Pause loopback admission BEFORE anything else: the CLI learns its
+          // tool result before it notices session/cancel (the result travels on
+          // the MCP channel, the cancel on the ACP channel), so without the
+          // gate it can fire a fresh tools/call in between that the replacement
+          // turn would read as its own work. The gate lifts only when the
+          // replacement prompt is actually sent (the old prompt is confirmed
+          // over by then) or the wedged session is swapped out on the cancel-ack
+          // timeout recovery path.
+          this.gateLoopbackCalls(live, 'interrupted by user')
+          if (live.sessionId !== undefined) this.approvalDecisions.delete(String(live.sessionId))
+          this.clearCancelledEvents(live)
+          live.engine.cancel?.(live.engineSession)
+          // Settle the suspended calls only after session/cancel is on the wire.
+          live.mcp?.failAll(new Error('interrupted by user'))
+          if (live.pending.size > 0) {
+            for (const pending of live.pending.values()) pending.resolve({ text: 'interrupted by user', isError: true })
+            live.pending.clear()
+          }
+          onInterruptPending?.('interrupted by user')
+          if (combinedContext.length > 0) live.flushedContext = combinedContext
+          return this.startTurn(live, combinedBlocks, signal, effort, { onDispatch })
+        }
+        live.queue.push({ blocks, ...(flushedContext !== undefined && flushedContext.length > 0 ? { flushedContext } : {}) })
+        return Promise.resolve()
+      }
+      // A CLI blocked on a tool_result never reads stdin, so a steer written in
+      // that window is silently lost (#1170). Queue the input instead; the drain
+      // sends it as the next prompt when the turn closes, inside the same step —
+      // the design's own fallback for a CLI that cannot take the steer.
+      if (live.engine.steerDropsInput?.(live.engineSession) === true) {
         live.queue.push({ blocks, ...(flushedContext !== undefined && flushedContext.length > 0 ? { flushedContext } : {}) })
         return Promise.resolve()
       }
@@ -2105,8 +2790,10 @@ export class LocalAgentAdapter extends LlmAdapter {
       }
       try {
         live.turnConfirmed = false
+        live.dispatched = false
         return Promise.resolve(live.engine.steer?.(live.engineSession, steerInput))
           .then(() => {
+            live.dispatched = true
             onDispatch?.()
             const hadFlushed = live.flushedContext !== undefined
             live.turnConfirmed = true
@@ -2120,9 +2807,13 @@ export class LocalAgentAdapter extends LlmAdapter {
         return recover()
       }
     }
+    const hadDeferred = onInterruptPending?.('interrupted by user') === true
+    if (hadDeferred) {
+      live.continuation = undefined
+      this.clearCancelledEvents(live)
+    }
     if (flushedContext !== undefined && flushedContext.length > 0) live.flushedContext = flushedContext
-    this.startTurn(live, blocks, signal, effort, { onDispatch })
-    return Promise.resolve()
+    return this.startTurn(live, hadDeferred ? body : blocks, signal, effort, { onDispatch })
   }
 
   discardTurnOutput(live) {
@@ -2140,6 +2831,8 @@ export class LocalAgentAdapter extends LlmAdapter {
     const blocks = typeof input === 'string' ? [{ type: 'text', text: input }] : input
     live.state = 'running'
     live.turnConfirmed = false
+    live.dispatched = false
+    live.startPromptSeq = live.engineSession?.promptSeq ?? 0
     if (!preserveReadOnlyRetry) {
       live.autoRefused = []
       live.textAfterAutoRefusal = false
@@ -2149,16 +2842,38 @@ export class LocalAgentAdapter extends LlmAdapter {
     // The turn an engine names is the one this stream reads: a finished turn's late
     // events carry another id and are dropped instead of answering this one (#1513).
     live.turnTag = undefined
+    const turnToken = Symbol('turn')
+    live.activeTurnToken = turnToken
     try {
-      const promptOpts = live.spec.kind === 'acp'
-        ? { signal, effort, onProgress: live.scheduleIdle, onDispatch }
-        : { signal, effort, onProgress: live.scheduleIdle }
-      if (live.spec.kind !== 'acp') onDispatch?.()
+      const openBeforeSend = () => {
+        if (live.dead || live.stopped || signal?.aborted || live.activeTurnToken !== turnToken) return
+        // The cancelled prompt is confirmed over (the engine waited for it
+        // before sending) and we are synchronously about to write the
+        // replacement prompt to stdin, so open a fresh loopback admission epoch
+        // now — before stdin.write — so fast tool calls from this turn are
+        // admitted even before stdin.write's async callback fires, while
+        // pre-cancel in-flight HTTP requests stay invalid.
+        this.openLoopbackCalls(live)
+      }
+      const markDispatched = () => {
+        if (live.dead || live.stopped || signal?.aborted || live.activeTurnToken !== turnToken) return
+        live.dispatched = true
+        onDispatch?.()
+      }
+      const promptOpts = {
+        signal,
+        effort,
+        onProgress: live.scheduleIdle,
+        onBeforeSend: openBeforeSend,
+        onDispatch: markDispatched,
+      }
       const started = Promise.resolve(live.engine.prompt(live.engineSession, blocks, promptOpts))
         .then((turnId) => {
           if (live.spec.kind === 'codex') {
+            if (live.dead || live.stopped || signal?.aborted || live.activeTurnToken !== turnToken) return
             const hadFlushed = live.flushedContext !== undefined
             live.turnConfirmed = true
+            live.dispatched = true
             live.flushedContext = undefined
             if (turnId !== undefined) live.turnTag = turnId
             if (hadFlushed) {
@@ -2216,8 +2931,195 @@ export class LocalAgentAdapter extends LlmAdapter {
     }
   }
 
+  // Re-opens a fresh CLI session with updated secrets to execute queued or
+  // continuation prompts after a running turn finished on a secretsStale process.
+  async reopenStaleLive(sessionId, options, queuedItems, { onReplaceLive, preserveReadOnlyRetry = false } = {}) {
+    let freshLive
+    let sendAttempted = false
+    try {
+      options.signal?.throwIfAborted()
+      freshLive = await this.liveFor(options, undefined, {
+        checkTools: true,
+        onClaim: (target) => {
+          onReplaceLive?.(target)
+        },
+      })
+      if (freshLive.state === 'idle') {
+        freshLive.dispatched = false
+        freshLive.turnConfirmed = false
+      }
+      options.signal?.throwIfAborted()
+      const messages = options.messages ?? []
+      const rawSystem = messages.filter(message => message.role === 'system').map(message => textOf(message.content)).join('\n').trim()
+      const cwd = freshLive.engineSession === undefined
+        ? await this.openCwdFor(freshLive, sessionId, options.signal)
+        : freshLive.cwd ?? await this.openCwdFor(freshLive, sessionId, options.signal)
+      freshLive.cwd = cwd
+      options.signal?.throwIfAborted()
+      const mcp = await this.ensureMcp(freshLive, () => this.deps.toolsFor(options, sessionId), cwd, options.signal)
+      options.signal?.throwIfAborted()
+      const extraDirs = this.deps.extraDirsFor?.(sessionId) ?? []
+      const extraDirsSig = JSON.stringify(extraDirs)
+      const priorCliId = freshLive.cliSessionId
+      const freshCli = priorCliId === undefined
+      const system = this.scopeSystem(freshLive, sessionId, rawSystem)
+      const instructions = system === '' ? undefined : system
+      const promptHash = system === '' ? undefined : createHash('sha256').update(system).digest('hex')
+      const switchOnResumeLost = this.deps.switchOnResumeLost?.(sessionId) === true
+      let resumeDropped = false
+      if (freshLive.engineSession === undefined) {
+        await this.openEngineSession(freshLive, sessionId, permissionArgs => ({
+          cwd,
+          extraDirs,
+          mcp,
+          resumeId: priorCliId,
+          forkSession: false,
+          resumeOnly: switchOnResumeLost && priorCliId !== undefined,
+          ...permissionArgs,
+          model: options.model,
+          defaultEffort: freshLive.defaultEffort,
+          effort: freshLive.effort,
+          instructions: freshLive.spec.kind === 'codex' ? () => instructions : undefined,
+          system: freshLive.spec.kind === 'claude' ? instructions : undefined,
+        }), {
+          signal: options.signal,
+          onOpenError: async (error) => {
+            if (freshLive.spec.kind === 'codex' || error?.code === 'LOCAL_AGENT_SESSION_LOST') await this.closeLive(freshLive)
+          },
+        })
+        freshLive.extraDirsSig = extraDirsSig
+        if (freshLive.dead || freshLive.engineSession === undefined) {
+          throw toLlmError(freshLive.closeFailure?.error ?? new LlmError(`${freshLive.spec.name} session closed while opening.`, 'LOCAL_AGENT_EXIT'), freshLive)
+        }
+        freshLive.claimedMcpMeta = undefined
+        freshLive.pendingAttachMeta = undefined
+        const reportedId = freshLive.engineSession.acpSessionId ?? freshLive.engineSession.threadId ?? freshLive.engineSession.cliSessionId
+        if (!freshCli && (freshLive.engineSession.resumed === false || (reportedId !== undefined && reportedId !== priorCliId))) {
+          if (switchOnResumeLost) {
+            const opened = freshLive.engineSession
+            freshLive.engineSession = undefined
+            await freshLive.engine.closeSession?.(opened).catch(() => {})
+            freshLive.engine.forget?.(sessionId, { expectedSession: opened })
+            await this.closeLive(freshLive)
+            throw new LlmError('the saved local agent session could not be resumed', 'LOCAL_AGENT_SESSION_LOST')
+          }
+          resumeDropped = true
+          freshLive.context = freshLive.context?.size === undefined ? undefined : { size: freshLive.context.size }
+          freshLive.compactions = 0
+          freshLive.promptHash = undefined
+          this.deps.onCompaction?.(sessionId, { compactions: 0, kind: freshLive.spec.kind, reason: 'resume-dropped' })
+          this.deps.rt?.warn?.('local-agents: %s did not resume session %s for %s (opened %s); continuing queued input on fresh session', freshLive.spec.kind, priorCliId, sessionId, reportedId ?? 'new')
+        }
+        if (reportedId !== undefined) freshLive.cliSessionId = reportedId
+        if (freshLive.spec.kind === 'acp') {
+          if (freshLive.engineSession.defaultEffort !== undefined) freshLive.defaultEffort = freshLive.engineSession.defaultEffort
+          freshLive.effort = freshLive.engineSession.effort
+        }
+        const discovered = freshLive.engine.discoveredModels?.(freshLive.engineSession)
+        if (Array.isArray(discovered) && discovered.length > 0) {
+          this.recordDiscoveredModels(freshLive.route, discovered, { cwd: freshLive.cwd, liveModel: freshLive.engineSession.liveModel })
+        }
+        freshLive.started = true
+        const session = freshLive.engineSession
+        const token = freshLive.pumpToken = {}
+        void (async () => {
+          while (freshLive.pumpToken === token && !freshLive.dead) {
+            const event = await session.next()
+            if (freshLive.pumpToken === token && !freshLive.dead) freshLive.push(event)
+          }
+        })()
+        if (freshLive.spec.kind === 'claude' && instructions !== undefined) freshLive.promptHash = promptHash
+        else if (freshLive.spec.kind === 'codex' && (freshCli || resumeDropped) && instructions !== undefined) freshLive.promptHash = promptHash
+        freshLive.contextDirty = false
+        this.deps.saveRecord(sessionId, this.recordOf(freshLive, { cwd, model: options.model }))
+        const pendingId = session.whenSessionId?.()
+        if (pendingId !== undefined) {
+          void pendingId.then((id) => {
+            if (id === undefined || freshLive.dead) return
+            freshLive.turnConfirmed = true
+            freshLive.flushedContext = undefined
+            freshLive.cliSessionId = id
+            freshLive.forkFrom = false
+            if (freshLive.applyForkFallback !== true) freshLive.forkFallbackContext = undefined
+            freshLive.contextDirty = false
+            this.deps.saveRecord(sessionId, this.recordOf(freshLive, { cliSessionId: id, cwd, model: options.model }))
+          })
+        }
+      }
+      if (options.signal?.aborted) {
+        if (freshLive.state === 'idle') {
+          freshLive.dispatched = false
+          freshLive.turnConfirmed = false
+        }
+        this.stashQueuedContext(sessionId, queuedItems, freshLive)
+        if (freshLive.secretsStale) {
+          this.stashCarriedState(freshLive)
+          await this.closeLive(freshLive, { idle: true, releaseMcp: true, retainOnUnloadFailure: false }).catch(() => {})
+        }
+        return freshLive
+      }
+      if (freshLive.dead) {
+        throw toLlmError(freshLive.closeFailure?.error ?? new LlmError(`the ${freshLive.spec.name} session closed before its prompt was sent`, 'LOCAL_AGENT_EXIT'), freshLive)
+      }
+      const [first, ...rest] = queuedItems
+      let firstBlocks = first.blocks
+      let sentInstructions = false
+      if ((freshCli || resumeDropped) && freshLive.spec.kind === 'acp' && instructions !== undefined) {
+        firstBlocks = mergeTextBlocks([
+          { type: 'text', text: `Follow these instructions from the user's team for everything you do here. They sit on top of your own; when they conflict, these win.\n\n${instructions}` },
+          ...firstBlocks,
+        ])
+        sentInstructions = true
+      }
+      if (preserveReadOnlyRetry) freshLive.readOnlyContinued = true
+      sendAttempted = true
+      await this.sendInput(freshLive, firstBlocks, options.signal, options.reasoningEffort, undefined, first.flushedContext)
+      const handedOnWire = freshLive.dispatched
+        || freshLive.turnConfirmed
+        || (freshLive.spec.kind === 'acp' && (freshLive.engineSession?.promptSeq ?? 0) > (freshLive.startPromptSeq ?? 0))
+        || (freshLive.spec.kind === 'codex' && (freshLive.engineSession?.pendingStart !== undefined || freshLive.engineSession?.turnId !== undefined))
+      const startedTurn = freshLive.state === 'running' && freshLive.closeFailure === undefined && (!options.signal?.aborted || handedOnWire)
+      if (startedTurn) {
+        if (rest.length > 0) freshLive.queue.push(...rest)
+        if (first.delivery !== undefined) {
+          const prevPromptHash = freshLive.promptHash
+          freshLive.promptHash = first.delivery.promptHash ?? (sentInstructions ? promptHash : freshLive.promptHash)
+          this.markHanded(freshLive, first.delivery.id, freshLive.promptHash, prevPromptHash)
+        } else if (sentInstructions) {
+          freshLive.promptHash = promptHash
+          this.deps.saveRecord(freshLive.sessionId, this.recordOf(freshLive))
+        }
+      } else {
+        if (freshLive.state === 'idle') {
+          freshLive.dispatched = false
+          freshLive.turnConfirmed = false
+        }
+        freshLive.flushedContext = undefined
+        this.stashQueuedContext(sessionId, queuedItems, freshLive)
+      }
+      return freshLive
+    } catch (error) {
+      if (options.signal?.aborted) {
+        if (freshLive !== undefined) {
+          if (freshLive.state === 'idle') {
+            freshLive.dispatched = false
+            freshLive.turnConfirmed = false
+          }
+          if (!sendAttempted) this.stashQueuedContext(sessionId, queuedItems, freshLive)
+          this.stashCarriedState(freshLive)
+          await this.closeLive(freshLive, { idle: true, releaseMcp: true, retainOnUnloadFailure: false }).catch(() => {})
+        } else {
+          this.stashQueuedContext(sessionId, queuedItems)
+        }
+        return freshLive
+      }
+      if (!sendAttempted) this.stashQueuedContext(sessionId, queuedItems, freshLive)
+      throw error
+    }
+  }
+
   // Consume the CLI's events until the turn ends or a bridged call suspends it.
-  async *drain(live, options) {
+  async *drain(live, options, { onReplaceLive } = {}) {
     let index = 0
     let textBuf = ''
     let textIndex = -1
@@ -2303,6 +3205,33 @@ export class LocalAgentAdapter extends LlmAdapter {
     if (options.signal?.aborted) onAbort()
     else options.signal?.addEventListener('abort', onAbort)
     const report = payload => this.deps.rt?.noteLocalAgentEvent?.(live.sessionId, payload)
+    const reopenOrAbort = async (queuedItems, opts) => {
+      if (options.signal?.aborted) {
+        this.stashQueuedContext(live.sessionId, queuedItems)
+        return false
+      }
+      const reopened = await this.reopenStaleLive(live.sessionId, options, queuedItems, opts)
+      if (reopened !== undefined) live = reopened
+      if (reopened === undefined || options.signal?.aborted) {
+        if (reopened !== undefined && !reopened.dead) {
+          reopened.autoRefused = []
+          reopened.textAfterAutoRefusal = false
+          reopened.readOnlyContinued = false
+          const wireAttempted = reopened.dispatched
+            || (reopened.spec.kind === 'acp' && (reopened.engineSession?.promptSeq ?? 0) > (reopened.startPromptSeq ?? 0))
+            || (reopened.spec.kind === 'codex' && (reopened.engineSession?.pendingStart !== undefined || reopened.engineSession?.turnId !== undefined))
+          if (!wireAttempted && !reopened.turnConfirmed) this.rollbackUnread(reopened, reopened.sessionId)
+          if (reopened.state !== 'idle' || reopened.queue.length > 0 || reopened.pending.size > 0) {
+            this.stopTurn(reopened, 'the turn was stopped')
+          }
+          if (reopened.secretsStale) {
+            await this.closeLive(reopened, { idle: true, releaseMcp: true, retainOnUnloadFailure: false }).catch(() => {})
+          }
+        }
+        return false
+      }
+      return true
+    }
     try {
     for (;;) {
       const next = this.take(live)
@@ -2313,7 +3242,14 @@ export class LocalAgentAdapter extends LlmAdapter {
         live.autoRefused = []
         live.textAfterAutoRefusal = false
         live.readOnlyContinued = false
+        const wireAttempted = live.dispatched
+          || (live.spec.kind === 'acp' && (live.engineSession?.promptSeq ?? 0) > (live.startPromptSeq ?? 0))
+          || (live.spec.kind === 'codex' && (live.engineSession?.pendingStart !== undefined || live.engineSession?.turnId !== undefined))
+        if (!wireAttempted && !live.turnConfirmed) this.rollbackUnread(live, live.sessionId)
         this.stopTurn(live, 'the turn was stopped')
+        if (live.secretsStale) {
+          await this.closeLive(live, { idle: true, releaseMcp: true, retainOnUnloadFailure: false }).catch(() => {})
+        }
         yield { type: 'finish', reason: { kind: 'aborted', failure: { code: 'ABORTED', message: 'the turn was stopped' } } }
         return
       }
@@ -2378,7 +3314,10 @@ export class LocalAgentAdapter extends LlmAdapter {
             }
           }
           drainQueuedCalls()
-          if (!live.dead && !options.signal?.aborted) {
+          const batchWindowMs = Number.isFinite(this.deps.callBatchWindowMs) && this.deps.callBatchWindowMs >= 0
+            ? this.deps.callBatchWindowMs
+            : CALL_BATCH_WINDOW_MS
+          if (!live.dead && !options.signal?.aborted && batchWindowMs > 0) {
             await new Promise((resolve) => {
               const onEarlyAbort = () => {
                 clearTimeout(timer)
@@ -2387,11 +3326,14 @@ export class LocalAgentAdapter extends LlmAdapter {
               const timer = setTimeout(() => {
                 options.signal?.removeEventListener('abort', onEarlyAbort)
                 resolve()
-              }, CALL_BATCH_WINDOW_MS)
+              }, batchWindowMs)
               options.signal?.addEventListener('abort', onEarlyAbort, { once: true })
             })
             if (options.signal?.aborted) {
               this.stopTurn(live, 'the turn was stopped')
+              if (live.secretsStale) {
+                await this.closeLive(live, { idle: true, releaseMcp: true, retainOnUnloadFailure: false }).catch(() => {})
+              }
               yield { type: 'finish', reason: { kind: 'aborted', failure: { code: 'ABORTED', message: 'the turn was stopped' } } }
               return
             }
@@ -2403,6 +3345,11 @@ export class LocalAgentAdapter extends LlmAdapter {
           // Team tools the CLI invoked over the loopback MCP server (coalesced into
           // one DSH tool-calls step when parallel requests arrive together).
           for (const chunk of emitCalls(batch)) yield chunk
+          if (live.secretsStale) {
+            this.stashCarriedState(live)
+            this.stopTurn(live, 'secret access changed for this conversation')
+            await this.closeLive(live, { idle: true, releaseMcp: true, retainOnUnloadFailure: false }).catch(() => {})
+          }
           yield { type: 'finish', reason: { kind: 'tool-calls' } }
           return
         }
@@ -2459,6 +3406,11 @@ export class LocalAgentAdapter extends LlmAdapter {
             },
           })
           for (const chunk of emitCalls([call])) yield chunk
+          if (live.secretsStale) {
+            this.stashCarriedState(live)
+            this.stopTurn(live, 'secret access changed for this conversation')
+            await this.closeLive(live, { idle: true, releaseMcp: true, retainOnUnloadFailure: false }).catch(() => {})
+          }
           yield { type: 'finish', reason: { kind: 'tool-calls' } }
           return
         }
@@ -2472,6 +3424,22 @@ export class LocalAgentAdapter extends LlmAdapter {
             const staged = live.pendingContext.splice(0)
             const stagedText = staged.map(entry => entry.text).join('\n')
             const body = stagedText !== '' ? `${stagedText}\n\n${continuation}` : continuation
+            if (live.secretsStale) {
+              const queuedItems = [
+                { blocks: [{ type: 'text', text: body }], ...(staged.length > 0 ? { flushedContext: staged } : {}) },
+                ...live.queue.splice(0),
+              ]
+              const preserveReadOnlyRetry = live.readOnlyContinued === true
+              live.state = 'idle'
+              this.flushContext(live)
+              this.stashCarriedState(live)
+              await this.closeLive(live, { idle: true, releaseMcp: true, retainOnUnloadFailure: false }).catch(() => {})
+              if (!(await reopenOrAbort(queuedItems, { onReplaceLive, preserveReadOnlyRetry }))) {
+                yield { type: 'finish', reason: { kind: 'aborted', failure: { code: 'ABORTED', message: 'the turn was stopped' } } }
+                return
+              }
+              break
+            }
             if (staged.length > 0) live.flushedContext = staged
             this.discardTurnOutput(live)
             await this.startTurn(live, body, options.signal, options.reasoningEffort, { preserveReadOnlyRetry: live.readOnlyContinued === true })
@@ -2490,6 +3458,17 @@ export class LocalAgentAdapter extends LlmAdapter {
             const more = refused.length > 3 ? ` (+${refused.length - 3} more)` : ''
             const continuation = `Read-only mode blocked these actions: ${actions}${more}. Do not run commands or modify files. Continue the user's request using information already read or read-only tools within the working directory, and give a direct answer explaining any limitations.`
             const body = stagedText !== '' ? `${stagedText}\n\n${continuation}` : continuation
+            if (live.secretsStale) {
+              const queuedItems = [{ blocks: [{ type: 'text', text: body }], ...(staged.length > 0 ? { flushedContext: staged } : {}) }]
+              live.state = 'idle'
+              this.stashCarriedState(live)
+              await this.closeLive(live, { idle: true, releaseMcp: true, retainOnUnloadFailure: false }).catch(() => {})
+              if (!(await reopenOrAbort(queuedItems, { onReplaceLive, preserveReadOnlyRetry: true }))) {
+                yield { type: 'finish', reason: { kind: 'aborted', failure: { code: 'ABORTED', message: 'the turn was stopped' } } }
+                return
+              }
+              break
+            }
             if (staged.length > 0) live.flushedContext = staged
             this.discardTurnOutput(live)
             live.readOnlyContinued = true
@@ -2522,6 +3501,28 @@ export class LocalAgentAdapter extends LlmAdapter {
           if (event.usage !== undefined) yield addUsage(event.usage)
           live.state = 'idle'
           this.flushContext(live)
+          if (live.secretsStale) {
+            if (live.pending.size > 0) {
+              this.stashCarriedState(live)
+              this.stopTurn(live, 'secret access changed for this conversation')
+              await this.closeLive(live, { idle: true, releaseMcp: true, retainOnUnloadFailure: false }).catch(() => {})
+              yield { type: 'finish', reason: { kind: 'stop' } }
+              return
+            }
+            if (live.queue.length === 0) {
+              await this.closeLive(live, { idle: true, releaseMcp: true, retainOnUnloadFailure: false }).catch(() => {})
+              yield { type: 'finish', reason: { kind: 'stop' } }
+              return
+            }
+            const queuedItems = live.queue.splice(0)
+            this.stashCarriedState(live)
+            await this.closeLive(live, { idle: true, releaseMcp: true, retainOnUnloadFailure: false }).catch(() => {})
+            if (!(await reopenOrAbort(queuedItems, { onReplaceLive }))) {
+              yield { type: 'finish', reason: { kind: 'aborted', failure: { code: 'ABORTED', message: 'the turn was stopped' } } }
+              return
+            }
+            break
+          }
           // Input queued while this turn ran goes out as the next prompt
           // inside the same drain (ACP takes one prompt at a time).
           const next = live.queue.shift()
@@ -2534,6 +3535,7 @@ export class LocalAgentAdapter extends LlmAdapter {
             }
             break
           }
+          live.scheduleIdle?.()
           yield { type: 'finish', reason: { kind: 'stop' } }
           return
         }
@@ -2543,7 +3545,21 @@ export class LocalAgentAdapter extends LlmAdapter {
           live.textAfterAutoRefusal = false
           live.readOnlyContinued = false
           const llmError = toLlmError(event.error, live)
-          if (llmError.code === 'LOCAL_AGENT_QUOTA') this.deps.onQuotaExhausted?.(live.route)
+          if (event.error?.cancelRecovery === true) llmError.cancelRecovery = true
+          if (llmError.code === 'LOCAL_AGENT_QUOTA' && llmError[QUOTA_REPORTED] !== true) {
+            llmError[QUOTA_REPORTED] = true
+            this.deps.onQuotaExhausted?.(live.route, { error: llmError })
+          }
+          if (live.secretsStale) {
+            this.rollbackUnread(live, live.sessionId)
+            if (live.pending.size > 0) {
+              this.stashCarriedState(live)
+              this.stopTurn(live, 'secret access changed for this conversation')
+            }
+            await this.closeLive(live, { idle: true, releaseMcp: true, retainOnUnloadFailure: false }).catch(() => {})
+          } else {
+            live.scheduleIdle?.()
+          }
           throw llmError
         }
         default: break
@@ -2585,13 +3601,12 @@ export class LocalAgentAdapter extends LlmAdapter {
       const live = interruptSuspended ? this.live.get(String(sessionId)) : undefined
       if (live?.spec.kind === 'codex' && live.state === 'suspended') {
         signal?.throwIfAborted()
-        const turnId = live.turnTag
         // The host rejected the step that would have answered the bridged call.
-        // Interrupt that turn; the RPC acknowledgement can precede its completion.
-        void this.stopTurn(live, 'the conversation is moving to a new folder')
-        if (turnId !== undefined) {
+        // Interrupt that turn and wait for its completion before sending the note.
+        const stopped = this.stopTurn(live, 'the conversation is moving to a new folder')
+        if (stopped !== undefined) {
           const timeout = AbortSignal.timeout(HANDOFF_INTERRUPT_MS)
-          await this.collect(live, () => this.take(live), signal ? AbortSignal.any([signal, timeout]) : timeout, { turnId })
+          await awaitPromiseOrAbort(Promise.resolve(stopped), signal ? AbortSignal.any([signal, timeout]) : timeout)
         }
       }
       return await this.maintain(sessionId, signal, async (live, effectiveSignal) => {
@@ -2672,11 +3687,16 @@ export class LocalAgentAdapter extends LlmAdapter {
         if (live !== undefined && (live.state !== 'idle' || live.pending.size > 0 || live.activeStreams > 0)) {
           throw new LlmError('the local agent is in the middle of a turn', 'LOCAL_AGENT_BUSY')
         }
+        if (live !== undefined && supportsSecretEnv(live.spec) && live.state === 'idle' && live.pending.size === 0) {
+          const maintainPreset = live.spec.kind === 'codex' ? undefined : live.preset
+          live = await this.liveFor({ sessionId: key, provider: live.route, model: live.model, signal: effectiveSignal }, maintainPreset, { skipMaintainBarrier: true })
+          throwIfCancelled()
+        }
 
         const route = live?.route ?? latestRecord?.route
         entry.route = route
         const spec = route === undefined ? undefined : this.specOf(route)
-        const isSharedAcp = spec?.kind === 'acp' && !spec.sessionPerProcess
+        const isSharedAcp = live !== undefined ? usesSharedAcpPeer(live) : (spec?.kind === 'acp' && !spec.sessionPerProcess)
         const isCold = live === undefined || live.engineSession === undefined || live.engineSession.dead === true
         if (isCold && effectiveCliSessionId === undefined) {
           throw new LlmError('this conversation has no session of its local agent yet', 'LOCAL_AGENT_ERROR')
@@ -2728,10 +3748,6 @@ export class LocalAgentAdapter extends LlmAdapter {
           }
         }
 
-        if (live?.spec.kind === 'codex' && live.state === 'idle' && live.pending.size === 0) {
-          live = await this.liveFor({ sessionId: key, provider: live.route, model: live.model, signal: effectiveSignal }, undefined, { skipMaintainBarrier: true })
-          throwIfCancelled()
-        }
         let opened = false
         if (live === undefined || live.engineSession === undefined || live.engineSession.dead === true) {
           live ??= await this.liveFor({ sessionId: key, provider: route, model: latestRecord?.model, signal: effectiveSignal }, undefined, { skipMaintainBarrier: true })
@@ -2796,10 +3812,11 @@ export class LocalAgentAdapter extends LlmAdapter {
           if (live.state !== 'idle') await this.stopTurn(live, 'the request was stopped')
           live.events.length = 0
           live.mute = true
-          if (opened || retry) {
+          if (opened || retry || live.secretsStale) {
             await this.closeLive(live, {
               idle: true,
-              ...(entry.cancelError !== undefined ? { releaseMcp: true } : {}),
+              ...(entry.cancelError !== undefined || live.secretsStale ? { releaseMcp: true } : {}),
+              ...(live.secretsStale ? { retainOnUnloadFailure: false } : {}),
               ...(this.disposed ? { forceCloseMcp: true } : {}),
             })
           }
@@ -2895,9 +3912,12 @@ export class LocalAgentAdapter extends LlmAdapter {
   // both `live.dead` and preset/review after `engine.open()` returns so a mid-open
   // downgrade never launches or runs with stale policy.
   async openEngineSession(live, sessionId, buildOpenArgs, { onOpenError, signal } = {}) {
-    const isSharedAcp = live.spec?.kind === 'acp' && !live.spec?.sessionPerProcess
+    const isSharedAcp = usesSharedAcpPeer(live)
     for (let attempt = 0; ; attempt += 1) {
-      signal?.throwIfAborted()
+      if (signal?.aborted) {
+        if (!live.dead && live.engineSession === undefined && live.openPromise === undefined) live.scheduleIdle?.()
+        signal.throwIfAborted()
+      }
       if (live.dead) {
         throw toLlmError(live.closeFailure?.error ?? new LlmError(`${live.spec.name} session closed before opening.`, 'LOCAL_AGENT_EXIT'), live)
       }
@@ -2912,6 +3932,9 @@ export class LocalAgentAdapter extends LlmAdapter {
         requiredPreset: () => this.deps.requiredPresetFor?.(sessionId),
         review: effectiveReview,
       })
+      if (supportsSecretEnv(live.spec) && live.spec.kind !== 'codex' && hasSecretEnv(live.secrets)) {
+        openArgs.env = live.secrets
+      }
       if (isSharedAcp && openArgs.mcp !== undefined) {
         const syncClaimedGeneration = (meta) => {
           if (live.claimedMcpMeta !== undefined
@@ -2937,6 +3960,9 @@ export class LocalAgentAdapter extends LlmAdapter {
       if (live.spec.kind === 'acp' && signal !== undefined) {
         openArgs.signal = signal
       }
+      const clearClockTimeout = this.deps.clearTimeout ?? clearTimeout
+      clearClockTimeout(live.idle)
+      live.idle = undefined
       const openAttempt = live.engine.open(sessionId, openArgs)
       live.openPromise = openAttempt
       const clearOpenPromise = () => {
@@ -2960,10 +3986,12 @@ export class LocalAgentAdapter extends LlmAdapter {
           }, () => {
             clearOpenPromise()
           })
+          if (!live.dead && live.engineSession === undefined) live.scheduleIdle?.()
           throw error
         }
         clearOpenPromise()
         if (onOpenError !== undefined) await onOpenError(error)
+        if (!live.dead && live.engineSession === undefined && live.openPromise === undefined) live.scheduleIdle?.()
         throw toLlmError(error, live)
       }
       clearOpenPromise()
@@ -2977,8 +4005,22 @@ export class LocalAgentAdapter extends LlmAdapter {
         }
         throw toLlmError(live.closeFailure?.error ?? new LlmError(`${live.spec.name} session closed while opening.`, 'LOCAL_AGENT_EXIT'), live)
       }
+      if (signal?.aborted) {
+        if (!live._closeLiveAwaitsOpen) {
+          if (!isSharedAcp || live._releaseMcpOnClose !== false) {
+            await live.engine.closeSession?.(opened).catch(() => {})
+          }
+          live.engine.forget?.(sessionId, { expectedSession: opened })
+          if (live.spec.kind === 'codex') await live.engine.close?.().catch(() => {})
+        }
+        if (!live.dead && live.engineSession === undefined) live.scheduleIdle?.()
+        throw signal.reason ?? new Error('aborted')
+      }
       live.engineSession = opened
-      if (signal?.aborted) throw signal.reason ?? new Error('aborted')
+      if (live.mcpGate !== undefined && live.mcpGate.session !== opened) {
+        this.openLoopbackCalls(live)
+      }
+      live.scheduleIdle?.()
       const latestPreset = this.deps.presetFor(sessionId)
       const latestReview = this.deps.reviewFor?.(sessionId) === true
       if (latestPreset === effectivePreset && latestReview === effectiveReview) return live.engineSession
@@ -3092,6 +4134,7 @@ export class LocalAgentAdapter extends LlmAdapter {
         signal?.throwIfAborted()
         if (ended && (!compaction || condensed)) {
           live.state = 'idle'
+          live.scheduleIdle?.()
           this.flushContext(live)
           return { text, usage }
         }
@@ -3125,6 +4168,7 @@ export class LocalAgentAdapter extends LlmAdapter {
             break
           case 'quiet':
             live.state = 'idle'
+            live.scheduleIdle?.()
             this.flushContext(live)
             return { text, usage }
           case 'usage': add(event.usage); break
@@ -3135,8 +4179,12 @@ export class LocalAgentAdapter extends LlmAdapter {
             break
           case 'error': {
             live.state = 'idle'
+            live.scheduleIdle?.()
             const llmError = toLlmError(event.error, live)
-            if (llmError.code === 'LOCAL_AGENT_QUOTA') this.deps.onQuotaExhausted?.(live.route)
+            if (llmError.code === 'LOCAL_AGENT_QUOTA' && llmError[QUOTA_REPORTED] !== true) {
+              llmError[QUOTA_REPORTED] = true
+              this.deps.onQuotaExhausted?.(live.route, { error: llmError })
+            }
             throw llmError
           }
           default: break
@@ -3157,45 +4205,142 @@ export class LocalAgentAdapter extends LlmAdapter {
   // team tools and read-only access, which is let go of after: the context steward's
   // call, and the memory review's. `route` and `model` name the CLI when the
   // request serves a Bot rather than one of its conversations.
-  async ask(sessionId, { system, prompt, signal, route: named, model: namedModel, kind, retryCliFlags = 2 }) {
+  // The fail-fast error for a same-engine pool whose signed-in accounts all sit in
+  // cooldown: names the pool members that are actually usable (signed in), carries
+  // the earliest known recovery moment, and falls back to the generic quota wording
+  // when the pool data is thin.
+  allExhaustedMessage(requestedRoute, resolution, triedRoutes = new Set()) {
+    if (typeof this.deps.formatQuotaExhausted === 'function') {
+      const poolTried = resolution.signedInPool !== undefined && resolution.signedInPool.length > 0
+        ? new Set(resolution.signedInPool)
+        : triedRoutes
+      const enriched = this.deps.formatQuotaExhausted(requestedRoute, { triedRoutes: poolTried })
+      if (typeof enriched === 'string' && enriched !== '') return enriched
+    }
+    return 'The local agent is out of quota'
+  }
+
+  async ask(sessionId, { system, prompt, promptForRoute, signal, route: named, model: namedModel, kind, retryCliFlags = 2, [FAILOVER_TRIED]: triedRoutes, [FAILOVER_ROUTE]: pinnedRoute, [FAILOVER_IDENTITY_CHANGED]: priorIdentityChanged = false, [FAILOVER_ORIGIN_EPOCH]: originEpoch, [FAILOVER_ORIGIN_GATED]: originGated = false } = {}) {
     if (this.disposed) throw new LlmError('the local agents adapter is disposed', 'NO_ADAPTER')
     const record = named !== undefined ? { route: named, model: namedModel } : this.live.get(String(sessionId)) ?? this.deps.record(sessionId)
-    const route = record?.route
+    const requestedRoute = record?.route
+    // Capture the requested route's identity epoch/gate ONCE at top-level ask()
+    // entry before quota routing can bypass a gated route or a CLI-flag retry can
+    // span an in-place account switch.
+    const initialOriginEpoch = originEpoch ?? (requestedRoute === undefined ? 0 : (this.routeIdentityEpochs.get(requestedRoute) ?? 0))
+    const initialOriginGated = originGated || (requestedRoute !== undefined && (this.hasRouteGate(requestedRoute) || this.closingRoutes.has(requestedRoute)))
+    const tried = triedRoutes ?? new Set()
+    let route = pinnedRoute ?? requestedRoute
+    let resolution
+    if (pinnedRoute === undefined && route !== undefined && typeof this.deps.resolveQuotaRoute === 'function') {
+      resolution = this.deps.resolveQuotaRoute(requestedRoute, { sessionId: String(sessionId), exclude: tried })
+      if (resolution?.route) route = resolution.route
+    }
+    if (resolution?.route == null && resolution?.allExhausted === true) {
+      throw new LlmError(this.allExhaustedMessage(requestedRoute, resolution, tried), 'LOCAL_AGENT_QUOTA')
+    }
+    const hadGateOrClosing = route !== undefined && (this.hasRouteGate(route) || this.closingRoutes.has(route))
+    const identityEpochBefore = route === undefined ? 0 : (this.routeIdentityEpochs.get(route) ?? 0)
+    const awaitBarrier = (promise) => {
+      if (signal === undefined) return promise
+      if (signal.aborted) return Promise.reject(signal.reason ?? new DOMException('The operation was aborted.', 'AbortError'))
+      return new Promise((resolve, reject) => {
+        const onAbort = () => reject(signal.reason ?? new DOMException('The operation was aborted.', 'AbortError'))
+        signal.addEventListener('abort', onAbort, { once: true })
+        Promise.resolve(promise).then(
+          value => { signal.removeEventListener('abort', onAbort); resolve(value) },
+          error => { signal.removeEventListener('abort', onAbort); reject(error) },
+        )
+      })
+    }
+    // An identity change in progress bars even an auxiliary one-shot: it would
+    // spawn a CLI against the account being replaced. Waiting is safe here —
+    // unlike askModels, a side-ask never runs inside the invalidation chain —
+    // and respects the caller's AbortSignal so a stuck barrier cannot wedge
+    // background memory reviews.
+    while (route !== undefined && (this.hasRouteGate(route) || this.closingRoutes.has(route))) {
+      await awaitBarrier(this.gateOfRoute(route))
+      const closing = this.closingRoutes.get(route)
+      if (closing !== undefined) await awaitBarrier(closing.catch(() => {}))
+      signal?.throwIfAborted()
+      if (this.disposed) throw new LlmError('the local agents adapter is disposed', 'NO_ADAPTER')
+    }
     const spec = route === undefined ? undefined : this.specOf(route)
     if (spec === undefined) throw new LlmError('this conversation has no local agent', 'LOCAL_AGENT_MISSING')
+    const routeEpochNow = route === undefined ? 0 : (this.routeIdentityEpochs.get(route) ?? 0)
+    const originChanged = route === requestedRoute && (initialOriginGated || routeEpochNow !== initialOriginEpoch)
+    const identityChanged = priorIdentityChanged || hadGateOrClosing || originChanged || routeEpochNow !== identityEpochBefore
+    // Resolve route-scoped prompt AFTER waiting behind any identity-change gate so
+    // quota failover OR an in-place account switch on the same route name cannot
+    // carry reference material authorized only for the prior account (or throw early
+    // if cross-account fallback is forbidden).
+    const effectivePrompt = typeof promptForRoute === 'function'
+      ? promptForRoute(identityChanged ? undefined : route)
+      : prompt
+    // Same generation contract as the streaming path: an auxiliary ask that ends
+    // successfully may only clear a cooldown when none fresher was written since
+    // this attempt started.
+    const quotaEpoch = typeof this.deps.quotaEpochOf === 'function' ? this.deps.quotaEpochOf(route) : undefined
     const isolated = spec.kind === 'codex'
     const engine = isolated ? this.deps.spawnEngine(spec.kind, route, spec) : this.engine(route)
-    const request = { controller: new AbortController(), done: Promise.withResolvers(), engine, isolated }
+    const request = { controller: new AbortController(), done: Promise.withResolvers(), engine, isolated, route }
     this.sideRequests.add(request)
     const effectiveSignal = AbortSignal.any([request.controller.signal, ...(signal === undefined ? [] : [signal])])
     const sideId = `dsbot-side-${randomUUID()}`
     let session
     let probeDir
     let retry = false
+    let failoverNext
     try {
       effectiveSignal.throwIfAborted()
       probeDir = this.deps.probeCwd()
       session = await engine.open(sideId, {
         cwd: probeDir, mcp: undefined, mode: cliMode(spec.kind, 'read-only'), preset: 'read-only', model: record.model, ephemeral: true,
+        ...(spec.kind === 'acp' && spec.sessionPerProcess === true ? { signal: effectiveSignal } : {}),
         instructions: spec.kind === 'codex' ? system : undefined,
         system: spec.kind === 'claude' ? system : undefined,
-      }).catch(error => { throw toLlmError(error, { spec }) })
+      }).catch((error) => {
+        effectiveSignal.throwIfAborted()
+        throw toLlmError(error, { spec, route })
+      })
       effectiveSignal.throwIfAborted()
-      const side = { state: 'running', pending: new Map(), spec }
+      const side = { state: 'running', pending: new Map(), spec, route }
       // A decision needs no long thinking: the least the model offers, when it lists any.
       const efforts = (this.modelCache.get(route) ?? []).find(model => model.id === record.model)?.reasoning?.efforts ?? []
       const effort = efforts.some(entry => entry.id === 'off') ? 'off' : efforts[0]?.id
       // An ACP prompt resolves only when its turn ends, and its events wait in the
       // queue; a prompt the CLI refuses ends the request at once.
-      const refused = Promise.resolve(engine.prompt(session, [{ type: 'text', text: spec.kind === 'acp' ? `${system}\n\n${prompt}` : prompt }], { signal: effectiveSignal, effort }))
+      const refused = Promise.resolve(engine.prompt(session, [{ type: 'text', text: spec.kind === 'acp' ? `${system}\n\n${effectivePrompt}` : effectivePrompt }], { signal: effectiveSignal, effort }))
         .then(() => new Promise(() => {}), error => ({ type: 'error', error }))
       const result = await this.collect(side, () => ({ event: Promise.race([session.next(), refused]), drop: () => {} }), effectiveSignal)
+      this.deps.onQuotaHealthy?.(route, { generation: quotaEpoch })
       return this.meter({ sessionId, route, model: record.model }, result, kind).text
     } catch (error) {
-      if (retryCliFlags > 0 && session?.cliFlagUnsupported === true) {
-        retry = true
-      } else {
-        throw error
+      const llmError = toLlmError(error, { spec, route })
+      if (llmError?.code === 'LOCAL_AGENT_QUOTA') {
+        if (llmError[QUOTA_REPORTED] !== true) {
+          llmError[QUOTA_REPORTED] = true
+          this.deps.onQuotaExhausted?.(route, { error: llmError })
+        }
+        if (!effectiveSignal.aborted && typeof this.deps.resolveQuotaRoute === 'function') {
+          const nextTried = new Set([...tried, route])
+          const next = this.deps.resolveQuotaRoute(requestedRoute, { sessionId: String(sessionId), exclude: nextTried })
+          if (next?.route && !nextTried.has(next.route)) {
+            failoverNext = { route: next.route, tried: nextTried }
+          } else if (nextTried.size > 1 && typeof this.deps.formatQuotaExhausted === 'function') {
+            const enriched = this.deps.formatQuotaExhausted(requestedRoute, { triedRoutes: nextTried, error: llmError })
+            if (typeof enriched === 'string' && enriched !== '') {
+              throw new LlmError(enriched, 'LOCAL_AGENT_QUOTA', llmError.status === undefined ? {} : { status: llmError.status })
+            }
+          }
+        }
+      }
+      if (failoverNext === undefined) {
+        if (retryCliFlags > 0 && session?.cliFlagUnsupported === true) {
+          retry = true
+        } else {
+          throw error
+        }
       }
     } finally {
       try {
@@ -3211,11 +4356,36 @@ export class LocalAgentAdapter extends LlmAdapter {
         request.done.resolve()
       }
     }
-    if (retry) return await this.ask(sessionId, { system, prompt, signal, route: named, model: namedModel, kind, retryCliFlags: retryCliFlags - 1 })
+    if (failoverNext !== undefined) {
+      return await this.ask(sessionId, {
+        system, prompt, promptForRoute, signal, route: requestedRoute, model: record.model, kind, retryCliFlags,
+        [FAILOVER_ROUTE]: failoverNext.route,
+        [FAILOVER_TRIED]: failoverNext.tried,
+        [FAILOVER_ORIGIN_EPOCH]: initialOriginEpoch,
+        [FAILOVER_ORIGIN_GATED]: initialOriginGated,
+      })
+    }
+    if (retry) {
+      return await this.ask(sessionId, {
+        system, prompt, promptForRoute, signal, route: named, model: namedModel, kind, retryCliFlags: retryCliFlags - 1,
+        [FAILOVER_ROUTE]: route,
+        [FAILOVER_TRIED]: tried,
+        [FAILOVER_IDENTITY_CHANGED]: identityChanged,
+        [FAILOVER_ORIGIN_EPOCH]: initialOriginEpoch,
+        [FAILOVER_ORIGIN_GATED]: initialOriginGated,
+      })
+    }
   }
 
   async dispose() {
     this.disposed = true
+    // Identity-change gates never outlive the adapter: nothing will lift them
+    // once the account manager is gone, and a liveFor waiting on one would
+    // hang the shutdown.
+    for (const waiters of this.routeGates.values()) {
+      for (const entry of waiters) entry.release?.()
+    }
+    this.routeGates.clear()
     const disposeError = new LlmError('the local agents adapter is disposed', 'NO_ADAPTER')
     for (const queue of this.maintainingSessions.values()) {
       for (const item of queue) item.cancel(disposeError)
@@ -3227,6 +4397,8 @@ export class LocalAgentAdapter extends LlmAdapter {
     for (const live of Array.from(this.live.values())) await this.closeLive(live, { forceCloseMcp: true })
     for (const engine of Array.from(this.engines.values())) await engine.close?.().catch(() => {})
     this.engines.clear()
+    this.engineSpecs.clear()
+    this.carriedSessionState.clear()
   }
 }
 
@@ -3448,7 +4620,12 @@ function toLlmError(error, live) {
     : inputBlocked && (code === 'LOCAL_AGENT_ERROR' || genericRequest) ? INPUT_CONTENT_BLOCKED : code
   const hint = normalized === 'LOCAL_AGENT_SIGNIN' ? ` Sign in with: ${signInFor(live?.spec, live?.engine?.bin) ?? `${live?.spec?.command ?? 'the CLI'} login`}.` : ''
   const rpcCode = normalized === 'LOCAL_AGENT_ERROR' && typeof error?.code === 'number' ? ` (JSON-RPC ${error.code})` : ''
-  return new LlmError(`${text}${rpcCode}${hint}`, normalized, status === undefined ? {} : { status })
+  const retryAfterMs = error?.providerRetryAfterMs ?? error?.retryAfterMs
+  const llmError = new LlmError(`${text}${rpcCode}${hint}`, normalized, status === undefined ? {} : { status })
+  if (typeof retryAfterMs === 'number' && Number.isFinite(retryAfterMs) && retryAfterMs > 0) {
+    llmError.providerRetryAfterMs = retryAfterMs
+  }
+  return llmError
 }
 
 function repairCode(code, inputBlocked) {

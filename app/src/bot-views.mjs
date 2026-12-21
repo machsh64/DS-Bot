@@ -9,9 +9,11 @@ import { allowedNavigation } from './bot-browser.mjs'
 
 const LOOPBACK = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1'])
 const PLAYWRIGHT_ARTIFACT_PREFIX = 'playwright-artifacts-'
-const MAX_LIVE_VIEWS = 6
-const IDLE_EVICT_MS = 15 * 60_000
+const MAX_LIVE_VIEWS = 4
+const IDLE_EVICT_MS = 5 * 60_000
 const MAX_TABS_PER_BOT = 12
+const MAX_CONSOLE_ERRORS = 20
+const CONSOLE_PUBLISH_DEBOUNCE_MS = 120
 const PERSIST_DEBOUNCE_MS = 400
 const rectOf = (rect, zoom = 1) => ({
   x: Math.max(0, Math.round((rect?.left ?? 0) * zoom)),
@@ -173,6 +175,17 @@ export class BotViews {
       sessions: new Map(), sessionMaps: new Map(), downloads: new Map(),
       downloadPath: this.#downloadPaths.get(botId), mainFrameId: undefined,
       debuggerWired: false, debuggerAttached: false, pendingNativeDetaches: 0,
+      previewEmulating: false,
+      previewAppearance: dormant?.previewAppearance ?? 'system',
+      desiredPreviewAppearance: dormant?.previewAppearance ?? 'system',
+      previewZoom: dormant?.previewZoom ?? 1,
+      previewEmulationGen: 0,
+      previewEmulationQueue: Promise.resolve(),
+      picking: false,
+      pickingGen: 0,
+      suppressNextEscUp: false,
+      consoleErrors: [],
+      consolePublishTimer: null,
       initialLoading: false, rawInitialLoad: Promise.resolve(), initialLoad: Promise.resolve(),
       busy: 0,
       lastUsedAt: Date.now(), lastUsedSeq: ++this.#useSeq,
@@ -186,6 +199,7 @@ export class BotViews {
     view.setVisible(false)
     const contents = view.webContents
     contents.setAudioMuted?.(true)
+    contents.setZoomMode?.('isolated')
     const clients = this.#clients.get(botId) ?? []
     for (const client of clients) {
       if (client.discover) this.#send(client.socket, { method: 'Target.targetCreated', params: { targetInfo: this.#targetInfo(entry) } })
@@ -193,11 +207,40 @@ export class BotViews {
     }
     contents.on('did-navigate', () => {
       if (contents.getURL()) entry.fallbackTitle = ''
+      if (entry.previewZoom !== 1 && typeof contents.setZoomFactor === 'function') contents.setZoomFactor(entry.previewZoom)
+      if (entry.desiredPreviewAppearance !== 'system') void this.#applyPreviewEmulation(entry, entry.desiredPreviewAppearance, { internal: true }).catch(() => {})
       this.#publish(entry)
     })
     contents.on('did-navigate-in-page', () => this.#publish(entry))
     contents.on('page-title-updated', () => this.#publish(entry))
     contents.on('page-favicon-updated', (_event, favicons) => { entry.favicon = favicons?.[0] ?? null; this.#publish(entry) })
+    contents.on('console-message', (event, levelArg, messageArg, lineArg, sourceArg) => {
+      const rawLevel = levelArg !== undefined ? levelArg : event?.level
+      if (rawLevel !== 3 && rawLevel !== 'error') return
+      const rawMessage = typeof messageArg === 'string' ? messageArg : (typeof event?.message === 'string' ? event.message : '')
+      const message = rawMessage.replace(/\s+/g, ' ').trim().slice(0, 300)
+      if (message === '') return
+      const rawSource = typeof sourceArg === 'string' ? sourceArg : (typeof event?.sourceId === 'string' ? event.sourceId : '')
+      let cleanSource = rawSource
+      if (/^https?:\/\//i.test(rawSource)) {
+        try {
+          const u = new URL(rawSource)
+          cleanSource = `${u.origin}${u.pathname}`
+        } catch {
+          cleanSource = rawSource.split(/[?#]/)[0]
+        }
+      } else {
+        cleanSource = rawSource.split(/[?#]/)[0]
+      }
+      const source = cleanSource.slice(-160)
+      const rawLine = typeof lineArg === 'number' ? lineArg : (typeof event?.lineNumber === 'number' ? event.lineNumber : 0)
+      const line = Number.isFinite(rawLine) && rawLine > 0 ? Math.trunc(rawLine) : 0
+      entry.consoleErrors.push({ message, source, line, at: Date.now() })
+      if (entry.consoleErrors.length > MAX_CONSOLE_ERRORS) {
+        entry.consoleErrors.splice(0, entry.consoleErrors.length - MAX_CONSOLE_ERRORS)
+      }
+      this.#scheduleConsolePublish(entry)
+    })
     contents.on('did-fail-load', (_event, code, description, _url, isMainFrame) => {
       if (isMainFrame && code !== -3) { entry.initialLoading = false; entry.error = description; this.#publish(entry) }
     })
@@ -206,6 +249,14 @@ export class BotViews {
     contents.on('did-start-navigation', event => {
       if (event.isMainFrame && !event.isSameDocument) {
         entry.error = null
+        entry.picking = false
+        entry.pickingGen += 1
+        entry.suppressNextEscUp = false
+        entry.consoleErrors = []
+        if (entry.consolePublishTimer !== null) {
+          clearTimeout(entry.consolePublishTimer)
+          entry.consolePublishTimer = null
+        }
         this.#publish(entry)
       }
     })
@@ -223,6 +274,27 @@ export class BotViews {
     })
     contents.on('will-attach-webview', event => event.preventDefault())
     contents.on('before-input-event', (event, input) => {
+      const type = String(input?.type ?? '')
+      if (entry.suppressNextEscUp && input?.key === 'Escape' && type === 'keyUp') {
+        entry.suppressNextEscUp = false
+        event.preventDefault()
+        return
+      }
+      if (entry.picking) {
+        if (type === 'keyDown' || type === 'rawKeyDown' || type === 'keyUp' || type === 'char') {
+          event.preventDefault()
+          if (input?.key === 'Escape' && (type === 'keyDown' || type === 'rawKeyDown')) {
+            const gen = entry.pickingGen
+            entry.suppressNextEscUp = true
+            void Promise.resolve(contents.executeJavaScript('try{window.__dsbPickerCancel?.()}catch{}'))
+              .catch(() => {})
+              .finally(() => {
+                if (entry.pickingGen === gen) entry.picking = false
+              })
+          }
+          return
+        }
+      }
       if (this.#onInputShortcut(input) === true) event.preventDefault()
     })
     contents.on('login', (event, details, authInfo, callback) => {
@@ -242,7 +314,13 @@ export class BotViews {
     try { rawLoad = Promise.resolve(contents.loadURL(url)) } catch (error) { rawLoad = Promise.reject(error) }
     entry.rawInitialLoad = rawLoad
     entry.initialLoad = rawLoad.then(
-      () => { entry.initialLoading = false },
+      () => {
+        entry.initialLoading = false
+        if (wasDormant && this.#views.get(tabId) === entry && !contents.isDestroyed()) {
+          if (entry.previewZoom !== 1 && typeof contents.setZoomFactor === 'function') contents.setZoomFactor(entry.previewZoom)
+          if (entry.desiredPreviewAppearance !== 'system') void this.#applyPreviewEmulation(entry, entry.desiredPreviewAppearance, { internal: true }).catch(() => {})
+        }
+      },
       () => { entry.initialLoading = false },
     )
     this.#remember(entry)
@@ -343,6 +421,10 @@ export class BotViews {
     this.#applyVisibility(entry)
     if (visible === true) {
       this.#touch(entry)
+      // Re-apply this tab's own zoom factor when shown so same-origin tabs never drift visually.
+      if (typeof entry.view.webContents.setZoomFactor === 'function') {
+        entry.view.webContents.setZoomFactor(entry.previewZoom)
+      }
       if (this.#active.get(entry.botId) !== tabId) {
         this.#active.set(entry.botId, tabId)
         this.#remember(entry)
@@ -399,6 +481,41 @@ export class BotViews {
           if (this.#isVisible(entry)) contents.focus()
           return true
         case 'read': return await contents.executeJavaScript(String(payload.script))
+        case 'preview': {
+          const options = payload.options && typeof payload.options === 'object' ? payload.options : payload
+          let stateChanged = false
+          if (typeof options.picking === 'boolean') {
+            entry.picking = options.picking
+            entry.pickingGen += 1
+            if (options.picking) entry.suppressNextEscUp = false
+          }
+          if (options.clearErrors === true) {
+            if (entry.consolePublishTimer !== null) {
+              clearTimeout(entry.consolePublishTimer)
+              entry.consolePublishTimer = null
+            }
+            if (entry.consoleErrors.length > 0) {
+              entry.consoleErrors = []
+              stateChanged = true
+            }
+          }
+          if (typeof options.zoom === 'number' && Number.isFinite(options.zoom)) {
+            const factor = Math.max(0.25, Math.min(3, options.zoom))
+            if (entry.previewZoom !== factor) stateChanged = true
+            entry.previewZoom = factor
+            if (typeof contents.setZoomFactor === 'function') contents.setZoomFactor(factor)
+          }
+          if (typeof options.appearance === 'string') {
+            const nextAppearance = options.appearance === 'light' || options.appearance === 'dark' ? options.appearance : 'system'
+            entry.desiredPreviewAppearance = nextAppearance
+            await this.#applyPreviewEmulation(entry, nextAppearance)
+            // Always publish authoritative appearance back so an optimistic UI update
+            // reconciles immediately if debugger attachment failed and fell back to 'system'.
+            stateChanged = true
+          }
+          if (stateChanged) this.#publishTransient(entry)
+          return true
+        }
         default: throw new Error('Unknown browser view operation')
       }
     } finally {
@@ -432,8 +549,14 @@ export class BotViews {
       && (typeof entry.view.webContents.isFocused === 'function' ? entry.view.webContents.isFocused() : wasVisible)
     // The view leaves the window too: only closing its contents would keep the child view.
     this.#window()?.contentView.removeChildView(entry.view)
+    if (entry.consolePublishTimer !== null) {
+      clearTimeout(entry.consolePublishTimer)
+      entry.consolePublishTimer = null
+    }
     entry.sessions.clear()
     entry.sessionMaps.clear()
+    entry.previewEmulating = false
+    entry.previewEmulationGen += 1
     this.#releaseDebugger(entry)
     if (!entry.view.webContents.isDestroyed()) entry.view.webContents.close({ waitForBeforeUnload: false })
     if (wasVisible && wasFocused) this.#returnFocusToWindow()
@@ -616,8 +739,14 @@ export class BotViews {
     for (const entry of this.#views.values()) {
       for (const { item } of entry.downloads.values()) { try { item.cancel?.() } catch {} }
       entry.downloads.clear()
+      if (entry.consolePublishTimer !== null) {
+        clearTimeout(entry.consolePublishTimer)
+        entry.consolePublishTimer = null
+      }
       entry.sessions.clear()
       entry.sessionMaps.clear()
+      entry.previewEmulating = false
+      entry.previewEmulationGen += 1
       this.#releaseDebugger(entry)
       if (!entry.view.webContents.isDestroyed()) entry.view.webContents.close({ waitForBeforeUnload: false })
     }
@@ -700,6 +829,7 @@ export class BotViews {
     entry.visibleNow = visibleNow
     entry.view.setVisible(visibleNow)
     contents.setAudioMuted?.(!visibleNow)
+    contents.setBackgroundThrottling?.(!visibleNow)
     if (wasVisible && !visibleNow && wasFocused) this.#returnFocusToWindow()
   }
 
@@ -708,6 +838,8 @@ export class BotViews {
   }
 
   #evictable(entry) {
+    // Never evict the actively shown tab (even while minimized/locked) so open pages
+    // keep live DOM, scroll, and form state; #applyVisibility throttles & mutes it instead.
     return entry.shown !== true && entry.busy === 0 && entry.sessions.size === 0 && entry.downloads.size === 0
   }
 
@@ -721,6 +853,7 @@ export class BotViews {
         title: this.#saved[entry.botId]?.tabs?.find(tab => tab.tabId === entry.tabId)?.title ?? entry.fallbackTitle ?? '',
         loading: false, canGoBack: false, canGoForward: false,
         favicon: entry.favicon ?? null, error: entry.error ?? null, live: false, botAttached: false,
+        consoleErrors: [], previewAppearance: entry.previewAppearance, previewZoom: entry.previewZoom,
       }
       : this.#state(entry)
     if (!destroyed) this.#remember(entry)
@@ -730,10 +863,17 @@ export class BotViews {
     this.#dormant.set(entry.tabId, {
       botId: entry.botId, tabId: entry.tabId, url: state.url, title: state.title,
       createdByBot: entry.createdByBot, favicon: state.favicon,
+      previewAppearance: entry.previewAppearance, previewZoom: entry.previewZoom,
     })
+    if (entry.consolePublishTimer !== null) {
+      clearTimeout(entry.consolePublishTimer)
+      entry.consolePublishTimer = null
+    }
     this.#views.delete(entry.tabId)
     this.#waiting.delete(entry.tabId)
     this.#window()?.contentView.removeChildView(entry.view)
+    entry.previewEmulating = false
+    entry.previewEmulationGen += 1
     this.#releaseDebugger(entry)
     if (!destroyed) entry.view.webContents.close({ waitForBeforeUnload: false })
   }
@@ -786,21 +926,46 @@ export class BotViews {
       canGoBack: contents.canGoBack(), canGoForward: contents.canGoForward(),
       favicon: entry.favicon ?? null, error: entry.error ?? null, live: true,
       botAttached: entry.sessions.size > 0,
+      consoleErrors: entry.consoleErrors.map(item => ({ ...item })),
+      previewAppearance: entry.previewAppearance,
+      previewZoom: entry.previewZoom,
     }
   }
 
   #publish(entry) {
     if (this.#views.get(entry.tabId) !== entry || entry.view.webContents.isDestroyed()) return
-    this.#remember(entry)
-    this.#persist()
+    if (this.#remember(entry)) this.#persist()
     this.#onChange({ type: 'changed', ...this.#state(entry) })
+  }
+
+  #publishTransient(entry) {
+    if (this.#views.get(entry.tabId) !== entry || entry.view.webContents.isDestroyed()) return
+    this.#onChange({ type: 'changed', ...this.#state(entry) })
+  }
+
+  #scheduleConsolePublish(entry) {
+    if (this.#views.get(entry.tabId) !== entry || entry.view.webContents.isDestroyed()) return
+    if (entry.consolePublishTimer !== null) return
+    entry.consolePublishTimer = setTimeout(() => {
+      entry.consolePublishTimer = null
+      this.#publishTransient(entry)
+    }, CONSOLE_PUBLISH_DEBOUNCE_MS)
+    entry.consolePublishTimer.unref?.()
   }
 
   #remember(entry) {
     const previous = this.#saved[entry.botId] ?? { tabs: [], active: null }
+    const url = this.#urlOf(entry)
+    const title = this.#titleOf(entry)
+    const nextActive = this.#active.get(entry.botId) ?? previous.active ?? entry.tabId
+    const existing = previous.tabs.find(tab => tab.tabId === entry.tabId)
+    if (existing && existing.url === url && existing.title === title && previous.active === nextActive && previous.tabs.at(-1) === existing) {
+      return false
+    }
     const tabs = previous.tabs.filter(tab => tab.tabId !== entry.tabId)
-    tabs.push({ tabId: entry.tabId, url: this.#urlOf(entry), title: this.#titleOf(entry) })
-    this.#saved[entry.botId] = { tabs, active: this.#active.get(entry.botId) ?? previous.active ?? entry.tabId }
+    tabs.push({ tabId: entry.tabId, url, title })
+    this.#saved[entry.botId] = { tabs, active: nextActive }
+    return true
   }
 
   #dropSaved(botId, tabId) {
@@ -893,6 +1058,7 @@ export class BotViews {
       })
       debuggerApi.on('detach', () => {
         entry.debuggerAttached = false
+        entry.previewEmulating = false
         entry.mainFrameId = undefined
       })
     }
@@ -903,21 +1069,94 @@ export class BotViews {
     entry.debuggerAttached = true
   }
 
-  #releaseDebugger(entry) {
+  #applyPreviewEmulation(entry, requestedMode, { internal = false } = {}) {
+    const gen = ++entry.previewEmulationGen
+    const run = async () => {
+      if (gen !== entry.previewEmulationGen) return
+      if (this.#views.get(entry.tabId) !== entry) return
+      const mode = internal ? entry.desiredPreviewAppearance : requestedMode
+      const contents = entry.view.webContents
+      if (contents.isDestroyed() || !contents.debugger || typeof contents.debugger.sendCommand !== 'function') {
+        entry.previewEmulating = false
+        entry.previewAppearance = 'system'
+        return
+      }
+      if (mode === 'light' || mode === 'dark') {
+        const prevEmulating = entry.previewEmulating
+        const prevAppearance = entry.previewAppearance
+        try {
+          this.#ensureDebugger(entry)
+          await contents.debugger.sendCommand('Emulation.setEmulatedMedia', {
+            features: [{ name: 'prefers-color-scheme', value: mode }],
+          })
+          entry.previewEmulating = true
+          entry.previewAppearance = mode
+        } catch {
+          const stillAttached = entry.debuggerAttached || contents.debugger.isAttached?.() === true
+          if (entry.sessions.size > 0 && prevEmulating && stillAttached) {
+            entry.previewEmulating = true
+            entry.previewAppearance = prevAppearance
+          } else {
+            entry.previewEmulating = false
+            entry.previewAppearance = 'system'
+            if (gen === entry.previewEmulationGen) entry.desiredPreviewAppearance = 'system'
+            this.#releaseDebugger(entry)
+          }
+          if (gen === entry.previewEmulationGen) this.#publishTransient(entry)
+        }
+        return
+      }
+      const prevAppearance = entry.previewAppearance
+      const wasEmulating = entry.previewEmulating
+      if (wasEmulating && (entry.debuggerAttached || contents.debugger.isAttached?.() === true)) {
+        let cleared = true
+        try {
+          await contents.debugger.sendCommand('Emulation.setEmulatedMedia', { features: [] })
+        } catch {
+          cleared = false
+        }
+        if (!cleared && entry.sessions.size > 0) {
+          // Bot still owns the CDP session so we cannot detach; keep the real emulated state.
+          entry.previewEmulating = true
+          entry.previewAppearance = prevAppearance
+          if (gen === entry.previewEmulationGen) this.#publishTransient(entry)
+          return
+        }
+        entry.previewEmulating = false
+        entry.previewAppearance = 'system'
+        this.#releaseDebugger(entry)
+        return
+      }
+      entry.previewEmulating = false
+      entry.previewAppearance = 'system'
+    }
+    const next = entry.previewEmulationQueue.then(run, run)
+    entry.previewEmulationQueue = next.catch(() => {})
+    return next
+  }
+
+  #releaseDebugger(entry, { resetForPreview = false } = {}) {
     if (entry.sessions.size > 0) return
+    if (!resetForPreview && entry.previewEmulating) return
     const contents = entry.view.webContents
     if (contents.isDestroyed()) {
       entry.debuggerAttached = false
+      entry.previewEmulating = false
       entry.mainFrameId = undefined
       return
     }
     if (entry.pendingNativeDetaches > 0) return
     const debuggerApi = contents.debugger
+    const restorePreview = resetForPreview && entry.desiredPreviewAppearance !== 'system'
     if (entry.debuggerAttached || debuggerApi.isAttached?.() === true) {
       try { debuggerApi.detach?.() } catch {}
     }
     entry.debuggerAttached = false
+    entry.previewEmulating = false
     entry.mainFrameId = undefined
+    if (restorePreview && this.#views.get(entry.tabId) === entry && !contents.isDestroyed()) {
+      void this.#applyPreviewEmulation(entry, entry.desiredPreviewAppearance, { internal: true }).catch(() => {})
+    }
   }
 
   #frameId(entry, frameId) {
@@ -925,19 +1164,30 @@ export class BotViews {
   }
 
   #framePayload(entry, method, payload) {
-    const value = structuredClone(payload)
-    if (method === 'Page.getFrameTree' && value.frameTree?.frame && !value.frameTree.frame.parentId) {
-      entry.mainFrameId = value.frameTree.frame.id
+    if (!payload || typeof payload !== 'object') return payload
+    if (method === 'Page.getFrameTree' && payload.frameTree?.frame && !payload.frameTree.frame.parentId) {
+      entry.mainFrameId = payload.frameTree.frame.id
     }
-    if (method === 'Page.frameNavigated' && value.frame && !value.frame.parentId) entry.mainFrameId = value.frame.id
-    if (method === 'Page.frameAttached' && !value.parentFrameId) entry.mainFrameId = value.frameId
+    if (method === 'Page.frameNavigated' && payload.frame && !payload.frame.parentId) entry.mainFrameId = payload.frame.id
+    if (method === 'Page.frameAttached' && !payload.parentFrameId) entry.mainFrameId = payload.frameId
+    // Fast path: 99% of CDP payloads (screenshots, DOM/AX trees, network bodies) carry
+    // no frame references matching mainFrameId; skip expensive multi-MB structuredClone.
+    const mainId = entry.mainFrameId
+    if (mainId === undefined || mainId === entry.tabId) return payload
+    const hasFrameTree = method === 'Page.getFrameTree' && Boolean(payload.frameTree?.frame)
+    const hasFrameObj = Boolean(payload.frame)
+    const hasDirectMatch = payload.frameId === mainId
+      || payload.parentFrameId === mainId
+      || payload.context?.auxData?.frameId === mainId
+    if (!hasFrameTree && !hasFrameObj && !hasDirectMatch) return payload
+    const value = structuredClone(payload)
     const mapFrame = frame => {
       if (!frame) return
       if (frame.id !== undefined) frame.id = this.#frameId(entry, frame.id)
       if (frame.parentId !== undefined) frame.parentId = this.#frameId(entry, frame.parentId)
       for (const child of frame.childFrames ?? []) mapFrame(child)
     }
-    if (method === 'Page.getFrameTree') mapFrame(value.frameTree?.frame)
+    if (hasFrameTree) mapFrame(value.frameTree?.frame)
     if (value.frameId !== undefined) value.frameId = this.#frameId(entry, value.frameId)
     if (value.parentFrameId !== undefined) value.parentFrameId = this.#frameId(entry, value.parentFrameId)
     if (value.frame) mapFrame(value.frame)
@@ -984,7 +1234,7 @@ export class BotViews {
           removed = true
         }
       }
-      if (removed && releaseDebugger) this.#releaseDebugger(entry)
+      if (removed && releaseDebugger) this.#releaseDebugger(entry, { resetForPreview: true })
       if (had) publishDetached(entry)
     }
     const detachNativeRoute = async route => {
@@ -993,7 +1243,7 @@ export class BotViews {
         await route.entry.view.webContents.debugger.sendCommand('Target.detachFromTarget', { sessionId: route.nativeId })
       } catch {} finally {
         route.entry.pendingNativeDetaches = Math.max(0, route.entry.pendingNativeDetaches - 1)
-        this.#releaseDebugger(route.entry)
+        this.#releaseDebugger(route.entry, { resetForPreview: true })
       }
     }
     const detachNativeSessions = routes => Promise.all(routes.map(route => detachNativeRoute(route))).then(() => {})
@@ -1017,7 +1267,7 @@ export class BotViews {
       const deferRelease = detachNative && nativeRoutes.size > 0
       if (deferRelease) {
         ending = detachNativeSessions([...nativeRoutes.values()]).finally(() => {
-          for (const entry of affectedEntries) this.#releaseDebugger(entry)
+          for (const entry of affectedEntries) this.#releaseDebugger(entry, { resetForPreview: true })
         })
       } else {
         ending = Promise.resolve()

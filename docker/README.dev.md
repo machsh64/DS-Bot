@@ -33,11 +33,17 @@ The checkout is mounted at `/app/ds-bot`, and the web profile links to it with
 `link:/app/ds-bot`. `docker/dev-supervisor.mjs` polls the source every 1.5
 seconds, which also works with Docker Desktop bind mounts.
 
-- `src/client/`, `src/office/` and `src/shared/`: rebuild `client.js`
-  and `office.js`; refresh the browser to load the new bundle.
+- `src/client/`, `src/office/` and `src/shared/`: rebuild `client.js`,
+  `assets/deep-view-rich.js`, `office.js`, and `src/shared/release-notes-generated.js`
+  (the supervisor ignores `release-notes-generated.js` to avoid rebuild loops);
+  refresh the browser to load the new bundle.
 - `src/host/`, `src/shared/`, `plugin.js`, `index.js`, `web-search.js`,
   `package.json` and `cordis.patch.yml`: restart DSH to load the new host
-  code. The restart interrupts a turn that is running.
+  code. The restart interrupts a turn that is running. (Edits to `web-fetch.js`
+  or `code-mode.js` are not watched automatically; restart the container after
+  changing them.)
+- Unlike the release entrypoint, `docker/entrypoint.dev.sh` only accepts
+  `DSH_HOST=0.0.0.0` or `127.0.0.1`.
 - The generated bundles are written in the checkout, so the host and container
   use the same files. Every development start builds them before DSH starts,
   including edits made while the container was stopped.

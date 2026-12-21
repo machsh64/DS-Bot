@@ -6,7 +6,8 @@ import { evaluateComposerSlots, readAllowlist, scanComposerSlots } from '../../d
 import { findViolations, readDebt } from '../../ds-bot/scripts/ui-architecture-guard.mjs'
 
 test('composer-adjacent mount surfaces stay within the closed allowlist', () => {
-  const violations = evaluateComposerSlots(readAllowlist(), scanComposerSlots())
+  const allowlist = readAllowlist()
+  const violations = evaluateComposerSlots(allowlist, scanComposerSlots(undefined, { allowlist }))
   assert.deepEqual(
     violations,
     [],

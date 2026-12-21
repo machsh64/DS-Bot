@@ -82,7 +82,7 @@ function normalizeBots(input) {
   const rawLabels = !Array.isArray(input) && input?.labels && typeof input.labels === 'object' ? input.labels : null
   const labels = {}
   if (rawLabels) {
-    for (const key of ['recentBots', 'working', 'waiting', 'unread', 'open', 'settings', 'quit', 'stopAll']) {
+    for (const key of ['recentBots', 'working', 'waiting', 'unread', 'open', 'reloadTeam', 'settings', 'quit', 'stopAll']) {
       if (typeof rawLabels[key] === 'string' && rawLabels[key].trim() !== '') {
         labels[key] = sanitizeLine(rawLabels[key], 40)
       }
@@ -99,6 +99,7 @@ function normalizeBots(input) {
  *   image: object,
  *   tooltip: string,
  *   open: { label: string, run: () => void },
+ *   reload?: { label: string, run: () => void },
  *   settings?: { label: string, accelerator?: string, run: () => void },
  *   quit: { label: string, run: () => void },
  *   computer?: { onAction: (kind: string, botId: string | null) => void, stopAll?: () => string },
@@ -119,7 +120,7 @@ function normalizeBots(input) {
  *   dispose: () => void,
  * }}
  */
-export function createTray({ Tray, Menu, platform, osRelease, image, tooltip, open, settings, quit, computer, bots, log = console }) {
+export function createTray({ Tray, Menu, platform, osRelease, image, tooltip, open, reload, settings, quit, computer, bots, log = console }) {
   const tray = new Tray(image)
   const useSublabel = supportsTraySublabel(platform, osRelease)
   let disposed = false
@@ -203,6 +204,8 @@ export function createTray({ Tray, Menu, platform, osRelease, image, tooltip, op
     const appItems = [
       { label: labelOverrides.open ?? open.label, click: () => { open.run() } },
     ]
+    // A blank or frozen team window cannot show its own recovery card; the tray still works.
+    if (reload) appItems.push({ label: labelOverrides.reloadTeam ?? reload.label, click: () => { reload.run() } })
     if (settings) {
       const settingsItem = {
         label: labelOverrides.settings ?? settings.label,

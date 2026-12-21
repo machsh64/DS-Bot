@@ -13,6 +13,7 @@
   "files": [
     "index.js",
     "ui-plugins.js",
+    "ui-plugin-gate.js",
     "cordis.patch.yml",
     "preset-standard.patch.yml",
     "preset-ptc.patch.yml",
@@ -83,6 +84,7 @@
     "@deepseek-ai/dsh-tool-workflow": "0.2.2-rc.5",
     "@deepseek-ai/dsh-workflow-ptc": "0.2.2-rc.5",
     "@deepseek-ai/dsh-workspace": "0.2.2-rc.5",
-    "@deepseek-ai/dsh-workspace-changes": "0.2.2-rc.5"
+    "@deepseek-ai/dsh-workspace-changes": "0.2.2-rc.5",
+    "semver": "^7.8.6"
   }
 }

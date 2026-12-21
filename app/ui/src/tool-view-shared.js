@@ -121,5 +121,5 @@ export function MiniCopy({ text, getText }) {
   }, copied ? h(CheckIcon) : h(CopyIcon))
 }
 
-import { CardShell } from '../../../ds-bot/src/client/ui/card.js'
-export { CardShell as ToolCardShell }
+import { DeepViewRow } from '../../../ds-bot/src/client/ui/deep-view.js'
+export { DeepViewRow as ToolCardShell }

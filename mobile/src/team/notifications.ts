@@ -20,6 +20,7 @@ export interface NoticeEntry {
 
 export interface NotifyPrefs {
   enabled: boolean
+  liveActivity: boolean
   needsYou: boolean
   replies: boolean
   groups: boolean
@@ -79,6 +80,13 @@ export function androidNotificationStatus(sdk: number, granted: boolean | undefi
   return granted ? 'Allowed' : 'Allow'
 }
 
+export function iosNotificationStatus(permission: 'granted' | 'denied' | 'undetermined' | null | undefined): 'Allowed' | 'Allow' | 'Off' | undefined {
+  if (permission === 'granted') return 'Allowed'
+  if (permission === 'undetermined') return 'Allow'
+  if (permission === 'denied') return 'Off'
+  return undefined
+}
+
 export function readNotifyPrefsFromRecord(prefs: Record<string, string>): NotifyPrefs {
   const rawMode = prefs.notifyBgMode
   const bgMode: BackgroundDeliveryMode = rawMode === 'instant' || rawMode === 'periodic' || rawMode === 'off'
@@ -86,6 +94,7 @@ export function readNotifyPrefsFromRecord(prefs: Record<string, string>): Notify
     : 'periodic'
   return {
     enabled: prefs.notifyEnabled !== 'off',
+    liveActivity: prefs.notifyLiveActivity !== 'off',
     needsYou: prefs.notifyNeedsYou !== 'off',
     replies: prefs.notifyReplies !== 'off',
     groups: prefs.notifyGroups !== 'off',
@@ -192,6 +201,22 @@ export function formatNoticeNotification(
     default:
       return { title, body: show ? snippet : t('New reply') }
   }
+}
+
+export function formatNoticePublicBody(notice: NoticeEntry): string {
+  return formatNoticeNotification(notice, { preview: false }).body
+}
+
+export function buildOpenChatUrl(target: OpenChatLink): string {
+  const params = new URLSearchParams()
+  params.set('kind', target.kind)
+  if ((target.kind === 'bot' || target.kind === 'room') && target.id) {
+    params.set('id', target.id)
+  }
+  if (target.hostId) {
+    params.set('host', target.hostId)
+  }
+  return `dsbot://open?${params.toString()}`
 }
 
 export function parseOpenChatUrl(url: string | null | undefined): OpenChatLink | null {

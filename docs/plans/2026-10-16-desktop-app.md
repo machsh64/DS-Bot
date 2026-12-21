@@ -9,7 +9,7 @@
 
 取舍：
 - **引擎复用 DSH，不另写 Agent 运行时**：回合、工具、模型、会话、MCP 与技能与插件版共享同一份 `ds-bot`。
-- **界面当前复用 DSH 网页前端**：桌面窗口加载引擎提供的 DSH 网页前端 + `ds-bot` 插件；仓库中的自绘前端原型（`app/ui/`）未安装、未打包，后续版本演进后再切换。
+- **前端由桌面应用自绘**：桌面窗口加载由纯宿主 `dsbot-engine`（`app/engine/`）同源提供的自绘前端 `app/ui/dist`（复用 `ds-bot/src/client/` 视图），不再挂载 DSH 网页前端（详见 [桌面应用自绘前端](2026-11-21-own-frontend.md)）。
 
 ## 已定的行为
 
@@ -19,9 +19,9 @@
 |---|---|
 | 壳（Electron 主进程） | 单实例锁、启动窗口与主窗口、无边框材质、系统托盘、自建页内卡片/文件选择器、Bot 浏览器 `WebContentsView` 与 Cookie 导入、导入/搬迁数据、自动更新 |
 | 引擎（子进程） | 通过 `@deepseek-ai/dsh/profile-boot` 的 `runProfile()` 启动 `ds-bot` profile，仅监听 `127.0.0.1` 固定空闲端口（保持本地存储稳定）；Linux 使用随包独立 Node 避免 native 库冲突，macOS/Windows 使用 Electron Node；携带 `DS_BOT_APP=1` |
-| Profile 组合 | 每次启动置顶 `@deepseek-ai/dsh-base`、`@deepseek-ai/dsh-web-app`、`ds-bot` 三个 bundle，用户后续安装的插件排在其后；通过 `patchFiles` 注入关闭自动凭据引导、绑定 Office 运行时、移除 DSH `/goal` 及修复搜索选择器的补丁 |
+| Profile 组合 | 每次启动置顶 `@deepseek-ai/dsh-base`、`dsbot-engine`、`@deepseek-ai/dsh-experimental-voice-input-bundle`、`ds-bot` 四个 bundle（自动迁移旧版 `@deepseek-ai/dsh-web-app`），用户后续安装的插件排在其后；通过 `patchFiles` 注入清理旧凭据引导、绑定 Office 运行时、移除 DSH `/goal` 及修复搜索/抓取选择器的补丁 |
 
-- 安装包锁定 DSH rc 版本（当前 `0.2.2-rc.1`），安装包与 `ds-bot` 共用版本号。
+- 安装包锁定 DSH rc 版本（当前 `0.2.2-rc.5`），安装包与 `ds-bot` 共用版本号。
 - 桌面应用随包内置 Office 离线运行时（Python、独立 Node、LibreOffice 引擎放于 `resources/node_modules` 以便子进程启动）。
 
 ### 窗口、托盘与自建控件

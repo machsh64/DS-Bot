@@ -6,6 +6,7 @@ import { AccountAuthenticator, type AccountAuthConfig } from './auth.ts'
 import { Gateway, type GatewayOptions } from './gateway.ts'
 import { DeviceStore } from './store.ts'
 import { LINK_PATH } from '../src/frames.ts'
+import { createUpgradeRejector, normalizeUpgradeRejectTimeoutMs } from '../src/upgrade-reject.ts'
 import { serveWeb } from './web.ts'
 
 export { LINK_PATH }
@@ -116,7 +117,8 @@ function removeOwnSocket(socketPath: string, expectedIno: number): void {
 }
 
 export async function startRelayServer(options: RelayServerOptions = {}): Promise<RelayServer> {
-  const { port: listenPort, host, socketPath, socketMode, dataFile, webDir, accountAuth: authConfig, ...limits } = options
+  const { port: listenPort, host, socketPath, socketMode, upgradeRejectTimeoutMs, dataFile, webDir, accountAuth: authConfig, ...limits } = options
+  const rejectDestroyMs = normalizeUpgradeRejectTimeoutMs(upgradeRejectTimeoutMs)
   if (socketPath) {
     validateSocketPath(socketPath)
     if (!limits.trustProxy) {
@@ -129,7 +131,7 @@ export async function startRelayServer(options: RelayServerOptions = {}): Promis
     ? Math.min(DEFAULT_LAST_SEEN_TOUCH_MS, Math.max(0, Math.floor(limits.deviceTtlMs / 2)))
     : undefined
   const store = new DeviceStore(dataFile, lastSeenTouchMs !== undefined ? { lastSeenTouchMs } : undefined)
-  const gateway = new Gateway({ ...limits, store, serverVersion: VERSION, accountAuth })
+  const gateway = new Gateway({ ...limits, upgradeRejectTimeoutMs: rejectDestroyMs, store, serverVersion: VERSION, accountAuth })
   const server = createServer((req, res) => {
     const pathname = (req.url ?? '').split('?')[0]
     if (req.method === 'GET' && pathname === '/healthz') {
@@ -148,28 +150,24 @@ export async function startRelayServer(options: RelayServerOptions = {}): Promis
     if (webDir && serveWeb(req, res, webDir, { authOrigin: accountAuth?.authOrigin })) return
     res.writeHead(404).end()
   })
+  const upgradeRejector = createUpgradeRejector(rejectDestroyMs)
+  let closed = false
   server.on('upgrade', (req, socket, head) => {
-    // Rejection replies are written to a raw TCP socket outside the HTTP server's
-    // response machinery: a peer that already went away must not surface as an
-    // uncaught 'error' event, and a malformed request-target must not crash the process.
-    const closeWith = (response: string): void => {
-      if (socket.destroyed) return
-      socket.once('error', () => {})
-      try {
-        socket.end(response)
-      } catch {
-        socket.destroy()
-      }
+    if (socket.destroyed || socket.closed) return
+    if (closed) {
+      socket.on('error', () => {})
+      try { socket.destroy() } catch {}
+      return
     }
     let pathname: string
     try {
       pathname = new URL(req.url ?? '/', 'http://local').pathname
     } catch {
-      closeWith('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n')
+      upgradeRejector.reject(socket, 'HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n')
       return
     }
     if (pathname !== LINK_PATH) {
-      closeWith('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n')
+      upgradeRejector.reject(socket, 'HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n')
       return
     }
     gateway.handleUpgrade(req, socket, head)
@@ -182,8 +180,10 @@ export async function startRelayServer(options: RelayServerOptions = {}): Promis
         server.once('error', reject)
         server.listen(socketPath, () => { server.off('error', reject); resolve() })
       })
-      chmodSync(socketPath, socketMode ?? 0o660)
+      // Capture the inode before chmod: if chmod (or anything else below) throws, the
+      // catch block must still be able to remove the socket file this listen created.
       socketIno = lstatSync(socketPath).ino
+      chmodSync(socketPath, socketMode ?? 0o660)
       url = `ws+unix://${socketPath}:${LINK_PATH}`
     } else {
       await new Promise<void>((resolve, reject) => {
@@ -195,14 +195,18 @@ export async function startRelayServer(options: RelayServerOptions = {}): Promis
       url = `ws://${shown}:${port}${LINK_PATH}`
     }
   } catch (error) {
+    closed = true
     gateway.close()
+    upgradeRejector.destroyAll()
     if (server.listening) {
       server.closeAllConnections()
       await new Promise<void>(resolve => server.close(() => resolve()))
     }
+    if (socketPath && socketIno !== undefined) {
+      try { removeOwnSocket(socketPath, socketIno) } catch { /* best-effort cleanup */ }
+    }
     throw error
   }
-  let closed = false
   return {
     url,
     async close() {
@@ -212,6 +216,7 @@ export async function startRelayServer(options: RelayServerOptions = {}): Promis
       try {
         store.flush()
       } finally {
+        upgradeRejector.destroyAll()
         server.closeAllConnections()
         await new Promise<void>(resolve => server.close(() => resolve()))
         if (socketPath && socketIno !== undefined) {

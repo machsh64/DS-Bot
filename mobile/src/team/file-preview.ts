@@ -40,6 +40,13 @@ export function previewFormat(name: string) {
   }
 }
 
+export function attachmentOpenMode(file: FileRef, android: boolean) {
+  const format = previewFormat(file.name)
+  if (format === undefined) return 'save'
+  if (android) return 'preview'
+  return format === 'docx' || file.attachmentId === undefined ? 'save' : 'text'
+}
+
 type Node = ReturnType<typeof parseDocument>['children'][number]
 const escapeText = (text: string) => text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
 const KEEP = new Set('address article aside b blockquote br caption code dd del details div dl dt em figcaption figure footer h1 h2 h3 h4 h5 h6 header hr i kbd li main mark ol p pre s samp section small strong sub summary sup table tbody td th thead tfoot tr u ul'.split(' '))
@@ -178,7 +185,13 @@ function docxBody(archive: Uint8Array) {
   return render(body, 0)
 }
 
-export async function readFilePreview(call: (endpoint: string, payload: object) => Promise<unknown>, file: FileRef, sessionId: string | undefined, signal: AbortSignal): Promise<FilePreview> {
+export async function readFilePreview(
+  call: (endpoint: string, payload: object) => Promise<unknown>,
+  file: FileRef,
+  sessionId: string | undefined,
+  signal: AbortSignal,
+  callBinary?: (endpoint: string, payload: object, binary?: Uint8Array, options?: { signal?: AbortSignal }) => Promise<{ value: any; binary?: Uint8Array }>,
+): Promise<FilePreview> {
   const format = previewFormat(file.name)
   if (format === undefined) throw new PreviewError('unreadable')
   const limit = format === 'docx' ? MAX_DOCX : MAX_TEXT
@@ -187,7 +200,7 @@ export async function readFilePreview(call: (endpoint: string, payload: object) 
   let size = 0
   const releaseHold = acquireTransferHold()
   try {
-    for await (const part of fileChunks(call, fileTarget(file, sessionId))) {
+    for await (const part of fileChunks(call, fileTarget(file, sessionId), { callBinary, signal })) {
       if (signal.aborted) throw new PreviewError('unreadable')
       size += part.data.length
       if (part.size > limit || size > limit) throw new PreviewError('too-large')

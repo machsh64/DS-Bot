@@ -277,7 +277,7 @@ test('zero new tools added to rt.teamTools; list_* bypasses danger-full-access p
   assert.equal(env.getNextCalls(), 1)
 })
 
-test('plugin_manager remove_bundle removes dsh-ego-browser, resets browser slot to builtin:readonly, and requires human approval', async (t) => {
+test('plugin_manager remove_bundle removes dsh-ego-browser, resets browser slot to builtin:bot-browser, and requires human approval', async (t) => {
   const env = startEnv({
     bundles: [
       { name: 'dsh-ego-browser', version: '0.5.1', enabled: true, removable: true },
@@ -309,14 +309,14 @@ test('plugin_manager remove_bundle removes dsh-ego-browser, resets browser slot 
   assert.equal(parsed.changed, true)
   assert.equal(parsed.application, 'applied')
   assert.equal(parsed.slot, 'browser')
-  assert.equal(parsed.slotActive, 'builtin:readonly')
-  assert.equal(env.rt.state.plugins.slots.browser, 'builtin:readonly')
+  assert.equal(parsed.slotActive, 'builtin:bot-browser')
+  assert.equal(env.rt.state.plugins.slots.browser, 'builtin:bot-browser')
   assert.equal(env.pm.calls.some(c => c.op === 'removeBundle' && c.name === 'dsh-ego-browser'), true)
   assert.equal(env.approvalRequests.length, 1)
   assert.equal(env.recordedEvidence[0].kind, 'plugin')
   assert.equal(env.recordedEvidence[0].persistent, true)
   assert.match(env.approvalRequests[0].displayReason.zh, /卸载插件/)
-  assert.match(env.approvalRequests[0].displayReason.zh, /恢复默认（builtin:readonly）/)
+  assert.match(env.approvalRequests[0].displayReason.zh, /恢复默认（builtin:bot-browser）/)
 })
 
 test('plugin_manager remove_bundle reports restart-required cleanly and blocks system/non-removable bundles before approval', async (t) => {
@@ -474,11 +474,21 @@ test('plugin_manager set_bundle toggles bundles with slot disclosure and blocks 
   t.after(env.stop)
   await env.rt.load()
 
-  // Disabling active browser slot bundle discloses reset to builtin:readonly.
+  // Disabling active browser slot bundle fails closed to builtin:readonly and discloses it.
   const dis = await env.invokePluginManager({ action: 'set_bundle', target: 'dsh-ego-browser', enabled: false })
   assert.equal(dis.parsed.application, 'applied')
   assert.equal(dis.parsed.slotActive, 'builtin:readonly')
-  assert.match(env.approvalRequests.at(-1).displayReason.en, /reset the team "browser" slot to its default \(builtin:readonly\)/)
+  assert.match(env.approvalRequests.at(-1).displayReason.en, /switch the team "browser" slot to read-only \(builtin:readonly\)/)
+
+  // Disabling builtin:readonly or an already-inactive browser bundle never prompts with a misleading slot-switch approval.
+  const approvalsBeforeReadonly = env.approvalRequests.length
+  const roDis = await env.invokePluginManager({ action: 'set_bundle', target: 'builtin:readonly', enabled: false })
+  assert.equal(roDis.parsed.application, 'failed')
+  assert.equal(roDis.parsed.error.code, 'unknown-plugin')
+  const secondDis = await env.invokePluginManager({ action: 'set_bundle', target: 'dsh-ego-browser', enabled: false })
+  assert.equal(secondDis.parsed.application, 'applied')
+  assert.equal(secondDis.parsed.changed, false)
+  assert.equal(env.approvalRequests.length, approvalsBeforeReadonly)
 
   // Background task is refused before approval.
   env.rt.taskOwners.set('task-sess', { botId: 'chief', taskId: 't1' })
@@ -498,7 +508,7 @@ test('plugin_manager set_bundle toggles bundles with slot disclosure and blocks 
 
   // Rejected approval fails closed.
   const rejEnv = startEnv({
-    bundles: [{ name: 'dsh-ego-browser', version: '0.5.1', enabled: true, removable: true }],
+    bundles: [{ name: 'dsh-ego-browser', version: '0.5.1', enabled: false, removable: true }],
     approvalOutcome: 'rejected',
   })
   t.after(rejEnv.stop)
@@ -510,7 +520,7 @@ test('plugin_manager set_bundle toggles bundles with slot disclosure and blocks 
 
   // Missing approval service fails closed.
   const noAppEnv = startEnv({
-    bundles: [{ name: 'dsh-ego-browser', version: '0.5.1', enabled: true, removable: true }],
+    bundles: [{ name: 'dsh-ego-browser', version: '0.5.1', enabled: false, removable: true }],
     withoutApproval: true,
   })
   t.after(noAppEnv.stop)

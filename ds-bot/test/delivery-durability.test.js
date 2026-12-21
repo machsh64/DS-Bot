@@ -226,6 +226,8 @@ async function createRealAgentRig(t, { streamHandler, team = makeTeam(), hasDshC
 
   root.llm.registerAdapter(['test'], new TestAdapter())
   await mountAgentLoopTestHarness(root)
+  // Participate in DSH `sessions.flush()` durability checkpoints so persisted note acks complete on the real ReactLoopAgent rig.
+  root.on('session/flush', () => {})
 
   const agents = new Map()
   let nextCreated = 0
@@ -884,9 +886,13 @@ test('F10 + State Hygiene + Weixin: deleteBot/startup prune requests & pair ledg
 
   // P2-1: displayItems with seedTurn (historical mid-turn slice whose assistant/message omits event.data.turn)
   // must NOT be misclassified as live Bot-triggered turn when live.turn !== seedTurn!
+  // The bracket `[PASS]` sentinel is the exception: it is internal protocol text
+  // stripped on every own-chat projection, historical slices included.
   host.rt.live.set('dm-a', { turn: 30, info: { kind: SOURCE_KIND, role: 'reply', senderSessionId: 'b' } })
   const histItems = host.rt.displayItems('dm-a', [{ type: 'assistant/message', seq: 5, time: 1, data: assistantText('[PASS]') }], undefined, 1)
-  assert.equal(histItems.length, 1, 'historical mid-turn slice with seedTurn !== live.turn must not be suppressed by live Bot turn')
+  assert.equal(histItems.filter(item => item.kind === 'bot').length, 0, 'historical [PASS] sentinel slice is stripped on every projection')
+  const histWord = host.rt.displayItems('dm-a', [{ type: 'assistant/message', seq: 6, time: 2, data: assistantText('（收工。）') }], undefined, 1)
+  assert.equal(histWord.length, 1, 'historical mid-turn slice with seedTurn !== live.turn must not be suppressed by live Bot turn')
   host.rt.live.delete('dm-a')
 
   // 3) weixin.js: repeated consecutive identical transient poll failures coalesce and log recovery count.
@@ -1065,4 +1071,69 @@ test('P1 merge regression (resume.js): SQLite restart recovery delivers pending 
   assert.match(combined, /Ops confirmed green/, 'deferred group report targeting delegated work node must be recovered')
   assert.deepEqual(delivered.flatMap(m => m.content.filter(b => b.type === 'file').map(b => b.attachment)), [attachment], 'recovered child reply must preserve file attachments')
   assert.doesNotMatch(combined, /Belongs to Chief work, not Writer/, 'work owned by another Bot must not leak here')
+})
+
+test('uncommitted coordWorkId claim, settleEffortReplay, and permanent session release retire pendingDirectBySession while idle-unload preserves it', async (t) => {
+  const host = await startHost(t, { team: makeTeam() })
+
+  await host.rt.deliver({
+    fromId: 'a',
+    toId: 'b',
+    sessionId: 'dm-b',
+    role: 'request',
+    exchangeId: 'ex-coord-pre-um',
+    coordWorkId: 'w-coord-pre-um',
+    text: 'do work',
+  })
+  const coordMsg = host.agents.get('dm-b').calls.at(-1)[1]
+  assert.deepEqual(host.rt.unreadOf('dm-b').map(item => item.exchangeId), ['ex-coord-pre-um'])
+  host.emit('dm-b', 'turn/start', { turn: 1 })
+  for (const listener of host.ctx.listeners.get('agent/inbox/claimed') ?? []) {
+    listener({ agent: host.agents.get('dm-b'), message: coordMsg, turn: 1 })
+  }
+  host.emit('dm-b', 'turn/end', {
+    turn: 1,
+    reason: { kind: 'error', error: { code: 'MODEL_SWITCH_COMPACTION_FAILED', message: 'Compaction failed' } },
+  })
+  assert.deepEqual(host.rt.unreadOf('dm-b'), [], 'coordWorkId delivery failing before user/message must retire pendingDirectBySession')
+
+  await host.rt.deliver({
+    fromId: 'a',
+    toId: 'b',
+    sessionId: 'dm-b',
+    role: 'request',
+    exchangeId: 'ex-replay-coord',
+    coordWorkId: 'w-replay-coord',
+    text: 'replay me',
+  })
+  const replayMsg = host.agents.get('dm-b').calls.at(-1)[1]
+  assert.deepEqual(host.rt.unreadOf('dm-b').map(item => item.exchangeId), ['ex-replay-coord'])
+  host.rt.settleEffortReplay('dm-b', 2, [replayMsg.source], new Error('replay cancelled'))
+  assert.deepEqual(host.rt.unreadOf('dm-b'), [], 'settleEffortReplay must retire pendingDirectBySession unconditionally')
+
+  await host.rt.deliver({
+    fromId: 'a',
+    toId: 'c',
+    sessionId: 'dm-c',
+    role: 'kickoff',
+    exchangeId: 'ex-release-check',
+    text: 'hello',
+  })
+  assert.deepEqual(host.rt.unreadOf('dm-c').map(item => item.exchangeId), ['ex-release-check'])
+  host.rt.releaseSession('dm-c', { reason: 'idle-unload', force: true })
+  assert.deepEqual(host.rt.unreadOf('dm-c').map(item => item.exchangeId), ['ex-release-check'], 'idle-unload must not drop pending deliveries')
+  host.rt.releaseSession('dm-c', { reason: 'archived', force: true })
+  assert.deepEqual(host.rt.unreadOf('dm-c'), [], 'permanent session release must drop pending deliveries')
+
+  await host.rt.deliver({
+    fromId: 'a',
+    toId: 'b',
+    sessionId: 'dm-b',
+    role: 'kickoff',
+    exchangeId: 'ex-bot-deleted',
+    text: 'hello again',
+  })
+  assert.deepEqual(host.rt.unreadOf('dm-b').map(item => item.exchangeId), ['ex-bot-deleted'])
+  await host.rt.releaseBot('b', ['dm-b'])
+  assert.deepEqual(host.rt.unreadOf('dm-b'), [], 'releaseBot must clear pending deliveries for released sessions')
 })

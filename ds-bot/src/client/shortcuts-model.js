@@ -3,8 +3,9 @@ import { orderedTeamEntries } from './sidebar-order.js'
 import { sectionCollapsed } from './sources.js'
 import { currentPart } from './text.js'
 import { activityTime } from '../shared/conversation-order.js'
+import { STORAGE } from './storage.js'
 
-const STORAGE_KEY = 'ds-bot.shortcuts.v1'
+const STORAGE_KEY = STORAGE.shortcuts
 
 export function isMacPlatform() {
   if (typeof navigator === 'undefined') return false
@@ -22,7 +23,7 @@ export const SHORTCUT_GROUPS = [
   { id: 'panels', label: 'Panels' },
   { id: 'conversation', label: 'Conversation' },
   { id: 'application', label: 'Application' },
-  { id: 'chats', label: 'Quick switch (1–9)' },
+  { id: 'chats', label: 'Quick switch' },
 ]
 
 // Platform-neutral binding shape:

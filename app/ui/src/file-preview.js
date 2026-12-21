@@ -1,8 +1,10 @@
 // Multi-format document previewer for the workspace right panel:
 // Markdown, virtualized code/text with line numbers and word-wrap toggle, CSV/TSV
-// spreadsheet tables, Excel workbooks, zoomable images & SVG, zoomable PDF (and
-// libreoffice-kit converted Office documents), strictly sandboxed HTML, and live
-// file-change reload / auto-refresh controls.
+// spreadsheet tables, Excel/ODS/SQLite grids, rich Office/OpenDocument/RTF/EPUB
+// documents, PPTX/ODP slide decks, Jupyter notebooks, EML emails, interactive
+// ZIP/TAR archive browser, live font specimen, structured JSON/JSONL views,
+// zoomable images & SVG, zoomable PDF (base64 & streamed), strictly sandboxed
+// HTML, Hex+ASCII binary inspector, and live reload / auto-refresh controls.
 import { createElement as h, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { fileSizeText, MarkdownText, writeClipboard } from '../../../ds-bot/src/client/dsh-primitives.js'
@@ -10,9 +12,23 @@ import { t } from '../../../ds-bot/src/client/i18n.js'
 import { CheckIcon, CopyIcon, DotsIcon, DownloadIcon, FileIcon, FolderIcon } from '../../../ds-bot/src/client/icons.js'
 import { stepMenuFocus, useLinger, useViewport, viewBottom } from '../../../ds-bot/src/client/motion.js'
 import { ESCAPE_PRIORITY, useEscape } from '../../../ds-bot/src/client/overlay-hooks.js'
-import { Switch } from '../../../ds-bot/src/client/ui/controls.js'
+import { STORAGE } from '../../../ds-bot/src/client/storage.js'
+import { MiddleEllipsis, Switch } from '../../../ds-bot/src/client/ui/controls.js'
 import { PopoverMenu, useAnchoredMenu } from '../../../ds-bot/src/client/ui/popover.js'
 import { renderTokenList, useHighlightedLines } from './code-highlight.js'
+import {
+  ArchivePreview,
+  BinaryInspectorPreview,
+  DocumentPreview,
+  EmailPreview,
+  FontPreview,
+  JsonTreePreview,
+  JsonlTablePreview,
+  NotebookPreview,
+  PresentationPreview,
+  parseJsonlTable,
+  tryParseJsonPreview,
+} from './file-preview-renderers.js'
 import { prepareHtmlPreview } from './html-preview.js'
 
 const MAX_TABLE_ROWS = 500
@@ -22,7 +38,7 @@ const CODE_VIRTUAL_THRESHOLD = 200
 const CODE_OVERSCAN = 24
 const DEFAULT_VIEWPORT_HEIGHT = 600
 const DEFAULT_VIEWPORT_WIDTH = 420
-const WRAP_STORAGE_KEY = 'dsb.preview.wrap'
+const WRAP_STORAGE_KEY = STORAGE.previewWrap
 const IMAGE_ZOOM_STEPS = [25, 50, 75, 100, 125, 150, 200, 300, 400]
 const PDF_ZOOM_STEPS = [50, 75, 100, 125, 150, 200, 300]
 
@@ -76,26 +92,53 @@ const OpenExternalSmallIcon = () => h('svg', {
 /**
  * Resolves a relative link target (e.g. `./guide.md`, `../README.md`, `sub/a.js`)
  * against the previewed document's directory (`dirname(entry.path)`).
- * Absolute POSIX and Windows drive paths are returned unchanged.
+ * Absolute POSIX, Windows drive, and home-relative (`~/...`) paths are returned unchanged.
+ * When `confineToBase` is true (outside-workspace previews), relative links that climb
+ * above `baseDir` stay relative (`../...`) instead of becoming unrooted absolute paths,
+ * preserving the Host's relative-traversal refusal.
  */
-export function resolveRelativePreviewPath(targetPath, baseDir = '') {
+export function resolveRelativePreviewPath(targetPath, baseDir = '', { confineToBase = false } = {}) {
   if (typeof targetPath !== 'string') return ''
   const norm = targetPath.trim().replace(/\\/g, '/')
   if (norm === '') return ''
-  if (norm.startsWith('/') || /^[A-Za-z]:\//.test(norm)) return norm
-  const cleanBase = typeof baseDir === 'string' ? baseDir.trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '') : ''
-  const combined = cleanBase ? `${cleanBase}/${norm}` : norm
+  if (norm.startsWith('~/') || norm.startsWith('/') || /^[A-Za-z]:\//.test(norm)) return norm
+  const rawBase = typeof baseDir === 'string' ? baseDir.trim().replace(/\\/g, '/') : ''
+  const driveMatch = /^([A-Za-z]:)(?:\/|$)/.exec(rawBase)
+  const rootPrefix = driveMatch ? `${driveMatch[1]}/` : (rawBase.startsWith('/') ? '/' : '')
+  const baseBody = driveMatch
+    ? rawBase.slice(driveMatch[1].length).replace(/^\/+|\/+$/g, '')
+    : rawBase.replace(/^\/+|\/+$/g, '')
+  if (confineToBase && rootPrefix !== '') {
+    const relOut = []
+    let escaped = false
+    for (const part of norm.split('/')) {
+      if (part === '' || part === '.') continue
+      if (part === '..') {
+        if (relOut.length > 0 && relOut.at(-1) !== '..') relOut.pop()
+        else {
+          escaped = true
+          relOut.push('..')
+        }
+      } else {
+        relOut.push(part)
+      }
+    }
+    if (escaped) return relOut.join('/')
+    const baseParts = baseBody ? baseBody.split('/').filter(Boolean) : []
+    return `${rootPrefix}${[...baseParts, ...relOut].join('/')}`
+  }
+  const combined = baseBody ? `${baseBody}/${norm}` : norm
   const out = []
   for (const part of combined.split('/')) {
     if (part === '' || part === '.') continue
     if (part === '..') {
       if (out.length > 0 && out.at(-1) !== '..') out.pop()
-      else out.push('..')
+      else if (rootPrefix === '') out.push('..')
     } else {
       out.push(part)
     }
   }
-  return out.join('/')
+  return rootPrefix ? `${rootPrefix}${out.join('/')}` : out.join('/')
 }
 
 /**
@@ -1113,6 +1156,7 @@ function SpreadsheetPreview({ file }) {
               const isSelected = selected?.r === rIdx && selected?.c === cIdx
               const cls = [
                 'dsb-pv-sheet-cell',
+                file.database === true && rIdx === 0 ? 'is-db-head' : '',
                 cell?.num ? 'is-num' : '',
                 cell?.err ? 'is-err' : '',
                 cell?.f ? 'has-formula' : '',
@@ -1130,7 +1174,7 @@ function SpreadsheetPreview({ file }) {
     h('div', {
       className: 'dsb-pv-sheet-tabs',
       role: 'tablist',
-      'aria-label': t('Sheets'),
+      'aria-label': file.database === true ? t('Tables') : t('Sheets'),
       onKeyDown: onTabKeyDown,
     },
     sheets.map((entry, idx) => h('button', {
@@ -1187,10 +1231,66 @@ function ZoomControls({ zoom, steps, onChange, allowFit = false, fitLabel = null
     }, h(PlusSmallIcon)))
 }
 
-function PdfPreview({ file }) {
-  const blobUrl = useBlobUrl(file.base64, file.mime || 'application/pdf')
+function usePdfBlobUrl(file, onReload = null) {
+  const inlineBlobUrl = useBlobUrl(file?.base64, file?.mime || 'application/pdf')
+  const [streamState, setStreamState] = useState({ src: '', url: null, loading: false, error: false })
+  const mediaUrl = !file?.base64 && typeof file?.mediaUrl === 'string' ? file.mediaUrl : ''
+  const retriedKeyRef = useRef('')
+  const onReloadRef = useRef(onReload)
+  onReloadRef.current = onReload
+
+  useEffect(() => {
+    if (!mediaUrl || typeof fetch !== 'function' || typeof URL?.createObjectURL !== 'function') {
+      setStreamState({ src: '', url: null, loading: false, error: false })
+      return undefined
+    }
+    const fileKey = `${file?.root || ''}:${file?.path || file?.name || ''}`
+    const controller = typeof AbortController === 'function' ? new AbortController() : null
+    let objectUrl = null
+    let alive = true
+    setStreamState({ src: mediaUrl, url: null, loading: true, error: false })
+    void fetch(mediaUrl, { credentials: 'same-origin', ...(controller ? { signal: controller.signal } : {}) })
+      .then((res) => {
+        if (!res.ok) throw new Error(`HTTP ${res.status}`)
+        return res.blob()
+      })
+      .then((blob) => {
+        if (!alive) return
+        retriedKeyRef.current = ''
+        const pdfBlob = blob.type === 'application/pdf' ? blob : new Blob([blob], { type: 'application/pdf' })
+        objectUrl = URL.createObjectURL(pdfBlob)
+        setStreamState({ src: mediaUrl, url: objectUrl, loading: false, error: false })
+      })
+      .catch(() => {
+        if (!alive || controller?.signal?.aborted) return
+        if (typeof onReloadRef.current === 'function' && retriedKeyRef.current !== fileKey) {
+          retriedKeyRef.current = fileKey
+          void Promise.resolve(onReloadRef.current()).catch(() => {
+            if (alive) setStreamState({ src: mediaUrl, url: null, loading: false, error: true })
+          })
+          return
+        }
+        setStreamState({ src: mediaUrl, url: null, loading: false, error: true })
+      })
+    return () => {
+      alive = false
+      controller?.abort?.()
+      if (objectUrl && typeof URL?.revokeObjectURL === 'function') URL.revokeObjectURL(objectUrl)
+    }
+  }, [mediaUrl, file?.root, file?.path, file?.name])
+
+  if (file?.base64) return { blobUrl: inlineBlobUrl, loading: false, error: false }
+  if (mediaUrl) {
+    const active = streamState.src === mediaUrl ? streamState : { url: null, loading: true, error: false }
+    return { blobUrl: active.url, loading: active.loading, error: active.error }
+  }
+  return { blobUrl: null, loading: false, error: false }
+}
+
+function PdfPreview({ file, onReload = null }) {
+  const { blobUrl, loading, error } = usePdfBlobUrl(file, onReload)
   const [zoom, setZoom] = useState(null)
-  useEffect(() => { setZoom(null) }, [file?.path, file?.base64])
+  useEffect(() => { setZoom(null) }, [file?.path, file?.base64, file?.mediaUrl])
   const isScaled = zoom !== null && zoom !== 100
   const scale = isScaled ? zoom / 100 : 1
   const canvasStyle = isScaled
@@ -1209,33 +1309,38 @@ function PdfPreview({ file }) {
       h('div', { className: 'dsb-pv-pdf-left' },
         file.convertedFrom ? h('span', null, t('Converted from {ext}', { ext: file.convertedFrom.toUpperCase() })) : null),
       blobUrl ? h(ZoomControls, { zoom, steps: PDF_ZOOM_STEPS, onChange: setZoom, allowFit: true, fitLabel: t('Fit to width') }) : null),
-    blobUrl
-      ? h('div', { className: isScaled ? 'dsb-pv-pdf-stage is-zoomed' : 'dsb-pv-pdf-stage', 'data-zoom': zoom === null ? 'fit' : String(zoom) },
-        h('div', { className: 'dsb-pv-pdf-canvas', style: canvasStyle },
-          h('iframe', {
-            key: blobUrl,
-            className: 'dsb-pv-frame dsb-pv-pdf-frame',
-            src: blobUrl,
-            title: file.name,
-            style: frameStyle,
-            'data-zoom': zoom === null ? 'fit' : String(zoom),
-          })))
-      : h('div', { className: 'dsb-rp-empty' }, t('Preview unavailable in this environment')))
+    loading
+      ? h('div', { className: 'dsb-rp-empty' }, t('Loading…'))
+      : blobUrl
+        ? h('div', { className: isScaled ? 'dsb-pv-pdf-stage is-zoomed' : 'dsb-pv-pdf-stage', 'data-zoom': zoom === null ? 'fit' : String(zoom) },
+          h('div', { className: 'dsb-pv-pdf-canvas', style: canvasStyle },
+            h('iframe', {
+              key: blobUrl,
+              className: 'dsb-pv-frame dsb-pv-pdf-frame',
+              src: blobUrl,
+              title: file.name,
+              style: frameStyle,
+              'data-zoom': zoom === null ? 'fit' : String(zoom),
+            })))
+        : h('div', { className: 'dsb-rp-empty' }, error ? t('Could not load PDF preview') : t('Preview unavailable in this environment')))
 }
 
-function ImagePreview({ file }) {
+function ImagePreview({ file, onReload = null }) {
   const blobUrl = useBlobUrl(file.base64, file.mime)
   const [zoom, setZoom] = useState(null)
   const [natural, setNatural] = useState({ w: 0, h: 0 })
   const [copyState, setCopyState] = useState('idle') // 'idle' | 'copied' | 'error'
   const wrapRef = useRef(null)
   const copyTimer = useRef(0)
+  const fileKey = `${file?.root || ''}:${file?.path || file?.name || ''}`
+  const mediaSrc = !file?.base64 && typeof file?.mediaUrl === 'string' ? file.mediaUrl : ''
+  const { onLoaded: onMediaLoaded, onError: onMediaError } = useMediaErrorRecovery(fileKey, mediaSrc, onReload)
 
   useEffect(() => {
     setZoom(null)
     setNatural({ w: 0, h: 0 })
     setCopyState('idle')
-  }, [file?.path, file?.base64])
+  }, [file?.path, file?.base64, file?.mediaUrl])
 
   useEffect(() => () => { if (copyTimer.current) clearTimeout(copyTimer.current) }, [])
 
@@ -1250,9 +1355,9 @@ function ImagePreview({ file }) {
     }
     el.addEventListener('wheel', onWheel, { passive: false })
     return () => { el.removeEventListener('wheel', onWheel) }
-  }, [file?.path, file?.base64])
+  }, [file?.path, file?.base64, file?.mediaUrl])
 
-  const src = blobUrl ?? (file.base64 ? `data:${file.mime};base64,${file.base64}` : '')
+  const src = blobUrl ?? (file.base64 ? `data:${file.mime};base64,${file.base64}` : (typeof file.mediaUrl === 'string' ? file.mediaUrl : ''))
   if (!src) return h('div', { className: 'dsb-rp-empty' }, t('Preview unavailable in this environment'))
 
   const isSvg = file.kind === 'svg' || file.mime === 'image/svg+xml'
@@ -1266,11 +1371,17 @@ function ImagePreview({ file }) {
         const res = await bridge.copyImage(file.base64, file.mime)
         ok = res?.ok === true
       } catch { ok = false }
-    } else if (typeof navigator !== 'undefined' && typeof navigator.clipboard?.write === 'function' && typeof ClipboardItem === 'function' && file.base64) {
+    } else if (typeof navigator !== 'undefined' && typeof navigator.clipboard?.write === 'function' && typeof ClipboardItem === 'function') {
       try {
-        const bytes = decodeBase64Bytes(file.base64)
-        if (bytes) {
-          const rawBlob = new Blob([bytes], { type: file.mime || 'image/png' })
+        let rawBlob = null
+        if (file.base64) {
+          const bytes = decodeBase64Bytes(file.base64)
+          if (bytes) rawBlob = new Blob([bytes], { type: file.mime || 'image/png' })
+        } else if (file.mediaUrl && typeof fetch === 'function') {
+          const res = await fetch(file.mediaUrl, { credentials: 'same-origin' })
+          if (res.ok) rawBlob = await res.blob()
+        }
+        if (rawBlob) {
           const clipBlob = rawBlob.type === 'image/png' ? rawBlob : await convertImageBlobToPng(rawBlob)
           if (clipBlob) {
             await navigator.clipboard.write([new ClipboardItem({ [clipBlob.type || 'image/png']: clipBlob })])
@@ -1318,10 +1429,12 @@ function ImagePreview({ file }) {
       alt: file.name,
       style: imgStyle,
       onLoad: (event) => {
+        if (mediaSrc) onMediaLoaded()
         const w = event.currentTarget?.naturalWidth ?? 0
         const ht = event.currentTarget?.naturalHeight ?? 0
         if (w > 0 && ht > 0) setNatural({ w, h: ht })
       },
+      onError: mediaSrc ? onMediaError : undefined,
     })))
 }
 
@@ -1534,6 +1647,7 @@ async function downloadPreviewFile(file) {
 export function FilePreview({
   sessionId = null,
   botId = null,
+  requestedPath = '',
   file,
   line = null,
   endLine = null,
@@ -1549,6 +1663,8 @@ export function FilePreview({
   loadingMore = false,
   onOpenFile = null,
   onRevealFolder = null,
+  onReadArchiveEntry = null,
+  embedded = false,
   sideApp = null,
   onOpenInSideApp = null,
   onOpenInDefaultApp = null,
@@ -1561,6 +1677,10 @@ export function FilePreview({
   const [wordWrap, setWordWrap] = useState(readSavedWrap)
   const [copied, setCopied] = useState(false)
   const [interactiveHtml, setInteractiveHtml] = useState(false)
+  const [archiveEntry, setArchiveEntry] = useState(null)
+  const [archiveEntryLoading, setArchiveEntryLoading] = useState(false)
+  const [archiveEntryError, setArchiveEntryError] = useState('')
+  const archiveReqRef = useRef(0)
   const copyTimerRef = useRef(0)
   const moreMenu = useAnchoredMenu(216, 'right')
   const closeMoreMenuRef = useRef(moreMenu.close)
@@ -1569,14 +1689,76 @@ export function FilePreview({
     () => (file?.kind === 'html' ? prepareHtmlPreview(file.text, { interactive: interactiveHtml }) : null),
     [file?.kind, file?.text, interactiveHtml],
   )
+  const isTruncatedText = (file?.hasMore === true || file?.truncated === true) && typeof file?.text === 'string'
+  const canLoadMore = file?.hasMore === true && typeof file?.text === 'string'
+  const isJsonlFile = file?.kind === 'code'
+    && !isTruncatedText
+    && (file?.ext === '.jsonl' || file?.ext === '.ndjson' || /\.(?:jsonl|ndjson)$/i.test(file?.name || ''))
+  const jsonlTable = useMemo(
+    () => (isJsonlFile ? parseJsonlTable(file?.text) : null),
+    [isJsonlFile, file?.text],
+  )
+  const isJsonTreeCandidate = file?.kind === 'code'
+    && !isJsonlFile
+    && !isTruncatedText
+    && file?.language === 'json'
+    && typeof file?.text === 'string'
+    && file.text.length <= 256 * 1024
+  const jsonTreeValue = useMemo(
+    () => (isJsonTreeCandidate ? tryParseJsonPreview(file?.text) : null),
+    [isJsonTreeCandidate, file?.text],
+  )
 
   useEffect(() => {
-    setMode(Number.isInteger(line) && line > 0 && (file?.kind === 'markdown' || file?.kind === 'html' || file?.kind === 'table' || file?.kind === 'svg') ? 'source' : 'preview')
+    const lineTargeted = Number.isInteger(line) && line > 0
+    const supportsSource = file?.kind === 'markdown'
+      || file?.kind === 'html'
+      || file?.kind === 'table'
+      || file?.kind === 'svg'
+      || file?.kind === 'notebook'
+      || file?.kind === 'email'
+      || (file?.kind === 'document' && typeof file?.text === 'string')
+      || (file?.kind === 'code' && file?.language === 'json')
+    setMode(lineTargeted && supportsSource ? 'source' : 'preview')
     setCopied(false)
+    setArchiveEntry(null)
+    setArchiveEntryLoading(false)
+    setArchiveEntryError('')
+    archiveReqRef.current += 1
     closeMoreMenuRef.current()
   }, [file?.root, file?.path, file?.kind, line, sessionId, botId])
   useEffect(() => { setInteractiveHtml(false) }, [file?.root, file?.path, sessionId, botId])
-  useEffect(() => () => { if (copyTimerRef.current) clearTimeout(copyTimerRef.current) }, [])
+  useEffect(() => () => {
+    archiveReqRef.current += 1
+    if (copyTimerRef.current) clearTimeout(copyTimerRef.current)
+  }, [])
+
+  const openArchiveEntry = useCallback((entryPath) => {
+    if (typeof onReadArchiveEntry !== 'function' || !entryPath) return
+    const req = archiveReqRef.current + 1
+    archiveReqRef.current = req
+    setArchiveEntry({ path: entryPath, data: null })
+    setArchiveEntryLoading(true)
+    setArchiveEntryError('')
+    void Promise.resolve(onReadArchiveEntry(entryPath))
+      .then((res) => {
+        if (archiveReqRef.current !== req) return
+        setArchiveEntry({ path: entryPath, data: res })
+        setArchiveEntryLoading(false)
+      })
+      .catch((err) => {
+        if (archiveReqRef.current !== req) return
+        setArchiveEntryLoading(false)
+        setArchiveEntryError(err?.message || String(err))
+      })
+  }, [onReadArchiveEntry])
+
+  const backToArchive = useCallback(() => {
+    archiveReqRef.current += 1
+    setArchiveEntry(null)
+    setArchiveEntryLoading(false)
+    setArchiveEntryError('')
+  }, [])
 
   const defaultApp = openApps.find(app => app.id === defaultAppId) ?? openApps[0] ?? null
   const canOpenApp = (openApps.length > 0 && typeof onOpenInApp === 'function') || typeof onOpenInDefaultApp === 'function'
@@ -1589,19 +1771,34 @@ export function FilePreview({
     return h('div', { className: 'dsb-rp-empty' }, t('Loading…'))
   }
   if (error) {
+    const hasActions = Boolean(onRetry || canOpenApp || onRevealInFolder)
     return h('div', { className: 'dsb-rp-error', role: 'alert' },
       h('p', null, error),
-      h('div', { className: 'dsb-pv-fallback-actions' },
-        onRetry ? h('button', { type: 'button', className: 'bt-soft bt-soft-sm', onClick: onRetry }, t('Retry')) : null,
-        canOpenApp ? h('button', { type: 'button', className: 'bt-soft bt-soft-sm', onClick: triggerPrimaryOpen }, h(OpenExternalSmallIcon), t('Open in app')) : null,
-        onRevealInFolder ? h('button', { type: 'button', className: 'bt-soft bt-soft-sm', onClick: onRevealInFolder }, h(FolderIcon), t('Show in folder')) : null))
+      requestedPath
+        ? h('div', { className: 'dsb-rp-error-path', title: requestedPath },
+          h(MiddleEllipsis, { text: requestedPath, kind: 'path', title: null }))
+        : null,
+      hasActions
+        ? h('div', { className: 'dsb-pv-fallback-actions' },
+          onRetry ? h('button', { type: 'button', className: 'bt-soft bt-soft-sm', onClick: onRetry }, t('Retry')) : null,
+          canOpenApp ? h('button', { type: 'button', className: 'bt-soft bt-soft-sm', onClick: triggerPrimaryOpen }, h(OpenExternalSmallIcon), t('Open in app')) : null,
+          onRevealInFolder ? h('button', { type: 'button', className: 'bt-soft bt-soft-sm', onClick: onRevealInFolder }, h(FolderIcon), t('Show in folder')) : null)
+        : null)
   }
   if (!file) {
     return h('div', { className: 'dsb-rp-empty' }, t('Select a file to preview'))
   }
 
-  const canToggleSource = file.kind === 'markdown' || file.kind === 'html' || file.kind === 'table' || (file.kind === 'svg' && Boolean(file.base64))
-  const isCodeView = file.kind === 'code'
+  const canToggleSource = file.kind === 'markdown'
+    || file.kind === 'html'
+    || file.kind === 'table'
+    || (file.kind === 'svg' && Boolean(file.base64))
+    || (file.kind === 'notebook' && typeof file.text === 'string')
+    || (file.kind === 'email' && typeof file.text === 'string')
+    || (file.kind === 'document' && typeof file.text === 'string')
+    || jsonTreeValue !== null
+    || jsonlTable !== null
+  const isCodeView = (file.kind === 'code' && jsonTreeValue === null && jsonlTable === null)
     || file.kind === 'text'
     || (canToggleSource && mode === 'source')
     || (file.kind === 'svg' && !file.base64)
@@ -1623,28 +1820,42 @@ export function FilePreview({
     })
   }
 
-  const hasMoreText = (file.hasMore === true || file.truncated === true) && typeof file.text === 'string'
   const loadedBytes = Number.isFinite(file.nextOffset) ? file.nextOffset : null
   const totalBytes = Number.isFinite(file.totalBytes) ? file.totalBytes : (Number.isFinite(file.size) ? file.size : null)
 
   const canOpenHtmlInBrowser = file.kind === 'html' && mode === 'preview' && typeof onOpenInDefaultApp === 'function'
   const hasAppListOpen = openApps.length > 0 && typeof onOpenInApp === 'function'
-  const isMediaStreamDownload = (file.kind === 'video' || file.kind === 'audio')
-    && typeof file.mediaUrl === 'string'
-    && file.mediaUrl.length > 0
-  const canBlobDownload = ((file.kind === 'image' || file.kind === 'svg' || file.kind === 'pdf') && Boolean(file.base64))
-    || (typeof file.text === 'string' && !hasMoreText)
+  const streamDownloadHref = typeof file.downloadUrl === 'string' && file.downloadUrl.length > 0
+    ? file.downloadUrl
+    : (typeof file.mediaUrl === 'string' && file.mediaUrl.length > 0 ? file.mediaUrl : '')
+  const isMediaStreamDownload = streamDownloadHref.length > 0
+  const canBlobDownload = !isMediaStreamDownload && (
+    ((file.kind === 'image' || file.kind === 'svg' || file.kind === 'pdf') && Boolean(file.base64))
+    || (typeof file.text === 'string' && !isTruncatedText)
+  )
   const canDownload = isMediaStreamDownload || canBlobDownload
   const hasAutoRefresh = typeof onToggleAutoRefresh === 'function'
-  const hasMoreMenu = canOpenApp || canDownload || hasAutoRefresh
+  const hasMoreMenu = !embedded && (canOpenApp || canDownload || hasAutoRefresh)
   const hasTopMenuActions = canOpenApp || canDownload
 
   const badge = file.convertedFrom ? file.convertedFrom.slice(1).toUpperCase()
-    : file.kind === 'spreadsheet' ? (file.ext ? file.ext.slice(1).toUpperCase() : 'XLSX')
-      : (file.kind === 'video' || file.kind === 'audio') ? (file.ext ? file.ext.slice(1).toUpperCase() : file.kind.toUpperCase())
-        : file.language && file.language !== 'text' ? file.language.toUpperCase()
-          : file.kind === 'table' ? (file.delimiter === '\t' ? 'TSV' : 'CSV')
-            : file.kind.toUpperCase()
+    : file.database === true ? 'SQLITE'
+      : file.kind === 'spreadsheet' ? (file.ext ? file.ext.slice(1).toUpperCase() : 'XLSX')
+        : file.kind === 'document' ? (file.format ? file.format.toUpperCase() : (file.ext ? file.ext.slice(1).toUpperCase() : 'DOC'))
+          : file.kind === 'presentation' ? (file.format ? file.format.toUpperCase() : (file.ext ? file.ext.slice(1).toUpperCase() : 'SLIDES'))
+            : file.kind === 'notebook' ? 'IPYNB'
+              : file.kind === 'email' ? 'EML'
+                : file.kind === 'archive' ? (file.format ? file.format.toUpperCase() : 'ARCHIVE')
+                  : file.kind === 'font' ? (file.ext ? file.ext.slice(1).toUpperCase() : 'FONT')
+                    : (file.kind === 'video' || file.kind === 'audio') ? (file.ext ? file.ext.slice(1).toUpperCase() : file.kind.toUpperCase())
+                      : jsonlTable !== null ? 'JSONL'
+                        : file.language && file.language !== 'text' ? file.language.toUpperCase()
+                          : file.kind === 'table' ? (file.delimiter === '\t' ? 'TSV' : 'CSV')
+                            : file.kind.toUpperCase()
+
+  const encodingBadge = typeof file.encoding === 'string' && file.encoding !== '' && file.encoding.toLowerCase() !== 'utf-8'
+    ? file.encoding.toUpperCase()
+    : ''
 
   const markdownBaseDir = (() => {
     const rawPath = typeof file?.path === 'string' ? file.path.replace(/\\/g, '/') : ''
@@ -1656,13 +1867,15 @@ export function FilePreview({
     ? (target) => {
         const raw = typeof target === 'string' ? target : target?.path
         if (typeof raw !== 'string' || raw.trim() === '') return
-        const resolved = resolveRelativePreviewPath(raw, markdownBaseDir)
+        const trimmed = raw.trim()
+        const isExplicitExternal = trimmed.startsWith('/') || /^[A-Za-z]:[\\/]/.test(trimmed) || /^~[\\/]/.test(trimmed)
+        const resolved = resolveRelativePreviewPath(raw, markdownBaseDir, { confineToBase: file.outsideWorkspace === true })
         if (!resolved) return
         const baseObj = typeof target === 'object' && target !== null ? target : {}
         onOpenFile({
           ...baseObj,
           path: resolved,
-          ...(file.root && !baseObj.root ? { root: file.root } : {}),
+          ...(!isExplicitExternal && file.root && !baseObj.root ? { root: file.root } : {}),
           ...(sessionId && !baseObj.sessionId ? { sessionId } : {}),
           ...(botId && !baseObj.botId ? { botId } : {}),
         })
@@ -1673,8 +1886,8 @@ export function FilePreview({
     ? (target) => {
         const raw = typeof target === 'string' ? target : target?.path
         if (typeof raw !== 'string') return
-        const resolved = resolveRelativePreviewPath(raw, markdownBaseDir)
-        const fullTarget = file.root && resolved && !resolved.startsWith('/') && !/^[A-Za-z]:\//.test(resolved)
+        const resolved = resolveRelativePreviewPath(raw, markdownBaseDir, { confineToBase: file.outsideWorkspace === true })
+        const fullTarget = file.root && resolved && !resolved.startsWith('/') && !/^[A-Za-z]:\//.test(resolved) && !resolved.startsWith('~/')
           ? `${file.root.replace(/[\\/]+$/, '')}/${resolved}`
           : (resolved || file.root || '')
         onRevealFolder({
@@ -1684,11 +1897,21 @@ export function FilePreview({
       }
     : undefined
 
+  const sourceLanguage = file.kind === 'markdown' ? 'markdown'
+    : file.kind === 'html' || file.kind === 'svg' ? 'xml'
+      : file.kind === 'notebook' ? 'json'
+        : file.language || ''
+
   return h('div', { className: 'dsb-pv' },
-    h('div', { className: 'dsb-pv-bar' },
-      h('span', { className: 'dsb-pv-path', title: file.path }, file.path || file.name),
+    !embedded ? h('div', { className: 'dsb-pv-bar' },
+      h('span', { className: 'dsb-pv-path', title: file.path || file.name },
+        h(MiddleEllipsis, { text: file.path || file.name, kind: 'path', title: null })),
       h('span', { className: 'dsb-pv-meta' },
+        file.outsideWorkspace
+          ? h('span', { className: 'dsb-pv-badge dsb-pv-badge-outside', title: t('This file is outside the active workspace') }, t('Outside workspace'))
+          : null,
         badge ? h('span', { className: 'dsb-pv-badge' }, badge) : null,
+        encodingBadge ? h('span', { className: 'dsb-pv-badge' }, encodingBadge) : null,
         Number.isFinite(file.size) ? h('span', null, fileSizeText(file.size)) : null),
       canToggleSource ? h('div', { className: 'dsb-pv-seg', role: 'group' },
         h('button', {
@@ -1760,7 +1983,7 @@ export function FilePreview({
           },
           h(DotsIcon),
           autoRefresh ? h('span', { className: 'dsb-pv-more-dot', 'aria-hidden': true }) : null) : null)
-        : null),
+        : null) : null,
     hasMoreMenu ? h(PopoverMenu, {
       menuRef: moreMenu.menu,
       place: moreMenu.shownPlace,
@@ -1817,7 +2040,7 @@ export function FilePreview({
         ? h('a', {
           role: 'menuitem',
           className: 'bt-menu-item',
-          href: file.mediaUrl,
+          href: streamDownloadHref,
           download: file.name || file.kind,
           onClick: () => { moreMenu.close() },
         },
@@ -1848,17 +2071,19 @@ export function FilePreview({
       label: t('Auto-refresh'),
       onChange: onToggleAutoRefresh,
     })) : null) : null,
-    updated && onReload ? h('div', { className: 'dsb-pv-banner dsb-pv-updated', role: 'status' },
+    !embedded && updated && onReload ? h('div', { className: 'dsb-pv-banner dsb-pv-updated', role: 'status' },
       h('button', {
         type: 'button',
         className: 'dsb-pv-reload-btn',
         onClick: onReload,
       }, h(RefreshSmallIcon), h('span', null, t('Updated · Reload')))) : null,
-    hasMoreText ? h('div', { className: 'dsb-pv-banner dsb-pv-trunc-bar' },
-      h('span', null, loadedBytes !== null && totalBytes !== null
+    file.decompressedFrom ? h('div', { className: 'dsb-pv-banner' },
+      h('span', null, t('Decompressed from {ext}', { ext: file.decompressedFrom.slice(1).toUpperCase() }))) : null,
+    isTruncatedText ? h('div', { className: 'dsb-pv-banner dsb-pv-trunc-bar' },
+      h('span', null, canLoadMore && loadedBytes !== null && totalBytes !== null
         ? t('Showing {loaded} of {total}', { loaded: fileSizeText(loadedBytes), total: fileSizeText(totalBytes) })
         : t('File truncated for preview')),
-      typeof onLoadMore === 'function' ? h('button', {
+      canLoadMore && typeof onLoadMore === 'function' ? h('button', {
         type: 'button',
         className: 'bt-soft bt-soft-sm dsb-pv-load-more',
         disabled: loadingMore,
@@ -1868,49 +2093,84 @@ export function FilePreview({
       ? h(HtmlPreviewNotice, { interactive: interactiveHtml })
       : null,
     h('div', { className: 'dsb-pv-body' },
-      file.kind === 'markdown'
-        ? (mode === 'source' ? h(CodeLines, { text: file.text, language: 'markdown', targetLine: line, targetEndLine: endLine, lineNonce, wordWrap, fileKey: file.path || file.name }) : h('div', { className: 'dsb-pv-md' }, h(MarkdownText, {
-          text: file.text,
-          labels: { code: { copyLabel: t('Copy'), copiedLabel: t('Copied') } },
-          ...(sessionId ? { sessionId } : {}),
-          ...(markdownBaseDir ? { imageBaseDir: markdownBaseDir } : {}),
-          ...(handleMarkdownOpenFile ? { onOpenFile: handleMarkdownOpenFile } : {}),
-          ...(handleMarkdownRevealFolder ? { onRevealFolder: handleMarkdownRevealFolder } : {}),
-        })))
-        : file.kind === 'table'
-          ? (mode === 'source' ? h(CodeLines, { text: file.text, targetLine: line, targetEndLine: endLine, lineNonce, wordWrap, fileKey: file.path || file.name }) : h(TablePreview, { text: file.text, delimiter: file.delimiter }))
-          : file.kind === 'spreadsheet'
-            ? h(SpreadsheetPreview, { file })
-            : file.kind === 'html'
-            ? (mode === 'source'
-                ? h(CodeLines, { text: file.text, language: 'xml', targetLine: line, targetEndLine: endLine, lineNonce, wordWrap, fileKey: file.path || file.name })
-                : htmlPreview === null
-                  ? h('div', { className: 'dsb-pv-html-wrap' }, h('div', { className: 'dsb-rp-empty' }, t('Preview unavailable in this environment')))
-                  : h(HtmlPreviewFrame, { html: htmlPreview.html, title: file.name, interactive: interactiveHtml }))
-            : file.kind === 'svg'
-              ? (mode === 'source' || !file.base64 ? h(CodeLines, { text: file.text, language: 'xml', targetLine: line, targetEndLine: endLine, lineNonce, wordWrap, fileKey: file.path || file.name }) : h(ImagePreview, { file }))
-              : file.kind === 'image'
-                ? h(ImagePreview, { file })
-                : file.kind === 'video'
-                  ? h(VideoPreview, { file, canOpenApp, onOpen: triggerPrimaryOpen, onRevealInFolder, onReload })
-                  : file.kind === 'audio'
-                    ? h(AudioPreview, { file, canOpenApp, onOpen: triggerPrimaryOpen, onRevealInFolder, onReload })
-                    : file.kind === 'pdf'
-                      ? h(PdfPreview, { file })
-                  : file.kind === 'code' || file.kind === 'text'
-                    ? h(CodeLines, { text: file.text, language: file.language || '', targetLine: line, targetEndLine: endLine, lineNonce, wordWrap, fileKey: file.path || file.name })
-                    : h('div', { className: 'dsb-pv-fallback' },
-                      h('span', { className: 'dsb-pv-fallback-ico', 'aria-hidden': true }, h(FileIcon)),
-                      h('strong', null, file.name),
-                      h('span', { className: 'dsb-pv-note' },
-                        file.kind === 'too-large'
-                          ? t('File too large (max {size})', { size: fileSizeText(file.maxBytes) })
-                          : file.kind === 'office-unavailable'
-                            ? officeUnavailableMessage(file.reason)
-                            : t('Binary file cannot be previewed as text')),
-                      (canOpenApp || typeof onRevealInFolder === 'function')
-                        ? h('div', { className: 'dsb-pv-fallback-actions' },
-                          canOpenApp ? h('button', { type: 'button', className: 'bt-soft', onClick: triggerPrimaryOpen }, h(OpenExternalSmallIcon), t('Open in app')) : null,
-                          typeof onRevealInFolder === 'function' ? h('button', { type: 'button', className: 'bt-soft', onClick: onRevealInFolder }, h(FolderIcon), t('Show in folder')) : null)
-                        : null)))
+      canToggleSource && mode === 'source'
+        ? h(CodeLines, { text: file.text, language: sourceLanguage, targetLine: line, targetEndLine: endLine, lineNonce, wordWrap, fileKey: file.path || file.name })
+        : file.kind === 'markdown'
+          ? h('div', { className: 'dsb-pv-md' }, h(MarkdownText, {
+            text: file.text,
+            labels: { code: { copyLabel: t('Copy'), copiedLabel: t('Copied') } },
+            ...(sessionId ? { sessionId } : {}),
+            ...(markdownBaseDir ? { imageBaseDir: markdownBaseDir } : {}),
+            ...(handleMarkdownOpenFile ? { onOpenFile: handleMarkdownOpenFile } : {}),
+            ...(handleMarkdownRevealFolder ? { onRevealFolder: handleMarkdownRevealFolder } : {}),
+          }))
+          : file.kind === 'table'
+            ? h(TablePreview, { text: file.text, delimiter: file.delimiter })
+            : file.kind === 'spreadsheet'
+              ? h(SpreadsheetPreview, { file })
+              : file.kind === 'document'
+                ? h(DocumentPreview, { file })
+                : file.kind === 'presentation'
+                  ? h(PresentationPreview, { file })
+                  : file.kind === 'notebook'
+                    ? h(NotebookPreview, { file })
+                    : file.kind === 'email'
+                      ? h(EmailPreview, { file })
+                      : file.kind === 'archive'
+                        ? h(ArchivePreview, {
+                          file,
+                          activeEntry: archiveEntry,
+                          entryLoading: archiveEntryLoading,
+                          entryError: archiveEntryError,
+                          onSelectEntry: typeof onReadArchiveEntry === 'function' ? openArchiveEntry : null,
+                          onBack: backToArchive,
+                          renderEntry: entryFile => h(FilePreview, {
+                            sessionId,
+                            botId,
+                            file: entryFile,
+                            loading: false,
+                            error: '',
+                            embedded: true,
+                          }),
+                        })
+                        : file.kind === 'font'
+                          ? h(FontPreview, { file, onReload })
+                          : file.kind === 'html'
+                            ? (htmlPreview === null
+                              ? h('div', { className: 'dsb-pv-html-wrap' }, h('div', { className: 'dsb-rp-empty' }, t('Preview unavailable in this environment')))
+                              : h(HtmlPreviewFrame, { html: htmlPreview.html, title: file.name, interactive: interactiveHtml }))
+                            : file.kind === 'svg'
+                              ? (!file.base64
+                                ? h(CodeLines, { text: file.text, language: 'xml', targetLine: line, targetEndLine: endLine, lineNonce, wordWrap, fileKey: file.path || file.name })
+                                : h(ImagePreview, { file, onReload }))
+                              : file.kind === 'image'
+                                ? h(ImagePreview, { file, onReload })
+                                : file.kind === 'video'
+                                  ? h(VideoPreview, { file, canOpenApp, onOpen: triggerPrimaryOpen, onRevealInFolder, onReload })
+                                  : file.kind === 'audio'
+                                    ? h(AudioPreview, { file, canOpenApp, onOpen: triggerPrimaryOpen, onRevealInFolder, onReload })
+                                    : file.kind === 'pdf'
+                                      ? h(PdfPreview, { file, onReload })
+                                      : jsonlTable !== null
+                                        ? h(JsonlTablePreview, { parsed: jsonlTable })
+                                        : jsonTreeValue !== null
+                                          ? h(JsonTreePreview, { value: jsonTreeValue })
+                                          : file.kind === 'code' || file.kind === 'text'
+                                            ? h(CodeLines, { text: file.text, language: file.language || '', targetLine: line, targetEndLine: endLine, lineNonce, wordWrap, fileKey: file.path || file.name })
+                                            : file.kind === 'binary'
+                                              ? h(BinaryInspectorPreview, { file, canOpenApp, onOpen: triggerPrimaryOpen, onRevealInFolder })
+                                              : h('div', { className: 'dsb-pv-fallback' },
+                                                h('span', { className: 'dsb-pv-fallback-ico', 'aria-hidden': true }, h(FileIcon)),
+                                                h('strong', null, file.name),
+                                                h('span', { className: 'dsb-pv-note' },
+                                                  file.kind === 'too-large'
+                                                    ? t('File too large (max {size})', { size: fileSizeText(file.maxBytes) })
+                                                    : file.kind === 'office-unavailable'
+                                                      ? officeUnavailableMessage(file.reason)
+                                                      : t('Binary file cannot be previewed as text')),
+                                                (canOpenApp || typeof onRevealInFolder === 'function')
+                                                  ? h('div', { className: 'dsb-pv-fallback-actions' },
+                                                    canOpenApp ? h('button', { type: 'button', className: 'bt-soft', onClick: triggerPrimaryOpen }, h(OpenExternalSmallIcon), t('Open in app')) : null,
+                                                    typeof onRevealInFolder === 'function' ? h('button', { type: 'button', className: 'bt-soft', onClick: onRevealInFolder }, h(FolderIcon), t('Show in folder')) : null)
+                                                  : null)))
 }

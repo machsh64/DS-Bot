@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
 import { takePairingFragment } from './pair-fragment.ts'
 import * as storage from '../storage.web.ts'
 import { downloadFile } from './file-download.web.ts'
+import { canSaveToGallery, saveImageToGallery, shareImage } from './save-image.web.ts'
 import { shareFile } from './share-file.web.ts'
 import { ensureUnlock } from './gate.web.ts'
 import { phoneName } from '../phone-name.ts'
@@ -164,4 +166,79 @@ test('web sharing clicks a download link and schedules URL cleanup', async t => 
   assert.equal(link.download, 'file.txt')
   assert.equal(link.href, 'blob:file')
   assert.deepEqual(events, ['append', 'click', 'remove', 'blob:file'])
+})
+
+test('web photo sharing uses platform-split imports, decodes base64 or cached blobs to download links, and cleans up on error', async t => {
+  // Platform-split modules must be imported without `.ts` so Metro resolves `.web.ts` for /web.
+  const nativeSave = readFileSync(new URL('./save-image.ts', import.meta.url), 'utf8')
+  const photoActions = readFileSync(new URL('../screens/chat/photo-actions.tsx', import.meta.url), 'utf8')
+  assert.match(nativeSave, /from '\.\/share-file'\n/, 'save-image.ts must import ./share-file without extension')
+  assert.match(photoActions, /from '\.\.\/\.\.\/team\/save-image'\n/, 'photo-actions.tsx must import save-image without extension')
+
+  assert.equal(canSaveToGallery(), false)
+  await assert.rejects(
+    () => saveImageToGallery({ mime: 'image/png', data: btoa('img'), name: 'shot.png' }),
+    (error: { code?: string }) => error.code === 'unsupported',
+  )
+
+  const links: { href: string; download: string }[] = []
+  const revoked: string[] = []
+  const createdBlobs: Blob[] = []
+  let clickThrows = false
+  const origCreateObjectURL = URL.createObjectURL
+  t.mock.method(URL, 'createObjectURL', (blob: Blob) => {
+    createdBlobs.push(blob)
+    return origCreateObjectURL(blob)
+  })
+  const origRevokeObjectURL = URL.revokeObjectURL
+  t.mock.method(URL, 'revokeObjectURL', (uri: string) => {
+    revoked.push(uri)
+    origRevokeObjectURL(uri)
+  })
+  browserGlobal(t, 'document', {
+    createElement: () => {
+      const link = {
+        href: '',
+        download: '',
+        click() {
+          if (clickThrows) throw new Error('blocked')
+          links.push({ href: this.href, download: this.download })
+        },
+        remove() {},
+      }
+      return link
+    },
+    body: { appendChild: () => {} },
+  })
+  t.mock.method(globalThis, 'setTimeout', ((callback: () => void) => { callback(); return 0 }) as unknown as typeof setTimeout)
+
+  // 1. Base64 photo with leading dot & uppercase image/JPG normalizes filename + MIME.
+  await shareImage({ mime: 'IMAGE/JPG', data: btoa('hello-jpeg'), name: '..hidden.png' })
+  assert.equal(links.length, 1)
+  assert.equal(links[0].download, 'hidden.jpg')
+  assert.equal(createdBlobs[0].type, 'image/jpeg')
+  assert.equal(await createdBlobs[0].text(), 'hello-jpeg')
+  assert.deepEqual(revoked, [links[0].href])
+
+  // 2. Off-heap Blob cached by image-cache.ts shares directly without needing base64.
+  await shareImage({ mime: 'image/png', data: '', blob: new Blob(['blob-png'], { type: 'image/png' }), name: 'shot' })
+  assert.equal(links.length, 2)
+  assert.equal(links[1].download, 'shot.png')
+  assert.equal(createdBlobs[1].type, 'image/png')
+  assert.equal(await createdBlobs[1].text(), 'blob-png')
+
+  // 3. Empty data and unsupported SVG reject before creating Blob URLs.
+  const blobsBefore = createdBlobs.length
+  await assert.rejects(() => shareImage({ mime: 'image/png', data: '', name: 'empty.png' }))
+  await assert.rejects(
+    () => shareImage({ mime: 'image/svg+xml', data: btoa('<svg/>'), name: 'a.svg' }),
+    (error: { code?: string }) => error.code === 'unsupported-format',
+  )
+  assert.equal(createdBlobs.length, blobsBefore)
+
+  // 4. Failure during shareFile immediately revokes the temporary Blob URL.
+  clickThrows = true
+  const revokedBefore = revoked.length
+  await assert.rejects(() => shareImage({ mime: 'image/png', data: btoa('fail'), name: 'fail.png' }), /blocked/)
+  assert.ok(revoked.length > revokedBefore, 'failed shareImage must revoke its created Blob URL')
 })

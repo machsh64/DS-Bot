@@ -332,7 +332,7 @@ export function PhonePage({ roster, actions, Section, Row }) {
 
   return h('div', { className: 'bt-phone' },
     h(Section, { title: t('Connection') },
-      h(Row, { label: t('Phone access'), hint: statusText(phone, mode), className: phone.error || phone.status === 'offline' ? 'bt-phone-warn' : '' },
+      h(Row, { label: t('Phone access'), settingId: 'phone-access', hint: statusText(phone, mode), className: phone.error || phone.status === 'offline' ? 'bt-phone-warn' : '' },
         h(Switch, {
           on: phone.on,
           label: t('Phone access'),
@@ -343,7 +343,7 @@ export function PhonePage({ roster, actions, Section, Row }) {
             void run(actions.phoneSet({ on }))
           },
         })),
-      h(Row, { label: t('Connection mode'), stack: true, tour: 'phone-server' },
+      h(Row, { label: t('Connection mode'), stack: true, tour: 'phone-server', settingId: 'phone-mode' },
         h(Segmented, { label: t('Connection mode'), value: mode },
           MODES.map(([id, label]) => h('button', {
             key: id,
@@ -646,7 +646,7 @@ export function PhonePage({ roster, actions, Section, Row }) {
 
     error ? h('div', { className: 'bt-connector-error bt-phone-error', role: 'alert' }, hostText(error)) : null,
 
-    h(Section, { title: t('Pair a phone'), tour: 'phone-pair' }, phone.pairing
+    h(Section, { title: t('Pair a phone'), tour: 'phone-pair', settingId: 'phone-pair' }, phone.pairing
       ? h('div', { className: 'bt-phone-pair' },
         h(QrCode, { text: phone.pairing.uri }),
         h('div', { className: 'bt-phone-pair-copy' },
@@ -682,7 +682,7 @@ export function PhonePage({ roster, actions, Section, Row }) {
       h(Row, { key: 'app', label: t('Android beta') },
         h('a', { className: 'bt-soft bt-soft-sm', href: APP_DOWNLOAD, target: '_blank', rel: 'noopener noreferrer' }, t('Download')))),
 
-    h(Section, { title: t('Paired devices') }, phone.phones.length === 0
+    h(Section, { title: t('Paired devices'), settingId: 'phone-devices' }, phone.phones.length === 0
       ? h('div', { className: 'bt-set-row' }, h('span', { className: 'bt-set-hint' }, t('No phones yet')))
       : phone.phones.map(entry => h(Row, {
         key: entry.id,

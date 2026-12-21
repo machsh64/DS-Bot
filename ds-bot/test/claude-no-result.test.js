@@ -526,3 +526,61 @@ process.stdin.on('data', (chunk) => {
   const noteReply = await maintAdapter.note('s-maint', 'Write handoff', AbortSignal.timeout(5_000))
   assert.equal(noteReply, 'old-cli-ok')
 })
+
+test('claude: finishWithoutResult({ retireChild: true }) tracks child exit in closingChildren so dispose() awaits exit', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsb-claude-retire-track-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const fixture = join(dir, 'fake-claude-slow-term.mjs')
+  writeFileSync(fixture, `
+process.on('SIGTERM', () => {
+  setTimeout(() => process.exit(0), 140)
+})
+const send = (m) => process.stdout.write(JSON.stringify(m) + '\\n')
+let buf = ''
+process.stdin.setEncoding('utf8')
+process.stdin.on('data', (chunk) => {
+  buf += chunk
+  let nl
+  while ((nl = buf.indexOf('\\n')) !== -1) {
+    const line = buf.slice(0, nl).trim(); buf = buf.slice(nl + 1)
+    if (!line) continue
+    let msg
+    try { msg = JSON.parse(line) } catch { continue }
+    if (msg.type !== 'user') continue
+    send({ type: 'system', subtype: 'init', session_id: 'claude-retire-' + process.pid, model: 'claude-sonnet' })
+    send({ type: 'stream_event', parent_tool_use_id: null, event: { type: 'message_start', message: { id: 'mr1', usage: { input_tokens: 5, output_tokens: 1 } } } })
+    send({ type: 'stream_event', parent_tool_use_id: null, event: { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } } })
+    send({ type: 'stream_event', parent_tool_use_id: null, event: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'done-without-result' } } })
+    send({ type: 'assistant', parent_tool_use_id: null, message: { id: 'mr1', content: [{ type: 'text', text: 'done-without-result' }], stop_reason: null, usage: { input_tokens: 5, output_tokens: 2 } } })
+    send({ type: 'stream_event', parent_tool_use_id: null, event: { type: 'content_block_stop', index: 0 } })
+    send({ type: 'stream_event', parent_tool_use_id: null, event: { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 2 } } })
+    send({ type: 'stream_event', parent_tool_use_id: null, event: { type: 'message_stop' } })
+  }
+})
+`)
+  const adapter = makeClaudeAdapter({ claude: fixture, claudeOpts: { resultGraceMs: 40, resultFallbackMs: 80 } })
+  t.after(() => adapter.dispose())
+
+  let capturedChild
+  const stream = adapter.stream(options('s-retire', [user('m1', 'hello')]))
+  let out = ''
+  let finish
+  for await (const chunk of stream) {
+    if (capturedChild === undefined) {
+      capturedChild = adapter.engines.get('local-claude-code')?.sessions.get('s-retire')?.child
+    }
+    if (chunk.type === 'text-delta') out += chunk.text
+    else if (chunk.type === 'finish') finish = chunk.reason
+  }
+  assert.equal(finish?.kind, 'stop')
+  assert.equal(out, 'done-without-result')
+  assert.ok(capturedChild, 'captured Claude child before finishWithoutResult cleared session.child')
+  const engine = adapter.engines.get('local-claude-code')
+  if (process.platform !== 'win32') {
+    assert.equal(capturedChild.exitCode, null, 'child delays exit after SIGTERM')
+    assert.ok(engine.closingChildren.size > 0, 'retired child termination is tracked in closingChildren')
+  }
+
+  await adapter.dispose()
+  assert.ok(capturedChild.exitCode !== null || capturedChild.signalCode !== null, 'dispose() deterministically waited for retired Claude child exit')
+})

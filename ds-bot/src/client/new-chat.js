@@ -2,7 +2,7 @@ import { createElement as h, useEffect, useRef, useState } from 'react'
 import { FishLogo } from './dsh-primitives.js'
 import { PlusIcon, PeopleIcon, ArrowUpIcon } from './icons.js'
 import { AdminStar, BotMark } from './mark.js'
-import { useCloseLayer, useEscape } from './overlay-hooks.js'
+import { Dialog } from './ui/dialog.js'
 import { CreateBot } from './create-bot.js'
 import { QUICK_EDGES, useFlip, useGlide, useMorph } from './motion.js'
 import { t } from './i18n.js'
@@ -41,8 +41,6 @@ export function NewChat({ mode, sectionId = null, paneLeft, roster, actions }) {
   }
   const draftText = () => `${message}${pasted?.text ?? ''}`
   const close = () => actions.closeOverlay()
-  useEscape(close)
-  useCloseLayer(close)
   const wanted = query.trim().toLowerCase()
   const matches = roster.bots.filter(bot => !picked.includes(bot.id) && bot.id !== admin && (wanted === '' || bot.name.toLowerCase().includes(wanted) || (bot.role ?? '').toLowerCase().includes(wanted)))
   const choosingAdmin = group && admin === null
@@ -164,7 +162,7 @@ export function NewChat({ mode, sectionId = null, paneLeft, roster, actions }) {
     else if (admin !== null) setAdmin(null)
   }
   return h('div', { className: 'bt-pane', style: { left: paneLeft } },
-    h('div', { className: 'bt-newchat', role: 'dialog', 'aria-modal': true, 'aria-label': mode === 'search' ? t('Search') : t('New chat') },
+    h(Dialog, { variant: 'sheet', ariaModal: true, label: mode === 'search' ? t('Search') : t('New chat'), onClose: close, className: 'bt-newchat' },
       h('div', { className: 'bt-to-wrap' },
         h('div', { className: 'bt-to' },
           h('span', { className: 'bt-to-label' }, t('To:')),
@@ -215,15 +213,15 @@ export function NewChat({ mode, sectionId = null, paneLeft, roster, actions }) {
       h('div', { className: 'bt-nc-spacer' }),
       error ? h('div', { className: 'bt-error' }, error) : null,
       h('div', { className: 'bt-nc-compose' },
-        pasted === null ? null : h('div', { className: 'bt-paste-dock' }, h(PasteCard, {
-          text: pasted.text,
-          onPutBack: () => { setMessage(current => `${current}${pasted.text}`); setPasted(null); messageRef.current?.focus() },
-          onRemove: () => {
-            if (message.trim() === '') pendingSend.current = { current: null }
-            setPasted(null)
-          },
-        })),
         h('div', { className: 'bt-nc-card' },
+          pasted === null ? null : h('div', { className: 'bt-paste-list' }, h(PasteCard, {
+            text: pasted.text,
+            onPutBack: () => { setMessage(current => `${current}${pasted.text}`); setPasted(null); messageRef.current?.focus() },
+            onRemove: () => {
+              if (message.trim() === '') pendingSend.current = { current: null }
+              setPasted(null)
+            },
+          })),
           h('span', { className: 'bt-nc-plus', 'aria-hidden': true }, h(PlusIcon)),
           h('textarea', {
             ref: messageRef, rows: 1, value: message, placeholder, 'aria-label': placeholder,

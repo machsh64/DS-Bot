@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { runInNewContext } from 'node:vm'
@@ -11,24 +12,23 @@ import { build } from 'esbuild'
 // from the chat's hooks down to the textarea and the plugin's voice buttons.
 const assistantStream = fileURLToPath(import.meta.resolve('@deepseek-ai/dsh-llm/assistant-stream'))
 const utilValues = fileURLToPath(import.meta.resolve('@deepseek-ai/dsh-util-values'))
-const deepViewReact = fileURLToPath(import.meta.resolve('deep-view/react'))
 const stubs = {
   'cells.js': 'export const Bubbles = ({ texts }) => ({ type: "bubbles", props: { texts, children: texts } })\nexport const ThinkingRow = ({ text, live }) => ({ type: "thinking", props: { text, live, children: [text] } })\nexport const AgentActivityRow = ({ items, live }) => ({ type: "agent-activity", props: { items, live, children: items ?? [] } })\nexport const EarlierParts = () => null\nexport const PartLine = () => null\nexport const NewDivider = () => ({ type: "new-divider", props: { className: "bt-new-sep", children: [] } })\nexport const unseenSince = (visit, time) => typeof visit?.seen === "number" && Number.isFinite(time) && time > visit.seen && time <= visit.entered\nexport const ChatRows = (props) => ({ type: "chat-rows", props: { ...props, children: [] } })\nexport const Shimmer = () => null\nexport const Elapsed = () => null\nexport const workPhrase = () => ""\nexport const ToolCell = (props) => ({ type: "tool-cell", props: { ...props, children: [] } })\nexport const isBotTool = name => ["show_view", "ask_user", "request_secret", "message_bot", "computer_handoff"].includes(name)\n',
-  'widget-cell.js': 'export const WidgetCell = () => null\nexport const WidgetDock = () => null\nexport const AnsweredReply = () => null\nexport const ViewCard = () => null\n',
-  'model-menu.js': 'export const ModelChoiceDock = () => null\nexport const ModelKeyCard = () => null\nexport const ModelMenu = () => null\nexport const Caret = () => null\nexport const useAnchoredMenu = () => ({ open: false, setOpen() {}, triggerRef: { current: null }, menuRef: { current: null }, style: {} })\nexport const modelOf = () => null\nexport const manageModels = () => undefined\n',
+  'widget-cell.js': 'export const WidgetCell = () => null\nexport const ViewTail = () => null\nexport const AnsweredReply = () => null\n',
+  'model-menu.js': 'export const ModelChoiceTail = () => null\nexport const ModelKeyCard = () => null\nexport const ModelMenu = () => null\nexport const Caret = () => null\nexport const useAnchoredMenu = () => ({ open: false, setOpen() {}, triggerRef: { current: null }, menuRef: { current: null }, style: {} })\nexport const modelOf = () => null\nexport const manageModels = () => undefined\n',
   'api.js': 'export const call = (...args) => globalThis.__testCall(...args)\n',
   'primitives.js': 'export const FishLogo = ({ size, className }) => ({ type: "fish-logo", props: { size, className, children: [] } })\nexport const MarkdownText = ({ text }) => ({ type: "markdown", props: { text, children: [text] } })\nexport const JsonBlock = ({ value }) => ({ type: "json-block", props: { value, children: [] } })\nexport const writeClipboard = async () => true\nexport const fileExtension = name => /\\.([^./\\\\]+)$/.exec(String(name ?? ""))?.[1] ?? ""\nexport const fileSizeText = bytes => (Number.isFinite(bytes) ? `${bytes} B` : "")\n',
 }
 const { outputFiles } = await build({
   entryPoints: [fileURLToPath(new URL('../ui/src/chat.js', import.meta.url))],
-  bundle: true, format: 'cjs', platform: 'browser', write: false, logLevel: 'silent',
+  bundle: true, format: 'cjs', platform: 'browser',
+  nodePaths: [fileURLToPath(new URL('../node_modules', import.meta.url))], write: false, logLevel: 'silent',
   external: ['react', 'react-dom'],
   plugins: [{
     name: 'app-chat-stubs',
     setup(bundler) {
       bundler.onResolve({ filter: /^@deepseek-ai\/dsh-llm\/assistant-stream$/ }, () => ({ path: assistantStream }))
       bundler.onResolve({ filter: /^@deepseek-ai\/dsh-util-values$/ }, () => ({ path: utilValues }))
-      bundler.onResolve({ filter: /^deep-view\/react$/ }, () => ({ path: deepViewReact }))
       bundler.onResolve({ filter: /(src\/client\/(cells|widget-cell|model-menu|api|dsh-primitives)|ui\/src\/primitives)\.js$|^\.\/(dsh-)?primitives\.js$/ }, (args) => {
         const name = args.path.split('/').pop()
         return { path: name === 'dsh-primitives.js' ? 'primitives.js' : name, namespace: 'app-chat-stub' }
@@ -70,6 +70,16 @@ const MEMO_TYPE = Symbol.for('react.memo')
 const react = {
   Component: TestComponent,
   Fragment: 'fragment',
+  Suspense: ({ children }) => children,
+  lazy(loader) {
+    let resolved = null
+    let pending = null
+    return function Lazy(props) {
+      if (resolved) return react.createElement(resolved, props)
+      if (!pending) pending = Promise.resolve().then(loader).then((mod) => { resolved = mod?.default ?? mod })
+      return null
+    }
+  },
   memo: fn => ({ $$typeof: MEMO_TYPE, type: fn }),
   createElement: (type, props, ...children) => ({ type, props: { ...props, children } }),
   useState: (initial) => {
@@ -165,6 +175,10 @@ const expand = (node, path = 'root') => {
   if (Array.isArray(node)) return node.map((child, idx) => expand(child, `${path}[${child?.props?.key ?? idx}]`))
   if (!node || typeof node !== 'object') return node
   const fn = resolveType(node.type)
+  // SelectMenu stays unexpanded so tests can drive it by its props
+  // (value/options/onChange) instead of simulating portal menus; its own
+  // rendering is covered by select-menu.test.js.
+  if (typeof fn === 'function' && fn.name === 'SelectMenu') return node
   if (typeof fn === 'function') {
     const id = `${path}/${fn.name || 'fn'}:${node.props?.key ?? ''}`
     let bucket = current.fibers.get(id)
@@ -220,11 +234,11 @@ const plain = value => JSON.parse(JSON.stringify(value))
 
 // Mounts a Bot's chat with `prefs` in the roster, types a draft, and returns the
 // send log plus the rendered tree accessor.
-const view = (prefs, ready = true, question, { ui = {}, uiActions = {}, waitForSend, stageFile = async () => ({ id: 'staged-follow-up' }) } = {}) => {
+const view = (prefs, ready = true, question, { ui = {}, uiActions = {}, waitForSend, stageFile = async () => ({ id: 'staged-follow-up' }), readOnly = false } = {}) => {
   const listeners = new Set()
   const sent = []
   const answered = []
-  const roster = { ready, prefs, byId: { b1: { id: 'b1', name: 'Bot' } }, roomsById: {}, exchangeTurns: {}, questions: question ? { b1: question } : {} }
+  const roster = { ready, readOnly: readOnly ? { pid: 1 } : null, prefs, byId: { b1: { id: 'b1', name: 'Bot' } }, roomsById: {}, exchangeTurns: {}, questions: question ? { b1: question } : {} }
   const team = {
     actions: {
       ...uiActions,
@@ -302,15 +316,18 @@ test('with Enter sending on, a plain Enter sends the draft and clears it', async
   assert.equal(textarea(tree()).props.value, '')
 })
 
-test('the draft remains visible and cannot be submitted twice while awaiting the Web send acknowledgment', async () => {
+test('pressing Enter clears the draft immediately without double-submitting while awaiting host confirmation', async () => {
   let acknowledge
   const waitForSend = () => new Promise(resolve => { acknowledge = resolve })
   const { sent, tree, unmount } = view({ enterToSend: true }, true, undefined, { waitForSend })
   try {
     textarea(tree()).props.onKeyDown(enter())
     await tick()
-    assert.equal(textarea(tree()).props.value, 'hi')
-    assert.equal(sendButton(tree()).props.disabled, true)
+    assert.equal(textarea(tree()).props.value, '')
+    const emptyBtn = sendButton(tree())
+    assert.equal(emptyBtn.props.disabled, true)
+    assert.equal(emptyBtn.props['data-blocked'], undefined)
+    // Pressing Enter again immediately while the send is in flight must not submit twice.
     textarea(tree()).props.onKeyDown(enter())
     await tick()
     assert.deepEqual(plain(sent), [['b1', 'hi']])
@@ -320,6 +337,53 @@ test('the draft remains visible and cannot be submitted twice while awaiting the
   } finally {
     unmount()
   }
+})
+
+test('a failed send restores into an empty composer with the same requestId for idempotent retry', async () => {
+  const ids = []
+  let rejectFirst
+  const waitForSend = ({ requestId }) => {
+    ids.push(requestId)
+    if (ids.length === 1) return new Promise((_, reject) => { rejectFirst = reject })
+    if (ids.length === 2) throw Object.assign(new Error('offline'), { code: 'bot/unavailable', details: { requestId } })
+    return true
+  }
+  const { tree, unmount } = view({ enterToSend: true }, true, undefined, { waitForSend })
+  try {
+    textarea(tree()).props.onKeyDown(enter())
+    await tick()
+    assert.equal(textarea(tree()).props.value, '')
+    rejectFirst(Object.assign(new Error('offline'), { code: 'bot/unavailable', details: { requestId: ids[0] } }))
+    await tick()
+    await tick()
+    assert.equal(textarea(tree()).props.value, 'hi')
+    assert.ok(all(tree(), n => n.type === 'p' && n.props?.className === 'dsb-composer-error').length === 1)
+    textarea(tree()).props.onKeyDown(enter())
+    await tick()
+    assert.equal(textarea(tree()).props.value, '')
+    assert.equal(ids.length, 3)
+    assert.equal(ids[1], ids[0])
+    assert.equal(ids[2], ids[0])
+  } finally {
+    unmount()
+  }
+})
+
+test('disabled composer with draft text marks send as blocked and CSS hides voice swap while sending or blocked', async () => {
+  const { tree, unmount } = view({ enterToSend: true }, true, undefined, { readOnly: true })
+  try {
+    const blockedBtn = sendButton(tree())
+    assert.equal(textarea(tree()).props.value, 'hi')
+    assert.equal(blockedBtn.props.disabled, true)
+    assert.equal(blockedBtn.props['data-blocked'], '')
+    assert.equal(blockedBtn.props['data-sending'], undefined)
+  } finally {
+    unmount()
+  }
+  const appCss = readFileSync(new URL('../ui/src/app.css', import.meta.url), 'utf8')
+  assert.match(appCss, /\.dsb-send:disabled:not\(\[data-blocked\]\):not\(\[data-sending\]\)\{display:none\}/)
+  assert.match(appCss, /\[data-bt-composer\]:has\(\.dsb-send:disabled:not\(\[data-blocked\]\):not\(\[data-sending\]\)\):not\(\[data-running\]\):not\(:has\(\.dsb-continue-btn\)\) \.bt-voice\{display:inline-grid\}/)
+  assert.match(appCss, /\[data-bt-composer\]:has\(\.dsb-send:disabled:not\(\[data-blocked\]\):not\(\[data-sending\]\)\):not\(\[data-running\]\) \.bt-mic:not\(\[aria-pressed=true\]\)\{/)
 })
 
 test('clearing an unconfirmed draft and typing the same message starts a new send', async () => {
@@ -491,11 +555,12 @@ test('acknowledging sent text leaves a follow-up attachment without the sent tex
   try {
     sendButton(tree()).props.onClick()
     await tick()
+    assert.equal(textarea(tree()).props.value, '')
     const file = { name: 'follow-up.txt', type: 'text/plain', size: 1, arrayBuffer: async () => new Uint8Array([1]).buffer }
     const picker = all(tree(), n => n.type === 'input' && n.props?.type === 'file')[0]
     picker.props.onChange({ target: { files: [file], value: '' } })
     await tick()
-    assert.equal(textarea(tree()).props.value, 'hi')
+    assert.equal(textarea(tree()).props.value, '')
     acknowledge(true)
     await tick()
     assert.equal(textarea(tree()).props.value, '')
@@ -1583,6 +1648,7 @@ test('DSH Agent blank session renders AgentEmptyHero with workspace folder and f
   }
   try {
     let tree = view.render()
+    assert.equal(all(tree, n => n.props?.className === 'dsb-classic-subagents').length, 0, 'subagent picker stays hidden when session has no subagents')
     await tick()
     sse.get('agent-s1')?.push('frame', {
       type: 'snapshot',
@@ -1623,16 +1689,44 @@ test('DSH Agent blank session renders AgentEmptyHero with workspace folder and f
 
     assert.equal(new URL(sse.get('agent-s1').url, 'http://localhost').searchParams.get('stats'), '1')
     assert.equal(calls.some(([endpoint]) => endpoint === 'session-trace'), false, 'trace is loaded on demand')
+    const emptyStats = all(tree, n => n.type === 'footer' && n.props.className === 'dsb-classic-stats')[0]
+    assert.equal(all(emptyStats, n => n.props?.['data-classic-stat'] !== undefined).length, 0, 'empty stats dock renders no pills')
+
+    // Malformed ttftSteps without finite ttftMs must never produce a NaN or blank-label activity pill.
+    sse.get('agent-s1').push('classic-stats', { kind: 'snapshot', sessionId: 'agent-s1', asOfSeq: 3,
+      values: { sessionStats: { turns: 0, steps: 0, llmMs: 0, toolMs: 0, ttftSteps: 2 } } })
+    await tick()
+    tree = view.render()
+    assert.equal(all(tree, n => n.props?.['data-classic-stat'] !== undefined).length, 0, 'non-finite ttftMs yields no empty pill')
+
     sse.get('agent-s1').push('classic-stats', { kind: 'snapshot', sessionId: 'agent-s1', asOfSeq: 4,
       values: { tokenUsage: { outputTokens: 12 }, contextPressure: { percent: 32 } } })
     sse.get('agent-s1').push('classic-stats', { kind: 'delta', sessionId: 'agent-s1', asOfSeq: 5,
       values: { tokenUsage: { outputTokens: 25 } } })
     await tick()
     tree = view.render()
-    const stats = all(tree, n => n.type === 'footer' && n.props.className === 'dsb-classic-stats')[0]
-    assert.ok(all(stats, n => n.type === 'dd').some(n => n.props.children[0] === '25'))
-    assert.ok(all(stats, n => n.type === 'dd').some(n => n.props.children[0] === '32%'))
-    assert.doesNotMatch(JSON.stringify(stats), /cost|currency/i)
+    const stats = () => all(tree, n => n.type === 'footer' && n.props.className === 'dsb-classic-stats')[0]
+    const statPill = id => all(stats(), n => n.props?.['data-classic-stat'] === id)[0]
+    assert.ok(statPill('activity'), 'activity pill renders in composer dock')
+    assert.ok(statPill('usage'), 'usage pill renders in composer dock')
+    assert.equal(all(stats(), n => n.type === 'dd').length, 0, 'breakdown stays hidden until a pill is clicked')
+    assert.doesNotMatch(JSON.stringify(stats()), /cost|currency/i)
+    all(statPill('usage'), n => n.type === 'button')[0].props.onClick()
+    tree = view.render()
+    assert.ok(all(stats(), n => n.type === 'dd').some(n => n.props.children[0] === '25'))
+    assert.doesNotMatch(JSON.stringify(stats()), /cost|currency/i)
+    all(statPill('activity'), n => n.type === 'button')[0].props.onClick()
+    tree = view.render()
+    assert.ok(all(stats(), n => n.type === 'dd').some(n => n.props.children[0] === '32%'))
+    // Session stats with turns/steps/speed use official DSH activity format without duplicating context% in the pill label.
+    sse.get('agent-s1').push('classic-stats', { kind: 'delta', sessionId: 'agent-s1', asOfSeq: 6,
+      values: { sessionStats: { turns: 1, steps: 3, llmMs: 21800, toolMs: 5500, decodeMs: 2000, decodeTokens: 100 } } })
+    await tick()
+    tree = view.render()
+    assert.equal(all(statPill('activity'), n => n.props?.className === 'dsb-classic-stat-label')[0].props.children[0], '1 turn 3 steps · 50.0 tok/s')
+    all(statPill('activity'), n => n.type === 'button')[0].props.onClick()
+    tree = view.render()
+    assert.equal(all(stats(), n => n.type === 'dd').length, 0, 'clicking the active pill closes the popover')
 
     const conversation = () => all(tree, n => n.props?.className === 'dsb-classic-conversation')[0]
     const transcript = () => all(conversation(), n => n.props?.className === 'dsb-scroll')[0]
@@ -1682,10 +1776,10 @@ test('DSH Agent blank session renders AgentEmptyHero with workspace folder and f
     assert.ok(all(tree, n => n.type === 'p' && /omitted/.test(n.props.children[0])).length)
 
     const tracePanel = () => all(tree, n => n.props?.className === 'dsb-classic-trace')[0]
-    const stepSelector = () => all(tracePanel(), n => n.type === 'select')[0]
+    const stepSelector = () => all(tracePanel(), n => n.type?.name === 'SelectMenu')[0]
     const loadingTrace = () => all(tracePanel(), n => n.props.role === 'status' && n.props.children[0] === 'Loading…').length
     const hasModel = model => all(tracePanel(), n => n.type === 'pre' && n.props.children[0] === JSON.stringify({ model }, null, 2)).length
-    const chooseStep = value => stepSelector().props.onChange({ target: { value } })
+    const chooseStep = value => stepSelector().props.onChange(value)
     const updateTranscript = async cursor => {
       sse.get('agent-s1').push('frame', {
         type: 'snapshot', header: { id: 'agent-s1', cwd: '/tmp/project-alpha' },
@@ -1700,7 +1794,20 @@ test('DSH Agent blank session renders AgentEmptyHero with workspace folder and f
       view.render()
       tree = view.render()
     }
-    stepSelector().props.onChange({ target: { value: '2:1' } })
+    // Leaving the Prompt trace tab disables the step menu, which closes its portal automatically.
+    assert.equal(stepSelector().props.disabled, false)
+    selectTab('Conversation')
+    view.render()
+    tree = view.render()
+    assert.equal(stepSelector().props.disabled, true, 'inactive trace step menu disables so its portal closes')
+    selectTab('Prompt trace')
+    view.render()
+    await tick()
+    tree = view.render()
+    assert.equal(stepSelector().props.disabled, false)
+
+    // Select explicit step 2:1 (the second option after the Latest step entry, which shares the label while on latest).
+    stepSelector().props.onChange('2:1')
     view.render()
     await tick()
     tree = view.render()
@@ -1721,7 +1828,7 @@ test('DSH Agent blank session renders AgentEmptyHero with workspace folder and f
     view.render()
     await tick()
     tree = view.render()
-    stepSelector().props.onChange({ target: { value: '1:1' } })
+    stepSelector().props.onChange('1:1')
     tree = view.render()
     assert.equal(stepSelector().props.value, '1:1')
     assert.equal(loadingTrace(), 1)
@@ -1742,7 +1849,7 @@ test('DSH Agent blank session renders AgentEmptyHero with workspace folder and f
     await updateTranscript(200)
     await tick()
     tree = view.render()
-    assert.equal(all(stepSelector(), n => n.type === 'option').length, 201)
+    assert.equal(stepSelector().props.options.flatMap(entry => entry.options ?? [entry]).length, 201)
     newestTurn = 201
     holdTrace = () => true
     const disconnected = sse.get('agent-s1')
@@ -1755,14 +1862,15 @@ test('DSH Agent blank session renders AgentEmptyHero with workspace folder and f
     finishTraceReload()
     await tick()
     tree = view.render()
-    const option = value => all(stepSelector(), n => n.type === 'option' && n.props.value === value)
+    const flatOptions = el => el.props.options.flatMap(entry => entry.options ?? [entry])
+    const option = value => flatOptions(stepSelector()).filter(o => o.value === value)
     assert.equal(stepSelector().props.value, '1:1')
     assert.equal(option('1:1').length, 1)
-    assert.equal(option('1:1')[0].props.children[0], 'Turn 1 · Step 1')
+    assert.equal(option('1:1')[0].label, 'Turn 1 · Step 1')
     assert.equal(option('201:1').length, 1)
-    assert.equal(option('')[0].props.children[0], 'Latest step')
+    assert.equal(option('')[0].label, 'Latest step')
     assert.equal(hasModel('turn-1'), 1)
-    chooseStep('')
+    stepSelector().props.onChange('')
     tree = view.render()
     assert.equal(loadingTrace(), 1)
     assert.equal(hasModel('turn-1'), 0)
@@ -1795,9 +1903,9 @@ test('DSH Agent blank session renders AgentEmptyHero with workspace folder and f
     assert.deepEqual(calls.at(-1), ['session-trace', { sessionId: 'agent-s1' }])
     const rootSignal = traceSignal
     const finishRoot = finishTraceReload
-    assert.equal(all(tree, n => n.type === 'option' && n.props.value === 'external')[0].props.disabled, true)
+    assert.equal(all(tree, n => n.type?.name === 'SelectMenu').flatMap(el => el.props.options.flatMap(o => o.options ?? [o])).find(o => o.value === 'external').disabled, true)
     const bar = all(tree, n => n.props.className === 'dsb-classic-session-bar')[0]
-    all(bar, n => n.type === 'select')[0].props.onChange({ target: { value: 'nested' } })
+    all(bar, n => n.type?.name === 'SelectMenu')[0].props.onChange('nested')
     tree = view.render()
     assert.equal(tracePanel().props.hidden, true)
     assert.equal(rootSignal.aborted, true, 'opening a child cancels the visible root trace read')
@@ -1831,6 +1939,8 @@ test('adaptRoomItem preserves presented files on group Bot messages for ChatRows
   assert.equal(adapted.messageId, 'line:1')
   assert.equal(adapted.kind, 'post')
   assert.deepEqual(adapted.presented, [file])
+  assert.equal(adaptRoomItem({ id: '42', kind: 'user', text: 'Hello', time: 101 }).seq, 42)
+  assert.equal(adaptRoomItem({ id: 'call-1:0', kind: 'user', text: 'Steered', time: 102 }).seq, undefined)
 })
 
 test('composer stays editable when bot.waiting has a model, focuses on card click, and respects IME composition end', async () => {
@@ -2303,5 +2413,408 @@ test('W4 part 3: group chat part rollover merges new part onto displayed history
     inst.unmount()
     sandbox.__testCall = origCall
     sandbox.IntersectionObserver = origIO
+  }
+})
+
+test('Transcript keeps clicked cards anchored on expand/collapse at tail and restores follow cleanly when collapsed back', async () => {
+  const origRO = sandbox.ResizeObserver
+  const origCSS = readFileSync(new URL('../ui/src/app.css', import.meta.url), 'utf8')
+  assert.doesNotMatch(origCSS, /\.dsb-scroll\{[^}]*overflow-anchor:none/, 'preserve native scroll anchoring for content-visibility:auto upward scrollback')
+  assert.match(origCSS, /\.dsb-flow>:nth-last-child\(-n\+(?:12|24)\):not\(\.bt-earlier\)/)
+  assert.match(origCSS, /\.dsb-tool-wrap:has\(> \.bt-q-inline\[data-claimed\]\)/)
+
+  let roCb = null
+  const column = {}
+  let scrollHeight = 2000
+  let scrollTop = 1500
+  const clientHeight = 500
+  const scroller = {
+    get scrollHeight() { return scrollHeight },
+    get clientHeight() { return clientHeight },
+    get scrollTop() { return scrollTop },
+    set scrollTop(v) { scrollTop = Math.max(0, Math.min(v, Math.max(0, scrollHeight - clientHeight))) },
+    querySelector: sel => (sel === ':scope > .dsb-column' ? column : null),
+  }
+  sandbox.ResizeObserver = class {
+    constructor(cb) { this.cb = cb }
+    observe() { roCb = this.cb }
+    disconnect() { if (roCb === this.cb) roCb = null }
+  }
+  const roster = {
+    ready: true,
+    prefs: { enterToSend: true },
+    bots: [{ id: 'b1', sessionId: 'b1', name: 'Chief' }],
+    byId: { b1: { id: 'b1', sessionId: 'b1', name: 'Chief' } },
+    rooms: [],
+    roomsById: {},
+    questions: {},
+  }
+  const team = {
+    actions: { noteSent() {}, send: async () => {}, speech: () => undefined, openVoice() {}, clearQuote() {}, canReferenceChat: () => false },
+    hooks: {
+      useRoster: s => s(roster),
+      useUi: s => s({}),
+      useTurnClock: s => s({}),
+      useSessionStatus: s => s(new Map()),
+      useSessions: s => s({ ids: ['b1'], byId: { b1: { id: 'b1' } } }),
+    },
+    chat: { on: () => () => {} },
+  }
+  const inst = mount({ sessionId: 'b1', team })
+  try {
+    let tree = inst.render()
+    const scrollNode = () => all(tree, n => n.props?.className === 'dsb-scroll')[0]
+    const flowNode = () => all(tree, n => n.props?.className === 'dsb-flow')[0]
+    scrollNode().props.ref.current = scroller
+    tree = inst.render()
+    assert.ok(roCb, 'ResizeObserver attached to transcript')
+    assert.equal(scrollNode().props['data-bt-following-tail'], 'true')
+
+    // Click a settled card fold button inside .dsb-flow: expanding +60px must keep scrollTop at 1500 (0px jump).
+    const foldButton = { nodeType: 1, closest: sel => (sel.includes('.bt-q-fold') ? {} : null) }
+    flowNode().props.onPointerDownCapture({ target: foldButton })
+    scrollHeight = 2060
+    roCb([{ target: column }])
+    tree = inst.render()
+    assert.equal(scrollTop, 1500, 'expanding a card at bottom must not pinTail away from the clicked card')
+    assert.equal(scrollNode().props['data-bt-following-tail'], 'true', 'small expansion (< FOLLOW_PX) stays quiet without flickering to-bottom button')
+
+    // Expanding further (+120px total >= FOLLOW_PX) flips following=false without moving scrollTop.
+    scrollHeight = 2120
+    roCb([{ target: column }])
+    tree = inst.render()
+    assert.equal(scrollTop, 1500)
+    assert.equal(scrollNode().props['data-bt-following-tail'], 'false')
+
+    // Collapsing back to 2000 restores following=true without jumping scrollTop or leaving a ghost button.
+    flowNode().props.onPointerDownCapture({ target: foldButton })
+    scrollHeight = 2000
+    roCb([{ target: column }])
+    tree = inst.render()
+    assert.equal(scrollTop, 1500)
+    assert.equal(scrollNode().props['data-bt-following-tail'], 'true')
+
+    // Once the interaction window settles, a non-interactive column resize (e.g. streaming reply or image load) still pins the tail.
+    await new Promise(resolve => setTimeout(resolve, 650))
+    scrollHeight = 2090
+    roCb([{ target: column }])
+    assert.equal(scrollTop, 1590, 'non-local tail growth continues pinning to bottom')
+  } finally {
+    inst.unmount()
+    sandbox.ResizeObserver = origRO
+  }
+
+  // While streaming (`running === true`), non-disclosure buttons (e.g. Copy) and cancelled pointerdowns
+  // must NOT leave a ghost to-bottom button; only a committed disclosure click that grows the column breaks follow.
+  let roStream = null
+  scrollHeight = 2000
+  scrollTop = 1500
+  sandbox.ResizeObserver = class {
+    constructor(cb) { this.cb = cb }
+    observe() { roStream = this.cb }
+    disconnect() { if (roStream === this.cb) roStream = null }
+  }
+  const streamingTeam = {
+    ...team,
+    hooks: {
+      ...team.hooks,
+      useSessionStatus: s => s(new Map([['b1', { running: true }]])),
+    },
+  }
+  const instStream = mount({ sessionId: 'b1', team: streamingTeam })
+  try {
+    let tree = instStream.render()
+    const scrollNode = () => all(tree, n => n.props?.className === 'dsb-scroll')[0]
+    const flowNode = () => all(tree, n => n.props?.className === 'dsb-flow')[0]
+    scrollNode().props.ref.current = scroller
+    tree = instStream.render()
+    assert.equal(scrollNode().props['data-bt-following-tail'], 'true')
+
+    const copyBtn = { nodeType: 1, closest: sel => (sel.includes('button') && !sel.startsWith('.bt-q-fold') ? {} : sel.includes(',button,') ? {} : null) }
+    flowNode().props.onClickCapture({ target: copyBtn })
+    scrollHeight = 2100
+    roStream([{ target: column }])
+    tree = instStream.render()
+    assert.equal(scrollTop, 1600, 'clicking non-disclosure Copy while streaming still pins tail')
+    assert.equal(scrollNode().props['data-bt-following-tail'], 'true')
+
+    // Pointerdown dragged off a disclosure button (no click event, no resize) never shows a ghost to-bottom button.
+    const foldButton = { nodeType: 1, closest: sel => (sel.includes('.bt-q-fold') ? {} : null) }
+    flowNode().props.onPointerDownCapture({ target: foldButton })
+    tree = instStream.render()
+    assert.equal(scrollNode().props['data-bt-following-tail'], 'true')
+
+    // Committed click on a disclosure that actually grows the column breaks follow cleanly while keeping scrollTop anchored.
+    flowNode().props.onClickCapture({ target: foldButton })
+    scrollHeight = 2160
+    roStream([{ target: column }])
+    tree = instStream.render()
+    assert.equal(scrollTop, 1600, 'expanding a disclosure while streaming keeps the card anchored')
+    assert.equal(scrollNode().props['data-bt-following-tail'], 'false')
+  } finally {
+    instStream.unmount()
+    sandbox.ResizeObserver = origRO
+  }
+})
+
+test('Chat passes explicit placement (queued / steering / transcript) to noteSent', async () => {
+  const noted = []
+  let running = true
+  const roster = {
+    ready: true,
+    prefs: { enterToSend: true },
+    bots: [{ id: 'b1', sessionId: 'b1', name: 'Chief' }],
+    byId: { b1: { id: 'b1', sessionId: 'b1', name: 'Chief' } },
+    rooms: [],
+    roomsById: {},
+    questions: {},
+  }
+  const team = {
+    actions: {
+      noteSent: (sessionId, meta) => { noted.push({ sessionId, ...meta }); return () => {} },
+      send: async () => {},
+      speech: () => undefined,
+      openVoice() {},
+      clearQuote() {},
+      canReferenceChat: () => false,
+    },
+    hooks: {
+      useRoster: s => s(roster),
+      useUi: s => s({}),
+      useTurnClock: s => s({}),
+      useSessionStatus: s => s(new Map(running ? [['b1', { running: true }]] : [])),
+      useSessions: s => s({ ids: ['b1'], byId: { b1: { id: 'b1' } } }),
+    },
+    chat: { on: () => () => {} },
+  }
+  const inst = mount({ sessionId: 'b1', team })
+  try {
+    const sendWith = async (text, keyEvent) => {
+      let tree = inst.render()
+      textarea(tree).props.onChange({ target: { value: text } })
+      tree = inst.render()
+      textarea(tree).props.onKeyDown({ key: 'Enter', preventDefault() {}, ...keyEvent })
+      await tick()
+    }
+    await sendWith('queued while running', {})
+    await sendWith('steered while running', { metaKey: true })
+    running = false
+    inst.render()
+    await sendWith('normal while idle', {})
+    assert.deepEqual(noted.map(item => item.placement), ['queued', 'steering', 'transcript'])
+  } finally {
+    inst.unmount()
+  }
+})
+
+test('Chat preserves in-flight Sending… bubble across chat switches, removes it on failure while switched away, and only marks first attempts fresh', async () => {
+  const sendCalls = []
+  let settleSend
+  let rejectSend
+  const feedListeners = new Set()
+  const sharedFeed = {
+    on(fn) {
+      feedListeners.add(fn)
+      return () => feedListeners.delete(fn)
+    },
+  }
+  const roster = {
+    ready: true,
+    prefs: { enterToSend: true },
+    bots: [{ id: 'chief', sessionId: 'chief', name: 'Chief', color: 'blue' }],
+    byId: { chief: { id: 'chief', sessionId: 'chief', name: 'Chief', color: 'blue' } },
+    rooms: [{ id: 'r1', sessionId: 'r1', name: 'Dev Group', members: ['chief'] }],
+    roomsById: { r1: { id: 'r1', sessionId: 'r1', name: 'Dev Group', members: ['chief'] } },
+    questions: {},
+  }
+  let serverRoomItems = [{ id: '1', kind: 'bot', botId: 'chief', name: 'Chief', text: 'Working on it', time: 1000 }]
+  const origCall = sandbox.__testCall
+  sandbox.__testCall = async (endpoint) => {
+    if (endpoint === 'room-chat') return { roomId: 'r1', items: serverRoomItems, cursor: null }
+    return {}
+  }
+  const makeTeam = () => ({
+    actions: {
+      noteSent: () => () => {},
+      send: (sessionId, text, opts) => {
+        sendCalls.push({ sessionId, text, opts })
+        return new Promise((resolve, reject) => {
+          settleSend = resolve
+          rejectSend = reject
+        })
+      },
+      speech: () => undefined,
+      openVoice() {},
+      clearQuote() {},
+      canReferenceChat: () => false,
+    },
+    hooks: {
+      useRoster: s => s(roster),
+      useUi: s => s({}),
+      useTurnClock: s => s({}),
+      useSessionStatus: s => s(new Map()),
+      useSessions: s => s({ ids: ['r1', 'chief'], byId: { r1: { id: 'r1' }, chief: { id: 'chief' } } }),
+    },
+    chat: sharedFeed,
+  })
+  const extractText = (node) => {
+    if (typeof node === 'string' || typeof node === 'number') return String(node)
+    if (Array.isArray(node)) return node.map(extractText).join('')
+    if (node && typeof node === 'object') return extractText(node.props?.children)
+    return ''
+  }
+  const pendingTexts = (tree) => all(tree, n => n.type === 'div' && n.props?.className === 'dsb-pending')
+    .flatMap(node => all(node, child => child.type === 'div' && child.props?.className === 'bt-ubody'))
+    .map(node => extractText(node))
+
+  const team = makeTeam()
+  let inst = mount({ sessionId: 'r1', team })
+  try {
+    await tick()
+    let tree = inst.render()
+    textarea(tree).props.onChange({ target: { value: '测试消息不用管。' } })
+    tree = inst.render()
+    textarea(tree).props.onKeyDown({ key: 'Enter', preventDefault() {} })
+    await tick()
+    tree = inst.render()
+    assert.deepEqual(pendingTexts(tree), ['测试消息不用管。'], 'optimistic bubble renders immediately on send')
+    assert.equal(sendCalls.length, 1)
+    assert.equal(sendCalls[0].opts.fresh, true, 'brand-new first attempt must send fresh:true')
+    const firstReqId = sendCalls[0].opts.requestId
+
+    // Switch away to Chief (full unmount + remount just like app.js `key: chatKey`).
+    inst.unmount()
+    inst = mount({ sessionId: 'chief', team })
+    await tick()
+    tree = inst.render()
+    assert.deepEqual(pendingTexts(tree), [], 'switched-to chat must not leak another chat pending bubble')
+
+    // Switch back to r1 while POST /send is STILL in flight: the pending bubble must still be visible!
+    inst.unmount()
+    inst = mount({ sessionId: 'r1', team })
+    await tick()
+    tree = inst.render()
+    assert.deepEqual(pendingTexts(tree), ['测试消息不用管。'], 'switching back while still in flight must preserve Sending… bubble')
+
+    // Once host delivers the message in room-chat (matching requestId) and send resolves, it hands off cleanly.
+    serverRoomItems = [
+      ...serverRoomItems,
+      { id: '2', kind: 'user', text: '测试消息不用管。', requestId: firstReqId, durable: true, time: 2000 },
+    ]
+    for (const fn of feedListeners) fn('room', { roomId: 'r1' })
+    settleSend(true)
+    await tick()
+    await tick()
+    tree = inst.render()
+    assert.deepEqual(pendingTexts(tree), [], 'matching room-chat item clears the preserved pending bubble')
+
+    // Second send: fail while switched away -> pending bubble must be cleared and retry must NOT carry fresh:true.
+    textarea(tree).props.onChange({ target: { value: '切换时失败的消息' } })
+    tree = inst.render()
+    textarea(tree).props.onKeyDown({ key: 'Enter', preventDefault() {} })
+    await tick()
+    tree = inst.render()
+    assert.deepEqual(pendingTexts(tree), ['切换时失败的消息'])
+    assert.equal(sendCalls[1].opts.fresh, true)
+
+    inst.unmount()
+    inst = mount({ sessionId: 'chief', team })
+    await tick()
+    rejectSend(Object.assign(new Error('network down'), { code: 'NETWORK', transport: true }))
+    await tick()
+    await tick()
+
+    // Switch back to r1: no ghost Sending… bubble left behind after in-flight failure.
+    inst.unmount()
+    inst = mount({ sessionId: 'r1', team })
+    await tick()
+    tree = inst.render()
+    assert.deepEqual(pendingTexts(tree), [], 'failed in-flight send while switched away must not leave a ghost pending bubble')
+  } finally {
+    inst.unmount()
+    sandbox.__testCall = origCall
+  }
+})
+
+test('room chat renders pendingInbox separately from paginated items so rolled-over empty parts never duplicate on commit', async () => {
+  const feedListeners = new Set()
+  const sharedFeed = {
+    on(fn) {
+      feedListeners.add(fn)
+      return () => feedListeners.delete(fn)
+    },
+  }
+  const roster = {
+    ready: true,
+    prefs: { enterToSend: true },
+    bots: [{ id: 'chief', sessionId: 'chief', name: 'Chief', color: 'blue' }],
+    byId: { chief: { id: 'chief', sessionId: 'chief', name: 'Chief', color: 'blue' } },
+    rooms: [{ id: 'r-roll', sessionId: 'r-roll-p2', name: 'Rollover Group', members: ['chief'] }],
+    roomsById: { 'r-roll': { id: 'r-roll', sessionId: 'r-roll-p2', name: 'Rollover Group', members: ['chief'] } },
+    questions: {},
+  }
+  let pageResponse = {
+    roomId: 'r-roll',
+    // Part 2 is empty -> host backfilled Part 1 in `items`, and put Part 2's queued user message in `pendingInbox`.
+    items: [{ id: '1', sessionId: 'r-roll-p1', kind: 'user', text: 'Set up the project.', time: 1000 }],
+    pendingInbox: [{ id: 'inbox:m2', sessionId: 'r-roll-p2', kind: 'user', text: 'Run tests.', requestId: 'req-roll-2', live: true, time: 2000 }],
+    cursor: null,
+    tip: { boot: 'b', sessionId: 'r-roll-p2', part: 1, seq: -1, roomSeq: 1, ledgerGen: 0, openCounts: {}, pendingInboxSig: 'inbox:m2:req-roll-2' },
+  }
+  const origCall = sandbox.__testCall
+  sandbox.__testCall = async (endpoint) => {
+    if (endpoint === 'room-chat') return pageResponse
+    return {}
+  }
+  const team = {
+    actions: {
+      noteSent: () => () => {},
+      send: async () => true,
+      speech: () => undefined,
+      openVoice() {},
+      clearQuote() {},
+      canReferenceChat: () => false,
+    },
+    hooks: {
+      useRoster: s => s(roster),
+      useUi: s => s({}),
+      useTurnClock: s => s({}),
+      useSessionStatus: s => s(new Map()),
+      useSessions: s => s({ ids: ['r-roll'], byId: { 'r-roll': { id: 'r-roll' } } }),
+    },
+    chat: sharedFeed,
+  }
+  const renderedRoomTexts = (tree) => {
+    const rows = all(tree, n => n.type === 'chat-rows')[0]
+    return Array.from(rows?.props?.items ?? [], item => item.text)
+  }
+  const inst = mount({ sessionId: 'r-roll', team })
+  try {
+    inst.render()
+    await tick()
+    await tick()
+    let tree = inst.render()
+    assert.deepEqual(renderedRoomTexts(tree), ['Set up the project.', 'Run tests.'])
+
+    // Part 2 commits 'Run tests.' with bare cursor `{ part: 0 }` and clears `pendingInbox`.
+    pageResponse = {
+      roomId: 'r-roll',
+      items: [{ id: '1', sessionId: 'r-roll-p2', kind: 'user', text: 'Run tests.', requestId: 'req-roll-2', durable: true, time: 2000 }],
+      pendingInbox: [],
+      cursor: { part: 0 },
+      tip: { boot: 'b', sessionId: 'r-roll-p2', part: 1, seq: 1, roomSeq: 1, ledgerGen: 0, openCounts: {} },
+    }
+    for (const fn of feedListeners) fn('room', { roomId: 'r-roll' })
+    await tick()
+    await tick()
+    tree = inst.render()
+    assert.deepEqual(
+      renderedRoomTexts(tree),
+      ['Set up the project.', 'Run tests.'],
+      'committing first message on rolled-over part must not leave a duplicate queued inbox copy',
+    )
+  } finally {
+    inst.unmount()
+    sandbox.__testCall = origCall
   }
 })

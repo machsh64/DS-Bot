@@ -65,8 +65,8 @@ test('a theme id does not reach the native theme', () => {
 
 test('the Settings scrim dims without backdrop blur over macOS window material (#2619)', () => {
   const css = readFileSync(new URL('../ui/src/app.css', import.meta.url), 'utf8')
-  const rule = /html\[data-windows-titlebar\] body\[data-bt-os=macos\]\[data-bt-material=on\] \.bt-settings-layer>\.bt-scrim\{([^}]*)\}/u.exec(css)
-  assert.ok(rule, 'the vibrancy override is scoped to the Settings scrim with window material on')
+  const rule = /html\[data-windows-titlebar\] body\[data-bt-os=macos\]\[data-bt-material=on\] \.bt-ui-dialog-mask\[data-variant="console"\]\{([^}]*)\}/u.exec(css)
+  assert.ok(rule, 'the vibrancy override is scoped to the Settings console dialog mask with window material on')
   assert.match(rule[1], /(?:^|;)\s*-webkit-backdrop-filter:\s*none;/u)
   assert.match(rule[1], /(?:^|;)\s*backdrop-filter:\s*none;/u)
   assert.doesNotMatch(rule[1], /\b(?:background|opacity|animation)\b/u)
@@ -102,14 +102,20 @@ test('modal cards, pickers and app-shell dialogs keep a top drag strip in framel
   assert.match(startJs, /root\.dataset\.frame = next\.frame === 'system' \? 'system' : 'band'/u)
 
   const appCss = readFileSync(new URL('../ui/src/app.css', import.meta.url), 'utf8')
-  const shellStrip = /html\[data-windows-titlebar\]:not\(\[data-fullscreen\]\) :is\(([^)]+)\)::before,html\[data-windows-titlebar\]:not\(\[data-fullscreen\]\) \.dsb-preset-modal-layer>\.dsb-preset-modal-scrim::before\{([^}]*)\}/u.exec(appCss)
-  assert.ok(shellStrip, 'app.css defines a top drag strip for app-shell modal layers and preset scrim')
-  for (const cls of ['.dsb-lightbox', '.dsb-shortcuts-layer', '.dsb-risk-layer', '.dsb-fb-backdrop', '.dsb-drawer-scrim']) {
-    assert.ok(shellStrip[1].includes(cls), `app.css drag strip includes ${cls}`)
-  }
-  assert.match(shellStrip[2], /z-index:1/)
-  assert.match(shellStrip[2], /-webkit-app-region:drag/)
-  assert.match(shellStrip[2], /app-region:drag/)
+  const drawerStrip = /html\[data-windows-titlebar\]:not\(\[data-fullscreen\]\) \.dsb-drawer-scrim::before\{([^}]*)\}/u.exec(appCss)
+  assert.ok(drawerStrip, 'app.css defines a top drag strip for the mobile drawer scrim')
+  assert.match(drawerStrip[1], /z-index:1/)
+  assert.match(drawerStrip[1], /-webkit-app-region:drag/)
+  assert.match(drawerStrip[1], /app-region:drag/)
+
+  // Unified Dialog masks (modals, shortcuts, presets, feedback, sign-in, lightbox) own the frameless drag strip centrally in ui/dialog.js.
+  const dialogJs = readFileSync(new URL('../../ds-bot/src/client/ui/dialog.js', import.meta.url), 'utf8')
+  const dialogStrip = /:where\(:is\(html\[data-windows-titlebar\],html\[data-platform=darwin\]\):not\(\[data-fullscreen\]\) \.bt-ui-dialog-mask:not\(\[data-has-scrim\]\)\)::before,:where\(:is\(html\[data-windows-titlebar\],html\[data-platform=darwin\]\):not\(\[data-fullscreen\]\) \.bt-ui-dialog-mask\[data-has-scrim\]>\[data-bt-dialog-scrim\]\)::before\{([^}]*)\}/u.exec(dialogJs)
+  assert.ok(dialogStrip, 'DIALOG_CSS defines a top drag strip for all masked dialogs including lightbox and modals')
+  assert.match(dialogStrip[1], /z-index:1/)
+  assert.match(dialogStrip[1], /-webkit-app-region:drag/)
+  assert.match(dialogStrip[1], /app-region:drag/)
+  assert.match(dialogJs, /:where\(\.bt-ui-dialog\)\{[^}]*z-index:2[^}]*-webkit-app-region:no-drag;app-region:no-drag/)
 
   assert.match(appCss, /\.dsb-lightbox>:is\(\.dsb-lightbox-close,\.dsb-lightbox-save\)\{[^}]*z-index:3[^}]*-webkit-app-region:no-drag/)
   assert.match(appCss, /html\[data-windows-titlebar\]:not\(\[data-fullscreen\]\) \.dsb-lightbox>:is\(\.dsb-lightbox-close,\.dsb-lightbox-save\)\{top:calc\(var\(--bt-titlebar-h,var\(--dsb-band\)\) \+ 12px\)\}/)
@@ -126,11 +132,11 @@ test('side panels and panes do not double-offset Windows caption buttons horizon
   assert.doesNotMatch(appCss, /\.bt-panel \.bt-ptabs\{[^}]*padding-right:/)
   assert.doesNotMatch(appCss, /\.bt-pane :is\(\.bt-to,\.bt-create-head\)\{[^}]*padding-right:/)
   // Strip-less drawer top rows breathe cleanly inside the unified 52px top band,
-  // Windows keeps a hairline separating the OS caption band from the panel toolbar below,
+  // Windows keeps a hairline below the OS caption band except in the strip-less details view,
   // and macOS panels reach the window's top edge with no dead caption band.
   assert.equal(CAPTION_HEIGHT, 52)
   assert.match(stylesJs, /:is\(\.bt-drawer-top,\.bt-subhead\)\[data-window-drag\]\{padding-top:11px\}/)
-  assert.match(stylesJs, /html\[data-windows-titlebar\]:not\(\[data-fullscreen\]\) body\[data-bt-os=windows\] \.bt-panel::before\{border-bottom:\.5px solid var\(--bt-line\);box-sizing:border-box\}/)
+  assert.match(stylesJs, /html\[data-windows-titlebar\]:not\(\[data-fullscreen\]\) body\[data-bt-os=windows\] \.bt-panel:is\(:not\(\[data-view=details\]\),:has\(>\.bt-ptabs\)\)::before\{border-bottom:\.5px solid var\(--bt-line\);box-sizing:border-box\}/)
   assert.match(stylesJs, /html\[data-windows-titlebar\]:not\(\[data-fullscreen\]\) body\[data-bt-os=macos\] \.bt-panel\{--bt-caption-band:0px;padding-top:0\}/)
   assert.match(stylesJs, /html\[data-windows-titlebar\]:not\(\[data-fullscreen\]\) body\[data-bt-os=macos\] \.bt-panel::before\{display:none\}/)
   assert.match(stylesJs, /html\[data-windows-titlebar\]:not\(\[data-fullscreen\]\) body\[data-bt-os=macos\] \.bt-panel\[data-overlay\]>\.bt-ptabs,html\[data-windows-titlebar\]:not\(\[data-fullscreen\]\) body\[data-bt-os=macos\] \.bt-panel\[data-overlay\]>\.bt-panel-view>:is\(\.bt-drawer-top,\.bt-subhead\)\{padding-left:calc\(var\(--bt-caption-start,76px\) \+ 12px\)\}/)

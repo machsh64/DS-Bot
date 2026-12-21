@@ -1,14 +1,15 @@
 import assert from 'node:assert/strict'
 import { generateKeyPairSync, sign as cryptoSign, type KeyObject } from 'node:crypto'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import { connect as connectTcp } from 'node:net'
+import { connect as connectTcp, type Socket } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { WebSocket as WsClient } from 'ws'
 import { AccountAuthenticator } from '../server/auth.ts'
 import { startRelayServer } from '../server/server.ts'
+import { DeviceStore } from '../server/store.ts'
 import { serveWeb } from '../server/web.ts'
 
 function makeEd25519Key(kid: string) {
@@ -384,6 +385,259 @@ test('serveWeb error replies never re-write sent headers nor throw into an unhan
     assert.equal(healthy.calls.status, 404)
     assert.equal(healthy.calls.end, 1)
     assert.equal(healthy.calls.destroy, 0, 'a successfully written error reply must not be destroyed')
+  } finally {
+    rmSync(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })
+  }
+})
+
+function tcpSocketWrapCount(): number {
+  return process.getActiveResourcesInfo().filter(name => /TCPSocket/i.test(name)).length
+}
+
+/**
+ * Earlier tests can leave TCP wraps that are still finishing their close handshake, so a
+ * single sample is not a trustworthy baseline. Waits until two samples 100 ms apart agree.
+ */
+async function settledTcpSocketWrapCount(timeoutMs = 2_000): Promise<number> {
+  const deadline = Date.now() + timeoutMs
+  let previous = tcpSocketWrapCount()
+  while (true) {
+    await sleep(100)
+    const current = tcpSocketWrapCount()
+    if (current === previous) return current
+    if (Date.now() > deadline) throw new Error(`timed out waiting for a stable TCP wrap count (last samples ${previous}, ${current})`)
+    previous = current
+  }
+}
+
+async function waitForCondition(condition: () => boolean, timeoutMs: number, description: string): Promise<void> {
+  const deadline = Date.now() + timeoutMs
+  while (!condition()) {
+    if (Date.now() > deadline) throw new Error(`timed out waiting for ${description}`)
+    await sleep(15)
+  }
+}
+
+interface PinnedRejection {
+  socket: Socket
+  response: Promise<string>
+}
+
+/**
+ * Connects with allowHalfOpen and sends an upgrade request the Relay rejects, but never
+ * answers the server's FIN with its own. Before the hardening, each of these pinned one
+ * untracked raw socket fd on the server forever, surviving even server.close().
+ */
+function pinHalfOpenRejection(port: number): PinnedRejection {
+  const socket = connectTcp({ port, host: '127.0.0.1', allowHalfOpen: true }, () => {
+    socket.write('GET /nope HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n')
+  })
+  socket.on('error', () => {})
+  let received = ''
+  socket.on('data', chunk => { received += chunk })
+  const response = new Promise<string>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`the server never closed its write half; got: ${JSON.stringify(received)}`)), 3_000)
+    socket.once('end', () => { clearTimeout(timer); resolve(received) })
+  })
+  return { socket, response }
+}
+
+test('rejected upgrade sockets pinned half-open are destroyed when the server closes', async () => {
+  // A generous reject timeout keeps the pinned sockets alive, so only the close() path
+  // can free them here.
+  const server = await startRelayServer({ upgradeRejectTimeoutMs: 60_000 })
+  const port = Number(new URL(server.url.replace(/^ws:/, 'http:')).port)
+  const pinned: PinnedRejection[] = []
+  try {
+    const before = await settledTcpSocketWrapCount()
+    for (let i = 0; i < 3; i += 1) pinned.push(pinHalfOpenRejection(port))
+    for (const entry of pinned) {
+      assert.equal(await entry.response, 'HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n')
+    }
+    // Every rejection pinned one client socket plus one untracked server-side socket.
+    await waitForCondition(() => tcpSocketWrapCount() === before + 6, 2_000, 'the pinned sockets to be active')
+
+    const started = Date.now()
+    await server.close()
+    assert.ok(Date.now() - started < 2_000, 'server.close() must not stall on untracked upgrade sockets')
+
+    // The server-side halves are gone even though the peers never finished the close
+    // handshake; only the client sockets this test still holds remain active.
+    await waitForCondition(() => tcpSocketWrapCount() === before + 3, 2_000, 'the pinned server sockets to be destroyed by close()')
+  } finally {
+    for (const entry of pinned) entry.socket.destroy()
+    await server.close()
+  }
+})
+
+test('a half-open rejected upgrade socket is force-destroyed at the reject timeout', async () => {
+  const server = await startRelayServer({ upgradeRejectTimeoutMs: 150 })
+  const port = Number(new URL(server.url.replace(/^ws:/, 'http:')).port)
+  let client: Socket | undefined
+  try {
+    const before = await settledTcpSocketWrapCount()
+    const entry = pinHalfOpenRejection(port)
+    client = entry.socket
+    assert.equal(await entry.response, 'HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n')
+    // The peer never answers the FIN, but the server cannot wait for a FIN that never
+    // arrives: at the reject timeout the untracked raw socket is destroyed, freeing its
+    // fd while the peer stays open. (Whether the pinned pair is still observable at this
+    // exact instant is racy against the short deadline, so only the drop is asserted.)
+    await waitForCondition(() => tcpSocketWrapCount() === before + 1, 3_000, 'the pinned server socket to be destroyed at the reject timeout')
+    assert.equal(client.destroyed, false, 'the client half of the connection is unaffected')
+  } finally {
+    client?.destroy()
+    await server.close()
+  }
+})
+
+test('a pipelining peer cannot RST-truncate its own rejection reply', async () => {
+  const server = await startRelayServer()
+  const port = Number(new URL(server.url.replace(/^ws:/, 'http:')).port)
+  try {
+    const outcome = await new Promise<{ data: string; hadError: boolean }>((resolve, reject) => {
+      const socket = connectTcp({ port, host: '127.0.0.1' }, () => {
+        socket.write('GET /nope HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n')
+        // Bytes keep flowing after the upgrade line: some race the parser into the head
+        // buffer, the rest lands in the server receive buffer after the 'upgrade' event.
+        // Closing with unread receive bytes would RST and could destroy the rejection
+        // reply before this peer reads it, so the server must drain instead.
+        let bursts = 0
+        const junk = setInterval(() => {
+          bursts += 1
+          if (bursts > 10) { clearInterval(junk); return }
+          if (!socket.destroyed && socket.writable) socket.write('X'.repeat(1024))
+        }, 10)
+        junk.unref()
+        socket.once('end', () => clearInterval(junk))
+      })
+      socket.on('error', () => {})
+      let data = ''
+      socket.on('data', chunk => { data += chunk })
+      const timer = setTimeout(() => { socket.destroy(); reject(new Error(`timed out waiting for the close; got: ${JSON.stringify(data)}`)) }, 3_000)
+      socket.once('close', hadError => { clearTimeout(timer); resolve({ data, hadError }) })
+    })
+    assert.equal(outcome.data, 'HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n')
+    assert.equal(outcome.hadError, false, 'the rejection reply must never race a RST')
+  } finally {
+    await server.close()
+  }
+})
+
+test('a socketPath startup failure after listen removes the socket file it created', { skip: process.platform === 'win32' }, async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'link-chmod-fail-'))
+  try {
+    const socketPath = join(directory, 'relay.sock')
+    // NaN is out of range for chmodSync: listen() has already succeeded when it throws,
+    // so the startup failure path must still unlink the socket file it just created.
+    await assert.rejects(startRelayServer({ socketPath, socketMode: NaN, trustProxy: true }), { code: 'ERR_OUT_OF_RANGE' })
+    assert.equal(existsSync(socketPath), false, 'a failed startup must not leave its socket file behind')
+  } finally {
+    rmSync(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })
+  }
+})
+
+test('the device store load rejects corrupt files loudly instead of admitting invalid records', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'link-store-corrupt-'))
+  try {
+    const file = join(directory, 'devices.json')
+    const valid = { role: 'client', identityKey: 'k', tokenHash: 'h', firstSeen: 1, lastSeen: 2 }
+    writeFileSync(file, JSON.stringify({ dev1: { ...valid, unknownFutureField: true } }))
+    const store = new DeviceStore(file)
+    assert.deepEqual(store.get('dev1'), valid, 'a valid record loads normalized to the schema fields')
+
+    const corruptFiles: Array<[string, string]> = [
+      ['null', 'a JSON null'],
+      ['[1,2]', 'a JSON array'],
+      ['"hello"', 'a JSON string'],
+      ['42', 'a JSON number'],
+      ['true', 'a JSON boolean'],
+      ['{"dev1":null}', 'a null record'],
+      ['{"dev1":[1,2]}', 'an array record'],
+      ['{"dev1":{"identityKey":"k","tokenHash":"h","firstSeen":1,"lastSeen":2}}', 'a missing role'],
+      ['{"dev1":{"role":"admin","identityKey":"k","tokenHash":"h","firstSeen":1,"lastSeen":2}}', 'an invalid role'],
+      ['{"dev1":{"role":"client","identityKey":"","tokenHash":"h","firstSeen":1,"lastSeen":2}}', 'an empty identityKey'],
+      ['{"dev1":{"role":"client","identityKey":"k","firstSeen":1,"lastSeen":2}}', 'a missing tokenHash'],
+      ['{"dev1":{"role":"client","identityKey":"k","tokenHash":"","firstSeen":1,"lastSeen":2}}', 'an empty tokenHash'],
+      ['{"dev1":{"role":"client","identityKey":"k","tokenHash":"h","firstSeen":"1","lastSeen":2}}', 'a non-numeric firstSeen'],
+      ['{"dev1":{"role":"client","identityKey":"k","tokenHash":"h","firstSeen":null,"lastSeen":2}}', 'a null firstSeen'],
+      ['{"dev1":{"role":"client","identityKey":"k","tokenHash":"h","firstSeen":1,"lastSeen":1e999}}', 'a non-finite lastSeen'],
+      ['{"dev1":{"role":"client","identityKey":"k","tokenHash":"h","firstSeen":1}}', 'a missing lastSeen'],
+    ]
+    for (const [text, description] of corruptFiles) {
+      writeFileSync(file, text)
+      assert.throws(
+        () => new DeviceStore(file),
+        (error: unknown) => error instanceof Error && error.message.includes('Invalid device store file') && error.message.includes(file),
+        `${description} must fail loudly instead of populating invalid records`,
+      )
+    }
+
+    // A missing file is not corruption: the store starts empty.
+    rmSync(file)
+    const empty = new DeviceStore(file)
+    assert.equal(empty.get('dev1'), undefined)
+  } finally {
+    rmSync(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })
+  }
+})
+
+test('DeviceStore flush publishes with 0600 permissions and leaves no temp files behind', { skip: process.platform === 'win32' }, () => {
+  const directory = mkdtempSync(join(tmpdir(), 'link-store-flush-'))
+  try {
+    const file = join(directory, 'devices.json')
+    const store = new DeviceStore(file)
+    store.admit('dev1', 'host', 'identity', 'token', 1_000)
+    store.flush()
+    assert.equal(statSync(file).mode & 0o777, 0o600, 'device token hashes must never be world-readable')
+    const saved = JSON.parse(readFileSync(file, 'utf8')) as Record<string, { role: string }>
+    assert.equal(saved.dev1?.role, 'host')
+    assert.deepEqual(readdirSync(directory), ['devices.json'], 'no temp artifact is left behind')
+  } finally {
+    rmSync(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })
+  }
+})
+
+test('DeviceStore flush unlinks a squatted legacy temp symlink instead of following it', { skip: process.platform === 'win32' }, () => {
+  const directory = mkdtempSync(join(tmpdir(), 'link-store-squat-'))
+  try {
+    const file = join(directory, 'devices.json')
+    const innocent = join(directory, 'innocent.txt')
+    writeFileSync(innocent, 'precious')
+    // A pre-created symlink at the legacy temp path must never be followed: before the
+    // hardening, writeFileSync would have truncated the target and inherited its loose
+    // permissions onto device token hashes.
+    symlinkSync(innocent, `${file}.tmp`)
+    const store = new DeviceStore(file)
+    store.admit('dev1', 'client', 'identity', 'token', 1_000)
+    store.flush()
+    assert.equal(readFileSync(innocent, 'utf8'), 'precious', 'the symlink target is never written')
+    assert.equal(lstatSync(`${file}.tmp`, { throwIfNoEntry: false })?.isSymbolicLink() ?? false, false, 'the squatted symlink is gone')
+    const saved = JSON.parse(readFileSync(file, 'utf8')) as Record<string, { role: string }>
+    assert.equal(saved.dev1?.role, 'client')
+    assert.equal(statSync(file).mode & 0o777, 0o600)
+  } finally {
+    rmSync(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })
+  }
+})
+
+test('DeviceStore flush cleans up its unique temp file when the publish rename fails', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'link-store-rename-fail-'))
+  try {
+    const file = join(directory, 'devices.json')
+    const store = new DeviceStore(file)
+    store.admit('dev1', 'client', 'identity', 'token', 1_000)
+    // A directory at the target path defeats renameSync of a regular file, so the flush
+    // must fail loudly but clean up its own unique temp file instead of littering the
+    // data directory with sensitive debris on every retry.
+    mkdirSync(file)
+    assert.throws(() => store.flush())
+    const litter = readdirSync(directory).filter(name => name.endsWith('.tmp'))
+    assert.deepEqual(litter, [], 'the unique temp file is cleaned up after a failed flush')
+    rmSync(file, { recursive: true, force: true })
+    store.flush()
+    const saved = JSON.parse(readFileSync(file, 'utf8')) as Record<string, { role: string }>
+    assert.equal(saved.dev1?.role, 'client', 'the failed flush kept dirty=true so the retry persists')
   } finally {
     rmSync(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })
   }

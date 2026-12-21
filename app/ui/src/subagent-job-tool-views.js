@@ -132,16 +132,48 @@ export function parseSubagentRef(toolName, block, rawResult) {
   return { childId, name, mode }
 }
 
-function parseListedAgents(text) {
-  if (typeof text !== 'string' || text.trim() === '') return []
+export function parseListAgentsResult(raw) {
+  if (raw !== null && typeof raw === 'object' && !Array.isArray(raw) && Array.isArray(raw.agents)) {
+    const running = Number.isInteger(raw.running) ? raw.running : undefined
+    const limit = Number.isInteger(raw.limit) ? raw.limit : undefined
+    const rows = raw.agents
+      .filter(entry => entry && typeof entry === 'object' && typeof entry.name === 'string' && entry.name !== '')
+      .map(entry => ({
+        idOrName: entry.name,
+        status: typeof entry.status === 'string' ? entry.status : '',
+        detail: typeof entry.description === 'string' ? entry.description : '',
+      }))
+    return {
+      capacity: running !== undefined && limit !== undefined ? { running, limit } : null,
+      rows,
+    }
+  }
+  if (typeof raw !== 'string' || raw.trim() === '') return { capacity: null, rows: [] }
+  const trimmedAll = raw.trim()
+  if (trimmedAll.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(trimmedAll)
+      if (parsed && typeof parsed === 'object' && Array.isArray(parsed.agents)) return parseListAgentsResult(parsed)
+    } catch { /* fall through to line parser */ }
+  }
+  let capacity = null
   const rows = []
-  for (const line of text.split('\n')) {
+  for (const line of raw.split('\n')) {
     const trimmed = line.trim()
     if (!trimmed || trimmed.startsWith('(')) continue
-    const match = /^([\w.-]+)\s*(?:\[([^\]]+)\])?\s*(?:[:—-]\s*(.*))?$/.exec(trimmed)
+    const capMatch = /^Subagent capacity:\s*running=(\d+),\s*limit=(\d+)$/i.exec(trimmed)
+    if (capMatch) {
+      capacity = { running: Number(capMatch[1]), limit: Number(capMatch[2]) }
+      continue
+    }
+    const match = /^([\w./-]+)\s*(?:\[([^\]]+)\])?\s*(?:[:—-]\s*(.*))?$/.exec(trimmed)
     if (match) rows.push({ idOrName: match[1], status: match[2] ?? '', detail: match[3] ?? '' })
   }
-  return rows
+  return { capacity, rows }
+}
+
+function parseListedAgents(text) {
+  return parseListAgentsResult(text).rows
 }
 
 /**
@@ -168,10 +200,11 @@ export function SubagentToolView({
   const promptArg = readArgText(block, 'prompt', 'task', 'message', 'instructions')
   const descriptionArg = readArgText(block, 'description', 'label')
   const argsText = useMemo(() => (promptArg ? '' : formatArgs(block)), [promptArg, block])
-  const listed = useMemo(
-    () => (toolName === 'list_agents' && phase === 'result' ? parseListedAgents(rawResult) : []),
+  const listAgents = useMemo(
+    () => (toolName === 'list_agents' && phase === 'result' ? parseListAgentsResult(rawResult) : { capacity: null, rows: [] }),
     [toolName, phase, rawResult],
   )
+  const listed = listAgents.rows
 
   const targetSessionId = catalogMatch?.childSessionId || ref.childId
   const targetName = catalogMatch?.name || ref.name
@@ -190,6 +223,9 @@ export function SubagentToolView({
   }
 
   const badges = []
+  if (listAgents.capacity) {
+    badges.push(h('span', { key: 'cap', className: 'dsb-tool-pill' }, `${listAgents.capacity.running} / ${listAgents.capacity.limit}`))
+  }
   if (targetName && targetName !== summary) {
     badges.push(h('span', { key: 'name', className: 'dsb-tool-pill' }, targetName))
   }

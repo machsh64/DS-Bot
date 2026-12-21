@@ -53,7 +53,7 @@ async function readBoundedText(request, maxBytes) {
 }
 
 async function storeDaily(db, data, nowIso) {
-  await db.prepare(
+  const mainStmt = db.prepare(
     `INSERT INTO daily_pings (
       day, anon_id, app_version, dsh_version, surface, os, arch, locale, is_first_day,
       bot_count_bucket, group_count_bucket, turns_bucket, connectors_count_bucket,
@@ -86,7 +86,42 @@ async function storeDaily(db, data, nowIso) {
     JSON.stringify(data.providers_used), JSON.stringify(data.local_agents_used),
     JSON.stringify(data.features_active), JSON.stringify(data.im_platforms),
     nowIso,
-  ).run()
+  )
+
+  if (!data.prev_day) {
+    await mainStmt.run()
+    return
+  }
+
+  const prev = data.prev_day
+  const stmts = [
+    mainStmt,
+    // Only backfill settled turns_bucket on an existing previous-day row so we
+    // never inflate yesterday's DAU or shift its hourly updated_at bucket.
+    db.prepare(
+      `UPDATE daily_pings SET turns_bucket = ? WHERE day = ? AND anon_id = ?`,
+    ).bind(prev.turns_bucket, prev.day, data.anon_id),
+    db.prepare(
+      `DELETE FROM daily_model_usage WHERE day = ? AND anon_id = ?`,
+    ).bind(prev.day, data.anon_id),
+  ]
+  for (const row of prev.model_usage) {
+    stmts.push(
+      db.prepare(
+        `INSERT INTO daily_model_usage (
+          day, anon_id, provider, input_10k, cache_read_10k, cache_write_10k, output_10k, calls, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).bind(
+        prev.day, data.anon_id, row.provider,
+        row.in_10k, row.cr_10k, row.cw_10k, row.out_10k, row.calls, nowIso,
+      ),
+    )
+  }
+  if (typeof db.batch === 'function') {
+    await db.batch(stmts)
+  } else {
+    for (const stmt of stmts) await stmt.run()
+  }
 }
 
 async function storeError(db, data, nowIso) {

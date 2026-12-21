@@ -5,7 +5,7 @@ import { createChunkLoader, createRetryableLazy } from '../retryable-lazy.js'
 
 const loadMod = createChunkLoader(
   () => import('../image-lightbox.js'),
-  /\/image-lightbox(?:-[^/?#]+)?\.js(?:$|[?#])/i,
+  'image-lightbox',
 )
 
 const LazyImageLightbox = createRetryableLazy(loadMod, m => m.ImageLightbox)

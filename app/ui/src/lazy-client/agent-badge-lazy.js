@@ -5,7 +5,7 @@ import { createChunkLoader, createRetryableLazy } from '../retryable-lazy.js'
 
 const loadMod = createChunkLoader(
   () => import('../../../../ds-bot/src/client/agent-badge.js'),
-  /\/agent-badge(?:-[^/?#]+)?\.js(?:$|[?#])/i,
+  'agent-badge',
 )
 
 const LazyAgentBadge = createRetryableLazy(loadMod, m => m.AgentBadge)

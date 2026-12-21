@@ -832,11 +832,21 @@ async function fetchJsonWithGuard(rawUrl, { fetchImpl = globalThis.fetch, dnsLoo
   throw new Error('Could not fetch plugin registry.')
 }
 
-export function createCatalogManager({ cachePath, fetchImpl = globalThis.fetch, dnsLookup = lookup, env = process.env, allowHttp = false, now = Date.now, writable = true } = {}) {
+export function createCatalogManager({ cachePath, fetchImpl = globalThis.fetch, dnsLookup = lookup, env = process.env, allowHttp = false, now = Date.now, writable = true, bundledCatalog = BUNDLED_PLUGIN_CATALOG } = {}) {
   const isWritable = typeof writable === 'function' ? writable : () => writable !== false
+  const bundledIds = new Set(bundledCatalog.map(entry => entry.id))
   let memoryCache = null
   const inFlightLoads = new Map()
   const inFlightForcedLoads = new Map()
+
+  // Upgrades that retire bundled presets must not resurrect them from a pre-upgrade
+  // disk catalog cache (including offline restarts). User-installed plugins remain
+  // preserved independently in state.plugins.snapshots.
+  function pruneRetiredBundled(snapshot) {
+    if (!snapshot || !Array.isArray(snapshot.entries)) return snapshot
+    const entries = snapshot.entries.filter(entry => entry?.sourceId !== 'bundled' || bundledIds.has(entry.id))
+    return entries.length === snapshot.entries.length ? snapshot : { ...snapshot, entries }
+  }
 
   const waitWithSignal = (promise, signal) => {
     if (signal === undefined) return promise
@@ -856,7 +866,7 @@ export function createCatalogManager({ cachePath, fetchImpl = globalThis.fetch, 
     try {
       const text = await readFile(cachePath, 'utf8')
       const parsed = JSON.parse(text)
-      if (parsed && typeof parsed === 'object' && Array.isArray(parsed.entries)) return parsed
+      if (parsed && typeof parsed === 'object' && Array.isArray(parsed.entries)) return pruneRetiredBundled(parsed)
     } catch { /* missing or corrupt cache falls back */ }
     return null
   }
@@ -893,7 +903,7 @@ export function createCatalogManager({ cachePath, fetchImpl = globalThis.fetch, 
   }
 
   function bundledEntries() {
-    return BUNDLED_PLUGIN_CATALOG.map(entry => ({
+    return bundledCatalog.map(entry => ({
       ...entry,
       sourceId: 'bundled',
       sourceName: 'Built-in catalog',

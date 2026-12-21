@@ -36,13 +36,28 @@ function findHarnessRoot(pluginDir = PLUGIN_ROOT) {
 
 function loadAcorn(pluginDir = PLUGIN_ROOT) {
   if (cachedAcorn !== null) return cachedAcorn
+  const repoRoot = resolve(pluginDir, '..')
+  const anchors = [
+    join(pluginDir, 'package.json'),
+    join(pluginDir, 'dev', 'harness', 'package.json'),
+    join(repoRoot, 'app', 'package.json'),
+    join(PLUGIN_ROOT, 'package.json'),
+    join(PLUGIN_ROOT, 'dev', 'harness', 'package.json'),
+    join(resolve(PLUGIN_ROOT, '..'), 'app', 'package.json'),
+  ]
   const harness = findHarnessRoot(pluginDir)
-  if (!harness) {
-    throw new Error('host-cycles: could not locate acorn in DSH_HARNESS or dev/harness; run `npm run harness` first')
+  if (harness) anchors.unshift(join(harness, 'package.json'))
+  for (const anchor of anchors) {
+    if (!existsSync(anchor)) continue
+    try {
+      const req = createRequire(anchor)
+      cachedAcorn = req('acorn')
+      return cachedAcorn
+    } catch {
+      // try next anchor
+    }
   }
-  const req = createRequire(join(harness, 'package.json'))
-  cachedAcorn = req('acorn')
-  return cachedAcorn
+  throw new Error('host-cycles: could not locate acorn in DSH_HARNESS, dev/harness, or app/node_modules')
 }
 
 function isJsModuleFile(name) {
@@ -87,32 +102,59 @@ function resolveRelativeModule(fromAbs, specifier) {
   return base
 }
 
+function walkAst(node, visit) {
+  if (!node || typeof node !== 'object') return
+  visit(node)
+  for (const key of Object.keys(node)) {
+    if (key === 'loc' || key === 'start' || key === 'end') continue
+    const child = node[key]
+    if (Array.isArray(child)) {
+      for (const item of child) walkAst(item, visit)
+    } else if (child && typeof child.type === 'string') {
+      walkAst(child, visit)
+    }
+  }
+}
+
 /**
- * Extract all static relative ESM import / re-export specifiers from one JS/MJS source string.
- * Ignores bare package specifiers, `node:` builtins, comments, strings, and dynamic `import()`.
+ * Extract relative ESM import / re-export specifiers from one JS/MJS source string.
+ * When `includeDynamic` is true, also includes string-literal `import('./...')` calls.
  * @param {string} source
  * @param {string} [pluginDir]
+ * @param {{ includeDynamic?: boolean }} [options]
  * @returns {string[]}
  */
-export function extractStaticRelativeImports(source, pluginDir = PLUGIN_ROOT) {
+export function extractRelativeImports(source, pluginDir = PLUGIN_ROOT, { includeDynamic = false } = {}) {
   const acorn = loadAcorn(pluginDir)
-  const ast = acorn.parse(source, { ecmaVersion: 'latest', sourceType: 'module' })
+  const ast = acorn.parse(source, { ecmaVersion: 'latest', sourceType: 'module', allowHashBang: true })
   const specifiers = new Set()
+  const add = (spec) => {
+    if (typeof spec === 'string' && (spec.startsWith('./') || spec.startsWith('../'))) {
+      specifiers.add(spec)
+    }
+  }
   for (const node of ast.body) {
     if (
       (node.type === 'ImportDeclaration'
         || node.type === 'ExportAllDeclaration'
         || (node.type === 'ExportNamedDeclaration' && node.source !== null))
       && node.source?.type === 'Literal'
-      && typeof node.source.value === 'string'
     ) {
-      const spec = node.source.value
-      if (spec.startsWith('./') || spec.startsWith('../')) {
-        specifiers.add(spec)
-      }
+      add(node.source.value)
     }
   }
+  if (includeDynamic) {
+    walkAst(ast, (node) => {
+      if (node.type === 'ImportExpression' && node.source?.type === 'Literal') {
+        add(node.source.value)
+      }
+    })
+  }
   return [...specifiers]
+}
+
+export function extractStaticRelativeImports(source, pluginDir = PLUGIN_ROOT) {
+  return extractRelativeImports(source, pluginDir, { includeDynamic: false })
 }
 
 function normalizeAdjacency(graph) {
@@ -262,6 +304,62 @@ export function scanHostCycles(pluginDir = PLUGIN_ROOT) {
       if (!existsSync(targetAbs) || !statSync(targetAbs).isFile()) continue
       const targetRel = toPosixRelative(rootDir, targetAbs)
       // Stay inside the scanned plugin root (skip parent-dir escapes or node_modules).
+      if (targetRel.startsWith('../') || targetRel.startsWith('node_modules/') || targetRel.includes('/node_modules/')) {
+        continue
+      }
+      targets.push(targetRel)
+      if (!seen.has(targetAbs) && isJsModuleFile(targetAbs)) {
+        seen.add(targetAbs)
+        queue.push(targetAbs)
+      }
+    }
+    const uniqueTargets = [...new Set(targets)].sort((a, b) => a.localeCompare(b))
+    graph.set(rel, uniqueTargets)
+    edgeCount += uniqueTargets.length
+  }
+
+  const cycles = findCycles(graph)
+  return {
+    files: [...graph.keys()].sort((a, b) => a.localeCompare(b)),
+    edgeCount,
+    graph,
+    cycles,
+  }
+}
+
+export function scanModuleCycles({
+  roots,
+  baseDir = resolve(PLUGIN_ROOT, '..'),
+  pluginDir = PLUGIN_ROOT,
+  includeDynamic = false,
+} = {}) {
+  const rootDir = resolve(baseDir)
+  const entryFiles = []
+  for (const dir of roots ?? []) {
+    const abs = resolve(dir)
+    if (!existsSync(abs)) continue
+    if (statSync(abs).isFile()) {
+      if (isJsModuleFile(abs)) entryFiles.push(abs)
+    } else {
+      entryFiles.push(...listHostModuleFiles(abs))
+    }
+  }
+
+  const graph = new Map()
+  const queue = [...new Set(entryFiles)].sort((a, b) => a.localeCompare(b))
+  const seen = new Set(queue)
+  let edgeCount = 0
+
+  for (let i = 0; i < queue.length; i += 1) {
+    const abs = queue[i]
+    const rel = toPosixRelative(rootDir, abs)
+    const source = readFileSync(abs, 'utf8')
+    const specifiers = extractRelativeImports(source, pluginDir, { includeDynamic })
+    const targets = []
+    for (const spec of specifiers) {
+      const targetAbs = resolveRelativeModule(abs, spec)
+      if (!existsSync(targetAbs) || !statSync(targetAbs).isFile()) continue
+      const targetRel = toPosixRelative(rootDir, targetAbs)
       if (targetRel.startsWith('../') || targetRel.startsWith('node_modules/') || targetRel.includes('/node_modules/')) {
         continue
       }
