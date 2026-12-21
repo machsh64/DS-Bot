@@ -5,7 +5,7 @@
 import { createElement as h, Fragment, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import qrcode from 'qrcode-generator'
-import { IM_PLATFORMS } from '../shared/im-platforms.js'
+import { IM_PLATFORMS, editableOptionalFields } from '../shared/im-platforms.js'
 import { MARKS } from './connector-marks.js'
 import { MaskedInput } from './secret-card.js'
 import { Switch } from './bot-settings.js'
@@ -303,6 +303,25 @@ function useRun() {
   return { busy, error, run }
 }
 
+// Optional non-secret fields (Slack's wake names) can be changed on an existing
+// connection without re-entering its credentials. The draft resets whenever the
+// saved value changes, so a saved edit clears the pending state.
+function OptionalFieldEditor({ conn, field, busy, readOnly, run, actions }) {
+  const saved = String(conn.settings?.[field.key] ?? '')
+  const [draft, setDraft] = useState(saved)
+  useEffect(() => { setDraft(saved) }, [saved])
+  const changed = draft.trim() !== saved.trim()
+  const label = t(field.label)
+  const placeholder = `${field.hint ?? label}${field.optional === true ? ` · ${t('Optional')}` : ''}`
+  const save = () => {
+    if (busy || readOnly || !changed) return
+    void Promise.resolve(run(actions.imUpdate(conn.id, { fields: { [field.key]: draft.trim() } })))
+  }
+  return h(Row, { label, className: 'bt-im-field' },
+    h('input', { className: 'bt-input', 'aria-label': `${label} (${t('Optional')})`, placeholder, title: t('Optional'), spellCheck: false, autoComplete: 'off', value: draft, disabled: busy || readOnly, onChange: event => setDraft(event.target.value), onKeyDown: (event) => { if (event.key === 'Enter' && !event.nativeEvent.isComposing) save() } }),
+    changed ? h('button', { type: 'button', className: 'bt-send bt-soft-sm', disabled: busy || readOnly, onClick: save }, t('Save')) : null)
+}
+
 function DetailView({ conn, status, roster, actions, onBack }) {
   const readOnly = Boolean(roster?.readOnly)
   const shown = platformOf(conn.platform)
@@ -327,7 +346,8 @@ function DetailView({ conn, status, roster, actions, onBack }) {
         h('span', { className: 'bt-set-control' },
           state === 'error' ? h('button', { type: 'button', className: 'bt-soft bt-soft-sm', disabled: busy || readOnly, onClick: () => run(actions.imRetry(conn.id)) }, t('Try again')) : null,
           h(Switch, { on: conn.enabled, label: t('Enabled'), disabled: busy || readOnly, onChange: on => run(actions.imUpdate(conn.id, { enabled: on })) }))),
-      h(Row, { label: t('Talks to') }, h(TargetMenu, { value: conn.botId ? { botId: conn.botId } : null, roster, label: t('Talks to'), disabled: busy || readOnly, onPick: next => next?.botId && run(actions.imUpdate(conn.id, { botId: next.botId })) }))),
+      h(Row, { label: t('Talks to') }, h(TargetMenu, { value: conn.botId ? { botId: conn.botId } : null, roster, label: t('Talks to'), disabled: busy || readOnly, onPick: next => next?.botId && run(actions.imUpdate(conn.id, { botId: next.botId })) })),
+      editableOptionalFields(shown).map(field => h(OptionalFieldEditor, { key: field.key, conn, field, busy, readOnly, run, actions }))),
     conn.requests.length > 0 ? h('section', { className: 'bt-set-section' },
       h('h3', null, t('Waiting for approval')),
       h('div', { className: 'bt-set-card bt-im-attn' }, h(Requests, { conn, run, busy, actions, readOnly }))) : null,
@@ -449,6 +469,7 @@ export const IM_CSS = `
 .bt-im-form .bt-set-row{min-height:56px}
 .bt-im-control{flex:0 1 60%;min-width:0;justify-content:flex-end}
 .bt-im-field .bt-im-control>.bt-input,.bt-im-field .bt-im-control>.bt-im-secret{flex:1;min-width:0;max-width:360px}
+.bt-im-field .bt-im-control>.bt-send{flex:none}
 .bt-im-secret{margin:0}
 .bt-im-target{max-width:240px}
 .bt-im-target .bt-model-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}

@@ -52027,6 +52027,10 @@ var IM_PLATFORMS = [
   }
 ];
 var imPlatform = (id) => IM_PLATFORMS.find((platform) => platform.id === id);
+var editableOptionalFields = (platform) => {
+  const shown = typeof platform === "string" ? imPlatform(platform) : platform;
+  return (shown?.fields ?? []).filter((field) => field.secret !== true && field.optional === true && field.options === void 0);
+};
 var viaOf = (source) => {
   const rpcId = typeof source?.rpcId === "string" ? source.rpcId : "";
   if (rpcId.startsWith("im:")) return rpcId.split(":")[1];
@@ -94678,6 +94682,28 @@ function useRun() {
   };
   return { busy, error, run: run2 };
 }
+function OptionalFieldEditor({ conn, field, busy, readOnly, run: run2, actions }) {
+  const saved = String(conn.settings?.[field.key] ?? "");
+  const [draft, setDraft] = (0, import_react86.useState)(saved);
+  (0, import_react86.useEffect)(() => {
+    setDraft(saved);
+  }, [saved]);
+  const changed = draft.trim() !== saved.trim();
+  const label = t(field.label);
+  const placeholder = `${field.hint ?? label}${field.optional === true ? ` · ${t("Optional")}` : ""}`;
+  const save = () => {
+    if (busy || readOnly || !changed) return;
+    void Promise.resolve(run2(actions.imUpdate(conn.id, { fields: { [field.key]: draft.trim() } })));
+  };
+  return (0, import_react86.createElement)(
+    Row2,
+    { label, className: "bt-im-field" },
+    (0, import_react86.createElement)("input", { className: "bt-input", "aria-label": `${label} (${t("Optional")})`, placeholder, title: t("Optional"), spellCheck: false, autoComplete: "off", value: draft, disabled: busy || readOnly, onChange: (event) => setDraft(event.target.value), onKeyDown: (event) => {
+      if (event.key === "Enter" && !event.nativeEvent.isComposing) save();
+    } }),
+    changed ? (0, import_react86.createElement)("button", { type: "button", className: "bt-send bt-soft-sm", disabled: busy || readOnly, onClick: save }, t("Save")) : null
+  );
+}
 function DetailView({ conn, status, roster, actions, onBack }) {
   const readOnly = Boolean(roster?.readOnly);
   const shown = platformOf(conn.platform);
@@ -94718,7 +94744,8 @@ function DetailView({ conn, status, roster, actions, onBack }) {
           (0, import_react86.createElement)(Switch, { on: conn.enabled, label: t("Enabled"), disabled: busy || readOnly, onChange: (on2) => run2(actions.imUpdate(conn.id, { enabled: on2 })) })
         )
       ),
-      (0, import_react86.createElement)(Row2, { label: t("Talks to") }, (0, import_react86.createElement)(TargetMenu, { value: conn.botId ? { botId: conn.botId } : null, roster, label: t("Talks to"), disabled: busy || readOnly, onPick: (next) => next?.botId && run2(actions.imUpdate(conn.id, { botId: next.botId })) }))
+      (0, import_react86.createElement)(Row2, { label: t("Talks to") }, (0, import_react86.createElement)(TargetMenu, { value: conn.botId ? { botId: conn.botId } : null, roster, label: t("Talks to"), disabled: busy || readOnly, onPick: (next) => next?.botId && run2(actions.imUpdate(conn.id, { botId: next.botId })) })),
+      editableOptionalFields(shown).map((field) => (0, import_react86.createElement)(OptionalFieldEditor, { key: field.key, conn, field, busy, readOnly, run: run2, actions }))
     ),
     conn.requests.length > 0 ? (0, import_react86.createElement)(
       "section",
@@ -94898,6 +94925,7 @@ var IM_CSS = `
 .bt-im-form .bt-set-row{min-height:56px}
 .bt-im-control{flex:0 1 60%;min-width:0;justify-content:flex-end}
 .bt-im-field .bt-im-control>.bt-input,.bt-im-field .bt-im-control>.bt-im-secret{flex:1;min-width:0;max-width:360px}
+.bt-im-field .bt-im-control>.bt-send{flex:none}
 .bt-im-secret{margin:0}
 .bt-im-target{max-width:240px}
 .bt-im-target .bt-model-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}

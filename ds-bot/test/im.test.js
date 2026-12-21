@@ -17,6 +17,7 @@ import { createRuntime } from '../index.js'
 import { fakeContext } from './fake-ctx.js'
 import { capSentStore } from '../src/host/im/index.js'
 import { adapters } from '../src/host/im/platforms/index.js'
+import { IM_PLATFORMS, editableOptionalFields } from '../src/shared/im-platforms.js'
 
 // A platform adapter that records sends/edits and lets the test feed inbound
 // messages, actions and statuses. `fail` makes send throw once per call queued.
@@ -48,12 +49,15 @@ const fakeAdapter = ({ buttons = true, quote = false } = {}) => {
       sends.on('send', observe)
     }),
     async check(fields) {
+      (adapter.checked ??= []).push(fields)
       if (fields.token === 'bad-token') throw new Error('platform refused the token')
       return { account: { id: 'bot1', name: '@fakebot' } }
     },
     connect(fields, env, handlers) {
       adapter.handlers = handlers
       adapter.env = env
+      adapter.fields = fields
+      adapter.connectFields = [...(adapter.connectFields ?? []), fields]
       adapter.connects = (adapter.connects ?? 0) + 1
       handlers.onStatus({ state: 'ready', account: { id: 'bot1', name: '@fakebot' } })
       return {
@@ -6828,4 +6832,56 @@ test('slack parity: im-add saves a Slack connection without the optional wake na
     platform: 'slack', botId: 'a', fields: { appToken: 'xapp-c', botToken: 'xoxb-d', wakeNames: 'alpha, beta' },
   })
   assert.equal(s.rt.state.im.connections[named.id].settings.wakeNames, 'alpha, beta')
+})
+
+test('slack parity: an existing connection saves wake names alone, keeps its secrets and reconnects with them', async (t) => {
+  const s = await start({ platform: 'slack', adapter: fakeAdapter() })
+  t.after(s.stop)
+  const conn = await s.rt.imEndpoint('im-add', {
+    platform: 'slack', botId: 'a', fields: { appToken: 'xapp-a', botToken: 'xoxb-b', wakeNames: 'alpha' },
+  })
+  const one = s.rt.state.im.connections[conn.id]
+  const secretNames = { ...one.secrets }
+  const secretValues = Object.fromEntries(Object.entries(secretNames).map(([key, name]) => [key, s.rt.secretValue(name)]))
+  assert.deepEqual(Object.keys(secretNames).sort(), ['appToken', 'botToken'])
+  assert.equal(s.fake.connectFields.at(-1).wakeNames, 'alpha')
+  const connects = s.fake.connects
+  const stops = s.fake.stopped ?? 0
+
+  // The detail page's Save button sends only the optional non-secret field.
+  const view = await s.rt.imEndpoint('im-update', { id: conn.id, fields: { wakeNames: 'sftc, sftc-D' } })
+  assert.equal(view.settings.wakeNames, 'sftc, sftc-D')
+  const updated = s.rt.state.im.connections[conn.id]
+  assert.equal(updated.settings.wakeNames, 'sftc, sftc-D', 'the new wake names are persisted')
+  assert.deepEqual(updated.secrets, secretNames, 'a fields-only update keeps the saved secret references')
+  for (const [key, name] of Object.entries(secretNames)) {
+    assert.equal(s.rt.secretValue(name), secretValues[key], `the stored ${key} value is untouched`)
+  }
+  assert.equal(s.fake.checked.at(-1).appToken, 'xapp-a', 'the account check uses the saved App-Level Token')
+  assert.equal(s.fake.checked.at(-1).botToken, 'xoxb-b', 'the account check uses the saved Bot Token')
+  assert.equal(s.fake.checked.at(-1).wakeNames, 'sftc, sftc-D')
+  assert.equal(s.fake.stopped, stops + 1, 'the old runner is stopped before the replacement')
+  assert.equal(s.fake.connects, connects + 1, 'the runner reconnects so the adapter re-reads its fields')
+  assert.equal(s.fake.connectFields.at(-1).wakeNames, 'sftc, sftc-D', 'the replacement adapter reads the new wake names')
+  assert.equal(s.rt.imStatusView()[conn.id].state, 'ready')
+})
+
+test('im detail: only optional non-secret fields without choices are editable in place', () => {
+  const slack = IM_PLATFORMS.find(platform => platform.id === 'slack')
+  assert.deepEqual(editableOptionalFields(slack).map(field => field.key), ['wakeNames'])
+  assert.deepEqual(editableOptionalFields('slack').map(field => field.key), ['wakeNames'])
+  const mixed = { fields: [
+    { key: 'secret', label: 'Secret', secret: true, optional: true },
+    { key: 'choice', label: 'Choice', options: [['a', 'A']], optional: true },
+    { key: 'wakeNames', label: 'Wake names', optional: true },
+    { key: 'required', label: 'Required' },
+  ] }
+  assert.deepEqual(editableOptionalFields(mixed).map(field => field.key), ['wakeNames'])
+  for (const platform of IM_PLATFORMS) {
+    for (const field of editableOptionalFields(platform)) {
+      assert.equal(field.secret, undefined, `${platform.id}.${field.key}: secrets are never edited in place`)
+      assert.equal(field.optional, true)
+      assert.equal(field.options, undefined)
+    }
+  }
 })

@@ -83,6 +83,14 @@ export const IM_PLATFORMS = [
 
 export const imPlatform = id => IM_PLATFORMS.find(platform => platform.id === id)
 
+// Platform fields an existing connection can edit in place: optional, not a
+// secret (the saved credential stays untouched), and not a choice. Slack's
+// wakeNames is the first one.
+export const editableOptionalFields = (platform) => {
+  const shown = typeof platform === 'string' ? imPlatform(platform) : platform
+  return (shown?.fields ?? []).filter(field => field.secret !== true && field.optional === true && field.options === undefined)
+}
+
 // The channel a user message came in over. IM messages carry im:<platform>:<uuid> as
 // their requestId; a local API token's carry api:<keyId>:<runId>. Both name a channel
 // external to the owner's own composer, and a group ledger line keeps the tag in `via`

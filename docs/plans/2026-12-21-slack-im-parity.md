@@ -60,6 +60,8 @@ DS Bot 的 Slack 适配器原本只认两种触发：私聊消息和 `app_mentio
 
 - `ds-bot/src/shared/im-platforms.js`：Slack 新增 `{ key: 'wakeNames', label: 'Wake names', hint: 'renpc, renpc-Cheif', optional: true }`。
 - `im-add` 的必填校验与设置页 `missing` 判定跳过 `optional: true` 的字段（留空也能保存）；可选字段的占位提示带 `· Optional`。
+- **已有连接可改可选字段**：详情页（`DetailView`）为 `!field.secret && field.optional === true && !field.options` 的字段（目前只有 Slack 的 `wakeNames`）渲染一个编辑行——标签用 `t(field.label)`、输入框初值为 `conn.settings[field.key] ?? ''`、占位提示用 `field.hint` 并带可选标记；有改动时才出现 `Save` 按钮（复用已有 `Save` 文案与 `bt-send bt-soft-sm` 样式），保存只发 `actions.imUpdate(conn.id, { fields: { wakeNames } })`，不回传任何 secret。可选字段清单由共享 helper `editableOptionalFields(platform)`（`src/shared/im-platforms.js`）给出。
+- **fields-only 更新与立即生效**：宿主 `im-update` 走 `updateConnection` 的已有路径——`cleanFields(platform, body.fields, conn.settings)` 合并旧值（未给的字段保留），`checkAccount` 用 `fields` 中补上的已存 secret（`rt.secretValue(conn.secrets[key])`）做账号校验；没有 secret 变化且账号未变时只更新 `conn.settings`、`rt.save()`。`updateConnection` 结尾会 `stop(conn.id)` 停掉旧 runner，随后 `im-update` 的 `sync()` 用新的 `fieldsOf(conn)` 重新 `connect()`，因此 `wakeNames` 在保存返回时已经生效（`slack.js` 在 `connect(fields, …)` 时读取一次 `parseWakeNames(fields.wakeNames)`）。副作用是保存会重建连接，连接内存里的参与 thread 集合与 bot 限流计数随之清零（与文档「已知限制」一致）。
 - `GUIDES.slack` 更新：订阅 `app_mention`、`message.im`、`message.groups`（私有）/ `message.channels`（公开）；scopes 含 `app_mentions:read`、`chat:write`、`im:history`、`channels:history`、`groups:history`、`channels:read`、`groups:read`、`files:read`；并说明唤醒词可留空。
 - 文案在 `locales/{zh,ja,ko,es,fr,de}.js` 全部翻译，`client.js` 重建。
 
@@ -82,7 +84,7 @@ DS Bot 的 Slack 适配器原本只认两种触发：私聊消息和 `app_mentio
 - 自己发的消息靠 `user_id` 与最近一次发言学到的 bot id 识别；如果回显事件既不给 `user`、`bot_id` 又是本连接没见过的，可能认不出是自己（正常发言都会带）。
 - 频道历史上下文只在频道（非 DM）触发时附带，最多 50 条、单条 500 字符；`latest` 只限制上界，若触发消息本身不在 Slack 返回的最近 50 条内仍以返回页为准（并按 `ts >= 触发 ts` 过滤）。
 - 限流按连接计算：同一工作区里多个 DS Bot 连接各自计数。
-- `wakeNames` 是连接字段，旧连接没有它时用默认值；要自定义需在设置里保存一次该字段。
+- `wakeNames` 是连接字段，旧连接没有它时用默认值（`renpc, renpc-Cheif`）。已有连接可在 设置 → IM → 该 Slack 连接详情页的 **Wake names** 行直接修改并保存，不用重新添加连接；保存会重建连接 runner，内存里的参与 thread 集合与 bot 限流计数会清零（与上面的内存态限制一致）。
 - `conversations.history` / `conversations.info` 需要相应 scope：缺 scope 时历史上下文缺失（不阻塞消息），频道名回退为频道 id。
 - 被限流拒绝的 bot 消息不会回任何提示（静默丢弃，避免再引发一轮互发）。
 
@@ -107,3 +109,4 @@ npm run lint
 
 - 2026-12-21：首版（feat/slack-im-parity）。
 - 2026-12-21：复核返工 —— 线程归属改到 request/origin/turn 维度（同频道多 thread 交错不再串）；`conversations.history` 带 `latest` 并过滤 `ts >= 触发 ts`；上下文前缀明确 untrusted background；补 app_mention/message 双事件去重与 bot 作者 app_mention 用例；文档补 `im-unpair` 对 bot 作者不粘、`sender.id` 形式不统一等限制。
+- 2026-12-21：已有连接可在详情页改 Wake names（可选非 secret 字段行 + Save，fields-only `im-update`）；补「只带 wakeNames 的更新保留 secret、重建 runner 并让新唤醒词立即生效」与 `editableOptionalFields` 用例；此前「wakeNames 只在新加连接时填」的限制已更新。
