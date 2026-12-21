@@ -7132,3 +7132,35 @@ test('outbound failures log status and error code without the text, retry a 429 
   assert.equal(one.lastSendFailure.error, 'ratelimited')
   assert.equal(one.lastSendFailure.status, 429)
 })
+
+test('ignored and unpaired inbound messages leave no pending dedupe entry', async (t) => {
+  const s = await start()
+  t.after(s.stop)
+  const { one } = await pairedConn(s)
+  const entriesEnding = suffix => Object.entries(one.inboundDedupe ?? {}).filter(([key]) => key.endsWith(suffix))
+
+  // a) Unpaired person in a group without a mention: ignored, no journal entry.
+  await gm(s, 'u9', 'unpaired chatter', { mentioned: false, messageId: 'ign-1' })
+  assert.deepEqual(entriesEnding(':g1:ign-1'), [], 'an ignored unpaired group message leaves no pending entry')
+  assert.equal(one.requests.length, 0, 'the message was ignored without creating a request')
+
+  // b) Unpaired DM: the request prompt is sent, and the journal entry is cleaned up too.
+  await dm(s, 'u9', 'who are you', { messageId: 'ign-dm-1' })
+  assert.equal(one.requests.length, 1, 'the unpaired DM asked for access')
+  assert.equal(s.fake.sent.some(job => /connection request/.test(job.text ?? '')), true)
+  assert.deepEqual(entriesEnding(':dm-u9:ign-dm-1'), [], 'the request-issued path leaves no pending entry')
+
+  // b2) The same unpaired sender again: already requested, ignored, still no entry.
+  await dm(s, 'u9', 'hello again', { messageId: 'ign-dm-2' })
+  assert.equal(one.requests.length, 1, 'a second message from an already-requested sender is ignored')
+  assert.deepEqual(entriesEnding(':dm-u9:ign-dm-2'), [], 'the already-requested path leaves no pending entry')
+
+  // c) Paired person in a group without a mention: ignored after the pairing check.
+  await gm(s, 'u1', 'paired noise', { mentioned: false, messageId: 'ign-2' })
+  assert.deepEqual(entriesEnding(':g1:ign-2'), [], 'a paired but unmentioned group message leaves no pending entry')
+
+  // Real deliveries still reach the journal: the cleanup only hit ignored paths.
+  await dm(s, 'u1', '/start', { messageId: 'ign-real-1' })
+  await waitFor(() => Object.values(one.inboundDedupe ?? {}).some(entry => entry.state === 'done'), { label: 'a real message is marked done' })
+  assert.equal(Object.values(one.inboundDedupe).filter(entry => entry.state === 'pending').length, 0, 'no pending entry is left behind')
+})

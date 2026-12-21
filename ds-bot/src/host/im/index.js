@@ -2383,6 +2383,19 @@ export function install(rt) {
     }
   }
   const inboundRetryDelayMs = attempts => Math.min(INBOUND_RETRY_BASE_MS * 2 ** Math.max(0, attempts - 1), INBOUND_RETRY_MAX_MS)
+  // A message the pipeline ignores on purpose (unpaired chatter without a
+  // mention, an already-requested sender, a paired group message that never
+  // mentions the Bot) is not a failed attempt: take its journal entry out again
+  // so no 'pending' record lingers for 24h and eats the bounded journal. Only
+  // these deliberate early returns call this — failures keep their attempts.
+  const forgetIgnoredInbound = async (conn, inboundKey) => {
+    if (inboundKey === '') return
+    seenInboundIds.delete(inboundKey)
+    const book = conn.inboundDedupe
+    if (book === null || typeof book !== 'object' || Array.isArray(book) || !Object.hasOwn(book, inboundKey)) return
+    delete book[inboundKey]
+    await rt.save().catch(() => {})
+  }
 
   // Every platform-redelivered message enters through this funnel: dedupe by the
   // key the adapter derives from the platform's own message id, share one
@@ -2487,15 +2500,16 @@ export function install(rt) {
         conn.paired = [...(conn.paired ?? []), { id: msg.sender.id, name: msg.sender.name, at: Date.now(), bot: true }]
         await rt.save()
       } else {
-        if (msg.chat.kind === 'group' && !msg.mentioned) return
-        if (!requested(conn, msg)) return
+        if (msg.chat.kind === 'group' && !msg.mentioned) { await forgetIgnoredInbound(conn, inboundKey); return }
+        if (!requested(conn, msg)) { await forgetIgnoredInbound(conn, inboundKey); return }
         await rt.save()
         await sendText(conn, msg.chat, text('requested'))
+        await forgetIgnoredInbound(conn, inboundKey)
         return
       }
     }
     conn.chats ??= {}
-    if (msg.chat.kind === 'group' && !msg.mentioned) return
+    if (msg.chat.kind === 'group' && !msg.mentioned) { await forgetIgnoredInbound(conn, inboundKey); return }
     // The thread a message belongs to (Slack's `threadTs`) is NOT stored on the
     // channel record: several threads of one channel can be in flight, so it
     // travels with this message's request → origin → reply instead.
@@ -4105,7 +4119,7 @@ export function install(rt) {
                 phase3Committed = true
                 applyPhase3Fields()
                 for (const key of seenInboundIds) if (key.startsWith(`${conn.id}:`)) seenInboundIds.delete(key)
-                for (const key of [...inboundInFlight.keys()]) if (key.startsWith(`${conn.id}:`)) inboundInFlight.delete(key)
+                for (const key of inboundInFlight.keys()) if (key.startsWith(`${conn.id}:`)) inboundInFlight.delete(key)
                 for (const key of seenActionIds) if (key.startsWith(`${conn.id}:`)) seenActionIds.delete(key)
               },
               syncRename: true,
