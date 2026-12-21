@@ -5,6 +5,14 @@ name: Mac package (fork)
 # Slack parity branch from a fork without touching the upstream workflows.
 on:
   workflow_dispatch:
+  # The fine-grained token has no Actions:write, so a push to this branch is what starts the
+  # build here; the path filter keeps unrelated commits from packaging again.
+  push:
+    branches: [feat/slack-im-parity]
+    paths:
+      - '.github/workflows/mac-package.yml'
+      - 'app/**'
+      - 'ds-bot/**'
 
 permissions:
   contents: read
