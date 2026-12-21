@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { createRuntime } from '../index.js'
-import slack, { mentionsWake, parseWakeNames } from '../src/host/im/platforms/slack.js'
+import slack, { mentionsWake, parseHistoryLimit, parseHistoryMessageLimit, parseWakeNames } from '../src/host/im/platforms/slack.js'
 import { fakeContext } from './fake-ctx.js'
 import { fakeWsServer, rawWsServer } from './fake-ws.js'
 import { clearProxyEnv } from './proxy-fixture.js'
@@ -1292,7 +1292,7 @@ test('a channel message with a wake name triggers, a plain one stays ignored', a
   assert.equal(messages[0].text, 'hey renpc can you check the deploy')
   assert.equal(messages[0].mentioned, true, 'a wake name counts as addressing the Bot')
   assert.equal(messages[0].chat.kind, 'group')
-  assert.equal(messages[0].chat.threadTs, '20.2', 'a top-level message starts its own reply thread')
+  assert.equal(messages[0].chat.threadTs, undefined, 'default auto reply mode keeps a top-level trigger out of any thread')
   assert.equal(messages[1].chat.key, 'G1')
   assert.equal(messages[1].mentioned, true)
 })
@@ -1439,7 +1439,7 @@ test('a wake-up carries recent channel history as context and history never trig
   await until(() => messages.length === 1)
   const call = fake.calls.find(item => item.method === 'conversations.history')
   assert.equal(call.params.channel, 'C6')
-  assert.equal(call.params.limit, '50')
+  assert.equal(call.params.limit, '15', 'the default history limit is 15')
   assert.equal(call.params.latest, '60.5', 'the page stops at the triggering message')
   const context = messages[0].historyContext
   assert.ok(context.includes('[2026-') || /\[\d{4}-\d{2}-\d{2} \d{2}:\d{2} UTC\]/.test(context), 'each line carries a time')
@@ -1568,23 +1568,175 @@ test('flat reply mode keeps sends in the channel and disables thread triggers', 
   assert.equal(actions[0].chat.threadTs, undefined, 'flat mode does not carry a thread on card actions')
 })
 
-test('replyMode defaults to thread and an explicit thread mode keeps thread_ts', async (t) => {
+test('replyMode auto is the default: top-level stays flat, a thread message keeps its thread, explicit thread starts one', async (t) => {
   const fake = await fakeSlack()
   t.after(() => fake.close())
-  for (const [label, fields] of [['missing', FIELDS], ['thread', { ...FIELDS, replyMode: 'thread' }]]) {
+  for (const [label, fields] of [['missing', FIELDS], ['auto', { ...FIELDS, replyMode: 'auto' }]]) {
     const messages = []
     const before = fake.sockets.length
     const handle = slack.connect(fields, env(fake), { onMessage: msg => { messages.push(msg) }, onAction() {}, onStatus() {} })
     t.after(() => { handle.stop() })
     const ws = await until(() => fake.sockets.length > before && fake.sockets[fake.sockets.length - 1])
-    await handle.send({ key: `C12-${label}`, kind: 'group', title: 'crew', threadTs: 'T12' }, { text: 'threaded' })
-    const post = fake.calls.filter(call => call.method === 'chat.postMessage' && call.params.channel === `C12-${label}`).at(-1)
-    assert.equal(post.params.thread_ts, 'T12', `${label}: thread_ts is sent`)
-    fake.push(ws, envelope({ type: 'message', channel_type: 'channel', channel: `C12-${label}`, user: 'U2', text: 'reply without a mention', ts: '120.1', thread_ts: 'T12' }))
+    // Top-level trigger: auto sets no chat.threadTs, and send() carries no thread_ts.
+    await handle.send({ key: `C12-${label}`, kind: 'group', title: 'crew' }, { text: 'flat answer' })
+    const flatPost = fake.calls.filter(call => call.method === 'chat.postMessage' && call.params.channel === `C12-${label}`).at(-1)
+    assert.equal(Object.hasOwn(flatPost.params, 'thread_ts'), false, `${label}: no thread_ts without a thread`)
+    fake.push(ws, envelope({ type: 'message', channel_type: 'channel', channel: `C12-${label}`, user: 'U2', text: 'renpc top level', ts: '120.1' }))
     await until(() => messages.length === 1)
-    assert.equal(messages[0].chat.threadTs, 'T12', `${label}: the inbound reply keeps its thread`)
+    assert.equal(messages[0].chat.threadTs, undefined, `${label}: a top-level message does not start a thread`)
+    // A message already inside a thread keeps that thread; its answer goes back there.
+    fake.push(ws, envelope({ type: 'app_mention', channel_type: 'channel', channel: `C12-${label}`, user: 'U2', text: '<@U81> inside a thread', ts: '120.2', thread_ts: 'T12' }))
+    await until(() => messages.length === 2)
+    assert.equal(messages[1].chat.threadTs, 'T12', `${label}: a thread message keeps its thread`)
+    await handle.send(messages[1].chat, { text: 'threaded answer' })
+    const threadedPost = fake.calls.filter(call => call.method === 'chat.postMessage' && call.params.channel === `C12-${label}`).at(-1)
+    assert.equal(threadedPost.params.thread_ts, 'T12', `${label}: thread_ts is sent for a thread message`)
     handle.stop()
   }
+
+  // Explicit thread mode keeps adding event.ts threads for top-level messages.
+  const messages = []
+  const handle = slack.connect({ ...FIELDS, replyMode: 'thread' }, env(fake), { onMessage: msg => { messages.push(msg) }, onAction() {}, onStatus() {} })
+  t.after(() => { handle.stop() })
+  const before = fake.sockets.length
+  const ws = await until(() => fake.sockets.length > before && fake.sockets[fake.sockets.length - 1])
+  fake.push(ws, envelope({ type: 'message', channel_type: 'channel', channel: 'C12-thread', user: 'U2', text: 'renpc start a thread', ts: '120.9' }))
+  await until(() => messages.length === 1)
+  assert.equal(messages[0].chat.threadTs, '120.9', 'explicit thread mode starts a thread for a top-level message')
+  await handle.send(messages[0].chat, { text: 'in the new thread' })
+  const post = fake.calls.filter(call => call.method === 'chat.postMessage' && call.params.channel === 'C12-thread').at(-1)
+  assert.equal(post.params.thread_ts, '120.9')
+})
+
+test('auto reply mode keeps card actions flat on a top-level card and threaded on a card already in a thread', async (t) => {
+  const fake = await fakeSlack()
+  const actions = []
+  const handle = slack.connect({ ...FIELDS, replyMode: 'auto' }, env(fake), { onMessage: () => {}, onAction: action => { actions.push(action) }, onStatus() {} })
+  t.after(() => { handle.stop(); fake.close() })
+  const ws = await until(() => fake.sockets[0])
+  const press = (ts, message) => fake.push(ws, { envelope_id: `e-${ts}`, type: 'interactive', payload: { type: 'block_actions', channel: { id: 'C13', name: 'crew' }, user: { id: 'U2', name: 'U2' }, message, actions: [{ action_id: 'b0', value: 'q:q1:0' }] } })
+  // Top-level card: message.ts exists but no thread_ts, and auto must not treat ts as a thread root.
+  press('130.1', { ts: '130.1' })
+  await until(() => actions.length === 1)
+  assert.equal(actions[0].chat.threadTs, undefined, 'auto does not fall back to the card message ts')
+  press('130.2', { ts: '130.2', thread_ts: 'T13' })
+  await until(() => actions.length === 2)
+  assert.equal(actions[1].chat.threadTs, 'T13', 'a card already in a thread answers there')
+})
+
+test('parseHistoryLimit and parseHistoryMessageLimit fall back, clamp and accept 0 as history off', () => {
+  assert.equal(parseHistoryLimit(undefined), 15)
+  assert.equal(parseHistoryLimit(''), 15)
+  assert.equal(parseHistoryLimit('  '), 15)
+  assert.equal(parseHistoryLimit('abc'), 15)
+  assert.equal(parseHistoryLimit('-3'), 15)
+  assert.equal(parseHistoryLimit('2.5'), 15)
+  assert.equal(parseHistoryLimit('0'), 0, '0 turns the history context off')
+  assert.equal(parseHistoryLimit('8'), 8)
+  assert.equal(parseHistoryLimit('500'), 50, 'values above the cap clamp to 50')
+  assert.equal(parseHistoryMessageLimit(undefined), 500)
+  assert.equal(parseHistoryMessageLimit(''), 500)
+  assert.equal(parseHistoryMessageLimit('abc'), 500)
+  assert.equal(parseHistoryMessageLimit('0'), 500)
+  assert.equal(parseHistoryMessageLimit('-10'), 500)
+  assert.equal(parseHistoryMessageLimit('10'), 50, 'short caps clamp to 50')
+  assert.equal(parseHistoryMessageLimit('800'), 800)
+  assert.equal(parseHistoryMessageLimit('9000'), 2000, 'long caps clamp to 2000')
+})
+
+test('history defaults to 15 messages and honours historyLimit / historyMessageLimit', async (t) => {
+  const fake = await fakeSlack()
+  const many = Array.from({ length: 20 }, (_, index) => {
+    const ts = `${59 + index * 0.01}`
+    return { ts, user: 'U2', text: `line ${index} ${'x'.repeat(60)}` }
+  })
+  fake.replies['conversations.history'] = { result: { ok: true, messages: [...many].reverse() } }
+  const messages = []
+  const handle = slack.connect(FIELDS, env(fake), { onMessage: msg => { messages.push(msg) }, onAction() {}, onStatus() {} })
+  t.after(() => { handle.stop(); fake.close() })
+  const ws = await until(() => fake.sockets[0])
+  fake.push(ws, envelope({ type: 'message', channel_type: 'channel', channel: 'C14', user: 'U2', text: 'renpc default history', ts: '60.9' }))
+  await until(() => messages.length === 1)
+  let call = fake.calls.filter(item => item.method === 'conversations.history').at(-1)
+  assert.equal(call.params.limit, '15')
+  const lines = messages[0].historyContext.split('\n')
+  assert.equal(lines.length, 15, 'at most 15 history lines are injected even if Slack returns more')
+  assert.ok(lines.at(-1).includes('line 19'), 'the most recent 15 messages are kept')
+  assert.ok(!lines.some(line => line.includes('line 0 ')), 'the oldest messages are dropped')
+
+  // Custom limit and per-message length; the trigger itself stays excluded.
+  const custom = slack.connect({ ...FIELDS, historyLimit: '5', historyMessageLimit: '50' }, env(fake), { onMessage: msg => { messages.push(msg) }, onAction() {}, onStatus() {} })
+  t.after(() => { custom.stop() })
+  const before = fake.sockets.length
+  const ws2 = await until(() => fake.sockets.length > before && fake.sockets[fake.sockets.length - 1])
+  fake.push(ws2, envelope({ type: 'message', channel_type: 'channel', channel: 'C14', user: 'U2', text: 'renpc custom history', ts: '61.5' }))
+  await until(() => messages.length === 2)
+  call = fake.calls.filter(item => item.method === 'conversations.history').at(-1)
+  assert.equal(call.params.limit, '5')
+  const customLines = messages[1].historyContext.split('\n')
+  assert.equal(customLines.length, 5)
+  assert.ok(customLines.every(line => !line.includes('renpc custom history')), 'the triggering message is excluded')
+  assert.ok(customLines.every(line => line.match(/user U2: .*…$/)), 'each history line is clipped to 50 characters with an ellipsis')
+  for (const line of customLines) assert.ok(line.split('user U2: ')[1].length <= 51, '50 characters plus the ellipsis at most')
+
+  // 0 turns history off completely: no API call and no context part.
+  const callsBefore = fake.calls.filter(item => item.method === 'conversations.history').length
+  const off = slack.connect({ ...FIELDS, historyLimit: '0' }, env(fake), { onMessage: msg => { messages.push(msg) }, onAction() {}, onStatus() {} })
+  t.after(() => { off.stop() })
+  const beforeOff = fake.sockets.length
+  const ws3 = await until(() => fake.sockets.length > beforeOff && fake.sockets[fake.sockets.length - 1])
+  fake.push(ws3, envelope({ type: 'message', channel_type: 'channel', channel: 'C14', user: 'U2', text: 'renpc no history', ts: '62.5' }))
+  await until(() => messages.length === 3)
+  assert.equal(messages[2].historyContext, undefined)
+  assert.equal(fake.calls.filter(item => item.method === 'conversations.history').length, callsBefore, 'historyLimit 0 makes no history call')
+
+  // Invalid values fall back to 15 / 500 instead of asking Slack for nonsense.
+  const bogus = slack.connect({ ...FIELDS, historyLimit: 'lots', historyMessageLimit: '-1' }, env(fake), { onMessage: msg => { messages.push(msg) }, onAction() {}, onStatus() {} })
+  t.after(() => { bogus.stop() })
+  const beforeBogus = fake.sockets.length
+  const ws4 = await until(() => fake.sockets.length > beforeBogus && fake.sockets[fake.sockets.length - 1])
+  fake.push(ws4, envelope({ type: 'message', channel_type: 'channel', channel: 'C14', user: 'U2', text: 'renpc bogus history', ts: '63.5' }))
+  await until(() => messages.length === 4)
+  call = fake.calls.filter(item => item.method === 'conversations.history').at(-1)
+  assert.equal(call.params.limit, '15')
+  assert.ok(messages[3].historyContext.split('\n').every(line => line.split('user U2: ')[1].length <= 501), 'invalid message limits fall back to 500')
+})
+
+test('a failed delivery releases the Slack ts for a backed-off retry, and a success stays deduplicated', async (t) => {
+  const realNow = Date.now
+  let now = realNow()
+  Date.now = () => now
+  t.after(() => { Date.now = realNow })
+  const fake = await fakeSlack()
+  const seen = []
+  let fail = true
+  const handle = slack.connect(FIELDS, env(fake), {
+    onMessage: async (msg) => {
+      seen.push(msg.messageId)
+      if (fail) { fail = false; throw new Error('host rejected the first attempt') }
+    },
+    onAction() {}, onStatus() {},
+  })
+  t.after(() => { handle.stop(); fake.close() })
+  const ws = await until(() => fake.sockets[0])
+  const event = () => envelope({ type: 'message', channel_type: 'channel', channel: 'C15', user: 'U2', text: 'renpc retry me', ts: '150.1' })
+  fake.push(ws, event())
+  await until(() => seen.length === 1)
+  await new Promise(done => setTimeout(done, 80))
+  assert.deepEqual(seen, ['150.1'], 'the failed attempt reached the host once')
+  // Immediate redelivery is held back by the adapter's 5s backoff.
+  fake.push(ws, event())
+  await new Promise(done => setTimeout(done, 120))
+  assert.deepEqual(seen, ['150.1'], 'a redelivery inside the backoff window is not forwarded')
+  now += 5_001
+  fake.push(ws, event())
+  await until(() => seen.length === 2)
+  assert.equal(seen[1], '150.1')
+  // After success the same ts is deduplicated again: neither the duplicate event
+  // nor a later redelivery reaches the host.
+  fake.push(ws, event())
+  await new Promise(done => setTimeout(done, 120))
+  assert.deepEqual(seen, ['150.1', '150.1'])
 })
 
 // ---- Settings → IM client views (rendered with the stateful React harness) ----
@@ -1623,7 +1775,7 @@ const buttonWithText = (tree, label) => findNode(tree, node => node.type === 'bu
 const fieldRow = (tree, label) => findNode(tree, node => node.type === 'div' && /bt-im-field/.test(node.props?.className ?? '') && textOf(node.children?.[0]) === label)
 const flushRendered = async (rounds = 4) => { for (let i = 0; i < rounds; i += 1) await Promise.resolve() }
 
-const SLACK_ROSTER = (settings) => ({
+const SLACK_ROSTER = (settings, connExtra = {}) => ({
   readOnly: false,
   bots: [{ id: 'a', name: 'Chief' }],
   rooms: [],
@@ -1633,6 +1785,7 @@ const SLACK_ROSTER = (settings) => ({
       id: 'im-1', platform: 'slack', botId: 'a', account: { id: 'U81', name: '@sftc' },
       settings: { wakeNames: 'sftc, sftc-D', ...settings },
       secrets: ['appToken', 'botToken'], enabled: true, paired: [], requests: [], chats: {},
+      ...connExtra,
     }],
   },
   imStatus: { 'im-1': { state: 'ready' } },
@@ -1655,9 +1808,22 @@ test('the IM detail page edits wake names and reply mode, and the add form expla
   const render = roster => harness.render(harness.React.createElement(ImPage, { roster, actions }))
 
   // Open the existing Slack connection from the list.
-  let tree = render(SLACK_ROSTER({ replyMode: 'thread' }))
+  let tree = render(SLACK_ROSTER({ replyMode: 'auto' }))
   findNode(tree, node => node.type === 'button' && /bt-im-bot/.test(node.props?.className ?? '')).props.onClick()
-  tree = render(SLACK_ROSTER({ replyMode: 'thread' }))
+  tree = render(SLACK_ROSTER({ replyMode: 'auto' }))
+
+  // The detail page shows the last outbound failure (short code + time) without
+  // hiding the connection status error the header already reports.
+  const failing = SLACK_ROSTER(
+    { replyMode: 'auto' },
+    { lastSendFailure: { at: Date.UTC(2026, 11, 21, 8, 0), error: 'channel_not_found', status: 200, channel: 'C1' } },
+  )
+  failing.imStatus['im-1'] = { state: 'error', error: 'Slack socket failed' }
+  tree = render(failing)
+  assert.match(textOf(tree), /Last send failure/)
+  assert.match(textOf(tree), /channel_not_found \(HTTP 200\)/, 'the last send failure shows its error code and HTTP status, not a whole response')
+  assert.match(textOf(tree), /Could not connect: Slack socket failed/, 'the connection status error is still shown alongside it')
+  tree = render(SLACK_ROSTER({ replyMode: 'auto' }))
 
   const wakeInput = findNode(tree, node => node.type === 'input' && node.props?.['aria-label'] === 'Wake names (Optional)')
   assert.ok(wakeInput, 'an existing connection has a Wake names input')
@@ -1669,15 +1835,18 @@ test('the IM detail page edits wake names and reply mode, and the add form expla
   assert.ok(replyRow, 'an existing connection has a Reply mode row')
   const replyGroup = findAll(replyRow, node => node.props?.role === 'group' && node.props?.['aria-label'] === 'Reply mode')[0]
   assert.ok(replyGroup, 'Reply mode uses the Segmented control')
+  const autoButton = findAll(replyGroup, node => node.type === 'button' && textOf(node) === 'Auto')[0]
   const threadButton = findAll(replyGroup, node => node.type === 'button' && textOf(node) === 'Thread')[0]
   const flatButton = findAll(replyGroup, node => node.type === 'button' && textOf(node) === 'Flat')[0]
-  assert.equal(threadButton.props['aria-pressed'], true, 'the saved thread mode is selected')
+  assert.ok(autoButton && threadButton && flatButton, 'Reply mode offers Auto, Thread and Flat')
+  assert.equal(autoButton.props['aria-pressed'], true, 'the saved auto mode is selected')
+  assert.equal(threadButton.props['aria-pressed'], false)
   assert.equal(flatButton.props['aria-pressed'], false)
   assert.equal(buttonWithText(tree, 'Save'), undefined, 'nothing to save before a change')
 
   // Pick Flat: Save appears only on the changed row; saving sends only replyMode.
   flatButton.props.onClick()
-  tree = render(SLACK_ROSTER({ replyMode: 'thread' }))
+  tree = render(SLACK_ROSTER({ replyMode: 'auto' }))
   const saveIn = label => findAll(fieldRow(tree, label), node => node.type === 'button' && textOf(node) === 'Save')
   assert.equal(saveIn('Reply mode').length, 1, 'the changed Reply mode row offers Save')
   assert.equal(saveIn('Wake names').length, 0, 'an unchanged row has no Save')
@@ -1701,15 +1870,32 @@ test('the IM detail page edits wake names and reply mode, and the add form expla
   tree = render(SLACK_ROSTER({ replyMode: 'flat', wakeNames: 'renpc, renpc-Cheif' }))
   assert.equal(buttonWithText(tree, 'Save'), undefined)
 
+  // History limits are editable on the existing connection too.
+  const historyInput = findNode(tree, node => node.type === 'input' && node.props?.['aria-label'] === 'History limit (Optional)')
+  assert.ok(historyInput, 'an existing connection has a History limit input')
+  assert.match(historyInput.props.placeholder, /Leave empty for 15; 0 turns history off; at most 50/)
+  historyInput.props.onChange({ target: { value: '8' } })
+  tree = render(SLACK_ROSTER({ replyMode: 'flat', wakeNames: 'renpc, renpc-Cheif' }))
+  saveIn('History limit')[0].props.onClick()
+  await flushRendered()
+  assert.deepEqual(updates.at(-1), { id: 'im-1', patch: { fields: { historyLimit: '8' } } })
+  tree = render(SLACK_ROSTER({ replyMode: 'flat', wakeNames: 'renpc, renpc-Cheif', historyLimit: '8' }))
+  assert.equal(buttonWithText(tree, 'Save'), undefined)
+  const messageInput = findNode(tree, node => node.type === 'input' && node.props?.['aria-label'] === 'History message length (Optional)')
+  assert.ok(messageInput, 'an existing connection has a History message length input')
+  assert.match(messageInput.props.placeholder, /Leave empty for 500; 50-2000 characters/)
+
   // The add form shows the same empty-field meaning and the Reply mode control.
   harness.unmount()
-  tree = render(SLACK_ROSTER({ replyMode: 'thread' }))
+  tree = render(SLACK_ROSTER({ replyMode: 'auto' }))
   findNode(tree, node => node.type === 'button' && /bt-app-btn/.test(node.props?.className ?? '')).props.onClick()
-  tree = render(SLACK_ROSTER({ replyMode: 'thread' }))
+  tree = render(SLACK_ROSTER({ replyMode: 'auto' }))
   const guideText = textOf(tree)
   assert.match(guideText, /leave the field empty to answer only to @mentions/)
-  assert.match(guideText, /Reply mode: Thread answers inside the message thread; Flat answers directly in the channel\./)
+  assert.match(guideText, /Reply mode: Auto answers in the channel, or in the thread when the message is already in one; Thread always replies in a thread; Flat always replies in the channel\./)
   const addWake = findNode(tree, node => node.type === 'input' && node.props?.['aria-label'] === 'Wake names (Optional)')
   assert.match(addWake.props.placeholder, /Leave empty: wake names off, @mentions still work/, 'the add form placeholder says an empty field turns wake names off')
-  assert.ok(findNode(tree, node => node.props?.role === 'group' && node.props?.['aria-label'] === 'Reply mode'), 'the add form offers Reply mode')
+  const addReplyGroup = findNode(tree, node => node.props?.role === 'group' && node.props?.['aria-label'] === 'Reply mode')
+  assert.ok(addReplyGroup, 'the add form offers Reply mode')
+  assert.deepEqual(findAll(addReplyGroup, node => node.type === 'button').map(textOf), ['Auto', 'Thread', 'Flat'])
 })

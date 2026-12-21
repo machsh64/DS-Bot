@@ -13,7 +13,7 @@ import { Segmented, stepMenuFocus } from './motion.js'
 import { BotAvatar } from './mark.js'
 import { Caret, useAnchoredMenu } from './model-menu.js'
 import { CheckIcon, ChatsIcon, ChevronLeftIcon, ChevronRightIcon } from './icons.js'
-import { hostText, t } from './i18n.js'
+import { dateLocale, hostText, t } from './i18n.js'
 
 // Brand marks where Simple Icons has one; the others get a plain monogram tile.
 const BRAND = { telegram: 'telegram', weixin: 'wechat', qq: 'qq', discord: 'discord', slack: 'slack' }
@@ -61,7 +61,7 @@ const GUIDES = {
       'Add the scopes app_mentions:read, chat:write, im:history, channels:history, groups:history, channels:read, groups:read and files:read, and subscribe to app_mention, message.im, message.groups (private channels) and message.channels (public channels).',
       'Install the app to the workspace and paste both tokens.',
       'Wake names are optional: leave the field empty to answer only to @mentions, or give your own comma-separated names.',
-      'Reply mode: Thread answers inside the message thread; Flat answers directly in the channel.',
+      'Reply mode: Auto answers in the channel, or in the thread when the message is already in one; Thread always replies in a thread; Flat always replies in the channel.',
     ],
   },
 }
@@ -232,13 +232,12 @@ function QrLogin({ actions, platform, botId, onDone }) {
 }
 
 // Placeholder for a plain field: its example shape (when it has one), that it is
-// optional, and — for optional non-secret text fields such as Slack's wake names
-// — what leaving it empty means: the wake-name channel is off, an @mention still
-// wakes the Bot.
+// optional, and — for fields that carry an `emptyNote` (Slack's wake names and
+// history limits) — what leaving it empty means.
 function fieldPlaceholder(field, label) {
   const parts = [field.hint ?? label]
   if (field.optional === true) parts.push(t('Optional'))
-  if (field.optional === true && field.secret !== true && field.options === undefined) parts.push(t('Leave empty: wake names off, @mentions still work'))
+  if (field.optional === true && field.secret !== true && field.options === undefined && typeof field.emptyNote === 'string') parts.push(t(field.emptyNote))
   return parts.join(' · ')
 }
 
@@ -356,6 +355,11 @@ function DetailView({ conn, status, roster, actions, onBack }) {
     void run(task())
   }
   const chats = Object.entries(conn.chats ?? {})
+  const failedSend = conn.lastSendFailure
+  const failedAt = failedSend === undefined || failedSend === null ? '' : (() => {
+    const date = new Date(failedSend.at)
+    return Number.isFinite(date.getTime()) ? date.toLocaleString(dateLocale(), { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : ''
+  })()
   return h(Subview, { title: t(conn.account?.name ?? shown.name), onBack },
     error ? h('div', { className: 'bt-im-banner', role: 'alert' }, hostText(error)) : null,
     h('div', { className: 'bt-set-card' },
@@ -368,7 +372,9 @@ function DetailView({ conn, status, roster, actions, onBack }) {
           state === 'error' ? h('button', { type: 'button', className: 'bt-soft bt-soft-sm', disabled: busy || readOnly, onClick: () => run(actions.imRetry(conn.id)) }, t('Try again')) : null,
           h(Switch, { on: conn.enabled, label: t('Enabled'), disabled: busy || readOnly, onChange: on => run(actions.imUpdate(conn.id, { enabled: on })) }))),
       h(Row, { label: t('Talks to') }, h(TargetMenu, { value: conn.botId ? { botId: conn.botId } : null, roster, label: t('Talks to'), disabled: busy || readOnly, onPick: next => next?.botId && run(actions.imUpdate(conn.id, { botId: next.botId })) })),
-      editableOptionalFields(shown).map(field => h(OptionalFieldEditor, { key: field.key, conn, field, busy, readOnly, run, actions }))),
+      editableOptionalFields(shown).map(field => h(OptionalFieldEditor, { key: field.key, conn, field, busy, readOnly, run, actions })),
+      failedSend ? h(Row, { label: t('Last send failure') },
+        h('span', { className: 'bt-im-send-failure', role: 'status' }, `${failedSend.error}${failedSend.status !== undefined ? ` (HTTP ${failedSend.status})` : ''}${failedAt !== '' ? ` · ${failedAt}` : ''}`)) : null),
     conn.requests.length > 0 ? h('section', { className: 'bt-set-section' },
       h('h3', null, t('Waiting for approval')),
       h('div', { className: 'bt-set-card bt-im-attn' }, h(Requests, { conn, run, busy, actions, readOnly }))) : null,
@@ -491,6 +497,7 @@ export const IM_CSS = `
 .bt-im-control{flex:0 1 60%;min-width:0;justify-content:flex-end}
 .bt-im-field .bt-im-control>.bt-input,.bt-im-field .bt-im-control>.bt-im-secret{flex:1;min-width:0;max-width:360px}
 .bt-im-field .bt-im-control>.bt-send{flex:none}
+.bt-im-send-failure{font-size:12px;line-height:16px;color:var(--bt-danger);overflow-wrap:anywhere}
 .bt-im-secret{margin:0}
 .bt-im-target{max-width:240px}
 .bt-im-target .bt-model-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}

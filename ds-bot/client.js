@@ -432,11 +432,17 @@ var init_zh = __esm({
       "Add the scopes app_mentions:read, chat:write, im:history, channels:history, groups:history, channels:read, groups:read and files:read, and subscribe to app_mention, message.im, message.groups (private channels) and message.channels (public channels).": "添加 app_mentions:read、chat:write、im:history、channels:history、groups:history、channels:read、groups:read、files:read 权限，订阅 app_mention、message.im、message.groups（私有频道）和 message.channels（公开频道）事件。",
       "Install the app to the workspace and paste both tokens.": "把应用安装到工作区，粘贴两个 token。",
       "Wake names are optional: leave the field empty to answer only to @mentions, or give your own comma-separated names.": "唤醒词为可选项：留空则只在被 @ 时响应，也可以填写自己的唤醒词，用逗号分隔。",
-      "Reply mode: Thread answers inside the message thread; Flat answers directly in the channel.": "回复方式：线程（Thread）在消息线程里回复；平铺（Flat）直接在频道里回复。",
+      "Reply mode: Auto answers in the channel, or in the thread when the message is already in one; Thread always replies in a thread; Flat always replies in the channel.": "回复方式：自动（Auto）在频道里回复，原消息已在 thread 里时回到该 thread；线程（Thread）始终在线程里回复；平铺（Flat）始终在频道里回复。",
       "Wake names": "唤醒词",
       "Reply mode": "回复方式",
+      "Auto": "自动",
       "Thread": "线程",
       "Leave empty: wake names off, @mentions still work": "留空：关闭唤醒词，仍响应 @ 提及",
+      "History limit": "历史上限",
+      "History message length": "历史单条长度",
+      "Leave empty for 15; 0 turns history off; at most 50": "留空为 15；0 表示关闭历史；最多 50",
+      "Leave empty for 500; 50-2000 characters": "留空为 500；50-2000 字符",
+      "Last send failure": "最近发送失败",
       "Talks to": "对话对象",
       "Bound to": "绑定到",
       "Not bound": "未绑定",
@@ -4836,11 +4842,17 @@ var init_ja = __esm({
       "Add the scopes app_mentions:read, chat:write, im:history, channels:history, groups:history, channels:read, groups:read and files:read, and subscribe to app_mention, message.im, message.groups (private channels) and message.channels (public channels).": "app_mentions:read、chat:write、im:history、channels:history、groups:history、channels:read、groups:read、files:read のスコープを追加し、app_mention、message.im、message.groups（プライベートチャンネル）、message.channels（パブリックチャンネル）を購読します。",
       "Install the app to the workspace and paste both tokens.": "アプリをワークスペースにインストールし、両方のトークンを貼り付けます。",
       "Wake names are optional: leave the field empty to answer only to @mentions, or give your own comma-separated names.": "呼び名は任意です。空欄なら @ メンション時のみ反応し、カンマ区切りで独自の名前を指定できます。",
-      "Reply mode: Thread answers inside the message thread; Flat answers directly in the channel.": "返信モード：スレッド（Thread）はメッセージのスレッド内で返信し、フラット（Flat）はチャンネルに直接返信します。",
+      "Reply mode: Auto answers in the channel, or in the thread when the message is already in one; Thread always replies in a thread; Flat always replies in the channel.": "返信モード：自動（Auto）はチャンネルに返信し、メッセージがすでにスレッド内にある場合はそのスレッドに返信します。スレッド（Thread）は常にスレッド内で、フラット（Flat）は常にチャンネルに返信します。",
       "Wake names": "呼び名",
       "Reply mode": "返信モード",
+      "Auto": "自動",
       "Thread": "スレッド",
       "Leave empty: wake names off, @mentions still work": "空欄：呼び名をオフ（@ メンションには引き続き反応）",
+      "History limit": "履歴件数",
+      "History message length": "履歴メッセージ長",
+      "Leave empty for 15; 0 turns history off; at most 50": "空欄なら 15、0 で履歴オフ、最大 50",
+      "Leave empty for 500; 50-2000 characters": "空欄なら 500、50〜2000 文字",
+      "Last send failure": "直近の送信失敗",
       "Talks to": "会話先",
       "Bound to": "バインド先",
       "Not bound": "未バインド",
@@ -9498,11 +9510,17 @@ var init_ko = __esm({
       "Add the scopes app_mentions:read, chat:write, im:history, channels:history, groups:history, channels:read, groups:read and files:read, and subscribe to app_mention, message.im, message.groups (private channels) and message.channels (public channels).": "app_mentions:read, chat:write, im:history, channels:history, groups:history, channels:read, groups:read, files:read 범위를 추가하고 app_mention, message.im, message.groups(비공개 채널), message.channels(공개 채널) 이벤트를 구독하세요.",
       "Install the app to the workspace and paste both tokens.": "워크스페이스에 앱을 설치하고 두 토큰을 모두 붙여넣습니다.",
       "Wake names are optional: leave the field empty to answer only to @mentions, or give your own comma-separated names.": "호출 이름은 선택 사항입니다. 비워 두면 @멘션에만 응답하고, 쉼표로 구분해 원하는 이름을 지정할 수 있습니다.",
-      "Reply mode: Thread answers inside the message thread; Flat answers directly in the channel.": "답장 모드: 스레드(Thread)는 메시지 스레드 안에서 답장하고, 플랫(Flat)은 채널에 바로 답장합니다.",
+      "Reply mode: Auto answers in the channel, or in the thread when the message is already in one; Thread always replies in a thread; Flat always replies in the channel.": "답장 모드: 자동(Auto)은 채널에 답장하고 메시지가 이미 스레드 안에 있으면 그 스레드에 답장합니다. 스레드(Thread)는 항상 스레드 안에서, 플랫(Flat)은 항상 채널에 답장합니다.",
       "Wake names": "호출 이름",
       "Reply mode": "답장 모드",
+      "Auto": "자동",
       "Thread": "스레드",
       "Leave empty: wake names off, @mentions still work": "비워 두기: 호출 이름 끄기, @멘션에는 계속 응답",
+      "History limit": "기록 개수",
+      "History message length": "기록 메시지 길이",
+      "Leave empty for 15; 0 turns history off; at most 50": "비워 두면 15, 0이면 기록 끄기, 최대 50",
+      "Leave empty for 500; 50-2000 characters": "비워 두면 500, 50-2000자",
+      "Last send failure": "최근 전송 실패",
       "Talks to": "대화 상대",
       "Bound to": "연결 대상",
       "Not bound": "연결 안 됨",
@@ -14203,11 +14221,17 @@ var init_es = __esm({
       "Add the scopes app_mentions:read, chat:write, im:history, channels:history, groups:history, channels:read, groups:read and files:read, and subscribe to app_mention, message.im, message.groups (private channels) and message.channels (public channels).": "Añade los permisos app_mentions:read, chat:write, im:history, channels:history, groups:history, channels:read, groups:read y files:read, y suscríbete a app_mention, message.im, message.groups (canales privados) y message.channels (canales públicos).",
       "Install the app to the workspace and paste both tokens.": "Instala la aplicación en el espacio de trabajo y pega ambos tokens.",
       "Wake names are optional: leave the field empty to answer only to @mentions, or give your own comma-separated names.": "Los nombres de activación son opcionales: déjalo vacío para responder solo a @menciones, o indica tus propios nombres separados por comas.",
-      "Reply mode: Thread answers inside the message thread; Flat answers directly in the channel.": "Modo de respuesta: Hilo (Thread) responde dentro del hilo del mensaje; Plano (Flat) responde directamente en el canal.",
+      "Reply mode: Auto answers in the channel, or in the thread when the message is already in one; Thread always replies in a thread; Flat always replies in the channel.": "Modo de respuesta: Automático (Auto) responde en el canal, o en el hilo cuando el mensaje ya está en uno; Hilo (Thread) responde siempre en un hilo; Plano (Flat) responde siempre en el canal.",
       "Wake names": "Nombres de activación",
       "Reply mode": "Modo de respuesta",
+      "Auto": "Automático",
       "Thread": "Hilo",
       "Leave empty: wake names off, @mentions still work": "Déjalo vacío: nombres de activación desactivados, las @menciones siguen funcionando",
+      "History limit": "Límite de historial",
+      "History message length": "Longitud de mensaje del historial",
+      "Leave empty for 15; 0 turns history off; at most 50": "Déjalo vacío para 15; 0 desactiva el historial; máximo 50",
+      "Leave empty for 500; 50-2000 characters": "Déjalo vacío para 500; 50-2000 caracteres",
+      "Last send failure": "Último fallo de envío",
       "Talks to": "Habla con",
       "Bound to": "Vinculado a",
       "Not bound": "Sin vincular",
@@ -18906,11 +18930,17 @@ var init_fr = __esm({
       "Add the scopes app_mentions:read, chat:write, im:history, channels:history, groups:history, channels:read, groups:read and files:read, and subscribe to app_mention, message.im, message.groups (private channels) and message.channels (public channels).": "Ajoutez les autorisations app_mentions:read, chat:write, im:history, channels:history, groups:history, channels:read, groups:read et files:read, et abonnez-vous à app_mention, message.im, message.groups (canaux privés) et message.channels (canaux publics).",
       "Install the app to the workspace and paste both tokens.": "Installez l’application dans l’espace de travail et collez les deux jetons.",
       "Wake names are optional: leave the field empty to answer only to @mentions, or give your own comma-separated names.": "Les noms d’activation sont facultatifs : laissez le champ vide pour ne répondre qu’aux @mentions, ou indiquez vos propres noms séparés par des virgules.",
-      "Reply mode: Thread answers inside the message thread; Flat answers directly in the channel.": "Mode de réponse : Fil (Thread) répond dans le fil du message ; Plat (Flat) répond directement dans le canal.",
+      "Reply mode: Auto answers in the channel, or in the thread when the message is already in one; Thread always replies in a thread; Flat always replies in the channel.": "Mode de réponse : Auto répond dans le canal, ou dans le fil lorsque le message s’y trouve déjà ; Fil (Thread) répond toujours dans un fil ; Plat (Flat) répond toujours dans le canal.",
       "Wake names": "Noms d’activation",
       "Reply mode": "Mode de réponse",
+      "Auto": "Auto",
       "Thread": "Fil",
       "Leave empty: wake names off, @mentions still work": "Laisser vide : noms d’activation désactivés, les @mentions fonctionnent toujours",
+      "History limit": "Limite d’historique",
+      "History message length": "Longueur des messages de l’historique",
+      "Leave empty for 15; 0 turns history off; at most 50": "Laisser vide pour 15 ; 0 désactive l’historique ; maximum 50",
+      "Leave empty for 500; 50-2000 characters": "Laisser vide pour 500 ; 50 à 2000 caractères",
+      "Last send failure": "Dernier échec d’envoi",
       "Talks to": "Discute avec",
       "Bound to": "Lié à",
       "Not bound": "Non lié",
@@ -23568,11 +23598,17 @@ var init_de = __esm({
       "Add the scopes app_mentions:read, chat:write, im:history, channels:history, groups:history, channels:read, groups:read and files:read, and subscribe to app_mention, message.im, message.groups (private channels) and message.channels (public channels).": "Füge die Scopes app_mentions:read, chat:write, im:history, channels:history, groups:history, channels:read, groups:read und files:read hinzu und abonniere app_mention, message.im, message.groups (private Kanäle) und message.channels (öffentliche Kanäle).",
       "Install the app to the workspace and paste both tokens.": "Installiere die App im Workspace und füge beide Tokens ein.",
       "Wake names are optional: leave the field empty to answer only to @mentions, or give your own comma-separated names.": "Wecknamen sind optional: Leer lassen, um nur auf @Erwähnungen zu reagieren, oder eigene Namen durch Kommas getrennt angeben.",
-      "Reply mode: Thread answers inside the message thread; Flat answers directly in the channel.": "Antwortmodus: Thread antwortet im Nachrichten-Thread; Flach (Flat) antwortet direkt im Kanal.",
+      "Reply mode: Auto answers in the channel, or in the thread when the message is already in one; Thread always replies in a thread; Flat always replies in the channel.": "Antwortmodus: Automatisch (Auto) antwortet im Kanal oder im Thread, wenn die Nachricht bereits in einem ist; Thread antwortet immer in einem Thread; Flach (Flat) antwortet immer im Kanal.",
       "Wake names": "Wecknamen",
       "Reply mode": "Antwortmodus",
+      "Auto": "Automatisch",
       "Thread": "Thread",
       "Leave empty: wake names off, @mentions still work": "Leer lassen: Wecknamen aus, @Erwähnungen funktionieren weiterhin",
+      "History limit": "Verlaufslimit",
+      "History message length": "Nachrichtenlänge im Verlauf",
+      "Leave empty for 15; 0 turns history off; at most 50": "Leer lassen für 15; 0 schaltet den Verlauf aus; höchstens 50",
+      "Leave empty for 500; 50-2000 characters": "Leer lassen für 500; 50-2000 Zeichen",
+      "Last send failure": "Letzter Sendefehler",
       "Talks to": "Spricht mit",
       "Bound to": "Gebunden an",
       "Not bound": "Nicht gebunden",
@@ -52044,8 +52080,10 @@ var IM_PLATFORMS = [
     fields: [
       { key: "appToken", label: "App-Level Token", secret: true, hint: "xapp-" },
       { key: "botToken", label: "Bot Token", secret: true, hint: "xoxb-" },
-      { key: "wakeNames", label: "Wake names", hint: "renpc, renpc-Cheif", optional: true },
-      { key: "replyMode", label: "Reply mode", options: [["thread", "Thread"], ["flat", "Flat"]], optional: true }
+      { key: "wakeNames", label: "Wake names", hint: "renpc, renpc-Cheif", optional: true, emptyNote: "Leave empty: wake names off, @mentions still work" },
+      { key: "replyMode", label: "Reply mode", options: [["auto", "Auto"], ["thread", "Thread"], ["flat", "Flat"]], optional: true },
+      { key: "historyLimit", label: "History limit", hint: "15", optional: true, emptyNote: "Leave empty for 15; 0 turns history off; at most 50" },
+      { key: "historyMessageLimit", label: "History message length", hint: "500", optional: true, emptyNote: "Leave empty for 500; 50-2000 characters" }
     ],
     buttons: true,
     groups: true
@@ -94399,7 +94437,7 @@ var GUIDES = {
       "Add the scopes app_mentions:read, chat:write, im:history, channels:history, groups:history, channels:read, groups:read and files:read, and subscribe to app_mention, message.im, message.groups (private channels) and message.channels (public channels).",
       "Install the app to the workspace and paste both tokens.",
       "Wake names are optional: leave the field empty to answer only to @mentions, or give your own comma-separated names.",
-      "Reply mode: Thread answers inside the message thread; Flat answers directly in the channel."
+      "Reply mode: Auto answers in the channel, or in the thread when the message is already in one; Thread always replies in a thread; Flat always replies in the channel."
     ]
   }
 };
@@ -94615,7 +94653,7 @@ function QrLogin({ actions, platform, botId, onDone }) {
 function fieldPlaceholder(field, label) {
   const parts = [field.hint ?? label];
   if (field.optional === true) parts.push(t("Optional"));
-  if (field.optional === true && field.secret !== true && field.options === void 0) parts.push(t("Leave empty: wake names off, @mentions still work"));
+  if (field.optional === true && field.secret !== true && field.options === void 0 && typeof field.emptyNote === "string") parts.push(t(field.emptyNote));
   return parts.join(" · ");
 }
 function AddView({ platform, roster, actions, onBack }) {
@@ -94759,6 +94797,11 @@ function DetailView({ conn, status, roster, actions, onBack }) {
     void run2(task());
   };
   const chats = Object.entries(conn.chats ?? {});
+  const failedSend = conn.lastSendFailure;
+  const failedAt = failedSend === void 0 || failedSend === null ? "" : (() => {
+    const date = new Date(failedSend.at);
+    return Number.isFinite(date.getTime()) ? date.toLocaleString(dateLocale(), { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }) : "";
+  })();
   return (0, import_react86.createElement)(
     Subview2,
     { title: t(conn.account?.name ?? shown.name), onBack },
@@ -94784,7 +94827,12 @@ function DetailView({ conn, status, roster, actions, onBack }) {
         )
       ),
       (0, import_react86.createElement)(Row2, { label: t("Talks to") }, (0, import_react86.createElement)(TargetMenu, { value: conn.botId ? { botId: conn.botId } : null, roster, label: t("Talks to"), disabled: busy || readOnly, onPick: (next) => next?.botId && run2(actions.imUpdate(conn.id, { botId: next.botId })) })),
-      editableOptionalFields(shown).map((field) => (0, import_react86.createElement)(OptionalFieldEditor, { key: field.key, conn, field, busy, readOnly, run: run2, actions }))
+      editableOptionalFields(shown).map((field) => (0, import_react86.createElement)(OptionalFieldEditor, { key: field.key, conn, field, busy, readOnly, run: run2, actions })),
+      failedSend ? (0, import_react86.createElement)(
+        Row2,
+        { label: t("Last send failure") },
+        (0, import_react86.createElement)("span", { className: "bt-im-send-failure", role: "status" }, `${failedSend.error}${failedSend.status !== void 0 ? ` (HTTP ${failedSend.status})` : ""}${failedAt !== "" ? ` · ${failedAt}` : ""}`)
+      ) : null
     ),
     conn.requests.length > 0 ? (0, import_react86.createElement)(
       "section",
@@ -94965,6 +95013,7 @@ var IM_CSS = `
 .bt-im-control{flex:0 1 60%;min-width:0;justify-content:flex-end}
 .bt-im-field .bt-im-control>.bt-input,.bt-im-field .bt-im-control>.bt-im-secret{flex:1;min-width:0;max-width:360px}
 .bt-im-field .bt-im-control>.bt-send{flex:none}
+.bt-im-send-failure{font-size:12px;line-height:16px;color:var(--bt-danger);overflow-wrap:anywhere}
 .bt-im-secret{margin:0}
 .bt-im-target{max-width:240px}
 .bt-im-target .bt-model-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}

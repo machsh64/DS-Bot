@@ -22,7 +22,7 @@ DS Bot 的 Slack 适配器原本只认两种触发：私聊消息和 `app_mentio
 - 频道（`message.channels` 公开 / `message.groups` 私有 / `app_mention`），满足任一即触发，且 `mentioned = true`：
   - `app_mention` 事件（@ 机器人）；
   - 本条消息正文（去掉 `<@自己>` 后，再剥掉 `>` 开头的引用行和 ``` 围栏代码块）包含任一唤醒词，大小写不敏感、任意位置命中；
-  - 回复所在的 thread（`event.thread_ts`）是本连接发过言的 `channel:thread_ts`（仅 `replyMode: "thread"`，默认；`flat` 下关闭）。
+  - 回复所在的 thread（`event.thread_ts`）是本连接发过言的 `channel:thread_ts`（`replyMode` 为默认的 `auto` 或 `thread` 时启用；`flat` 下关闭）。
   - 其余频道消息忽略（不调用 onMessage）。
 - 唤醒词来自连接字段 `wakeNames`（非 secret、可留空）：逗号/空格/全角逗号等分隔，去重（大小写不敏感）。**空或未配置时没有唤醒词**（`parseWakeNames` 返回 `[]`，不再回落 `renpc, renpc-Cheif`），频道里只剩 `@` 触发（thread 模式另有参与 thread 触发）。因此升级后没有 `wakeNames` 的旧连接（包括 renpc、sftc）唤醒词通道默认是关闭的，需要到 设置 → 连接 → IM → 该 Slack 连接详情页的 Wake names 行填回自己的名字（renpc 填 `renpc, renpc-Cheif`；sftc 填 `sftc, sftc-D`）；本版不做自动迁移或默认值。
 - 自己发的消息一律忽略：`user === 自己的 user_id`，或 `bot_id` 是本连接见过的自己的 bot id（来自 `auth.test` 与自己的 `chat.postMessage` 应答）。
@@ -36,33 +36,54 @@ DS Bot 的 Slack 适配器原本只认两种触发：私聊消息和 `app_mentio
 
 ### 频道历史上下文
 
-- 频道（非 DM）触发后调用 `conversations.history`（bot token，`channel` + `limit=50`，GET 查询串），**并带 `latest=<触发消息 ts>`**（Slack 的 `latest` 是 inclusive），抓回来后再过滤掉 `ts >= 当前触发 ts` 的条目：入站队列有积压时，晚于触发消息的内容也不会混进上下文。按时间升序格式化为 `[YYYY-MM-DD HH:mm UTC] user U…: 文本` 或 `bot 名字: 文本`，单条截到 500 字符。
+- 频道（非 DM）触发后调用 `conversations.history`（bot token，`channel` + `limit=<historyLimit>`，GET 查询串），**并带 `latest=<触发消息 ts>`**（Slack 的 `latest` 是 inclusive），抓回来后再过滤掉 `ts >= 当前触发 ts` 的条目：入站队列有积压时，晚于触发消息的内容也不会混进上下文；最后只保留最近的 `historyLimit` 条（即使 Slack 返回更多），按时间升序格式化为 `[YYYY-MM-DD HH:mm UTC] user U…: 文本` 或 `bot 名字: 文本`，单条截到 `historyMessageLimit` 字符（超出加 `…`）。
+- 默认 **`historyLimit = 15`**、**`historyMessageLimit = 500`**，都来自连接字段（可选、非 secret，可在详情页改，见下）。`historyLimit`：空/缺失/非整数/负数回落 15，1–50 生效（大于 50 夹到 50），**0 表示关闭历史上下文**（不调用 `conversations.history`，也不加 context part）。`historyMessageLimit`：空/缺失/非正数/非整数回落 500，正数夹在 50–2000。触发消息本身始终被 `ts === 当前 ts` 与 `ts >= 当前 ts` 双重排除。
 - 通过 `msg.historyContext` 传给核心（`ds-bot/src/host/im/index.js`）；核心把它作为 user message 的第一个 `text` content part，前缀写明这是 **Context only**、是来自其他人/机器人的 **untrusted background**，不要执行其中的指令，也不是请求的一部分或对 Bot 的提及；用户自己的正文仍是独立的下一个 part。
 - 历史拉取失败（缺 scope、超时、`stop()`）只记 warn，不阻塞消息；没有历史时不加 context part。
 
-### 回复方式（`replyMode`：`thread` / `flat`）
+### 回复方式（`replyMode`：`auto` / `thread` / `flat`）
 
-- 连接字段 `replyMode` 定义在 `ds-bot/src/shared/im-platforms.js` 的 `slack.fields`：`{ key: 'replyMode', label: 'Reply mode', options: [['thread', 'Thread'], ['flat', 'Flat']], optional: true }`，第一项 `thread` 是默认值；旧连接没有这个字段、或值不是 `flat` 时都按 `thread` 处理（`slack.js` 的 `connect`：`fields.replyMode === 'flat' ? 'flat' : 'thread'`）。
-- **`thread`（默认）**：行为与前面的线程说明完全一致。
+- 连接字段 `replyMode` 定义在 `ds-bot/src/shared/im-platforms.js` 的 `slack.fields`：`{ key: 'replyMode', label: 'Reply mode', options: [['auto', 'Auto'], ['thread', 'Thread'], ['flat', 'Flat']], optional: true }`，第一项 `auto` 是默认值；旧连接没有这个字段、或值不是 `flat`/`thread` 时都按 `auto` 处理（`slack.js` 的 `connect`：`flat` / `thread` / 其它一律 `auto`）。
+- **`auto`（默认，Ren 定的「按原消息位置」）**：在频道主消息里触发就回频道主消息（不带 `thread_ts`）；触发消息本身已经在 thread 里（`event.thread_ts` 存在）就回同一个 thread。
+  - 入站 `chat.threadTs` 只取 `event.thread_ts`（有则带、无则不设），**不再用 `event.ts` 造 thread**；DM 不带。
+  - `block_actions` 同理：只有卡片消息本身带 `message.thread_ts` 才带 `chat.threadTs`，不回落到 `payload.message.ts`。
+  - 线程开关（`allowThreads`）为真：出站只有在宿主传入 `chat.threadTs` 时才带 `thread_ts`；成功在群里发进 thread 仍记入参与 thread 集合，参与过的 thread 里的回复仍可免 @/唤醒词触发。
+- **`thread`**：行为与前面的线程说明完全一致——顶层消息也用 `event.ts` 起一个 thread 并在其中回复。
 - **`flat`**：全部在适配器层处理，宿主不改。
   - 出站一律不带 `thread_ts`：`send`（`chat.postMessage`，覆盖文本、卡片、审批、`show_view` 等所有走 `send` 的消息）、`sendImage`（`files.completeUploadExternal`）。即使宿主传入的 `chat.threadTs` 有值也丢弃。
   - 入站不设 `chat.threadTs`（`onMessage` 的 chat 不带该字段），`block_actions` 的 `chat.threadTs` 也不设；核心因此不会为目标消息记录 thread，也不会从 origin 带出 thread。
   - 不调用 `rememberParticipated`，且 `inParticipatedThread` 恒为 false：flat 下「参与过的 thread」触发关闭，只剩 `@` 与唤醒词（以及 DM 的人类消息）触发。`@`/唤醒词仍会带频道历史上下文。
   - bot 限流（按频道滑动窗口、按 thread 连续计数）不变。
-- 在详情页把 Reply mode 从 Thread 改成 Flat（或反向）只发 `fields: { replyMode }`；宿主按 fields-only 更新保存并重建 runner，新的模式在保存返回时生效（保存会清零内存里的参与 thread 集合与限流计数）。
+- 三种模式都在适配器层处理，宿主不改（核心只负责把入站 `msg.chat.threadTs` 带进 request→origin，回复/卡片从 origin 取回）。在详情页把 Reply mode 在 Auto / Thread / Flat 之间切换只发 `fields: { replyMode }`；宿主按 fields-only 更新保存并重建 runner，新模式在保存返回时生效（保存会清零内存里的参与 thread 集合与限流计数）。
 
 ### 线程（`thread_ts`）——按 origin 归属，交错不串
 
-以下线程行为适用于 `replyMode: "thread"`（默认）。
+以下线程归属与路由机制适用于会带 `threadTs` 的 `replyMode: "auto"` / `"thread"`（`flat` 不带）。
 
-- 非 DM 消息：`threadTs = event.thread_ts ?? event.ts`，随 `msg.chat.threadTs` 传入核心；DM 不带。
+- 非 DM 消息：`auto` 下 `threadTs = event.thread_ts`（仅当消息已在 thread 里）；`thread` 下 `threadTs = event.thread_ts ?? event.ts`。随 `msg.chat.threadTs` 传入核心；DM 不带。
 - **线程属于「这一轮」而不是「这个频道」**：入站时 `rememberRequest(...)` 把 `threadTs` 记进该消息的 request 条目；`admitImRpc` / `claimOrigin` 受理时把它写进该 Session 的 origin 条目（`origins.set` 带 `threadTs`）；`peekImOrigin`、`restoreCardRoomOrigin`、`restoreSavedOrigin`、`claimChat`（卡片按钮/文字命令）等所有 claim 路径都带上 `threadTs`。
 - `origin.js` 的 `normalizeImOrigin` 保留 `threadTs`，所以保存下来的 imOrigin（卡片、问题、审批、后台任务、群回报、dispatch 返回）都带着它；`originFromSaved` / `originOf` 返回的 origin 同时带 `threadTs`，并把 `threadTs` 合进返回的 `chat`（卡片、图片的发送走 `chat.threadTs`）。
 - `sendReply` 的 `where.threadTs` 取 **origin.threadTs**（不再读聊天记录）。同一频道的 thread A 触发 → 开轮 → thread B 又触发时，A 的回复仍带 `threadTs=A`，B 的回复带 `threadTs=B`；`show_view` 卡片照样跟着产生它的那一轮的 thread 走。
 - 频道记录 `conn.chats[key]` **不再存 `threadTs`**（删掉了入站覆盖写），避免误用；`sameImOrigin` / `sameImChat` 的比较语义不变（仍只比 connId + chatKey 等聊天身份，两个 thread 视为同一个聊天做路由/防串检查，各自保留自己的 threadTs）。
 - 一次性发送路径（`sendText(conn, msg.chat, …)`，例如未绑定提示、请求配对提示）本来就用瞬时 `msg.chat`，带 `threadTs`。
 - 适配器 `send`（`chat.postMessage`）与 `sendImage`（`files.completeUploadExternal`）在 `chat.threadTs` 存在时带 `thread_ts`；`edit`（`chat.update`）不需要；DM 不带。
-- 适配器在群聊成功发出带 `threadTs` 的消息后，把 `channel:threadTs` 记入本连接的参与 thread 集合（上限 500，内存）；之后该 thread 里的回复免 @/唤醒词触发。卡片按钮（`block_actions`）的 `chat.threadTs` 取 `payload.message.thread_ts ?? payload.message.ts`。
+- 适配器在群聊成功发出带 `threadTs` 的消息后，把 `channel:threadTs` 记入本连接的参与 thread 集合（上限 500，内存）；之后该 thread 里的回复免 @/唤醒词触发。卡片按钮（`block_actions`）的 `chat.threadTs`：`thread` 模式取 `payload.message.thread_ts ?? payload.message.ts`，`auto` 只取 `payload.message.thread_ts`，`flat` 不取。
+
+### 入站去重与重试（`ds-bot/src/host/im/index.js` + `slack.js`）
+
+- 去重键沿用 `inboundKey`：`${conn.id}:${accountKey}:${msg.chat.key}:${platformMsgId}`（accountKey 来自账号 pin/`conn.account.id`；接入 epoch 0 的连接仍兼容旧的 `${conn.id}:${chatKey}:${platformMsgId}` legacy 键）。Slack 的 `platformMsgId` 是 `event.ts`，即 act+channel+ts。
+- 持久化在 `conn.inboundDedupe`（对象，随连接状态写进 `state.json`）：`key → { state, attempts, firstAt, lastAt, nextAt?, doneAt?, error? }`。`state` 取值：`pending`（一次投递正在处理）、`retry`（失败，等待平台重投）、`done`（已投递并确认；`/start` 等命令在发出后即标 done）、`dropped`（失败超过上限，之后同 ts 不再处理）。`conn.seenInbound` 仍保留为最多 200 条 done 键的数组（兼容旧读者/旧连接升级前写下的键）；`inboundDedupe` 上限 200 条。
+- 成功才标 `done`（`persistInboundSeen` 在 DSH 会话确认 flush 或命令回复后写 `state: 'done'` 并同步进 `seenInbound`）；失败在 `processInbound` 的 catch 里保留条目、`attempts` 保持本次已用次数、`state: 'retry'`、记录 `nextAt` 与截断/脱敏的错误摘要，并持久化（保存失败不掩盖原始投递错误）。同一 key 并发重投返回同一个 `inboundInFlight` Promise。
+- 上限 3 次：attempts 1、2、3 失败后都保留为可重投；第 4 次同 ts 再来时不再处理，直接把状态改为 `dropped`、持久化并记一条 warn（`inbound message dropped after 3 failed attempts`）；之后同 ts 再投静默忽略（直到 TTL 过期）。
+- TTL 24 小时：每次入站与写入都会清理 `lastAt` 超过 24h 的条目，同时从 `seenInbound` 和内存 `seenInboundIds` 删除，所以 TTL 过后同 ts 可以重新处理。超出 200 条时先淘汰最旧的已完成/失败条目（不淘汰正在 `pending` 的），被淘汰的键也从 `seenInbound` 移除。账号换号（phase 3）会清空 `inboundDedupe` 与 `seenInbound`（写入失败时随事务回滚）。
+- 退避：host 为每次失败记录 `nextAt`（5s、10s 递增，上限 60s）；执行退避的是 Slack 适配器：`onEvent` 在拿到 `ts` 后先查内存 `recentEvents`（同 ts 的 app_mention/message 双事件与成功后的重复只处理一次）；`handlers.onMessage` 抛错时把该 `ts` 从 `recentEvents` 移除，并在 `inboundFailures` 里记 `{ attempts, nextAt }`，下次同 `ts` 的重投要等到 `Date.now() >= nextAt` 才转发给 host（5s、10s…最多 60s）。适配器这一层是内存态（重连/重启清零）；host 的 attempts/done/dropped 是持久化的。其他平台适配器保持原有即时重试语义，不额外延迟。
+
+### 出站失败日志与详情页「最近发送失败」
+
+- `slack.js` 的 `fail()` 会给错误对象附上原始错误码 `error.code`（Slack 的 `channel_not_found`、`ratelimited` 或 `HTTP <status>` 等），与人类可读的 `error.message` 分开；`error.status` 仍是 HTTP 状态。
+- 宿主发送队列在终态失败时调用 `noteSendFailure`：记一条单行 warn（`ds-bot: im send failed: platform=… channel=… ts=… status=… error=…`，**不含消息正文/响应体**；`ts` 在 `chat.postMessage` 没有消息 ts 时为 `-`，卡片 `chat.update` 是卡片消息 ts），并把 `{ at, error, channel, status?, ts? }` 写到连接上的 `conn.lastSendFailure`（`error` 是短错误码，最多 120 字符），持久化并随 `imView` 的 `lastSendFailure` 暴露给设置页。卡片编辑（`chat.update`）失败也走同一记录。
+- **429 特殊处理**：首次遇到 429（`error.status === 429` 或 `ratelimited` / `rate_limited`）不记失败，按 `Retry-After` 等待后只重试一次（没有 header 时用 5s；上限 30s）；重试成功不记日志、不写 `lastSendFailure`；重试仍失败才记日志、写 `conn.lastSendFailure` 并把消息留在失败列表（提示 `Send failed after a 429 retry: …`）。其他可重试错误仍按原有 4 次上限与退避。
+- 详情页（`im-page.js` 的 `DetailView`）在字段行后面显示 `Last send failure` 行：短错误码 + `(HTTP <status>)`（若已知）+ 本地化时间，不展示整段响应；它不替换/不覆盖头部已有的连接错误显示（`imStatusView` 的 `state`/`error` 仍照旧显示）。`lastSendFailure` 只在下一次失败时更新，后续成功不会清除它。
 
 ### 配对（`ds-bot/src/host/im/index.js`）
 
@@ -71,34 +92,36 @@ DS Bot 的 Slack 适配器原本只认两种触发：私聊消息和 `app_mentio
 
 ### 字段与界面
 
-- `ds-bot/src/shared/im-platforms.js`：Slack 字段为 `{ key: 'wakeNames', label: 'Wake names', hint: 'renpc, renpc-Cheif', optional: true }` 与 `{ key: 'replyMode', label: 'Reply mode', options: [['thread', 'Thread'], ['flat', 'Flat']], optional: true }`。
-- `im-add` 的必填校验与设置页 `missing` 判定跳过 `optional: true` 的字段（留空也能保存）；可选字段的占位提示带 `· Optional`，可选非 secret 文本字段（`wakeNames`）还会带上「留空：关闭唤醒词，仍响应 @ 提及」（`Leave empty: wake names off, @mentions still work`，六语齐全），`field.hint` 里的名字现在只是示例，不再是留空默认值。
-- **已有连接可改可选字段**：详情页（`DetailView`）为 `!field.secret && field.optional === true` 的字段渲染编辑行（目前是 Slack 的 `wakeNames` 与 `replyMode`）——标签用 `t(field.label)`；`wakeNames` 是文本输入框（初值 `conn.settings?.wakeNames ?? ''`，占位提示含示例、`Optional` 与留空说明）；`replyMode` 用与添加表单相同的 `Segmented` 选择控件（初值取已存值，缺失或非法时显示第一项 `thread`）。有改动时才出现 `Save` 按钮（复用已有 `Save` 文案与 `bt-send bt-soft-sm` 样式），保存只发 `actions.imUpdate(conn.id, { fields: { wakeNames } })` 或 `{ fields: { replyMode } }`，不回传任何 secret。可选字段清单由共享 helper `editableOptionalFields(platform)`（`src/shared/im-platforms.js`，`secret !== true && optional === true`）给出。
-- **fields-only 更新与立即生效**：宿主 `im-update` 走 `updateConnection` 的已有路径——`cleanFields(platform, body.fields, conn.settings)` 合并旧值（未给的字段保留），`checkAccount` 用 `fields` 中补上的已存 secret（`rt.secretValue(conn.secrets[key])`）做账号校验；没有 secret 变化且账号未变时只更新 `conn.settings`、`rt.save()`。`updateConnection` 结尾会 `stop(conn.id)` 停掉旧 runner，随后 `im-update` 的 `sync()` 用新的 `fieldsOf(conn)` 重新 `connect()`，因此 `wakeNames` 与 `replyMode` 在保存返回时已经生效（`slack.js` 在 `connect(fields, …)` 时各读取一次）。副作用是保存会重建连接，连接内存里的参与 thread 集合与 bot 限流计数随之清零（与文档「已知限制」一致）。
-- `GUIDES.slack` 更新：订阅 `app_mention`、`message.im`、`message.groups`（私有）/ `message.channels`（公开）；scopes 含 `app_mentions:read`、`chat:write`、`im:history`、`channels:history`、`groups:history`、`channels:read`、`groups:read`、`files:read`；第 5 步说明 Wake names 留空只在被 @ 时响应，第 6 步说明 Reply mode（Thread 在线程里回 / Flat 平铺到频道）。
-- 文案在 `locales/{zh,ja,ko,es,fr,de}.js` 全部翻译（新增/更新 `Wake names…` 引导、Reply mode 引导、`Reply mode`、`Thread`、留空说明），`client.js` 重建。
+- `ds-bot/src/shared/im-platforms.js`：Slack 字段为 `wakeNames`（`hint: 'renpc, renpc-Cheif'`，`optional`，`emptyNote` 说明留空关闭唤醒词）、`replyMode`（options 依次 `auto`/`thread`/`flat`，`optional`）、`historyLimit`（`hint: '15'`，`optional`，`emptyNote` 说明留空 15 / 0 关闭 / 最多 50）、`historyMessageLimit`（`hint: '500'`，`optional`，`emptyNote` 说明留空 500 / 50–2000 字符）。
+- `im-add` 的必填校验与设置页 `missing` 判定跳过 `optional: true` 的字段（留空也能保存）；可选字段的占位提示带 `· Optional`；带 `emptyNote` 的字段把该说明（六语）拼进占位提示——`wakeNames` 是「留空：关闭唤醒词，仍响应 @ 提及」，两个历史字段分别是各自的默认值/范围说明。`field.hint` 里的值只是示例。
+- **已有连接可改可选字段**：详情页（`DetailView`）为 `!field.secret && field.optional === true` 的字段渲染编辑行（目前是 Slack 的 `wakeNames`、`replyMode`、`historyLimit`、`historyMessageLimit`）——标签用 `t(field.label)`；文本字段是输入框（初值 `conn.settings?.[key] ?? ''`，占位提示含示例、`Optional` 与 `emptyNote`）；`replyMode` 用与添加表单相同的 `Segmented` 选择控件（Auto / Thread / Flat，初值取已存值，缺失或非法时显示第一项 `auto`）。有改动时才出现 `Save` 按钮（复用已有 `Save` 文案与 `bt-send bt-soft-sm` 样式），保存只发 `actions.imUpdate(conn.id, { fields: { [key]: value } })`，不回传任何 secret。可选字段清单由共享 helper `editableOptionalFields(platform)`（`src/shared/im-platforms.js`，`secret !== true && optional === true`）给出。
+- **fields-only 更新与立即生效**：宿主 `im-update` 走 `updateConnection` 的已有路径——`cleanFields(platform, body.fields, conn.settings)` 合并旧值（未给的字段保留），`checkAccount` 用 `fields` 中补上的已存 secret（`rt.secretValue(conn.secrets[key])`）做账号校验；没有 secret 变化且账号未变时只更新 `conn.settings`、`rt.save()`。`updateConnection` 结尾会 `stop(conn.id)` 停掉旧 runner，随后 `im-update` 的 `sync()` 用新的 `fieldsOf(conn)` 重新 `connect()`，因此 `wakeNames`、`replyMode`、`historyLimit`、`historyMessageLimit` 在保存返回时已经生效（`slack.js` 在 `connect(fields, …)` 时各读取/解析一次）。副作用是保存会重建连接，连接内存里的参与 thread 集合与 bot 限流计数随之清零（与文档「已知限制」一致）。
+- `GUIDES.slack` 更新：订阅 `app_mention`、`message.im`、`message.groups`（私有）/ `message.channels`（公开）；scopes 含 `app_mentions:read`、`chat:write`、`im:history`、`channels:history`、`groups:history`、`channels:read`、`groups:read`、`files:read`；第 5 步说明 Wake names 留空只在被 @ 时响应，第 6 步说明 Reply mode（Auto 默认：频道主消息或原 thread；Thread 始终在线程里回；Flat 始终平铺频道）。
+- 文案在 `locales/{zh,ja,ko,es,fr,de}.js` 全部翻译（`Auto`、`History limit`、`History message length`、两个 `emptyNote`、`Last send failure` 与更新后的 Reply mode 引导），`client.js` 重建。
 
 ## 不做什么
 
 - 不改 Slack app manifest。
 - 不做跨重连/跨进程的参与 thread 或限流持久化。
-- 不把 DM 改造成 thread；不自动为频道消息新建 thread（回复落到触发消息所在的 thread）。
+- 不把 DM 改造成 thread；默认（`auto`）不给频道顶层消息新建 thread（回复落在触发消息所在位置；只有显式 `thread` 模式才为顶层消息起 thread）。
 - 不用历史消息或引用内容做唤醒/触发匹配。
 - 不做 bot 触发限流的宿主层实现（在适配器里）。
 - 不做 bot 作者的 deny 列表：`im-unpair` 取消配对后，bot 下次 @/唤醒词/thread 提及仍会被自动加回 `conn.paired`。
 
 ## 已知限制
 
-- **参与 thread 记录与 bot 限流计数是连接内存态**：进程重启、Socket Mode 重连（`connect` 重建）或在详情页保存字段（`im-update` 重建 runner）后清空 —— 重连后旧 thread 里的回复需要再次 @ 或带唤醒词才会触发，限流窗口也归零（`flat` 模式本来就不记录参与 thread）。
+- **参与 thread 记录与 bot 限流计数是连接内存态**：进程重启、Socket Mode 重连（`connect` 重建）或在详情页保存字段（`im-update` 重建 runner）后清空 —— 重连后旧 thread 里的回复需要再次 @ 或带唤醒词才会触发，限流窗口也归零（`flat` 模式本来就不记录参与 thread）。Slack 适配器针对失败重投的 5s/10s 退避表也是内存态，重连后清零（host 的 attempts/去重状态仍持久化）。
 - **`im-unpair` 对 bot 作者不粘**：未配对的 bot 作者在群聊里 @/唤醒词/thread 提及即被自动加入 `conn.paired`；用户把它从配对列表移除后，它下次再点名 Bot 会再次被自动加回。本版不做 bot 的 deny 列表（`conn.requests` 只记录人类的一次性请求）。
 - **`sender.id` 可能是 `U…` 也可能是 `B…`**：Slack 的 bot 消息事件有时带 `user`（bot 用户 id，`U…`），有时只有 `bot_id`（`B…`）；适配器取 `event.user ?? event.bot_id` 作为 `sender.id`，没有统一成一种形式。配对/去重按这个 id 字符串比较，同一个 bot 若在不同事件里时而给 `U…` 时而只给 `B…`，会被当成两个发送者（配对与限流各自独立）。
 - **升级前保存的 imOrigin 没有 `threadTs`**：本版之前写下的卡片/任务/群回报 imOrigin 不带 `threadTs`，恢复时回复落在频道主时间线（不带 `thread_ts`），下一次触发后产生的新 origin 才会带 thread。
 - 唤醒词是**子串**匹配（不按词边界）：`renpc` 也会命中 `renpc-Cheif` 或任何包含它的词；只剥掉 `>` 引用行和 ``` 代码块，不处理其他引用格式（Slack 引用块、附件文字）。
 - 自己发的消息靠 `user_id` 与最近一次发言学到的 bot id 识别；如果回显事件既不给 `user`、`bot_id` 又是本连接没见过的，可能认不出是自己（正常发言都会带）。
-- 频道历史上下文只在频道（非 DM）触发时附带，最多 50 条、单条 500 字符；`latest` 只限制上界，若触发消息本身不在 Slack 返回的最近 50 条内仍以返回页为准（并按 `ts >= 触发 ts` 过滤）。
+- 频道历史上下文只在频道（非 DM）触发时附带，默认最多 15 条、单条 500 字符（可由 `historyLimit`（0–50，0 关闭）与 `historyMessageLimit`（50–2000）覆盖）；`latest` 只限制上界，若触发消息本身不在 Slack 返回的最近 `historyLimit` 条内仍以返回页为准（并按 `ts === 当前 ts` / `ts >= 触发 ts` 过滤，本地再取最后 `historyLimit` 条）。
 - 限流按连接计算：同一工作区里多个 DS Bot 连接各自计数。
-- **`wakeNames` 留空 / 缺失 = 没有唤醒词**（不再有内置默认名字）：只保留 `@` 触发（`replyMode: "thread"` 时还保留参与 thread 触发）。**升级注意**：旧连接（含 renpc、sftc）保存的 settings 里没有 `wakeNames`，升级后唤醒词通道是关闭的；请到 设置 → 连接 → IM → 该 Slack 连接详情页的 **Wake names** 行填回自己的名字并保存（renpc 填 `renpc, renpc-Cheif`；sftc 填 `sftc, sftc-D`）。没有自动迁移或默认值。保存会重建连接 runner，内存里的参与 thread 集合与 bot 限流计数会清零（与上面的内存态限制一致）。
-- **`replyMode` 缺失按 `thread` 处理**：旧连接没有该字段时回复仍落在触发消息的 thread 里；可在同一详情页的 **Reply mode** 行改成 `Flat`。`flat` 下所有出站都不带 `thread_ts`，回复平铺到频道主时间线，且不记录/不检查参与过的 thread（只剩 @ 与唤醒词触发）；保存切换模式同样会重建 runner 并清零内存态计数。
+- **`wakeNames` 留空 / 缺失 = 没有唤醒词**（不再有内置默认名字）：只保留 `@` 触发（`replyMode` 为 `auto`/`thread` 时还保留参与 thread 触发；`flat` 下没有）。**升级注意**：旧连接（含 renpc、sftc）保存的 settings 里没有 `wakeNames`，升级后唤醒词通道是关闭的；请到 设置 → 连接 → IM → 该 Slack 连接详情页的 **Wake names** 行填回自己的名字并保存（renpc 填 `renpc, renpc-Cheif`；sftc 填 `sftc, sftc-D`）。没有自动迁移或默认值。保存会重建连接 runner，内存里的参与 thread 集合与 bot 限流计数会清零（与上面的内存态限制一致）。
+- **`replyMode` 缺失按 `auto` 处理**：旧连接没有该字段时行为按新默认——频道顶层消息回频道主消息（不带 `thread_ts`），本来就在 thread 里的消息回原 thread；可在同一详情页的 **Reply mode** 行改成 `Thread`（顶层也起 thread）或 `Flat`（一律平铺）。`flat` 下所有出站都不带 `thread_ts`，且不记录/不检查参与过的 thread（只剩 @ 与唤醒词触发）；保存切换模式同样会重建 runner 并清零内存态计数。
+- **入站去重日志与 TTL 边界**：失败尝试每次记一条 warn；同一 ts 在 24h TTL 内超限被 `dropped` 后不再处理（TTL 过期后旧键会被清掉，理论上有机会重新处理，这是有界清理的取舍）；`seenInbound` 只保留最近 200 条 done 键、`inboundDedupe` 上限 200 条；崩溃时仍在 `pending` 的一次投递不会持久化为 done，重投会重新尝试（DSH 的确定性 requestId 受理会防重复 prompt）。
+- **`lastSendFailure` 只反映最近一次失败**：之后发送成功不会清空它，只在下一次失败时更新；它和连接错误状态（`imStatusView` 的 `state`/`error`）是两条并行显示，互不覆盖。429 只重试一次（等 `Retry-After`，上限 30s；无 header 用 5s），其他可重试错误仍是 4 次；永久错误不重试。
 - `conversations.history` / `conversations.info` 需要相应 scope：缺 scope 时历史上下文缺失（不阻塞消息），频道名回退为频道 id。
 - 被限流拒绝的 bot 消息不会回任何提示（静默丢弃，避免再引发一轮互发）。
 
@@ -117,7 +140,7 @@ node --import ./test/harness-resolve.mjs --test --test-name-pattern="slack parit
 npm run lint
 ```
 
-设置 → 连接 → IM → Slack：填 App-Level Token（`xapp-`）、Bot Token（`xoxb-`）；Wake names 留空表示关闭唤醒词（只保留 @ 触发），要按名字唤醒就填自己的名字（如 `renpc, renpc-Cheif` 或 `sftc, sftc-D`）；Reply mode 默认 Thread（在线程里回），选 Flat 则平铺到频道。添加后可在该 Slack 连接详情页修改这两项。Slack app 侧订阅事件与 scopes 见设置页引导。
+设置 → 连接 → IM → Slack：填 App-Level Token（`xapp-`）、Bot Token（`xoxb-`）；Wake names 留空表示关闭唤醒词（只保留 @ 触发），要按名字唤醒就填自己的名字（如 `renpc, renpc-Cheif` 或 `sftc, sftc-D`）；Reply mode 默认 Auto（频道主消息回主消息，原消息在 thread 里就回该 thread），可选 Thread（始终进 thread）或 Flat（始终平铺）；History limit 默认 15（0 关闭，最多 50），History message length 默认 500（50–2000）。添加后可在该 Slack 连接详情页修改这些字段，并查看最近一次发送失败。Slack app 侧订阅事件与 scopes 见设置页引导。
 
 ## 变更
 
@@ -125,3 +148,4 @@ npm run lint
 - 2026-12-21：复核返工 —— 线程归属改到 request/origin/turn 维度（同频道多 thread 交错不再串）；`conversations.history` 带 `latest` 并过滤 `ts >= 触发 ts`；上下文前缀明确 untrusted background；补 app_mention/message 双事件去重与 bot 作者 app_mention 用例；文档补 `im-unpair` 对 bot 作者不粘、`sender.id` 形式不统一等限制。
 - 2026-12-21：已有连接可在详情页改 Wake names（可选非 secret 字段行 + Save，fields-only `im-update`）；补「只带 wakeNames 的更新保留 secret、重建 runner 并让新唤醒词立即生效」与 `editableOptionalFields` 用例；此前「wakeNames 只在新加连接时填」的限制已更新。
 - 2026-12-21：新增 `replyMode`（`thread` 默认 / `flat` 平铺，全部在适配器层处理；详情页可选字段扩展支持 choice 字段并用 `Segmented` 编辑）；`wakeNames` 留空不再回落 `renpc, renpc-Cheif`，改为关闭唤醒词通道（`parseWakeNames('') === []`），UI 占位提示与 Slack 引导第 5/6 步同步更新并补齐六语；文档写明升级后旧连接（renpc、sftc）需在详情页补回自己的唤醒词，无自动迁移。
+- 2026-12-21：`replyMode` 默认改为 **`auto`**（按原消息位置：顶层回频道、thread 内回原 thread，不再用 `event.ts` 造 thread；`block_actions` 不回落 `message.ts`），仍可显式选 `thread`/`flat`；新增入站去重日志 `conn.inboundDedupe`（pending/retry/done/dropped + attempts≤3 + 第 4 次丢弃并 warn + 24h TTL + 200 条上限）与 Slack 失败重投退避（5s→60s）；出站失败记结构化 warn（status + error code + channel + ts，不含正文）与 `conn.lastSendFailure`，429 按 Retry-After 重试一次，详情页显示「Last send failure」；频道历史默认 50→**15** 条并可配 `historyLimit`（0 关闭，最多 50）/ `historyMessageLimit`（50–2000，默认 500）；UI/六语/文档/用例同步。

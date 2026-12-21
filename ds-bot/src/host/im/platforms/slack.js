@@ -20,9 +20,14 @@ const teardown = terminateSocket
 const API = 'https://slack.com/api/'
 const TEXT_LIMIT = 4000
 const CHANNEL_TITLES_MAX = 500
-// How many recent channel messages ride along as context with a wake-up.
-const HISTORY_LIMIT = 50
+// Defaults for the channel history that rides along with a wake-up. A connection
+// can override both through historyLimit / historyMessageLimit: 0 historyLimit
+// turns the context block off, other limits clamp to the bounds below.
+const HISTORY_LIMIT = 15
+const HISTORY_LIMIT_MAX = 50
 const HISTORY_MESSAGE_LIMIT = 500
+const HISTORY_MESSAGE_LIMIT_MIN = 50
+const HISTORY_MESSAGE_LIMIT_MAX = 2000
 // Bot-authored triggers are rate limited so two bots cannot loop: at most two
 // answers per channel in a minute, and at most three in a row inside one thread.
 // A human message in the thread resets that thread's streak; human triggers are
@@ -94,6 +99,10 @@ const fail = (reason, status, headers) => {
     || (bare === null && code !== '')
   )
   const error = new Error(`Slack answered ${code.replaceAll('_', ' ')}`)
+  // The raw Slack error code (or `HTTP <status>`) travels separately from the
+  // human sentence, so logs and the settings page can name the failure without
+  // quoting a response body.
+  error.code = code
   error.permanent = permanent
   // `failClass` in im/index.js reads any 4xx status except 429 as permanent on
   // its own, no matter what `permanent` says, so a retryable 408 must not carry
@@ -175,13 +184,18 @@ export default {
     // chat.postMessage answers): their events are our own echo and are ignored.
     const selfBotIds = new Set()
     // Empty or missing wake names mean the wake-name channel is off: only an
-    // @mention (or, in thread mode, a reply in a thread this Bot joined) wakes it.
+    // @mention (or, when threads are on, a reply in a thread this Bot joined) wakes it.
     const wakeNames = parseWakeNames(fields.wakeNames)
-    // `thread` answers inside the triggering thread (the default, including for
-    // connections saved before the field existed); `flat` answers straight in the
-    // channel and never sets thread_ts outbound or joins a thread.
-    const replyMode = fields.replyMode === 'flat' ? 'flat' : 'thread'
-    const threadReplies = replyMode === 'thread'
+    // `auto` (the default, including for connections saved before the field
+    // existed) answers in the channel, and inside the thread when the message is
+    // already in one; `thread` always replies in a thread; `flat` always answers
+    // in the channel and never sets thread_ts outbound or joins a thread.
+    const replyMode = fields.replyMode === 'flat' ? 'flat' : fields.replyMode === 'thread' ? 'thread' : 'auto'
+    // Auto and thread keep the participated-thread trigger and may send into a
+    // thread; flat does neither.
+    const allowThreads = replyMode !== 'flat'
+    const historyLimit = parseHistoryLimit(fields.historyLimit)
+    const historyMessageLimit = parseHistoryMessageLimit(fields.historyMessageLimit)
     // In-memory, per connection (documented limitation): threads this Bot has
     // spoken in, keyed `channel:threadTs`. A reply inside one of them triggers
     // the Bot without an @mention or a wake name.
@@ -223,6 +237,12 @@ export default {
       recentEvents.add(ts)
       while (recentEvents.size > RECENT_EVENTS_MAX) recentEvents.delete(recentEvents.values().next().value)
     }
+    // A ts whose delivery failed is released from recentEvents again and paced
+    // here: the next redelivery of the same ts is accepted only after an
+    // attempts-based backoff (5s, 10s, ... up to 60s). The host keeps the durable
+    // attempt count and drops a ts after three failed attempts.
+    const inboundFailures = new Map()
+    const inboundBackoffMs = attempts => Math.min(5_000 * 2 ** Math.max(0, attempts - 1), 60_000)
 
     // Slack's events carry the channel id, never the channel's name. It is
     // read once per channel through conversations.info and kept for the life
@@ -291,16 +311,17 @@ export default {
       return run
     }
 
-    // The last HISTORY_LIMIT messages of a channel before `currentTs`, rendered
+    // The last `historyLimit` messages of a channel before `currentTs`, rendered
     // as a context block with time and author. It is context only: triggers are
     // decided from the triggering message alone, before this is ever fetched, and
     // a failure here never blocks the message.
     const historyContextOf = async (channel, currentTs) => {
+      if (historyLimit === 0) return undefined
       try {
         // `latest` keeps the page from running past the triggering message when
         // the inbound queue has a backlog (Slack's `latest` is inclusive, so the
         // trigger and anything at or after it are still filtered out below).
-        const params = { channel, limit: HISTORY_LIMIT, ...(currentTs !== '' ? { latest: currentTs } : {}) }
+        const params = { channel, limit: historyLimit, ...(currentTs !== '' ? { latest: currentTs } : {}) }
         const answer = await api('conversations.history', params, 'get')
         const messages = Array.isArray(answer?.messages) ? answer.messages : []
         const current = Number(currentTs)
@@ -313,13 +334,16 @@ export default {
           if (subtype !== undefined && subtype !== 'file_share' && subtype !== 'thread_broadcast' && subtype !== 'bot_message') continue
           const raw = typeof item.text === 'string' ? item.text.replace(/\s+/g, ' ').trim() : ''
           if (raw === '') continue
-          const text = raw.length > HISTORY_MESSAGE_LIMIT ? `${raw.slice(0, HISTORY_MESSAGE_LIMIT)}…` : raw
+          const text = raw.length > historyMessageLimit ? `${raw.slice(0, historyMessageLimit)}…` : raw
           const from = item.bot_id !== undefined || subtype === 'bot_message'
             ? `bot ${item.username ?? item.bot_id ?? '?'}`
             : `user ${item.user ?? item.username ?? '?'}`
           lines.push(`[${slackTime(item.ts)}] ${from}: ${text}`)
         }
-        return lines.length === 0 ? undefined : lines.join('\n')
+        // Slack may return more than asked for (or entries we filtered): keep only
+        // the most recent `historyLimit` lines, still oldest first.
+        const kept = lines.slice(-historyLimit)
+        return kept.length === 0 ? undefined : kept.join('\n')
       } catch (error) {
         // A missing history scope, a slow API or stop() all land here: the
         // message still goes through, just without the context block.
@@ -339,13 +363,16 @@ export default {
       const eventTs = String(event.ts ?? '')
       const direct = event.channel_type === 'im' || (event.channel_type === undefined && channelId.startsWith('D'))
       if (eventTs !== '' && recentEvents.has(eventTs)) return
+      const held = eventTs !== '' ? inboundFailures.get(eventTs) : undefined
+      if (held !== undefined && Date.now() < held.nextAt) return
       const botAuthor = event.bot_id !== undefined || subtype === 'bot_message'
       const authorId = String(event.user ?? event.bot_id ?? '')
       // Our own posts come back as events: never answer ourselves.
       if (authorId === '' || authorId === selfId || (event.bot_id !== undefined && selfBotIds.has(String(event.bot_id)))) return
 
-      const threadRoot = direct ? undefined : (String(event.thread_ts ?? eventTs) || undefined)
-      const inParticipatedThread = threadReplies && !direct && event.thread_ts !== undefined && participated.has(`${channelId}:${String(event.thread_ts)}`)
+      const eventThreadTs = event.thread_ts !== undefined && String(event.thread_ts) !== '' ? String(event.thread_ts) : undefined
+      const threadRoot = direct ? undefined : (eventThreadTs ?? (eventTs !== '' ? eventTs : undefined))
+      const inParticipatedThread = allowThreads && !direct && eventThreadTs !== undefined && participated.has(`${channelId}:${eventThreadTs}`)
       // A person speaking in a thread clears the Bot streak there (whether or
       // not that message itself triggers anything).
       if (!botAuthor && !direct && event.thread_ts !== undefined) botThreadStreak.delete(`${channelId}:${String(event.thread_ts)}`)
@@ -392,20 +419,37 @@ export default {
       const historyContext = direct ? undefined : await historyContextOf(key, eventTs)
       if (stopped) return
       const mentioned = !direct || mentionEvent
-      // Flat mode carries no thread on the chat, so replies, cards and images the
-      // core derives from this turn stay in the channel instead of a thread.
-      const chatThreadTs = threadReplies ? threadRoot : undefined
-      await handlers.onMessage({
-        chat: { key, kind: direct ? 'direct' : 'group', title, ...(chatThreadTs !== undefined ? { threadTs: chatThreadTs } : {}) },
-        sender: {
-          id: authorId,
-          name: String(botAuthor ? (event.username ?? authorId) : authorId),
-          ...(botAuthor ? { bot: true } : {}),
-        },
-        text, images, files, mentioned,
-        messageId: eventTs,
-        ...(historyContext !== undefined ? { historyContext } : {}),
-      })
+      // Auto only carries a thread when the triggering message is already in one
+      // (never event.ts); thread starts one for top-level messages too; flat
+      // carries none, so replies, cards and images stay in the channel.
+      const chatThreadTs = direct || !allowThreads
+        ? undefined
+        : replyMode === 'thread' ? threadRoot : eventThreadTs
+      try {
+        await handlers.onMessage({
+          chat: { key, kind: direct ? 'direct' : 'group', title, ...(chatThreadTs !== undefined ? { threadTs: chatThreadTs } : {}) },
+          sender: {
+            id: authorId,
+            name: String(botAuthor ? (event.username ?? authorId) : authorId),
+            ...(botAuthor ? { bot: true } : {}),
+          },
+          text, images, files, mentioned,
+          messageId: eventTs,
+          ...(historyContext !== undefined ? { historyContext } : {}),
+        })
+        if (eventTs !== '') inboundFailures.delete(eventTs)
+      } catch (error) {
+        // The host rejected the message: release the ts so a redelivery can be
+        // tried again after the backoff, instead of being swallowed as a duplicate.
+        if (eventTs !== '') {
+          recentEvents.delete(eventTs)
+          const attempts = (inboundFailures.get(eventTs)?.attempts ?? 0) + 1
+          inboundFailures.delete(eventTs)
+          inboundFailures.set(eventTs, { attempts, nextAt: Date.now() + inboundBackoffMs(attempts) })
+          while (inboundFailures.size > RECENT_EVENTS_MAX) inboundFailures.delete(inboundFailures.keys().next().value)
+        }
+        throw error
+      }
     }
 
     const onInteractive = async (payload) => {
@@ -423,9 +467,13 @@ export default {
         ? (named !== '' ? named : (await channelTitle(key)) || key)
         : ''
       if (stopped) return
-      // A button pressed on a card that lives in a thread answers in that thread,
-      // except in flat mode where every answer stays in the channel.
-      const actionThreadTs = threadReplies && group ? String(payload.message?.thread_ts ?? payload.message?.ts ?? '') : ''
+      // A button pressed on a card answers where the card lives: thread mode
+      // falls back to the card message's own ts, auto only follows an existing
+      // thread_ts (never message.ts), and flat never carries a thread.
+      const messageThreadTs = payload.message?.thread_ts !== undefined && String(payload.message.thread_ts) !== '' ? String(payload.message.thread_ts) : undefined
+      const actionThreadTs = !group || !allowThreads
+        ? ''
+        : replyMode === 'thread' ? String(payload.message?.thread_ts ?? payload.message?.ts ?? '') : (messageThreadTs ?? '')
       await handlers.onAction({
         chat: { key, kind: group ? 'group' : 'direct', title, ...(actionThreadTs !== '' ? { threadTs: actionThreadTs } : {}) },
         sender: { id: String(payload.user?.id ?? ''), name: String(payload.user?.name ?? payload.user?.id ?? '') },
@@ -589,7 +637,7 @@ export default {
         const done = delivered.get(message)?.text === rawText ? delivered.get(message) : undefined
         // Flat mode drops thread_ts on every outbound path, whatever thread the
         // host hands over (reply, card, approval, image).
-        const threadTs = threadReplies && typeof chat?.threadTs === 'string' && chat.threadTs !== '' ? chat.threadTs : undefined
+        const threadTs = allowThreads && typeof chat?.threadTs === 'string' && chat.threadTs !== '' ? chat.threadTs : undefined
         let count = done?.count ?? 0
         let messageId = done?.messageId
         try {
@@ -612,7 +660,7 @@ export default {
           delivered.delete(message)
           // Speaking in a thread is what makes later replies there address the
           // Bot without an @mention or a wake name. Flat mode never speaks in threads.
-          if (threadReplies && threadTs !== undefined && chat.kind === 'group') rememberParticipated(chat.key, threadTs)
+          if (allowThreads && threadTs !== undefined && chat.kind === 'group') rememberParticipated(chat.key, threadTs)
           return { messageId }
         } catch (error) {
           if ((stopped || stopping.signal.aborted) && error?.permanent !== true && error?.unknown !== true) throw interruptedByStopError()
@@ -624,7 +672,7 @@ export default {
         if (bytes.byteLength === 0) throw Object.assign(new Error('Empty image'), { permanent: true })
         if (stopped || stopping.signal.aborted) throw stoppedError()
         const name = image.name || 'image.png'
-        const threadTs = threadReplies && typeof chat?.threadTs === 'string' && chat.threadTs !== '' ? chat.threadTs : undefined
+        const threadTs = allowThreads && typeof chat?.threadTs === 'string' && chat.threadTs !== '' ? chat.threadTs : undefined
         const imageTimeoutMs = fetchTimeoutOf(env, 30_000)
         try {
           const { response: metaResp, body: meta } = await fetchWithDeadline(env.fetch, `${apiBase(env)}files.getUploadURLExternal`, {
@@ -696,7 +744,7 @@ export default {
             throw error
           }
           if (!doneResp.ok || !done?.ok) throw fail(done?.error ?? `HTTP ${doneResp.status}`, doneResp.status, doneResp.headers)
-          if (threadReplies && threadTs !== undefined && chat.kind === 'group') rememberParticipated(chat.key, threadTs)
+          if (allowThreads && threadTs !== undefined && chat.kind === 'group') rememberParticipated(chat.key, threadTs)
           return { messageId: String(meta.file_id) }
         } catch (error) {
           if ((stopped || stopping.signal.aborted) && error?.permanent !== true && error?.unknown !== true) throw interruptedByStopError()
@@ -931,6 +979,27 @@ export function parseWakeNames(raw) {
     names.push(name)
   }
   return names
+}
+
+// Channel history size for a connection. Empty, missing or non-integer values
+// fall back to the default 15; 0 turns the context block off; larger values
+// clamp to HISTORY_LIMIT_MAX.
+export function parseHistoryLimit(raw) {
+  const text = String(raw ?? '').trim()
+  if (text === '') return HISTORY_LIMIT
+  const value = Number(text)
+  if (!Number.isFinite(value) || !Number.isInteger(value) || value < 0) return HISTORY_LIMIT
+  return Math.min(value, HISTORY_LIMIT_MAX)
+}
+
+// Per-message character cap inside the history block. Empty, missing, invalid
+// or non-positive values fall back to 500; positive values clamp to 50..2000.
+export function parseHistoryMessageLimit(raw) {
+  const text = String(raw ?? '').trim()
+  if (text === '') return HISTORY_MESSAGE_LIMIT
+  const value = Number(text)
+  if (!Number.isFinite(value) || !Number.isInteger(value) || value <= 0) return HISTORY_MESSAGE_LIMIT
+  return Math.min(Math.max(value, HISTORY_MESSAGE_LIMIT_MIN), HISTORY_MESSAGE_LIMIT_MAX)
 }
 
 // Wake names only count in what the sender wrote in this message: quoted lines

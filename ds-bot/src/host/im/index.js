@@ -328,6 +328,15 @@ export function install(rt) {
   const inFlightCards = new Set()
   const inFlightCardKey = (connId, cardKey, chatKey) => `${connId}\0${cardKey}\0${chatKey}`
   const MAX_SEEN_INBOUND_IDS = 1000
+  // Persistent inbound journal (conn.inboundDedupe): every platform message key
+  // records whether an attempt is pending, waiting for a redelivery, finished or
+  // dropped, plus how many attempts it has used. Entries are bounded and expire
+  // after a day, at which point the platform ts may be processed again.
+  const INBOUND_DEDUPE_MAX = 200
+  const INBOUND_DEDUPE_TTL_MS = 24 * 60 * 60 * 1000
+  const INBOUND_MAX_ATTEMPTS = 3
+  const INBOUND_RETRY_BASE_MS = 5_000
+  const INBOUND_RETRY_MAX_MS = 60_000
   const seenInboundIds = new Set()
   const markInboundSeen = (key) => {
     if (seenInboundIds.has(key)) return false
@@ -1493,6 +1502,36 @@ export function install(rt) {
     if (!queue.draining && queue.jobs.length === 1) void drain(conn, chatKey)
   }
   const failMessage = error => String(error?.message ?? error).slice(0, 300)
+  // A short, body-free name for a send failure: the adapter's platform error
+  // code when it has one (Slack's `channel_not_found`, `ratelimited`, …), then
+  // its explicit slackError, then a transport error name. Never the response
+  // body or the message text.
+  const sendFailureCode = (error) => {
+    for (const candidate of [error?.code, error?.slackError]) {
+      if (typeof candidate === 'string' && candidate.trim() !== '') return candidate.trim().slice(0, 120)
+    }
+    if (typeof error?.name === 'string' && error.name !== '' && error.name !== 'Error') return error.name.slice(0, 120)
+    return 'unknown'
+  }
+  // One place for outbound failures: a structured warn (status, error code,
+  // channel, ts — never the text), and the recent failure kept on the
+  // connection so the settings page can show it after a reconnect or restart.
+  const noteSendFailure = (conn, chatKey, ts, error) => {
+    const status = Number.isFinite(error?.status) ? error.status : undefined
+    const code = sendFailureCode(error)
+    const at = Date.now()
+    const live = connections()[conn.id] ?? conn
+    live.lastSendFailure = {
+      at,
+      error: code,
+      channel: String(chatKey),
+      ...(status !== undefined ? { status } : {}),
+      ...(ts !== undefined && String(ts) !== '' ? { ts: String(ts) } : {}),
+    }
+    rt.warn(`ds-bot: im send failed: platform=${conn.platform} channel=${chatKey} ts=${ts !== undefined && String(ts) !== '' ? String(ts) : '-'} status=${status ?? '-'} error=${code}`)
+    void Promise.resolve(rt.save()).catch(() => {})
+    return code
+  }
   const retainFailed = (id, chatKey, job, errorText, insertBefore) => {
     const list = failedFor(id, chatKey)
     const idx = insertBefore !== undefined ? list.indexOf(insertBefore) : -1
@@ -1581,6 +1620,27 @@ export function install(rt) {
             }
             break
           }
+          // A rate limit is retried exactly once after its Retry-After delay
+          // (the default backoff when Slack sent no hint). A successful retry is
+          // silent; a second failure is recorded like any other terminal failure.
+          const rateLimited = error?.status === 429 || error?.code === 'ratelimited' || error?.code === 'rate_limited'
+          if (job.rateLimitRetry === true) {
+            queue.jobs.shift()
+            noteSendFailure(conn, chatKey, error?.ts, error)
+            retainFailed(conn.id, chatKey, job, `Send failed after a 429 retry: ${failMessage(error)}`)
+            continue
+          }
+          if (rateLimited) {
+            job.rateLimitRetry = true
+            const asked = Number(error?.retryAfter) > 0 ? Math.min(error.retryAfter * 1000, RETRY_MAX_MS) : RETRY_MS
+            setSendStatus(conn.id, chatKey, { state: 'retrying', error: failMessage(error) })
+            const retry = Promise.withResolvers()
+            const timer = setTimeout(() => { void drain(conn, chatKey) }, asked)
+            timer.unref?.()
+            queue.retry = { timer, resolve: retry.resolve }
+            trackOutbound(retry.promise)
+            return
+          }
           if (how === 'retry') {
             job.attempts += 1
             if (job.attempts < SEND_ATTEMPTS) {
@@ -1597,14 +1657,14 @@ export function install(rt) {
             // A failed job keeps its delivery callback: Try again resumes the same
             // message and card instead of dropping it or creating a second card.
             queue.jobs.shift()
+            noteSendFailure(conn, chatKey, error?.ts, error)
             retainFailed(conn.id, chatKey, job, `Send failed after ${job.attempts} attempts: ${failMessage(error)}`)
-            rt.warn('ds-bot: im send to %s failed after %d attempts: %s', chatKey, job.attempts, failMessage(error))
             continue
           }
           queue.jobs.shift()
           if (how === 'permanent') {
+            noteSendFailure(conn, chatKey, error?.ts, error)
             retainFailed(conn.id, chatKey, job, failMessage(error))
-            rt.warn('ds-bot: im send to %s failed: %s', chatKey, failMessage(error))
           } else {
             await Promise.resolve(job.onDrop?.()).catch(() => {})
             clearSettledSendStatus(conn.id, chatKey, runner, undefined)
@@ -2282,9 +2342,52 @@ export function install(rt) {
     throw error
   }
 
+  // The durable dedupe journal lives on the connection (`conn.inboundDedupe`):
+  // key → { state, attempts, firstAt, lastAt, nextAt?, doneAt?, error? }.
+  // States: 'pending' (an attempt is running), 'retry' (failed, waiting for a
+  // platform redelivery), 'done' (delivered/confirmed) and 'dropped' (failed
+  // more than INBOUND_MAX_ATTEMPTS times — later redeliveries of that ts are
+  // ignored). `conn.seenInbound` stays as the bounded list of done keys for
+  // older readers and for connections upgraded from before the journal existed.
+  const inboundDedupeOf = (conn) => {
+    if (conn.inboundDedupe === null || typeof conn.inboundDedupe !== 'object' || Array.isArray(conn.inboundDedupe)) conn.inboundDedupe = {}
+    return conn.inboundDedupe
+  }
+  const dropInboundKey = (conn, book, key) => {
+    delete book[key]
+    seenInboundIds.delete(key)
+    if (!Array.isArray(conn.seenInbound)) return
+    const at = conn.seenInbound.indexOf(key)
+    if (at !== -1) conn.seenInbound.splice(at, 1)
+  }
+  // Expire entries past their TTL and keep the journal bounded to the newest
+  // INBOUND_DEDUPE_MAX keys, never evicting an attempt that is still running.
+  const pruneInboundDedupe = (conn, now = Date.now()) => {
+    const book = conn.inboundDedupe
+    if (book === null || typeof book !== 'object' || Array.isArray(book)) return
+    for (const [key, entry] of Object.entries(book)) {
+      const last = Number(entry?.lastAt ?? entry?.doneAt ?? entry?.firstAt ?? 0)
+      if (last > 0 && now - last > INBOUND_DEDUPE_TTL_MS) dropInboundKey(conn, book, key)
+    }
+    let keys = Object.keys(book)
+    if (keys.length <= INBOUND_DEDUPE_MAX) return
+    const oldestFirst = list => list.sort((a, b) => Number(book[a]?.lastAt ?? 0) - Number(book[b]?.lastAt ?? 0))
+    for (const key of oldestFirst(keys.filter(key => book[key]?.state !== 'pending'))) {
+      if (Object.keys(book).length <= INBOUND_DEDUPE_MAX) break
+      dropInboundKey(conn, book, key)
+    }
+    keys = Object.keys(book)
+    for (const key of oldestFirst(keys)) {
+      if (Object.keys(book).length <= INBOUND_DEDUPE_MAX) break
+      dropInboundKey(conn, book, key)
+    }
+  }
+  const inboundRetryDelayMs = attempts => Math.min(INBOUND_RETRY_BASE_MS * 2 ** Math.max(0, attempts - 1), INBOUND_RETRY_MAX_MS)
+
   // Every platform-redelivered message enters through this funnel: dedupe by the
   // key the adapter derives from the platform's own message id, share one
-  // in-flight attempt, and only the surviving delivery is processed.
+  // in-flight attempt, and count attempts durably so a message that keeps
+  // failing is eventually dropped instead of redelivered forever.
   const onMessage = (conn, accountPin) => (msg) => {
     const platformMsgId = msg.messageId !== undefined && String(msg.messageId).trim() !== '' ? String(msg.messageId).trim() : ''
     // The dedupe key carries the account behind the connection: a swapped-in
@@ -2297,19 +2400,48 @@ export function install(rt) {
     // Deduplicate platform redeliveries BEFORE card-answer or command handlers so a
     // redelivered ordinary message (e.g. "1") can never answer a newly opened card (#2077).
     if (inboundKey !== '') {
-      if (Array.isArray(conn.seenInbound)
-        && (conn.seenInbound.includes(inboundKey) || (legacyKey !== '' && conn.seenInbound.includes(legacyKey)))) return Promise.resolve()
-      const inFlight = inboundInFlight.get(inboundKey)
-      if (inFlight !== undefined) {
-        // The first attempt is still deciding this message's fate; the redelivery
-        // must never race ahead of it — it succeeds or fails exactly with it.
-        return inFlight
+      const now = Date.now()
+      pruneInboundDedupe(conn, now)
+      const book = inboundDedupeOf(conn)
+      const entry = book[inboundKey]
+      if (entry !== undefined) {
+        if (entry.state === 'done' || entry.state === 'dropped') return Promise.resolve()
+        const inFlight = inboundInFlight.get(inboundKey)
+        if (inFlight !== undefined) {
+          // The first attempt is still deciding this message's fate; the redelivery
+          // must never race ahead of it — it succeeds or fails exactly with it.
+          return inFlight
+        }
+        if (entry.attempts >= INBOUND_MAX_ATTEMPTS) {
+          // This delivery would be attempt MAX+1: drop it for good and say so once.
+          book[inboundKey] = { ...entry, state: 'dropped', lastAt: now, droppedAt: now }
+          pruneInboundDedupe(conn, now)
+          rt.warn(`ds-bot: im inbound message dropped after ${INBOUND_MAX_ATTEMPTS} failed attempts: ${inboundKey} (channel ${msg.chat.key}, ts ${platformMsgId})`)
+          void rt.save().catch(() => {})
+          return Promise.resolve()
+        }
+      } else {
+        // Legacy connections only carry the bounded done-key list.
+        if (Array.isArray(conn.seenInbound)
+          && (conn.seenInbound.includes(inboundKey) || (legacyKey !== '' && conn.seenInbound.includes(legacyKey)))) return Promise.resolve()
       }
+      const inFlight = inboundInFlight.get(inboundKey)
+      if (inFlight !== undefined) return inFlight
       // A redelivery is already proven when either the qualified or the legacy
       // unqualified form of its key is in memory; only the qualified form is
       // marked, since nothing post-upgrade ever derives the legacy form for a
       // fresh mark.
       if (seenInboundIds.has(inboundKey) || (legacyKey !== '' && seenInboundIds.has(legacyKey))) return Promise.resolve()
+      const attempts = (Number.isInteger(entry?.attempts) && entry.attempts > 0 ? entry.attempts : 0) + 1
+      book[inboundKey] = {
+        ...entry,
+        state: 'pending',
+        attempts,
+        firstAt: Number.isFinite(entry?.firstAt) ? entry.firstAt : now,
+        lastAt: now,
+      }
+      delete book[inboundKey].nextAt
+      delete book[inboundKey].error
       markInboundSeen(inboundKey)
     }
     const delivery = (async () => processInbound(conn, msg, inboundKey, legacyKey, accountPin))()
@@ -2323,13 +2455,25 @@ export function install(rt) {
 
   // ANY failure anywhere in the inbound pipeline — including the first
   // chat-recording save before the inner try/catch even starts — must release
-  // the in-memory dedupe key, or a redelivery is mistaken for a confirmed
-  // duplicate and dropped without ever reaching DSH.
+  // the in-memory dedupe key and keep the persistent attempt count, or a
+  // redelivery is either mistaken for a confirmed duplicate or retried forever.
   const processInbound = async (conn, msg, inboundKey, legacyKey = '', accountPin) => {
     try {
       return await processInboundInner(conn, msg, inboundKey, legacyKey, accountPin)
     } catch (error) {
-      if (inboundKey !== '') seenInboundIds.delete(inboundKey)
+      if (inboundKey !== '') {
+        seenInboundIds.delete(inboundKey)
+        const now = Date.now()
+        const book = inboundDedupeOf(conn)
+        const entry = book[inboundKey] ?? { firstAt: now, attempts: 1 }
+        const attempts = Number.isInteger(entry.attempts) && entry.attempts > 0 ? entry.attempts : 1
+        const nextAt = now + inboundRetryDelayMs(attempts)
+        const detail = rt.redactSecrets(String(error?.message ?? error)).replace(/\s+/g, ' ').slice(0, 160)
+        book[inboundKey] = { ...entry, state: 'retry', attempts, lastAt: now, nextAt, error: detail }
+        pruneInboundDedupe(conn, now)
+        rt.warn(`ds-bot: im inbound attempt ${attempts}/${INBOUND_MAX_ATTEMPTS} failed (${inboundKey}): ${detail}`)
+        await rt.save().catch(() => {})
+      }
       throw error
     }
   }
@@ -2379,12 +2523,20 @@ export function install(rt) {
     const typedActionId = inboundKey !== '' ? `inbound:${inboundKey}` : undefined
     const persistInboundSeen = async () => {
       if (inboundKey === '') return
+      const now = Date.now()
+      const book = inboundDedupeOf(conn)
+      const existing = book[inboundKey] ?? {}
+      const attempts = Number.isInteger(existing.attempts) && existing.attempts > 0 ? existing.attempts : 1
+      book[inboundKey] = { ...existing, state: 'done', attempts, firstAt: Number.isFinite(existing.firstAt) ? existing.firstAt : now, lastAt: now, doneAt: now }
+      delete book[inboundKey].nextAt
+      delete book[inboundKey].error
+      pruneInboundDedupe(conn, now)
       const seen = Array.isArray(conn.seenInbound) ? conn.seenInbound : (conn.seenInbound = [])
       if (!seen.includes(inboundKey)) {
         seen.push(inboundKey)
         while (seen.length > 200) seen.shift()
-        await rt.save().catch(() => {})
       }
+      await rt.save().catch(() => {})
     }
     const releaseInboundSeen = () => {
       if (inboundKey !== '') seenInboundIds.delete(inboundKey)
@@ -3016,7 +3168,8 @@ export function install(rt) {
         // The platform sent the card as its own final chunk; tell the adapter how much of
         // `body` was already on screen so an edit rewrites that chunk instead of the head
         // of the card.
-        runner.handle.edit({ key: entry.chatKey, kind: chat.kind, title: chat.title }, entry.messageId, { text: body, sentLength: legacyPrivacy ? undefined : entry.text?.length }).catch(() => {})
+        runner.handle.edit({ key: entry.chatKey, kind: chat.kind, title: chat.title }, entry.messageId, { text: body, sentLength: legacyPrivacy ? undefined : entry.text?.length })
+          .catch(error => { noteSendFailure(conn, entry.chatKey, entry.messageId, error) })
         scheduleWrite(conn.id)
       }
     }
@@ -3547,6 +3700,7 @@ export function install(rt) {
     paired: conn.paired ?? [],
     requests: conn.requests ?? [],
     chats: Object.fromEntries(Object.entries(conn.chats ?? {}).map(([key, chat]) => [key, { ...chat }])),
+    lastSendFailure: conn.lastSendFailure ?? null,
     createdAt: conn.createdAt,
   })
 
@@ -3894,6 +4048,8 @@ export function install(rt) {
             const prevPendingCursorReset = conn.pendingCursorReset
             const hadSeenInbound = Object.hasOwn(conn, 'seenInbound')
             const prevSeenInbound = conn.seenInbound
+            const hadInboundDedupe = Object.hasOwn(conn, 'inboundDedupe')
+            const prevInboundDedupe = conn.inboundDedupe
             const hadBotId = Object.hasOwn(conn, 'botId')
             const prevBotId = conn.botId
             const hadPastBotIds = Object.hasOwn(conn, 'pastBotIds')
@@ -3913,6 +4069,7 @@ export function install(rt) {
               if (!field.secret && fields[field.key] !== undefined) conn.settings[field.key] = fields[field.key]
             }
             conn.seenInbound = []
+            conn.inboundDedupe = {}
             mutationsStaged = false
             applyStagedMutations()
             return () => {
@@ -3924,6 +4081,8 @@ export function install(rt) {
               else delete conn.pendingCursorReset
               if (hadSeenInbound) conn.seenInbound = prevSeenInbound
               else delete conn.seenInbound
+              if (hadInboundDedupe) conn.inboundDedupe = prevInboundDedupe
+              else delete conn.inboundDedupe
               if (hadBotId) conn.botId = prevBotId
               else delete conn.botId
               if (hadPastBotIds) conn.pastBotIds = prevPastBotIds
@@ -3946,6 +4105,7 @@ export function install(rt) {
                 phase3Committed = true
                 applyPhase3Fields()
                 for (const key of seenInboundIds) if (key.startsWith(`${conn.id}:`)) seenInboundIds.delete(key)
+                for (const key of [...inboundInFlight.keys()]) if (key.startsWith(`${conn.id}:`)) inboundInFlight.delete(key)
                 for (const key of seenActionIds) if (key.startsWith(`${conn.id}:`)) seenActionIds.delete(key)
               },
               syncRename: true,

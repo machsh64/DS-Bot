@@ -6868,10 +6868,10 @@ test('slack parity: an existing connection saves wake names alone, keeps its sec
 
 test('im detail: optional non-secret plain fields and choices are editable in place, secrets and required fields are not', () => {
   const slack = IM_PLATFORMS.find(platform => platform.id === 'slack')
-  assert.deepEqual(editableOptionalFields(slack).map(field => field.key), ['wakeNames', 'replyMode'])
-  assert.deepEqual(editableOptionalFields('slack').map(field => field.key), ['wakeNames', 'replyMode'])
+  assert.deepEqual(editableOptionalFields(slack).map(field => field.key), ['wakeNames', 'replyMode', 'historyLimit', 'historyMessageLimit'])
+  assert.deepEqual(editableOptionalFields('slack').map(field => field.key), ['wakeNames', 'replyMode', 'historyLimit', 'historyMessageLimit'])
   const replyMode = editableOptionalFields(slack).find(field => field.key === 'replyMode')
-  assert.deepEqual(replyMode.options, [['thread', 'Thread'], ['flat', 'Flat']], 'thread is the first option, so it is the default')
+  assert.deepEqual(replyMode.options, [['auto', 'Auto'], ['thread', 'Thread'], ['flat', 'Flat']], 'auto is the first option, so it is the default')
   const mixed = { fields: [
     { key: 'secret', label: 'Secret', secret: true, optional: true },
     { key: 'choice', label: 'Choice', options: [['a', 'A']], optional: true },
@@ -6895,7 +6895,7 @@ test('slack parity: an existing connection switches reply mode alone, keeps its 
     platform: 'slack', botId: 'a', fields: { appToken: 'xapp-a', botToken: 'xoxb-b', wakeNames: 'sftc, sftc-D' },
   })
   const one = s.rt.state.im.connections[conn.id]
-  assert.equal(one.settings.replyMode, 'thread', 'the first option is saved as the default')
+  assert.equal(one.settings.replyMode, 'auto', 'the first option is saved as the default')
   const secretNames = { ...one.secrets }
   const connects = s.fake.connects
   const stops = s.fake.stopped ?? 0
@@ -6914,4 +6914,221 @@ test('slack parity: an existing connection switches reply mode alone, keeps its 
   assert.equal(s.fake.connectFields.at(-1).replyMode, 'flat', 'the replacement adapter reads the new reply mode')
   assert.equal(s.fake.connectFields.at(-1).wakeNames, 'sftc, sftc-D')
   assert.equal(s.rt.imStatusView()[conn.id].state, 'ready')
+
+  // History limits are optional non-secret settings too: a fields-only update
+  // persists them and reconnects so the adapter reads the new values.
+  const connectsBeforeHistory = s.fake.connects
+  await s.rt.imEndpoint('im-update', { id: conn.id, fields: { historyLimit: '8', historyMessageLimit: '300' } })
+  assert.equal(updated.settings.historyLimit, '8')
+  assert.equal(updated.settings.historyMessageLimit, '300')
+  assert.equal(updated.settings.replyMode, 'flat', 'other settings survive the update')
+  assert.equal(s.fake.connects, connectsBeforeHistory + 1)
+  assert.equal(s.fake.connectFields.at(-1).historyLimit, '8')
+  assert.equal(s.fake.connectFields.at(-1).historyMessageLimit, '300')
+})
+
+test('slack parity: auto reply mode answers top-level turns in the channel and thread turns in their thread', async (t) => {
+  const s = await start({ platform: 'slack', adapter: fakeAdapter() })
+  t.after(s.stop)
+  const conn = await s.rt.imEndpoint('im-add', {
+    platform: 'slack', botId: 'a', fields: { appToken: 'xapp-a', botToken: 'xoxb-b', wakeNames: 'renpc' },
+  })
+  const one = s.rt.state.im.connections[conn.id]
+  assert.equal(one.settings.replyMode, 'auto', 'the omitted reply mode defaults to auto')
+  one.paired.push({ id: 'u1', name: 'U1', at: 1 })
+  one.chats = { g1: { kind: 'group', title: 'Group One', target: { botId: 'a' }, at: 1 } }
+  await s.rt.save()
+
+  // Top-level trigger: the reply and a card from that turn stay in the channel.
+  await gm(s, 'u1', 'renpc top level', { mentioned: true })
+  s.imTurn('a')
+  s.fake.sent.length = 0
+  s.emitEvent('a', 'assistant/message', { message: { content: [{ type: 'text', text: 'top-level answer' }] } })
+  await s.flush()
+  const topReply = s.fake.sent.find(job => job.text === 'top-level answer')
+  assert.ok(topReply, 'the top-level turn replied')
+  assert.equal(topReply.chat.threadTs, undefined, 'auto does not invent a thread for a top-level message')
+  await s.rt.teamTools.find(tool => tool.name === 'show_view').execute(
+    { title: 'Top card', view: { type: 'form', id: 'auto-top-card', fields: [{ id: 'name', label: 'Name' }] } },
+    { agent: { id: 'a' }, concludeTurn() {} },
+  )
+  const topCard = await waitFor(() => s.fake.sent.find(job => /Card V\d+/.test(job.text ?? '') && job.chat.key === 'g1'), { label: 'top-level card delivered' })
+  assert.equal(topCard.chat.threadTs, undefined, 'a card from a top-level turn stays flat too')
+  s.emitEvent('a', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
+
+  // A message already in a thread carries that thread into its reply and card.
+  s.fake.sent.length = 0
+  await gm(s, 'u1', 'renpc in thread', {
+    mentioned: true, chat: { key: 'g1', kind: 'group', title: 'Group One', threadTs: '1700.5' },
+  })
+  s.imTurn('a')
+  s.emitEvent('a', 'assistant/message', { message: { content: [{ type: 'text', text: 'thread answer' }] } })
+  await s.flush()
+  const threadReply = s.fake.sent.find(job => job.text === 'thread answer')
+  assert.ok(threadReply, 'the thread turn replied')
+  assert.equal(threadReply.chat.threadTs, '1700.5', 'a thread message is answered in its thread')
+  await s.rt.teamTools.find(tool => tool.name === 'show_view').execute(
+    { title: 'Thread card', view: { type: 'form', id: 'auto-thread-card', fields: [{ id: 'name', label: 'Name' }] } },
+    { agent: { id: 'a' }, concludeTurn() {} },
+  )
+  const threadCard = await waitFor(() => s.fake.sent.find(job => /Card V\d+/.test(job.text ?? '') && job.chat.key === 'g1'), { label: 'thread card delivered' })
+  assert.equal(threadCard.chat.threadTs, '1700.5', 'a card from a thread turn follows that thread')
+})
+
+test('inbound dedupe journal keeps attempts, retries failures up to three times, drops the fourth delivery and expires after a day', async (t) => {
+  const s = await start()
+  t.after(s.stop)
+  const { one } = await pairedConn(s)
+  const warnings = []
+  s.rt.warn = (...args) => warnings.push(args.map(String).join(' '))
+  const origSendUser = s.rt.sendUser
+  let sendUserCalls = 0
+  s.rt.sendUser = async (...args) => {
+    sendUserCalls += 1
+    if (sendUserCalls <= 3) throw new Error('model backend unavailable')
+    return origSendUser(...args)
+  }
+  const keyOf = suffix => Object.keys(one.inboundDedupe ?? {}).find(key => key.endsWith(suffix))
+
+  // Attempts 1..3 fail: the entry stays retryable and records each attempt.
+  for (let attempt = 1; attempt <= 3; attempt += 1) {
+    await assert.rejects(() => dm(s, 'u1', 'retry me', { messageId: 'retry-ts-1' }), /model backend unavailable/)
+    const entry = one.inboundDedupe[keyOf(':dm-u1:retry-ts-1')]
+    assert.equal(entry.state, 'retry')
+    assert.equal(entry.attempts, attempt)
+    assert.equal(typeof entry.nextAt, 'number', 'a failed attempt records when a retry may run')
+    assert.ok(entry.lastAt <= Date.now())
+    assert.equal((one.seenInbound ?? []).some(key => key.endsWith(':dm-u1:retry-ts-1')), false, 'a failure is never marked done')
+  }
+  assert.equal(sendUserCalls, 3)
+  assert.equal(warnings.filter(line => /inbound attempt \d\/3 failed/.test(line)).length, 3)
+
+  // The fourth delivery is dropped for good, with one warning, and never reaches the Bot.
+  await dm(s, 'u1', 'retry me', { messageId: 'retry-ts-1' })
+  assert.equal(sendUserCalls, 3, 'the fourth delivery is dropped instead of being processed')
+  const dropped = one.inboundDedupe[keyOf(':dm-u1:retry-ts-1')]
+  assert.equal(dropped.state, 'dropped')
+  assert.equal(dropped.attempts, 3)
+  assert.ok(warnings.some(line => /inbound message dropped after 3 failed attempts/.test(line) && line.includes(':dm-u1:retry-ts-1')))
+  const warningCount = warnings.length
+  await dm(s, 'u1', 'retry me', { messageId: 'retry-ts-1' })
+  assert.equal(warnings.length, warningCount, 'later redeliveries of a dropped ts stay silent')
+  assert.equal(sendUserCalls, 3)
+
+  // A message that succeeds on the redelivery is marked done; a later redelivery is ignored.
+  const promptsBeforeOk = s.prompts.length
+  await dm(s, 'u1', 'eventually ok', { messageId: 'ok-ts-2' })
+  assert.equal(s.prompts.length, promptsBeforeOk + 1)
+  const okKey = keyOf(':dm-u1:ok-ts-2')
+  assert.equal(one.inboundDedupe[okKey].state, 'done')
+  assert.ok(one.seenInbound.includes(okKey), 'the done key is still in the legacy seenInbound list')
+  await dm(s, 'u1', 'eventually ok', { messageId: 'ok-ts-2' })
+  assert.equal(sendUserCalls, 4, 'a redelivery after success is deduplicated')
+  assert.equal(s.prompts.length, promptsBeforeOk + 1)
+
+  // TTL: an entry older than 24h is pruned and the platform ts may be processed again.
+  s.fake.sent.length = 0
+  s.rt.sendUser = origSendUser
+  await dm(s, 'u1', '/start', { messageId: 'ttl-ts-1' })
+  assert.equal(s.fake.sent.length, 1, 'the first /start greeting was sent')
+  const ttlKey = keyOf(':dm-u1:ttl-ts-1')
+  assert.equal(one.inboundDedupe[ttlKey].state, 'done')
+  one.inboundDedupe[ttlKey].lastAt = Date.now() - 25 * 60 * 60 * 1000
+  one.inboundDedupe[ttlKey].doneAt = one.inboundDedupe[ttlKey].lastAt
+  await dm(s, 'u1', '/start', { messageId: 'ttl-ts-1' })
+  await waitFor(() => s.fake.sent.length === 2, { label: 'after the TTL expired the same ts is processed again' })
+  assert.equal(one.inboundDedupe[ttlKey].state, 'done')
+  assert.ok(one.inboundDedupe[ttlKey].lastAt > Date.now() - 60_000, 'the refreshed entry is fresh')
+})
+
+test('inbound dedupe journal persists done and failed attempts across a restart', async (t) => {
+  const s = await start()
+  let active = s
+  t.after(() => active.stop())
+  const { one } = await pairedConn(s)
+  // One delivered command (done) and one failed attempt (retry with attempts=1).
+  await dm(s, 'u1', '/start', { messageId: 'restart-done-1' })
+  assert.equal(s.fake.sent.length, 1)
+  const origSendUser = s.rt.sendUser
+  s.rt.sendUser = async () => { throw new Error('temporary outage') }
+  await assert.rejects(() => dm(s, 'u1', 'will retry after restart', { messageId: 'restart-retry-1' }), /temporary outage/)
+  s.rt.sendUser = origSendUser
+  const doneKey = Object.keys(one.inboundDedupe).find(key => key.endsWith(':dm-u1:restart-done-1'))
+  const retryKey = Object.keys(one.inboundDedupe).find(key => key.endsWith(':dm-u1:restart-retry-1'))
+  assert.equal(one.inboundDedupe[doneKey].state, 'done')
+  assert.equal(one.inboundDedupe[retryKey].state, 'retry')
+  assert.equal(one.inboundDedupe[retryKey].attempts, 1)
+
+  await s.close()
+  const restarted = await start({ home: s.home })
+  active = restarted
+  await restarted.rt.imEndpoint('im-retry', { id: one.id })
+  const oneR = restarted.rt.state.im.connections[one.id]
+  assert.equal(oneR.inboundDedupe[doneKey].state, 'done', 'the done entry survives the restart')
+  assert.equal(oneR.inboundDedupe[retryKey].state, 'retry', 'the failed attempt survives the restart')
+  assert.equal(oneR.inboundDedupe[retryKey].attempts, 1)
+  // Done stays deduplicated; the failed message is retried and succeeds on attempt 2.
+  const sentBefore = restarted.fake.sent.length
+  await dm(restarted, 'u1', '/start', { messageId: 'restart-done-1' })
+  assert.equal(restarted.fake.sent.length, sentBefore, 'a done key is still deduplicated after a restart')
+  const promptsBefore = restarted.prompts.length
+  await dm(restarted, 'u1', 'will retry after restart', { messageId: 'restart-retry-1' })
+  assert.equal(restarted.prompts.length, promptsBefore + 1, 'a failed message can be retried after a restart')
+  assert.equal(oneR.inboundDedupe[retryKey].state, 'done')
+  assert.equal(oneR.inboundDedupe[retryKey].attempts, 2)
+  await dm(restarted, 'u1', 'will retry after restart', { messageId: 'restart-retry-1' })
+  assert.equal(restarted.prompts.length, promptsBefore + 1, 'and is deduplicated once it succeeds')
+})
+
+test('outbound failures log status and error code without the text, retry a 429 once, and surface as the last send failure', async (t) => {
+  const s = await start({ platform: 'feishu', adapter: fakeAdapter() })
+  t.after(s.stop)
+  const { one } = await pairedConn(s)
+  const warnings = []
+  s.rt.warn = (...args) => warnings.push(args.map(String).join(' '))
+
+  // A permanent failure is logged once with status + error code, never the message text.
+  s.fake.fails.push(Object.assign(new Error('channel_not_found SECRET-BODY-TOKEN'), { status: 200, code: 'channel_not_found', permanent: true }))
+  await dm(s, 'u1', '/start', { messageId: 'send-fail-1' })
+  await waitFor(() => warnings.some(line => line.includes('im send failed')), { label: 'send failure was logged' })
+  const failureLog = warnings.find(line => line.includes('im send failed'))
+  assert.match(failureLog, /status=200/)
+  assert.match(failureLog, /error=channel_not_found/)
+  assert.match(failureLog, /channel=dm-u1/)
+  assert.match(failureLog, /ts=/)
+  assert.equal(failureLog.includes('SECRET-BODY-TOKEN'), false, 'the log never carries the message text or response body')
+  assert.equal(failureLog.includes('channel not found'), false, 'not even the human sentence')
+  assert.equal(one.lastSendFailure.error, 'channel_not_found')
+  assert.equal(one.lastSendFailure.status, 200)
+  assert.equal(one.lastSendFailure.channel, 'dm-u1')
+  assert.equal(typeof one.lastSendFailure.at, 'number')
+  assert.equal(s.rt.imView().connections.find(entry => entry.id === one.id).lastSendFailure.error, 'channel_not_found', 'the connection view exposes the last send failure')
+  assert.equal(s.rt.imStatusView()[one.id].state, 'error', 'the existing connection/send error status is still set')
+
+  // A 429 retries once after Retry-After; a successful retry logs no failure.
+  const warningsBeforeRetry = warnings.length
+  s.fake.fails.push(Object.assign(new Error('rate limited SECRET-RATE-TEXT'), { status: 429, code: 'ratelimited', retryAfter: 0.01 }))
+  const sentBefore = s.fake.sent.length
+  await dm(s, 'u1', '/start', { messageId: 'send-retry-ok-1' })
+  await waitFor(() => s.fake.sent.length >= sentBefore + 2, { label: 'the 429 send was retried once' })
+  await s.flush()
+  assert.equal(s.fake.sent.length, sentBefore + 2, 'one retry after the 429')
+  assert.equal(warnings.slice(warningsBeforeRetry).some(line => line.includes('im send failed')), false, 'a successful retry is not logged as a failure')
+  assert.equal(one.lastSendFailure.error, 'channel_not_found', 'a successful retry leaves the earlier last failure alone')
+
+  // A 429 that fails again after its single retry is logged and retained.
+  const warningsBeforeFail = warnings.length
+  s.fake.fails.push(Object.assign(new Error('rate limited SECRET-RATE-TEXT'), { status: 429, code: 'ratelimited', retryAfter: 0.01 }))
+  s.fake.fails.push(Object.assign(new Error('rate limited SECRET-RATE-TEXT'), { status: 429, code: 'ratelimited', retryAfter: 0.01 }))
+  const sentBeforeFail = s.fake.sent.length
+  await dm(s, 'u1', '/start', { messageId: 'send-retry-fail-1' })
+  await waitFor(() => warnings.slice(warningsBeforeFail).some(line => line.includes('im send failed')), { label: 'the failed 429 retry was logged' })
+  assert.equal(s.fake.sent.length, sentBeforeFail + 2, 'the rate limit is retried exactly once')
+  const retryLogs = warnings.slice(warningsBeforeFail).filter(line => line.includes('im send failed'))
+  assert.equal(retryLogs.length, 1)
+  assert.match(retryLogs[0], /status=429/)
+  assert.match(retryLogs[0], /error=ratelimited/)
+  assert.equal(retryLogs[0].includes('SECRET-RATE-TEXT'), false)
+  assert.equal(one.lastSendFailure.error, 'ratelimited')
+  assert.equal(one.lastSendFailure.status, 429)
 })
