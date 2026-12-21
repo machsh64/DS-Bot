@@ -1,4 +1,5 @@
-name: Mac package (fork)
+﻿name: Mac package (fork)
+# trigger: 2026-12-21 retry after a cancelled queue
 
 # Manual packaging of the desktop app for macOS. The upstream packaging workflow builds every
 # platform plus the mobile apps; this one only produces the macOS arm64 zip, for building the
