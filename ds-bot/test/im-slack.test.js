@@ -1042,7 +1042,7 @@ test('saving settings (im-update) while Slack send stalls on a 503 body preserve
           return
         }
         const params = JSON.parse(body || '{}')
-        delivered.push({ auth: req.headers.authorization, text: params.text, channel: params.channel })
+        delivered.push({ auth: req.headers.authorization, text: params.text, channel: params.channel, params })
         res.writeHead(200, { 'content-type': 'application/json' })
         res.end(JSON.stringify({ ok: true, ts: `1700.${delivered.length}` }))
         return
@@ -1149,6 +1149,35 @@ test('saving settings (im-update) while Slack send stalls on a 503 body preserve
   assert.equal(delivered.length, 1)
   assert.equal(delivered[0].auth, 'Bearer xoxb-2', 'preserved reply delivered by the restarted Slack connection')
   assert.ok(Date.now() - handoffStarted < 3_000, 'settings-save handoff completed promptly without waiting on the old 503 body')
+
+  // The im_send_message tool posts as the configured Slack connection without
+  // any token or connection id from the caller: flat, mention kept verbatim.
+  const sendTool = rt.teamTools.find(tool => tool.name === 'im_send_message')
+  assert.ok(sendTool, 'im_send_message is registered as a Bot tool')
+  const toolBefore = delivered.length
+  const sent = await sendTool.execute(
+    { chat: 'C0CS3F0E77V', text: '<@U0CRUKLNF8F> 每日运维日报\n第二行' },
+    { agent: { id: 'a' } },
+  )
+  assert.equal(sent, `Sent to slack chat C0CS3F0E77V (message ts 1700.${toolBefore + 1}).`)
+  assert.equal(delivered.length, toolBefore + 1)
+  const proactive = delivered.at(-1)
+  assert.equal(proactive.channel, 'C0CS3F0E77V', 'chat.postMessage targets the explicit Slack channel id')
+  assert.equal(proactive.text, '<@U0CRUKLNF8F> 每日运维日报\n第二行', 'the text and native mention are sent verbatim')
+  assert.equal(Object.hasOwn(proactive.params, 'thread_ts'), false, 'the proactive send is flat: no thread_ts')
+  assert.equal(proactive.auth, 'Bearer xoxb-2', 'the tool uses the connection\'s current bot token')
+  // Only a Main Bot may call it.
+  assert.match(await sendTool.execute({ chat: 'C0CS3F0E77V', text: 'nope' }, { agent: { id: 'nobody' } }), /Only a Main Bot/)
+  // Unknown raw ids are refused before touching Slack.
+  assert.match(await sendTool.execute({ chat: 'random-channel', text: 'nope' }, { agent: { id: 'a' } }), /Unknown chat/)
+  assert.equal(delivered.length, toolBefore + 1)
+  // Long text is split by the existing Slack adapter chunking (each post <= 4000 chars).
+  const longText = 'x'.repeat(4_300)
+  const longSent = await sendTool.execute({ chat: 'C0CS3F0E77V', text: longText }, { agent: { id: 'a' } })
+  const chunks = delivered.slice(toolBefore + 1)
+  assert.equal(chunks.length, 2, 'a 4300-character report is split into two chat.postMessage calls')
+  assert.ok(chunks.every(item => item.channel === 'C0CS3F0E77V' && item.text.length <= 4000 && Object.hasOwn(item.params, 'thread_ts') === false))
+  assert.match(longSent, new RegExp(`message ts 1700\\.${delivered.length}\\)`), 'the returned ts is the final chunk')
 })
 
 test('stop() during a stalled HTTP 200 body on chat.postMessage or files.completeUploadExternal marks unknown to prevent duplicates', async (t) => {

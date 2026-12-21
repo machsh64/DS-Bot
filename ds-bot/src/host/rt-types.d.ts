@@ -801,6 +801,8 @@ export interface HostRuntime {
   /** @owner src/host/handoffs.js */
   imReplyOrigin: any
   /** @owner src/host/im/index.js */
+  imSendMessage: any
+  /** @owner src/host/im/index.js */
   imStatusView: any
   /** @owner src/host/im/index.js */
   imViaView: any

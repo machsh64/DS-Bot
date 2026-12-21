@@ -1532,6 +1532,13 @@ export function install(rt) {
     void Promise.resolve(rt.save()).catch(() => {})
     return code
   }
+  // A caller that needs to know the outcome of one queued send (the proactive
+  // im_send_message tool) may pass onFailed; it fires when the job is finally
+  // retained as failed, after the queue's own retry/429 policy gave up.
+  const failJob = (job, error) => {
+    if (typeof job?.onFailed !== 'function') return
+    void Promise.resolve().then(() => job.onFailed(error)).catch(() => {})
+  }
   const retainFailed = (id, chatKey, job, errorText, insertBefore) => {
     const list = failedFor(id, chatKey)
     const idx = insertBefore !== undefined ? list.indexOf(insertBefore) : -1
@@ -1616,6 +1623,7 @@ export function install(rt) {
               if (!nextQueue.draining) void drain(replay.conn, chatKey)
             } else {
               retainFailed(conn.id, chatKey, job, failMessage(error), settled?.firstRetained ?? queue.firstRetained)
+              failJob(job, error)
               clearPendingSend(conn.id, chatKey, settled)
             }
             break
@@ -1628,6 +1636,7 @@ export function install(rt) {
             queue.jobs.shift()
             noteSendFailure(conn, chatKey, error?.ts, error)
             retainFailed(conn.id, chatKey, job, `Send failed after a 429 retry: ${failMessage(error)}`)
+            failJob(job, error)
             continue
           }
           if (rateLimited) {
@@ -1659,12 +1668,14 @@ export function install(rt) {
             queue.jobs.shift()
             noteSendFailure(conn, chatKey, error?.ts, error)
             retainFailed(conn.id, chatKey, job, `Send failed after ${job.attempts} attempts: ${failMessage(error)}`)
+            failJob(job, error)
             continue
           }
           queue.jobs.shift()
           if (how === 'permanent') {
             noteSendFailure(conn, chatKey, error?.ts, error)
             retainFailed(conn.id, chatKey, job, failMessage(error))
+            failJob(job, error)
           } else {
             await Promise.resolve(job.onDrop?.()).catch(() => {})
             clearSettledSendStatus(conn.id, chatKey, runner, undefined)
@@ -5243,7 +5254,76 @@ export function install(rt) {
     return [id, { state: status.state, ...(status.error !== undefined ? { error: status.error } : {}), at: status.at }]
   }))
 
+  // Proactive outbound send for the im_send_message Bot tool: a Main Bot posts
+  // text as one of the host's existing IM connections without knowing its token
+  // or connection id. It rides the ordinary per-chat send queue (retries, 429
+  // Retry-After retry, failure log, lastSendFailure), always flat: the target
+  // chat carries no threadTs, so even auto/thread reply modes post in the
+  // channel (Slack only adds thread_ts when chat.threadTs is present).
+  const imSendMessage = async ({ platform = 'slack', chat, text, connection, callerId } = {}) => {
+    if (callerId === undefined || callerId === null || !rt.isMain(callerId)) {
+      throw new Error('Only a Main Bot can send an IM message.')
+    }
+    const platformId = String(platform ?? 'slack').trim().toLowerCase() || 'slack'
+    const platformDef = imPlatform(platformId)
+    if (platformDef === undefined || adapters[platformId] === undefined) throw new Error(`No IM platform named ${platformId}.`)
+    const chatId = typeof chat === 'string' ? chat.trim() : ''
+    if (chatId === '') throw new Error('Give the chat: a known chat key or a Slack channel id.')
+    const body = typeof text === 'string' ? text : ''
+    if (body.trim() === '') throw new Error('Give the text to send.')
+    await rt.load()
+    const wanted = typeof connection === 'string' ? connection.trim().replace(/^@/, '').toLowerCase() : ''
+    const matchesConnection = (conn) => {
+      if (wanted === '') return true
+      if (String(conn.id).toLowerCase() === wanted) return true
+      return [conn.account?.name, conn.account?.id].some(value => typeof value === 'string' && value.replace(/^@/, '').toLowerCase() === wanted)
+    }
+    const enabled = Object.values(connections()).filter(conn => conn.platform === platformId && conn.enabled !== false && adapters[conn.platform] !== undefined && matchesConnection(conn))
+    if (enabled.length === 0) {
+      throw new Error(wanted === '' ? `No enabled ${platformDef.name} connection is configured.` : `No enabled ${platformDef.name} connection matches "${connection}".`)
+    }
+    const knownOf = conn => conn.chats !== null && typeof conn.chats === 'object' && Object.hasOwn(conn.chats, chatId) ? conn.chats[chatId] : undefined
+    const known = enabled.filter(conn => knownOf(conn) !== undefined)
+    if (known.length === 0) {
+      // An unknown chat key is accepted only as an explicit Slack channel id
+      // (C…/G…), never as a DM/user id or another platform's raw id.
+      if (platformId !== 'slack' || !/^[CG][A-Z0-9]{6,}$/.test(chatId)) {
+        throw new Error(`Unknown chat "${chatId}" for ${platformDef.name}: it is not one of the connection's known chats.`)
+      }
+    }
+    const candidates = known.length > 0 ? known : enabled
+    const bound = candidates.filter(conn => conn.botId === callerId)
+    const conn = candidates.length === 1 ? candidates[0] : bound.length === 1 ? bound[0] : undefined
+    if (conn === undefined) throw new Error(`Several ${platformDef.name} connections match; pass connection with the connection id or account name.`)
+    if (runners.get(conn.id)?.handle === undefined) throw new Error(`The ${platformDef.name} connection ${conn.account?.name ?? conn.id} is not connected right now.`)
+    const record = knownOf(conn)
+    const target = record === undefined
+      ? { key: chatId, kind: 'group', title: chatId }
+      : { key: chatId, kind: record.kind === 'direct' ? 'direct' : 'group', title: typeof record.title === 'string' && record.title !== '' ? record.title : chatId }
+    const result = await new Promise((resolve, reject) => {
+      let settled = false
+      const timer = setTimeout(() => finish(undefined, new Error('the IM send timed out waiting for delivery')), 120_000)
+      timer.unref?.()
+      function finish (value, error) {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        if (error !== undefined) reject(error)
+        else resolve(value)
+      }
+      enqueueAfterStage(conn, chatId, {
+        chat: target,
+        text: body,
+        after: sent => finish(sent ?? {}),
+        onDrop: () => finish(undefined, new Error('the IM send was dropped before delivery (the connection stopped or changed)')),
+        onFailed: error => finish(undefined, new Error(`the IM send failed: status=${Number.isFinite(error?.status) ? error.status : '-'} error=${sendFailureCode(error)}`)),
+      })
+    })
+    return { platform: platformId, chat: chatId, connection: conn.id, messageId: String(result?.messageId ?? '') }
+  }
+
   Object.assign(rt, { imView, imStatusView, imViaView, questionImWithheld, imEndpoint, imWhenIdle, holdImOrigin, peekImOrigin, dropImOrigin, captureImOrigin, coordWorkImOrigin, clearImOrigin, clearRoomWebRound, taintRoomImOrigin, classifyRoomUserSource,
     taskReportHasImOrigin: taskId => taskReportImOrigin(taskId)?.connId !== undefined,
+    imSendMessage,
   })
 }

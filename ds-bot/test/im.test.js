@@ -7164,3 +7164,66 @@ test('ignored and unpaired inbound messages leave no pending dedupe entry', asyn
   await waitFor(() => Object.values(one.inboundDedupe ?? {}).some(entry => entry.state === 'done'), { label: 'a real message is marked done' })
   assert.equal(Object.values(one.inboundDedupe).filter(entry => entry.state === 'pending').length, 0, 'no pending entry is left behind')
 })
+
+test('im_send_message sends as the configured Slack connection flat, and rejects unknown chats or non-Main callers', async (t) => {
+  const s = await start({ platform: 'slack', adapter: fakeAdapter() })
+  t.after(s.stop)
+  const conn = await s.rt.imEndpoint('im-add', {
+    platform: 'slack', botId: 'a', fields: { appToken: 'xapp-a', botToken: 'xoxb-b' },
+  })
+  const one = s.rt.state.im.connections[conn.id]
+  one.chats = { ...one.chats, C0KNOWN0001: { kind: 'group', title: 'Ops Room', at: 1 } }
+  await s.rt.save()
+  const tool = s.rt.teamTools.find(entry => entry.name === 'im_send_message')
+  assert.ok(tool, 'im_send_message is registered as a Bot tool')
+
+  // Explicit Slack channel id; the text and native mention are passed through verbatim.
+  const text = '<@U0CRUKLNF8F> 每日运维日报\n第二行'
+  const sent = await tool.execute({ chat: 'C0CS3F0E77V', text }, { agent: { id: 'a' } })
+  assert.match(sent, /^Sent to slack chat C0CS3F0E77V \(message ts \d+\)\.$/)
+  const job = s.fake.sent.at(-1)
+  assert.equal(job.chat.key, 'C0CS3F0E77V')
+  assert.equal(job.chat.kind, 'group')
+  assert.equal(Object.hasOwn(job.chat, 'threadTs'), false, 'a proactive send carries no threadTs, so it stays flat in every reply mode')
+  assert.equal(job.text, text, 'the message text and native mention are sent verbatim')
+
+  // A chat key already known to the connection uses its stored title, still flat.
+  const known = await tool.execute({ chat: 'C0KNOWN0001', text: 'known chat' }, { agent: { id: 'a' } })
+  assert.match(known, /^Sent to slack chat C0KNOWN0001 \(message ts \d+\)\.$/)
+  const knownJob = s.fake.sent.at(-1)
+  assert.equal(knownJob.chat.title, 'Ops Room')
+  assert.equal(knownJob.chat.kind, 'group')
+  assert.equal(Object.hasOwn(knownJob.chat, 'threadTs'), false)
+
+  // Refusals happen before anything reaches the adapter.
+  const sentBefore = s.fake.sent.length
+  assert.match(await tool.execute({ chat: 'random-channel', text: 'x' }, { agent: { id: 'a' } }), /Unknown chat/)
+  assert.match(await tool.execute({ chat: 'D0123456789', text: 'x' }, { agent: { id: 'a' } }), /Unknown chat/)
+  assert.match(await tool.execute({ chat: 'C0CS3F0E77V', text: '   ' }, { agent: { id: 'a' } }), /Give the text/)
+  assert.match(await tool.execute({ chat: 'C0CS3F0E77V', text: 'x', platform: 'nope' }, { agent: { id: 'a' } }), /No IM platform/)
+  assert.match(await tool.execute({ chat: 'C0CS3F0E77V', text: 'from b' }, { agent: { id: 'b' } }), /Only a Main Bot/)
+  await assert.rejects(() => s.rt.imSendMessage({ chat: 'C0CS3F0E77V', text: 'x', callerId: 'b' }), /Only a Main Bot/)
+  assert.equal(s.fake.sent.length, sentBefore, 'refused sends never touch the adapter')
+})
+
+test('im_send_message reports a failed queued send through the shared failure path without leaking the text', async (t) => {
+  const s = await start({ platform: 'slack', adapter: fakeAdapter() })
+  t.after(s.stop)
+  const conn = await s.rt.imEndpoint('im-add', {
+    platform: 'slack', botId: 'a', fields: { appToken: 'xapp-a', botToken: 'xoxb-b' },
+  })
+  const one = s.rt.state.im.connections[conn.id]
+  const warnings = []
+  s.rt.warn = (...args) => warnings.push(args.map(String).join(' '))
+  s.fake.fails.push(Object.assign(new Error('channel_not_found SECRET-BODY'), { status: 200, code: 'channel_not_found', permanent: true }))
+  const tool = s.rt.teamTools.find(entry => entry.name === 'im_send_message')
+  const result = await tool.execute({ chat: 'C0CS3F0E77V', text: 'will fail SECRET-TEXT' }, { agent: { id: 'a' } })
+  assert.match(result, /the IM send failed: status=200 error=channel_not_found/)
+  assert.equal(result.includes('SECRET'), false, 'the tool error carries no response body or message text')
+  assert.equal(one.lastSendFailure.error, 'channel_not_found')
+  assert.equal(one.lastSendFailure.channel, 'C0CS3F0E77V')
+  const log = warnings.find(line => line.includes('im send failed'))
+  assert.match(log, /platform=slack channel=C0CS3F0E77V ts=- status=200 error=channel_not_found/)
+  assert.equal(log.includes('SECRET-TEXT'), false)
+  assert.equal(s.fake.sent.some(job => job.chat.key === 'C0CS3F0E77V'), true, 'the failed attempt went through the normal queue')
+})

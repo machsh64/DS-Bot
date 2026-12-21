@@ -85,6 +85,25 @@ DS Bot 的 Slack 适配器原本只认两种触发：私聊消息和 `app_mentio
 - **429 特殊处理**：首次遇到 429（`error.status === 429` 或 `ratelimited` / `rate_limited`）不记失败，按 `Retry-After` 等待后只重试一次（没有 header 时用 5s；上限 30s）；重试成功不记日志、不写 `lastSendFailure`；重试仍失败才记日志、写 `conn.lastSendFailure` 并把消息留在失败列表（提示 `Send failed after a 429 retry: …`）。其他可重试错误仍按原有 4 次上限与退避。
 - 详情页（`im-page.js` 的 `DetailView`）在字段行后面显示 `Last send failure` 行：短错误码 + `(HTTP <status>)`（若已知）+ 本地化时间，不展示整段响应；它不替换/不覆盖头部已有的连接错误显示（`imStatusView` 的 `state`/`error` 仍照旧显示）。`lastSendFailure` 只在下一次失败时更新，后续成功不会清除它。
 
+### 主动发送：`im_send_message` Bot 工具（定时任务 / 非 IM 轮次也能发频道）
+
+- 目的：让没有 IM origin 的轮次（例如 Chief 08:20 的本地定时任务）以本机已有 IM 连接的身份主动发一条消息到指定频道，不需要知道 token 或 connection id，也无需被 Slack 事件触发。
+- 工具在 `ds-bot/src/host/tools.js` 注册（`name: 'im_send_message'`），执行时调用 `rt.imSendMessage(...)`（`ds-bot/src/host/im/index.js` 末尾导出）。
+  - 参数：`chat`（必填；连接已知的 chat key，或 Slack 频道 id）、`text`（必填；原样发送，保留 `<@U...>` 原生提及和换行）、`platform`（可选，默认 `slack`）、`connection`（可选；多连接时用连接 id 或账号名指定）。
+  - 返回：成功为纯文本 `Sent to slack chat <chat> (message ts <ts>).`（分块发送时 ts 是最后一段的 ts）；失败为纯文本错误（例如 `Only a Main Bot can send an IM message.`、`Unknown chat "…" …`、`the IM send failed: status=… error=…`，不含正文/响应体）。
+- 权限：**只允许 Main Bot**（`rt.isMain(self)`）；其他 Bot 调用直接返回拒绝，`rt.imSendMessage` 内部也再检查一次 `callerId`。
+- 连接选择：只从当前已配置且 `enabled !== false`、对应平台适配器存在的连接里选。
+  - 指定了 `connection`：按连接 id 或账号名（`account.name`/`account.id`，忽略 `@` 与大小写）匹配，匹配不到报错。
+  - 先看哪些候选连接的 `conn.chats` 里已有该 chat key；有则只在它们中选，否则才允许「显式平台 chat id」。显式新 chat 只接受 Slack 频道 id（`/^[CG][A-Z0-9]{6,}$/`，如 `C0CS3F0E77V`）；DM/用户 id（`D…`）或其他平台的原始 id 一律拒绝（必须先成为该连接已知的 chat）。显式新频道不会写入 `conn.chats`。
+  - 多个候选时优先绑定到调用者（`conn.botId === callerId`）的那个连接；仍不唯一则报错要求传 `connection`。
+  - 连接必须正在运行（runner 有 handle）；未连接/已禁用时报错，不排队等待重连。
+- 发送语义：复用宿主发送队列（`enqueueAfterStage` → `drainQueue`），因此与普通回复共享重试（可重试错误最多 4 次、429 按 `Retry-After` 重试一次）、`noteSendFailure` 结构化失败日志、`conn.lastSendFailure` 和失败列表。为让工具能拿到结果，队列的终态失败分支新增调用 `job.onFailed(error)`（仅当 job 带这个可选钩子），丢入 `onDrop` 时也会让工具收到错误；工具等待上限 120s。
+- **始终平铺**：工具构造的目标 chat 只有 `{ key, kind, title }`，不带 `threadTs`；Slack 适配器只在 `chat.threadTs` 存在时才带 `thread_ts`，所以无论连接是 `auto`/`thread`/`flat` 回复模式，主动发送都落在频道主时间线（不带 `thread_ts`），也不会记入参与 thread 集合。文本经 Slack 适配器既有逻辑转换 Markdown 并分块（`chat.postMessage` 每段 ≤4000 字符，4310 字会分两条，工具返回最后一段的 ts）；`<@U0CRUKLNF8F>` 这类原生提及原样保留，由 Slack 渲染。
+- 用法示例（写进 Chief 的 08:20 定时 prompt）：
+  - 让「运维日报」Bot 生成日报全文后，Chief 调用：
+    `im_send_message({ "chat": "C0CS3F0E77V", "text": "<@U0CRUKLNF8F> <日报全文>" })`
+  - 只需把 `<日报全文>` 换成日报正文；`platform` 不用传（默认 slack）；本机只有一个 Slack 连接时 `connection` 也不用传。
+
 ### 配对（`ds-bot/src/host/im/index.js`）
 
 - 未配对的 bot 作者（`sender.bot === true`）在群聊且 `mentioned === true` 时直接受理并加入 `conn.paired`（`{ id, name, at, bot: true }`），不发配对请求；后续回复、卡片、回执沿用同一套 `paired` / origin 校验。
@@ -122,6 +141,7 @@ DS Bot 的 Slack 适配器原本只认两种触发：私聊消息和 `app_mentio
 - **`replyMode` 缺失按 `auto` 处理**：旧连接没有该字段时行为按新默认——频道顶层消息回频道主消息（不带 `thread_ts`），本来就在 thread 里的消息回原 thread；可在同一详情页的 **Reply mode** 行改成 `Thread`（顶层也起 thread）或 `Flat`（一律平铺）。`flat` 下所有出站都不带 `thread_ts`，且不记录/不检查参与过的 thread（只剩 @ 与唤醒词触发）；保存切换模式同样会重建 runner 并清零内存态计数。
 - **入站去重日志与 TTL 边界**：失败尝试每次记一条 warn；同一 ts 在 24h TTL 内超限被 `dropped` 后不再处理（TTL 过期后旧键会被清掉，理论上有机会重新处理，这是有界清理的取舍）；`seenInbound` 只保留最近 200 条 done 键、`inboundDedupe` 上限 200 条；崩溃时仍在 `pending` 的一次投递不会持久化为 done，重投会重新尝试（DSH 的确定性 requestId 受理会防重复 prompt）。
 - **`lastSendFailure` 只反映最近一次失败**：之后发送成功不会清空它，只在下一次失败时更新；它和连接错误状态（`imStatusView` 的 `state`/`error`）是两条并行显示，互不覆盖。429 只重试一次（等 `Retry-After`，上限 30s；无 header 用 5s），其他可重试错误仍是 4 次；永久错误不重试。
+- **`im_send_message` 的限制**：只允许 Main Bot；连接的 runner 必须在线（不会等待重连）；显式新 chat id 只接受 Slack `C…`/`G…` 频道 id，且不会写进 `conn.chats`；一次调用的长文本由 Slack 适配器拆成多条 `chat.postMessage`，返回的只是最后一段的 ts；工具等待上限 120 秒（超时返回错误，消息可能仍在队列中重试/已进入失败列表，按 chat 查看状态）；工具会出现在所有 Bot 的工具列表里，但非 Main Bot 调用会被拒绝。
 - `conversations.history` / `conversations.info` 需要相应 scope：缺 scope 时历史上下文缺失（不阻塞消息），频道名回退为频道 id。
 - 被限流拒绝的 bot 消息不会回任何提示（静默丢弃，避免再引发一轮互发）。
 
@@ -149,3 +169,5 @@ npm run lint
 - 2026-12-21：已有连接可在详情页改 Wake names（可选非 secret 字段行 + Save，fields-only `im-update`）；补「只带 wakeNames 的更新保留 secret、重建 runner 并让新唤醒词立即生效」与 `editableOptionalFields` 用例；此前「wakeNames 只在新加连接时填」的限制已更新。
 - 2026-12-21：新增 `replyMode`（`thread` 默认 / `flat` 平铺，全部在适配器层处理；详情页可选字段扩展支持 choice 字段并用 `Segmented` 编辑）；`wakeNames` 留空不再回落 `renpc, renpc-Cheif`，改为关闭唤醒词通道（`parseWakeNames('') === []`），UI 占位提示与 Slack 引导第 5/6 步同步更新并补齐六语；文档写明升级后旧连接（renpc、sftc）需在详情页补回自己的唤醒词，无自动迁移。
 - 2026-12-21：`replyMode` 默认改为 **`auto`**（按原消息位置：顶层回频道、thread 内回原 thread，不再用 `event.ts` 造 thread；`block_actions` 不回落 `message.ts`），仍可显式选 `thread`/`flat`；新增入站去重日志 `conn.inboundDedupe`（pending/retry/done/dropped + attempts≤3 + 第 4 次丢弃并 warn + 24h TTL + 200 条上限）与 Slack 失败重投退避（5s→60s）；出站失败记结构化 warn（status + error code + channel + ts，不含正文）与 `conn.lastSendFailure`，429 按 Retry-After 重试一次，详情页显示「Last send failure」；频道历史默认 50→**15** 条并可配 `historyLimit`（0 关闭，最多 50）/ `historyMessageLimit`（50–2000，默认 500）；UI/六语/文档/用例同步。
+- 2026-12-21：新增 Main Bot 专用 Bot 工具 `im_send_message`（`tools.js` + `rt.imSendMessage`）：以本机已有 IM 连接主动发文本到指定 Slack 频道或已知 chat，始终平铺、保留原生提及、复用发送队列（429/重试/失败日志/`lastSendFailure`），成功返回 message ts；供 Chief 的 08:20 定时任务把运维日报平铺发到 `#ren-agent-home` 并 `@赫萝`。队列终态失败新增可选 `job.onFailed` 钩子。
+- 2026-12-21：`inboundDedupe` 早退清理 —— 未配对群聊未 mentioned、已请求过的发送者、已配对群聊未 mentioned、发完配对请求等「有意忽略」路径会删除刚建的 `pending` 条目并保存，不再占用 200 条日志名额；真实失败仍保留 attempts/retry（`processInbound` 的 catch 语义不变）。

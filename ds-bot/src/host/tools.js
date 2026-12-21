@@ -369,6 +369,35 @@ export function install(rt) {
   }))
 
   rt.teamTools.push(defineTool({
+    name: 'im_send_message',
+    description: 'Main Bot only. Send a message as one of the host\'s existing IM connections (default: the configured Slack connection, e.g. renpc-Cheif) without knowing its token or connection id. It posts flat in the channel (never a thread), so Slack returns the message ts; native mentions like <@U0CRUKLNF8F> are kept as written. Give chat as a Slack channel id (e.g. C0CS3F0E77V) or a chat key the connection already knows. Long text is split by the platform adapter.',
+    parameters: {
+      chat: { type: 'string', required: true, description: 'Slack channel id (e.g. C0CS3F0E77V) or a chat key already known to the connection' },
+      text: { type: 'string', required: true, description: 'Exact message text to send; Slack markdown and native mentions like <@U...> are preserved, and the send is flat (no thread)' },
+      platform: { type: 'string', description: 'IM platform id; defaults to slack' },
+      connection: { type: 'string', description: 'Optional connection id or account name when several connections exist' },
+    },
+    output,
+    async execute(args, exec) {
+      try {
+        if (typeof rt.imSendMessage !== 'function') return 'IM messaging is not available on this host.'
+        const callerId = rt.selfOf(exec.agent?.id)
+        if (callerId === undefined) return 'Only a Main Bot can send an IM message.'
+        const sent = await rt.imSendMessage({
+          platform: args?.platform,
+          chat: args?.chat,
+          text: args?.text,
+          connection: args?.connection,
+          callerId,
+        })
+        return sent.messageId !== ''
+          ? `Sent to ${sent.platform} chat ${sent.chat} (message ts ${sent.messageId}).`
+          : `Sent to ${sent.platform} chat ${sent.chat}.`
+      } catch (error) { return error?.message ?? String(error) }
+    },
+  }))
+
+  rt.teamTools.push(defineTool({
     name: 'delete_section',
     description: 'Main Bot only. Delete one empty sidebar section by its exact id from the Sidebar sections list in list_bots. It never moves or deletes entries; use the sidebar menu to ungroup a section that still has entries.',
     parameters: {
