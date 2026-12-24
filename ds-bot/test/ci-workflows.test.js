@@ -361,7 +361,9 @@ describe('CI workflow separation and path classification', () => {
     assert.equal(alphaWf.jobs.publish.permissions?.contents, 'write')
     assert.equal(alphaWf.jobs['publish-npm'].permissions?.['id-token'], 'write')
     assert.equal(alphaWf.jobs['publish-macos-x64'].permissions?.contents, 'write')
-    assert.deepEqual(alphaWf.on.schedule, [{ cron: '0 2 * * *' }, { cron: '30 10 * * *' }])
+    // Fork (machsh64/DS-Bot): upstream's twice-daily schedule targets `dev`, which this fork does not carry;
+    // the fork dropped the schedule trigger, so Alpha stays manual workflow_dispatch only.
+    assert.equal(alphaWf.on.schedule, undefined)
     for (const [jobName, job] of Object.entries(alphaWf.jobs)) {
       for (const step of job.steps || []) {
         if (typeof step.run === 'string') {
