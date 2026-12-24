@@ -4,11 +4,6 @@ on:
   push:
     branches: [main]
   pull_request:
-  schedule:
-    # Daily full cross-platform packaging and mobile native build verification at 19:00 UTC
-    # (03:00 +08:00) targeting dev. Caches remain read-only on schedule so dev code never
-    # writes into main's release cache scope.
-    - cron: '0 19 * * *'
   workflow_dispatch:
     inputs:
       ref:

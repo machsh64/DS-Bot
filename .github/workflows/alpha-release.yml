@@ -14,9 +14,6 @@ name: Alpha Release
 # `release.yml` on npmjs.com: package ds-bot → Settings → Trusted Publisher → GitHub Actions.
 
 on:
-  schedule:
-    - cron: '0 2 * * *'
-    - cron: '30 10 * * *'
   workflow_dispatch:
     inputs:
       force:

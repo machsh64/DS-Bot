@@ -8,9 +8,6 @@ name: Issue Housekeeping
 #      as `completed` and the duplicate has no open PRs referencing it.
 
 on:
-  schedule:
-    # Daily at 01:30 UTC (09:30 Asia/Shanghai), outside the 13:00-15:00 CST release freeze window.
-    - cron: '30 1 * * *'
   workflow_dispatch:
     inputs:
       dry_run:

@@ -4,11 +4,6 @@ on:
   push:
     branches: [main, dev]
   pull_request:
-  schedule:
-    # Daily full cross-platform verification at 19:00 UTC (03:00 +08:00) targeting dev
-    # so Windows, Node 22, browser tests and Docker (:dev) stay verified. Caches remain
-    # read-only on schedule so dev code never writes into main's release cache scope.
-    - cron: '0 19 * * *'
   workflow_dispatch:
     inputs:
       ref:
