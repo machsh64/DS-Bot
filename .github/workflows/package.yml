@@ -752,9 +752,12 @@ jobs:
       - name: Check the packages
         run: |
           version="$(node -p "require('./package.json').version")"
+          # A prerelease version (e.g. 0.5.0-alpha.3 on this fork's main) writes its updater
+          # metadata to <channel>-linux.yml (alpha-linux.yml / beta-linux.yml), not latest-linux.yml.
+          channel="$(node -p "const m = /-([a-z][0-9a-z-]*)(?:\.|$)/i.exec(require('./package.json').version); m && ['alpha', 'beta'].includes(m[1].toLowerCase()) ? m[1].toLowerCase() : 'latest'")"
           test -f "dist-pack/DS-Bot-$version-linux-x86_64.AppImage"
           test -f "dist-pack/DS-Bot-$version-linux-amd64.deb"
-          test -f dist-pack/latest-linux.yml
+          test -f "dist-pack/${channel}-linux.yml"
       # An AppImage mounts through FUSE 2, and Ubuntu 24.04's AppArmor blocks the unprivileged
       # user namespaces that Chromium's sandbox needs; a throwaway runner may lift that.
       - name: Prepare to run the app
