@@ -325,3 +325,23 @@ test('pending panels fit the header column instead of the viewport at every brea
   assert.match(LEARNING_CSS, /\.bt-learning-pending-panel \.bt-q-head\{flex-wrap:wrap\}/)
   assert.match(LEARNING_CSS, /\.bt-learning-pending-panel \.bt-q-text\{flex-basis:140px\}/)
 })
+
+test('a blocked update keeps Decline, and the same card can approve again when permission returns (#4238)', async () => {
+  const harness = createHarness()
+  const { ProposalCard } = harness.exports
+  const answers = []
+  const actions = { learningAnswer: (id, approve) => answers.push([id, approve]) }
+  const renderCard = approvalBlocked => harness.render({
+    type: ProposalCard,
+    props: { proposal: { ...skill, kind: 'skill', action: 'update', approvalBlocked }, actions },
+  })
+  const button = (tree, name) => collect(tree).find(n => n.type === 'button' && n.props.className?.includes('bt-learning-' + name))
+  const blocked = renderCard(true)
+  assert.equal(button(blocked, 'approve').props.disabled, true)
+  assert.match(textOf(blocked), /cannot edit this skill/)
+  assert.equal(!!button(renderCard(undefined), 'approve').props.disabled, false)
+  const decline = button(renderCard(true), 'decline')
+  assert.ok(!decline.props.disabled)
+  await decline.props.onClick()
+  assert.deepEqual(answers, [['skill', false]])
+})

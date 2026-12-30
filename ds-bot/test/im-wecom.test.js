@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
 import { createCipheriv, createHash, randomBytes } from 'node:crypto'
+import { createServer as createHttpServer } from 'node:http'
 import { createServer as createTcpServer } from 'node:net'
 import { test } from 'node:test'
 import { promisify } from 'node:util'
@@ -255,7 +256,7 @@ test('a group mixed message keeps its image and every text item verbatim', async
   t.after(() => { handle.stop(); fake.close() })
   const ws = await until(() => fake.sockets[0])
   await until(() => fake.packets.some(packet => packet.cmd === 'aibot_subscribe'))
-  fake.push(ws, { cmd: 'aibot_msg_callback', headers: { req_id: 'req-g2' }, body: { msgid: 'mg2', msgtype: 'mixed', chattype: 'group', chatid: 'c1', from: { userid: 'u1' }, mixed: { msg_item: [{ msgtype: 'text', text: { content: '@RobotA 看下这个' } }, { msgtype: 'image', image: { url: 'https://cdn.invalid/i', aeskey: key.toString('base64') } }, { msgtype: 'text', text: { content: '重点看第二列' } }] } } })
+  fake.push(ws, { cmd: 'aibot_msg_callback', headers: { req_id: 'req-g2' }, body: { msgid: 'mg2', msgtype: 'mixed', chattype: 'group', chatid: 'c1', from: { userid: 'u1' }, mixed: { msg_item: [{ msgtype: 'text', text: { content: '@RobotA 看下这个' } }, { msgtype: 'image', image: { url: 'https://wwcdn.weixin.qq.com/i', aeskey: key.toString('base64') } }, { msgtype: 'text', text: { content: '重点看第二列' } }] } } })
   assert.ok(await until(() => messages.length === 1), 'the mixed message reached the core')
   assert.equal(messages[0].mentioned, true)
   assert.equal(messages[0].text, '@RobotA 看下这个\n重点看第二列', 'no text item is cut by a mention guess — a later "@someone" item is the user\'s own words')
@@ -316,7 +317,7 @@ test('a file message arrives as bytes with the name from content-disposition', a
   const handle = wecom.connect(FIELDS, mediaEnv, { onMessage: async msg => { messages.push(msg) }, onAction: () => {}, onStatus: () => {} })
   t.after(() => { handle.stop(); fake.close() })
   const ws = await until(() => fake.sockets[0])
-  fake.push(ws, { cmd: 'aibot_msg_callback', headers: { req_id: 'req-f' }, body: { msgid: 'm-f', msgtype: 'file', chattype: 'single', from: { userid: 'u1' }, file: { url: 'https://cdn.invalid/f', aeskey: key.toString('base64') } } })
+  fake.push(ws, { cmd: 'aibot_msg_callback', headers: { req_id: 'req-f' }, body: { msgid: 'm-f', msgtype: 'file', chattype: 'single', from: { userid: 'u1' }, file: { url: 'https://wwcdn.weixin.qq.com/f', aeskey: key.toString('base64') } } })
   const delivered = await until(() => messages.find(msg => msg.files?.length === 1))
   assert.ok(delivered, 'the file reached onMessage')
   assert.equal(delivered.files[0].name, '季度报告.pdf')
@@ -324,7 +325,7 @@ test('a file message arrives as bytes with the name from content-disposition', a
   // The header grammar allows a semicolon inside a quoted name, so the name must
   // not be cut there and lose its extension.
   disposition = 'attachment; filename="report;final.pdf"'
-  fake.push(ws, { cmd: 'aibot_msg_callback', headers: { req_id: 'req-f2' }, body: { msgid: 'm-f2', msgtype: 'file', chattype: 'single', from: { userid: 'u1' }, file: { url: 'https://cdn.invalid/f2', aeskey: key.toString('base64') } } })
+  fake.push(ws, { cmd: 'aibot_msg_callback', headers: { req_id: 'req-f2' }, body: { msgid: 'm-f2', msgtype: 'file', chattype: 'single', from: { userid: 'u1' }, file: { url: 'https://wwcdn.weixin.qq.com/f2', aeskey: key.toString('base64') } } })
   const quoted = await until(() => messages.find(msg => msg.messageId === 'm-f2'))
   assert.equal(quoted.files[0].name, 'report;final.pdf')
 })
@@ -342,7 +343,7 @@ test('a video message arrives as a file, and a text message still carries none',
   const handle = wecom.connect(FIELDS, mediaEnv, { onMessage: async msg => { messages.push(msg) }, onAction: () => {}, onStatus: () => {} })
   t.after(() => { handle.stop(); fake.close() })
   const ws = await until(() => fake.sockets[0])
-  fake.push(ws, { cmd: 'aibot_msg_callback', headers: { req_id: 'req-v' }, body: { msgid: 'm-v', msgtype: 'video', chattype: 'single', from: { userid: 'u1' }, video: { url: 'https://cdn.invalid/v', aeskey: key.toString('base64') } } })
+  fake.push(ws, { cmd: 'aibot_msg_callback', headers: { req_id: 'req-v' }, body: { msgid: 'm-v', msgtype: 'video', chattype: 'single', from: { userid: 'u1' }, video: { url: 'https://wwcdn.weixin.qq.com/v', aeskey: key.toString('base64') } } })
   fake.push(ws, { cmd: 'aibot_msg_callback', headers: { req_id: 'req-t' }, body: { msgid: 'm-t', msgtype: 'text', chattype: 'single', from: { userid: 'u1' }, text: { content: 'hi' } } })
   await until(() => messages.length === 2)
   // A video has no name to find, so the message id stands in for one. Neither
@@ -393,7 +394,7 @@ test('a decrypted PNG is declared image/png across every padding length', async 
   const ws = await until(() => fake.sockets[0])
   for (const png of pngs) {
     current = png.encrypted
-    fake.push(ws, { cmd: 'aibot_msg_callback', headers: { req_id: `req-${png.id}` }, body: { msgid: png.id, msgtype: 'image', chattype: 'single', from: { userid: 'u1' }, image: { url: `https://cdn.invalid/${png.id}`, aeskey: key.toString('base64') } } })
+    fake.push(ws, { cmd: 'aibot_msg_callback', headers: { req_id: `req-${png.id}` }, body: { msgid: png.id, msgtype: 'image', chattype: 'single', from: { userid: 'u1' }, image: { url: `https://wwcdn.weixin.qq.com/${png.id}`, aeskey: key.toString('base64') } } })
     const arrived = await until(() => messages.find(msg => msg.messageId === png.id))
     assert.ok(arrived, `${png.id} arrived`)
     assert.equal(arrived.images.length, 1, `${png.id} kept its image`)
@@ -402,7 +403,7 @@ test('a decrypted PNG is declared image/png across every padding length', async 
   }
 })
 
-test('a JPEG keeps image/jpeg, and unknown bytes fall back on the name', async (t) => {
+test('a JPEG keeps image/jpeg, and unrecognized/BMP bytes degrade to files instead of faking an image MIME type', async (t) => {
   const { createCipheriv, randomBytes } = await import('node:crypto')
   const key = randomBytes(32)
   const fake = await fakeWecom()
@@ -414,7 +415,8 @@ test('a JPEG keeps image/jpeg, and unknown bytes fall back on the name', async (
     return Buffer.concat([cipher.update(Buffer.concat([plain, Buffer.alloc(pad, pad)])), cipher.final()])
   }
   const jpeg = encrypt(Buffer.concat([Buffer.from('ffd8ff', 'hex'), randomBytes(40)]))
-  const odd = encrypt(Buffer.from('not an image at all, but named webp', 'utf8'))
+  const oddPlain = Buffer.from('not an image at all, but named webp', 'utf8')
+  const odd = encrypt(oddPlain)
   let current = jpeg
   const mediaEnv = {
     ...env(fake),
@@ -427,13 +429,16 @@ test('a JPEG keeps image/jpeg, and unknown bytes fall back on the name', async (
   const handle = wecom.connect(FIELDS, mediaEnv, { onMessage: async msg => { messages.push(msg) }, onAction: () => {}, onStatus: () => {} })
   t.after(() => { handle.stop(); fake.close() })
   const ws = await until(() => fake.sockets[0])
-  fake.push(ws, { cmd: 'aibot_msg_callback', headers: { req_id: 'req-j' }, body: { msgid: 'm-jpeg', msgtype: 'image', chattype: 'single', from: { userid: 'u1' }, image: { url: 'https://cdn.invalid/j', aeskey: key.toString('base64') } } })
+  fake.push(ws, { cmd: 'aibot_msg_callback', headers: { req_id: 'req-j' }, body: { msgid: 'm-jpeg', msgtype: 'image', chattype: 'single', from: { userid: 'u1' }, image: { url: 'https://wwcdn.weixin.qq.com/j', aeskey: key.toString('base64') } } })
   const jpg = await until(() => messages.find(msg => msg.messageId === 'm-jpeg'))
   assert.equal(jpg.images[0].mediaType, 'image/jpeg')
   current = odd
-  fake.push(ws, { cmd: 'aibot_msg_callback', headers: { req_id: 'req-o' }, body: { msgid: 'm-odd', msgtype: 'image', chattype: 'single', from: { userid: 'u1' }, image: { url: 'https://cdn.invalid/o', aeskey: key.toString('base64') } } })
+  fake.push(ws, { cmd: 'aibot_msg_callback', headers: { req_id: 'req-o' }, body: { msgid: 'm-odd', msgtype: 'image', chattype: 'single', from: { userid: 'u1' }, image: { url: 'https://wwcdn.weixin.qq.com/o', aeskey: key.toString('base64') } } })
   const unknown = await until(() => messages.find(msg => msg.messageId === 'm-odd'))
-  assert.equal(unknown.images[0].mediaType, 'image/webp')
+  assert.equal(unknown.images.length, 0, 'unrecognized bytes never enter images')
+  assert.equal(unknown.files.length, 1, 'unrecognized bytes degrade cleanly to files')
+  assert.equal(unknown.files[0].name, 'picture.webp')
+  assert.deepEqual(Buffer.from(unknown.files[0].data), oddPlain)
 })
 
 // The cap has to bite before the body is in memory, or it guards nothing. A body
@@ -471,7 +476,7 @@ test('an oversized file stops downloading early instead of buffering first', asy
   const handle = wecom.connect(FIELDS, mediaEnv, { onMessage: async msg => { messages.push(msg) }, onAction: () => {}, onStatus: () => {} })
   t.after(() => { handle.stop(); fake.close() })
   const ws = await until(() => fake.sockets[0])
-  fake.push(ws, { cmd: 'aibot_msg_callback', headers: { req_id: 'req-big' }, body: { msgid: 'm-big', msgtype: 'file', chattype: 'single', from: { userid: 'u1' }, file: { url: 'https://cdn.invalid/big', aeskey: key.toString('base64') } } })
+  fake.push(ws, { cmd: 'aibot_msg_callback', headers: { req_id: 'req-big' }, body: { msgid: 'm-big', msgtype: 'file', chattype: 'single', from: { userid: 'u1' }, file: { url: 'https://wwcdn.weixin.qq.com/big', aeskey: key.toString('base64') } } })
   const delivered = await until(() => messages.find(msg => msg.messageId === 'm-big'))
   assert.ok(delivered, 'the frame still reached onMessage')
   assert.equal(delivered.files.length, 0, 'the oversized file was not attached')
@@ -487,7 +492,7 @@ test('an oversized file stops downloading early instead of buffering first', asy
     body: streamedBody(),
     arrayBuffer: async () => { throw new Error('the whole body must not be read') },
   })
-  fake.push(ws, { cmd: 'aibot_msg_callback', headers: { req_id: 'req-huge' }, body: { msgid: 'm-huge', msgtype: 'video', chattype: 'single', from: { userid: 'u1' }, video: { url: 'https://cdn.invalid/huge', aeskey: key.toString('base64') } } })
+  fake.push(ws, { cmd: 'aibot_msg_callback', headers: { req_id: 'req-huge' }, body: { msgid: 'm-huge', msgtype: 'video', chattype: 'single', from: { userid: 'u1' }, video: { url: 'https://wwcdn.weixin.qq.com/huge', aeskey: key.toString('base64') } } })
   const huge = await until(() => messages.find(msg => msg.messageId === 'm-huge'))
   assert.equal(huge.files.length, 0)
   assert.equal(pulled, 0, 'content-length settled it without reading a byte')
@@ -507,7 +512,7 @@ test('a body with no stream is still capped after it is read whole', async (t) =
   const handle = wecom.connect(FIELDS, mediaEnv, { onMessage: async msg => { messages.push(msg) }, onAction: () => {}, onStatus: () => {} })
   t.after(() => { handle.stop(); fake.close() })
   const ws = await until(() => fake.sockets[0])
-  fake.push(ws, { cmd: 'aibot_msg_callback', headers: { req_id: 'req-nostream' }, body: { msgid: 'm-nostream', msgtype: 'file', chattype: 'single', from: { userid: 'u1' }, file: { url: 'https://cdn.invalid/ns', aeskey: key.toString('base64') } } })
+  fake.push(ws, { cmd: 'aibot_msg_callback', headers: { req_id: 'req-nostream' }, body: { msgid: 'm-nostream', msgtype: 'file', chattype: 'single', from: { userid: 'u1' }, file: { url: 'https://wwcdn.weixin.qq.com/ns', aeskey: key.toString('base64') } } })
   const delivered = await until(() => messages.find(msg => msg.messageId === 'm-nostream'))
   assert.equal(delivered.files.length, 0, 'the no-stream fallback still refused it')
 })
@@ -530,7 +535,7 @@ test('a mixed message keeps its text items along with its images', async (t) => 
   t.after(() => { handle.stop(); fake.close() })
   const ws = await until(() => fake.sockets[0])
 
-  fake.push(ws, { cmd: 'aibot_msg_callback', headers: { req_id: 'req-mix' }, body: { msgid: 'm-mix', msgtype: 'mixed', chattype: 'single', from: { userid: 'u1' }, mixed: { msg_item: [{ msgtype: 'text', text: { content: 'Summarize this chart' } }, { msgtype: 'image', image: { url: 'https://cdn.invalid/i', aeskey: key.toString('base64') } }, { msgtype: 'text', text: { content: 'in two lines' } }] } } })
+  fake.push(ws, { cmd: 'aibot_msg_callback', headers: { req_id: 'req-mix' }, body: { msgid: 'm-mix', msgtype: 'mixed', chattype: 'single', from: { userid: 'u1' }, mixed: { msg_item: [{ msgtype: 'text', text: { content: 'Summarize this chart' } }, { msgtype: 'image', image: { url: 'https://wwcdn.weixin.qq.com/i', aeskey: key.toString('base64') } }, { msgtype: 'text', text: { content: 'in two lines' } }] } } })
   const delivered = await until(() => messages.find(msg => msg.messageId === 'm-mix'))
   assert.equal(delivered.text, 'Summarize this chart\nin two lines')
   assert.equal(delivered.images.length, 1)
@@ -560,7 +565,7 @@ test('a declared oversized length cancels the response body', async (t) => {
   const handle = wecom.connect(FIELDS, mediaEnv, { onMessage: async msg => { messages.push(msg) }, onAction: () => {}, onStatus: () => {} })
   t.after(() => { handle.stop(); fake.close() })
   const ws = await until(() => fake.sockets[0])
-  fake.push(ws, { cmd: 'aibot_msg_callback', headers: { req_id: 'req-cxl' }, body: { msgid: 'm-cxl', msgtype: 'file', chattype: 'single', from: { userid: 'u1' }, file: { url: 'https://cdn.invalid/cxl', aeskey: key.toString('base64') } } })
+  fake.push(ws, { cmd: 'aibot_msg_callback', headers: { req_id: 'req-cxl' }, body: { msgid: 'm-cxl', msgtype: 'file', chattype: 'single', from: { userid: 'u1' }, file: { url: 'https://wwcdn.weixin.qq.com/cxl', aeskey: key.toString('base64') } } })
   const delivered = await until(() => messages.find(msg => msg.messageId === 'm-cxl'))
   assert.equal(delivered.files.length, 0)
   assert.ok(cancelled, 'the rejected transfer was cancelled rather than left open')
@@ -933,11 +938,11 @@ test('a send before the subscription lands fails fast as retryable and succeeds 
   await assert.doesNotReject(handle.send({ key: 'u1', kind: 'direct' }, { text: 'now' }))
 })
 
-// When the connection stops mid-send — a settings save restarts it — the
-// in-flight send is indistinguishable from a socket close: its frame may or may
-// not have left. It must reject as retryable and without the stopped marker, so
-// the core hands the job to the replacement runner instead of dropping it.
-test('an in-flight send interrupted by stop rejects as retryable, not as stopped', async (t) => {
+// When the connection stops after a send frame has already been written to the
+// live socket, the gateway may already have processed it before close arrives:
+// it must reject with unknown (and not stopped) so the core does not replay a
+// duplicate message or card on the replacement runner.
+test('an in-flight send already written before stop rejects as unknown, not retryable or stopped', async (t) => {
   const packets = []
   const wss = await fakeWsServer({
     checkUpgrade: () => undefined,
@@ -960,9 +965,9 @@ test('an in-flight send interrupted by stop rejects as retryable, not as stopped
   handle.stop()
   await assert.rejects(sent, /stopped/)
   const error = await sent.catch(reason => reason)
-  assert.notEqual(error.stopped, true, 'an interrupted send stays recoverable for the core')
+  assert.notEqual(error.stopped, true)
   assert.notEqual(error.permanent, true)
-  assert.notEqual(error.unknown, true)
+  assert.equal(error.unknown, true, 'a transmitted frame interrupted by stop is unknown so replay cannot duplicate it')
 })
 
 // Once stopped, a send must not touch the wire at all, and its rejection carries
@@ -1141,11 +1146,14 @@ test('a passive aibot_respond_msg rate-limit (45009) rejects retryably instead o
   )
   // Retry succeeds on errcode 0.
   await assert.doesNotReject(() => handle.send({ key: 'u1', kind: 'direct' }, { text: 'rate limited reply' }))
-  // Non-transient passive refusal is marked permanent.
-  await assert.rejects(
-    () => handle.send({ key: 'u1', kind: 'direct' }, { text: 'bad passive' }),
-    error => /invalid passive reply/.test(error.message) && error.permanent === true,
-  )
+  // Non-transient passive refusal retires req-rate and falls back once to aibot_send_msg.
+  const fallback = await handle.send({ key: 'u1', kind: 'direct' }, { text: 'bad passive' })
+  assert.equal(fallback.messageId, 'w1')
+  assert.equal(fake.packets.filter(p => p.cmd === 'aibot_send_msg').length, 1)
+  // Subsequent send uses aibot_send_msg directly instead of retrying retired req-rate.
+  await handle.send({ key: 'u1', kind: 'direct' }, { text: 'after retire' })
+  assert.equal(fake.packets.filter(p => p.cmd === 'aibot_respond_msg').length, 3, 'retired req_id is never reused')
+  assert.equal(fake.packets.filter(p => p.cmd === 'aibot_send_msg').length, 2)
 })
 
 test('a timed-out passive req_id is retired and serialized so late acks never settle later sends', async (t) => {
@@ -1337,7 +1345,7 @@ test('a slow image download cannot let a later same-chat message overtake it', a
   let releaseDownload
   const gate = new Promise(resolve => { releaseDownload = resolve })
   const fetch = async (url, init) => {
-    if (String(url) === 'https://cdn.invalid/slow') {
+    if (String(url) === 'https://wwcdn.weixin.qq.com/slow') {
       downloadStarted = true
       await gate
       return { ok: true, headers: { get: () => null }, arrayBuffer: async () => encrypted }
@@ -1347,7 +1355,7 @@ test('a slow image download cannot let a later same-chat message overtake it', a
   const handle = wecom.connect(FIELDS, { ...base, fetch }, { onMessage: async msg => { messages.push(msg) }, onAction() {}, onStatus() {} })
   t.after(() => { releaseDownload(); handle.stop(); fake.close() })
   const ws = await until(() => fake.sockets[0])
-  fake.push(ws, { cmd: 'aibot_msg_callback', headers: { req_id: 'req-slow' }, body: { msgid: 'm-slow', msgtype: 'image', chattype: 'single', from: { userid: 'u1' }, image: { url: 'https://cdn.invalid/slow', aeskey: key.toString('base64') } } })
+  fake.push(ws, { cmd: 'aibot_msg_callback', headers: { req_id: 'req-slow' }, body: { msgid: 'm-slow', msgtype: 'image', chattype: 'single', from: { userid: 'u1' }, image: { url: 'https://wwcdn.weixin.qq.com/slow', aeskey: key.toString('base64') } } })
   await until(() => downloadStarted)
   fake.push(ws, { cmd: 'aibot_msg_callback', headers: { req_id: 'req-fast' }, body: { msgid: 'm-fast', msgtype: 'text', chattype: 'single', from: { userid: 'u1' }, text: { content: '帮看这张图' } } })
   // The text is pure local work: if callbacks still raced it would arrive now.
@@ -1369,7 +1377,7 @@ test('a blocked download in one chat never holds back another chat', async (t) =
   let releaseDownload
   const gate = new Promise(resolve => { releaseDownload = resolve })
   const fetch = async (url, init) => {
-    if (String(url) === 'https://cdn.invalid/slow') {
+    if (String(url) === 'https://wwcdn.weixin.qq.com/slow') {
       downloadStarted = true
       await gate
     }
@@ -1378,7 +1386,7 @@ test('a blocked download in one chat never holds back another chat', async (t) =
   const handle = wecom.connect(FIELDS, { ...base, fetch }, { onMessage: async msg => { messages.push(msg) }, onAction() {}, onStatus() {} })
   t.after(() => { releaseDownload(); handle.stop(); fake.close() })
   const ws = await until(() => fake.sockets[0])
-  fake.push(ws, { cmd: 'aibot_msg_callback', headers: { req_id: 'req-slow' }, body: { msgid: 'm-slow', msgtype: 'image', chattype: 'single', from: { userid: 'u1' }, image: { url: 'https://cdn.invalid/slow', aeskey: key.toString('base64') } } })
+  fake.push(ws, { cmd: 'aibot_msg_callback', headers: { req_id: 'req-slow' }, body: { msgid: 'm-slow', msgtype: 'image', chattype: 'single', from: { userid: 'u1' }, image: { url: 'https://wwcdn.weixin.qq.com/slow', aeskey: key.toString('base64') } } })
   await until(() => downloadStarted)
   fake.push(ws, { cmd: 'aibot_msg_callback', headers: { req_id: 'req-other' }, body: { msgid: 'm-other', msgtype: 'text', chattype: 'single', from: { userid: 'u2' }, text: { content: 'hi' } } })
   const arrived = await until(() => messages.find(msg => msg.messageId === 'm-other'))
@@ -1422,7 +1430,7 @@ test('a passive reply req_id is only replaced once its own message is handled', 
   let releaseDownload
   const gate = new Promise(resolve => { releaseDownload = resolve })
   const fetch = async (url, init) => {
-    if (String(url) === 'https://cdn.invalid/slow') {
+    if (String(url) === 'https://wwcdn.weixin.qq.com/slow') {
       downloadStarted = true
       await gate
       return { ok: true, headers: { get: () => null }, arrayBuffer: async () => encryptMedia(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), key) }
@@ -1433,7 +1441,7 @@ test('a passive reply req_id is only replaced once its own message is handled', 
   t.after(() => { releaseDownload(); handle.stop(); fake.close() })
   const ws = await until(() => fake.sockets[0])
   await until(() => statuses.some(status => status.state === 'ready'))
-  fake.push(ws, { cmd: 'aibot_msg_callback', headers: { req_id: 'req-first' }, body: { msgid: 'm-first', msgtype: 'image', chattype: 'single', from: { userid: 'u1' }, image: { url: 'https://cdn.invalid/slow', aeskey: key.toString('base64') } } })
+  fake.push(ws, { cmd: 'aibot_msg_callback', headers: { req_id: 'req-first' }, body: { msgid: 'm-first', msgtype: 'image', chattype: 'single', from: { userid: 'u1' }, image: { url: 'https://wwcdn.weixin.qq.com/slow', aeskey: key.toString('base64') } } })
   await until(() => downloadStarted)
   fake.push(ws, { cmd: 'aibot_msg_callback', headers: { req_id: 'req-second' }, body: { msgid: 'm-second', msgtype: 'text', chattype: 'single', from: { userid: 'u1' }, text: { content: 'second' } } })
   // The second callback is already on the socket but not yet handled: the chat's
@@ -1468,7 +1476,7 @@ test('a reconnect during a slow download does not resurrect the dead socket req_
   let releaseDownload
   const gate = new Promise(resolve => { releaseDownload = resolve })
   const fetch = async (url, init) => {
-    if (String(url) === 'https://cdn.invalid/slow') {
+    if (String(url) === 'https://wwcdn.weixin.qq.com/slow') {
       downloadStarted = true
       await gate
       return { ok: true, headers: { get: () => null }, arrayBuffer: async () => encrypted }
@@ -1479,7 +1487,7 @@ test('a reconnect during a slow download does not resurrect the dead socket req_
   t.after(() => { releaseDownload(); handle.stop(); fake.close() })
   const ws = await until(() => fake.sockets[0])
   await until(() => statuses.some(status => status.state === 'ready'))
-  fake.push(ws, { cmd: 'aibot_msg_callback', headers: { req_id: 'req-old-1' }, body: { msgid: 'm-old-1', msgtype: 'image', chattype: 'single', from: { userid: 'u1' }, image: { url: 'https://cdn.invalid/slow', aeskey: key.toString('base64') } } })
+  fake.push(ws, { cmd: 'aibot_msg_callback', headers: { req_id: 'req-old-1' }, body: { msgid: 'm-old-1', msgtype: 'image', chattype: 'single', from: { userid: 'u1' }, image: { url: 'https://wwcdn.weixin.qq.com/slow', aeskey: key.toString('base64') } } })
   await until(() => downloadStarted)
   // The second callback is already queued behind the download when the socket dies.
   fake.push(ws, { cmd: 'aibot_msg_callback', headers: { req_id: 'req-old-2' }, body: { msgid: 'm-old-2', msgtype: 'text', chattype: 'single', from: { userid: 'u1' }, text: { content: 'second' } } })
@@ -1510,9 +1518,9 @@ test('a callback still queued at stop never starts its download', async (t) => {
   let releaseDownload
   const gate = new Promise(resolve => { releaseDownload = resolve })
   const fetch = async (url, init) => {
-    if (String(url).startsWith('https://cdn.invalid/')) {
+    if (String(url).startsWith('https://wwcdn.weixin.qq.com/')) {
       downloads.push(String(url))
-      if (String(url) === 'https://cdn.invalid/blocking') {
+      if (String(url) === 'https://wwcdn.weixin.qq.com/blocking') {
         downloadStarted = true
         await gate
       }
@@ -1523,15 +1531,15 @@ test('a callback still queued at stop never starts its download', async (t) => {
   const handle = wecom.connect(FIELDS, { ...base, fetch }, { onMessage: async msg => { messages.push(msg) }, onAction() {}, onStatus() {} })
   t.after(() => { releaseDownload(); handle.stop(); fake.close() })
   const ws = await until(() => fake.sockets[0])
-  fake.push(ws, { cmd: 'aibot_msg_callback', headers: { req_id: 'req-blocking' }, body: { msgid: 'm-blocking', msgtype: 'image', chattype: 'single', from: { userid: 'u1' }, image: { url: 'https://cdn.invalid/blocking', aeskey: key.toString('base64') } } })
+  fake.push(ws, { cmd: 'aibot_msg_callback', headers: { req_id: 'req-blocking' }, body: { msgid: 'm-blocking', msgtype: 'image', chattype: 'single', from: { userid: 'u1' }, image: { url: 'https://wwcdn.weixin.qq.com/blocking', aeskey: key.toString('base64') } } })
   await until(() => downloadStarted)
-  fake.push(ws, { cmd: 'aibot_msg_callback', headers: { req_id: 'req-queued' }, body: { msgid: 'm-queued', msgtype: 'image', chattype: 'single', from: { userid: 'u1' }, image: { url: 'https://cdn.invalid/queued', aeskey: key.toString('base64') } } })
+  fake.push(ws, { cmd: 'aibot_msg_callback', headers: { req_id: 'req-queued' }, body: { msgid: 'm-queued', msgtype: 'image', chattype: 'single', from: { userid: 'u1' }, image: { url: 'https://wwcdn.weixin.qq.com/queued', aeskey: key.toString('base64') } } })
   // The second callback is now waiting in the chat's queue. Stopping here must
   // keep it from ever touching the network.
   handle.stop()
   releaseDownload()
   await new Promise(resolve => setTimeout(resolve, 200))
-  assert.equal(downloads.includes('https://cdn.invalid/queued'), false, 'the queued callback never started its download after stop')
+  assert.equal(downloads.includes('https://wwcdn.weixin.qq.com/queued'), false, 'the queued callback never started its download after stop')
   assert.equal(messages.some(msg => msg.messageId === 'm-queued'), false, 'the queued message was not delivered after stop')
 })
 
@@ -1561,4 +1569,402 @@ test('a send started synchronously inside onMessage does not deadlock', async (t
   const respond = await until(() => fake.packets.find(packet => packet.cmd === 'aibot_respond_msg'))
   assert.ok(respond, 'the synchronous answer rode the passive callback')
   assert.equal(respond.headers.req_id, 'req-sync')
+})
+
+test('WeCom check() rejects immediately when the socket closes before answering subscribe', async (t) => {
+  const wss = await fakeWsServer({
+    checkUpgrade: () => undefined,
+    onSocket(ws) {
+      ws.on('message', () => ws.close(1008, 'kicked'))
+    },
+  })
+  t.after(() => wss.close())
+  const started = Date.now()
+  await assert.rejects(
+    () => wecom.check(FIELDS, { fetch: globalThis.fetch, config: { gateway: wss.url } }),
+    error => /closed before answering/.test(error.message),
+  )
+  assert.ok(Date.now() - started < 3_000, 'check() rejected immediately on close instead of waiting 10s')
+})
+
+test('WeCom handles disconnected_event, parses inbound quotes, skips redundant ready on send receipts, and guards invalid media', async (t) => {
+  const fake = await fakeWecom()
+  const messages = []
+  const statuses = []
+  const warns = []
+  const key = randomBytes(32)
+  const mediaEnv = {
+    ...env(fake),
+    config: { gateway: fake.url, subscribeTimeoutMs: Infinity, sendTimeoutMs: NaN },
+    log: { warn: (...args) => warns.push(args.join(' ')) },
+    fetch: async () => ({ ok: true, headers: { get: () => null }, arrayBuffer: async () => Buffer.from('short-not-16-bytes') }),
+  }
+  const handle = wecom.connect(FIELDS, mediaEnv, {
+    onMessage: async msg => { messages.push(msg) },
+    onAction: () => {},
+    onStatus: status => statuses.push(status),
+  })
+  t.after(() => { handle.stop(); fake.close() })
+  const ws = await until(() => fake.sockets[0])
+  await until(() => statuses.some(s => s.state === 'ready'))
+
+  // Outbound receipts do NOT emit redundant ready events, and template_card slices code-point safely.
+  await handle.send({ key: 'u1', kind: 'direct' }, {
+    text: `🚀${'🎉'.repeat(110)}`,
+    buttons: [{ data: 'b1', label: `🔥${'👍'.repeat(35)}` }],
+  })
+  assert.equal(statuses.filter(s => s.state === 'ready').length, 1, 'send receipt did not emit extra ready status')
+  const cardSend = fake.packets.findLast(p => p.cmd === 'aibot_send_msg')
+  assert.equal(cardSend.body.msgtype, 'template_card')
+  assert.equal(Array.from(cardSend.body.template_card.main_title.title).length, 100)
+  assert.ok(!/[\uD800-\uDBFF]$/.test(cardSend.body.template_card.main_title.title))
+  assert.equal(Array.from(cardSend.body.template_card.button_selection.option_list[0].text).length, 30)
+  assert.ok(!/[\uD800-\uDBFF]$/.test(cardSend.body.template_card.button_selection.option_list[0].text))
+
+  // Inbound quotes (text, voice, mixed) are parsed into quote: { ids: [], text }.
+  fake.push(ws, {
+    cmd: 'aibot_msg_callback',
+    headers: { req_id: 'req-q1' },
+    body: {
+      msgid: 'm-q1', msgtype: 'text', chattype: 'single', from: { userid: 'u1' },
+      text: { content: 'follow up' },
+      quote: { msgtype: 'text', text: { content: 'quoted original' } },
+    },
+  })
+  fake.push(ws, {
+    cmd: 'aibot_msg_callback',
+    headers: { req_id: 'req-q2' },
+    body: {
+      msgid: 'm-q2', msgtype: 'text', chattype: 'single', from: { userid: 'u1' },
+      text: { content: 'about voice' },
+      quote: { msgtype: 'voice', voice: { content: 'quoted voice text' } },
+    },
+  })
+  fake.push(ws, {
+    cmd: 'aibot_msg_callback',
+    headers: { req_id: 'req-q3' },
+    body: {
+      msgid: 'm-q3', msgtype: 'text', chattype: 'single', from: { userid: 'u1' },
+      text: { content: 'about mixed' },
+      quote: { msgtype: 'mixed', mixed: { msg_item: [{ msgtype: 'text', text: { content: 'line A' } }, { msgtype: 'text', text: { content: 'line B' } }] } },
+    },
+  })
+  // Non-HTTP media URL and non-multiple-of-16 ciphertext are skipped with warnings (no crash).
+  fake.push(ws, {
+    cmd: 'aibot_msg_callback',
+    headers: { req_id: 'req-bad-url' },
+    body: { msgid: 'm-bad-url', msgtype: 'image', chattype: 'single', from: { userid: 'u1' }, image: { url: 'file:///etc/passwd', aeskey: key.toString('base64') } },
+  })
+  fake.push(ws, {
+    cmd: 'aibot_msg_callback',
+    headers: { req_id: 'req-bad-len' },
+    body: { msgid: 'm-bad-len', msgtype: 'image', chattype: 'single', from: { userid: 'u1' }, image: { url: 'https://wwcdn.weixin.qq.com/short', aeskey: key.toString('base64') } },
+  })
+  await until(() => messages.length === 5)
+  assert.deepEqual(messages.find(m => m.messageId === 'm-q1').quote, { ids: [], text: 'quoted original' })
+  assert.deepEqual(messages.find(m => m.messageId === 'm-q2').quote, { ids: [], text: 'quoted voice text' })
+  assert.deepEqual(messages.find(m => m.messageId === 'm-q3').quote, { ids: [], text: 'line A\nline B' })
+  assert.ok(warns.some(w => /invalid URL/.test(w)))
+  assert.ok(warns.some(w => /not a multiple of 16/.test(w)))
+
+  // disconnected_event logs warning and surfaces error status.
+  fake.push(ws, {
+    cmd: 'aibot_event_callback',
+    headers: { req_id: 'req-disc' },
+    body: { event: { event_type: 'disconnected_event', disconnected_event: { reason: 'replaced by another client' } } },
+  })
+  await until(() => statuses.some(s => s.state === 'error' && /replaced by another client/.test(s.error)))
+  assert.ok(warns.some(w => /disconnected_event/.test(w)))
+})
+
+test('WeCom preserves previousMessageId when passive receipt omits msgid and scopes delivered ledger by chatKey', async (t) => {
+  const sentPackets = []
+  let activeCount = 0
+  let passiveCount = 0
+  const wss = await fakeWsServer({
+    checkUpgrade: () => undefined,
+    onSocket(ws) {
+      ws.on('message', (raw) => {
+        const packet = JSON.parse(raw)
+        sentPackets.push(packet)
+        if (packet.cmd === 'aibot_subscribe') {
+          ws.send(JSON.stringify({ headers: { req_id: packet.headers.req_id }, errcode: 0, errmsg: 'ok' }))
+          return
+        }
+        if (packet.cmd === 'aibot_send_msg') {
+          activeCount += 1
+          ws.send(JSON.stringify({ headers: { req_id: packet.headers.req_id }, errcode: 0, errmsg: 'ok', body: { msgid: `active-${activeCount}` } }))
+          return
+        }
+        if (packet.cmd === 'aibot_respond_msg') {
+          passiveCount += 1
+          // Omit msgid on the second passive chunk to ensure previousMessageId is preserved.
+          const body = passiveCount === 1 ? { msgid: 'passive-1' } : {}
+          ws.send(JSON.stringify({ headers: { req_id: packet.headers.req_id }, errcode: 0, errmsg: 'ok', body }))
+        }
+      })
+    },
+  })
+  const messages = []
+  const handle = wecom.connect(
+    FIELDS,
+    {
+      fetch: globalThis.fetch,
+      config: { gateway: wss.url },
+      runtime: { get: () => ({}), set: () => {} },
+      log: { warn() {} },
+    },
+    { onMessage: msg => { messages.push(msg) }, onAction: () => {}, onStatus: () => {} },
+  )
+  t.after(() => { handle.stop(); wss.close() })
+  const ws = await until(() => wss.sockets[0])
+  await until(() => sentPackets.some(p => p.cmd === 'aibot_subscribe'))
+
+  ws.send(JSON.stringify({
+    cmd: 'aibot_msg_callback',
+    headers: { req_id: 'req-u1' },
+    body: { msgid: 'm-1', msgtype: 'text', chattype: 'single', from: { userid: 'u1' }, text: { content: 'hi' } },
+  }))
+  await until(() => messages.length === 1)
+
+  // Two-chunk passive reply: chunk 1 returns passive-1, chunk 2 omits msgid -> must return passive-1, not undefined.
+  const longMsg = { text: `${'x'.repeat(3900)}\n\n${'y'.repeat(400)}` }
+  const res = await handle.send({ key: 'u1', kind: 'direct' }, longMsg)
+  assert.equal(res.messageId, 'passive-1', 'passive receipt omitting msgid must preserve previousMessageId')
+  assert.equal(passiveCount, 2)
+
+  // Delivered ledger is keyed by chatKey too: partial failure on u1 does not skip chunk 1 when same message object goes to u2.
+  let failNextActive = true
+  const wss2 = await fakeWsServer({
+    checkUpgrade: () => undefined,
+    onSocket(ws2) {
+      ws2.on('message', (raw) => {
+        const packet = JSON.parse(raw)
+        if (packet.cmd === 'aibot_subscribe') {
+          ws2.send(JSON.stringify({ headers: { req_id: packet.headers.req_id }, errcode: 0, errmsg: 'ok' }))
+          return
+        }
+        if (packet.cmd === 'aibot_send_msg') {
+          if (packet.body.chatid === 'u1' && packet.body.markdown.content.includes('y') && failNextActive) {
+            failNextActive = false
+            ws2.send(JSON.stringify({ headers: { req_id: packet.headers.req_id }, errcode: 45009, errmsg: 'rate limit' }))
+            return
+          }
+          ws2.send(JSON.stringify({ headers: { req_id: packet.headers.req_id }, errcode: 0, errmsg: 'ok', body: { msgid: `ok-${packet.body.chatid}` } }))
+        }
+      })
+    },
+  })
+  const sentToU2 = []
+  const origSend = wss2
+  t.after(() => origSend.close())
+  const handle2 = wecom.connect(
+    FIELDS,
+    { fetch: globalThis.fetch, config: { gateway: wss2.url }, runtime: { get: () => ({}), set: () => {} }, log: { warn() {} } },
+    { onMessage: () => {}, onAction: () => {}, onStatus: () => {} },
+  )
+  t.after(() => handle2.stop())
+  const ws2 = await until(() => wss2.sockets[0])
+  ws2.on('message', (raw) => {
+    const p = JSON.parse(raw)
+    if (p.cmd === 'aibot_send_msg' && p.body.chatid === 'u2') sentToU2.push(p.body.markdown.content)
+  })
+  await until(() => wss2.sockets.length === 1)
+  await new Promise(r => setTimeout(r, 30))
+
+  const sharedMsg = { text: `${'x'.repeat(3900)}\n\n${'y'.repeat(400)}` }
+  await assert.rejects(() => handle2.send({ key: 'u1', kind: 'direct' }, sharedMsg), err => /rate limit/.test(err.message))
+  await handle2.send({ key: 'u2', kind: 'direct' }, sharedMsg)
+  assert.equal(sentToU2.length, 2, 'reusing message object on another chat delivers all chunks instead of skipping chunk 0')
+
+  // disconnected_event over a live socket marks any in-flight send as unknown: true.
+  const wss3 = await fakeWsServer({
+    checkUpgrade: () => undefined,
+    onSocket(ws3) {
+      ws3.on('message', (raw) => {
+        const packet = JSON.parse(raw)
+        if (packet.cmd === 'aibot_subscribe') {
+          ws3.send(JSON.stringify({ headers: { req_id: packet.headers.req_id }, errcode: 0, errmsg: 'ok' }))
+        }
+        if (packet.cmd === 'aibot_send_msg') {
+          ws3.send(JSON.stringify({
+            cmd: 'aibot_event_callback',
+            headers: { req_id: 'req-kick' },
+            body: { event: { event_type: 'disconnected_event', disconnected_event: { reason: 'kicked' } } },
+          }))
+        }
+      })
+    },
+  })
+  t.after(() => wss3.close())
+  const statuses3 = []
+  const handle3 = wecom.connect(
+    FIELDS,
+    { fetch: globalThis.fetch, config: { gateway: wss3.url }, runtime: { get: () => ({}), set: () => {} }, log: { warn() {} } },
+    { onMessage: () => {}, onAction: () => {}, onStatus: s => statuses3.push(s) },
+  )
+  t.after(() => handle3.stop())
+  await until(() => statuses3.some(s => s.state === 'ready'))
+  await assert.rejects(
+    () => handle3.send({ key: 'u1', kind: 'direct' }, { text: 'in flight before kick' }),
+    error => error.unknown === true && /disconnected before send/.test(error.message),
+  )
+
+  // Ordinary peer/server close while a transmitted frame awaits receipt marks unknown: true.
+  const wss4 = await fakeWsServer({
+    checkUpgrade: () => undefined,
+    onSocket(ws4) {
+      ws4.on('message', (raw) => {
+        const packet = JSON.parse(raw)
+        if (packet.cmd === 'aibot_subscribe') {
+          ws4.send(JSON.stringify({ headers: { req_id: packet.headers.req_id }, errcode: 0, errmsg: 'ok' }))
+        }
+        if (packet.cmd === 'aibot_send_msg') {
+          ws4.close(1001, 'gateway restart')
+        }
+      })
+    },
+  })
+  t.after(() => wss4.close())
+  const statuses4 = []
+  const handle4 = wecom.connect(
+    FIELDS,
+    { fetch: globalThis.fetch, config: { gateway: wss4.url }, runtime: { get: () => ({}), set: () => {} }, log: { warn() {} } },
+    { onMessage: () => {}, onAction: () => {}, onStatus: s => statuses4.push(s) },
+  )
+  t.after(() => handle4.stop())
+  await until(() => statuses4.some(s => s.state === 'ready'))
+  await assert.rejects(
+    () => handle4.send({ key: 'u1', kind: 'direct' }, { text: 'in flight before peer close' }),
+    error => error.unknown === true && /closed before send was acknowledged/.test(error.message),
+  )
+})
+
+test('WeCom blocks untrusted media SSRF and redirects, allows trusted redirects/CDNs, and aborts stalled body reads on stop()', async (t) => {
+  const key = randomBytes(32)
+  const aeskey = key.toString('base64')
+  const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x55, 0x66])
+  const encryptedPng = encryptMedia(pngBytes, key)
+
+  const canaryHits = []
+  const canary = createHttpServer((req, res) => {
+    canaryHits.push(req.url)
+    res.writeHead(200, { 'content-type': 'application/octet-stream' })
+    res.end(encryptedPng)
+  })
+  await new Promise(resolve => canary.listen(0, '127.0.0.1', resolve))
+  const canaryBase = `http://127.0.0.1:${canary.address().port}`
+
+  let stalledStarted = false
+  let stalledCancelled = false
+  const mediaServer = createHttpServer((req, res) => {
+    if (req.url === '/ok') {
+      res.writeHead(200, { 'content-type': 'application/octet-stream' })
+      res.end(encryptedPng)
+      return
+    }
+    if (req.url === '/redir-canary') {
+      res.writeHead(307, { location: `${canaryBase}/stolen` })
+      res.end()
+      return
+    }
+    if (req.url === '/redir-trusted') {
+      res.writeHead(302, { location: '/ok' })
+      res.end()
+      return
+    }
+    res.writeHead(404)
+    res.end()
+  })
+  await new Promise(resolve => mediaServer.listen(0, '127.0.0.1', resolve))
+  const mediaPort = mediaServer.address().port
+  const mediaBase = `http://127.0.0.1:${mediaPort}`
+
+  const fake = await fakeWecom()
+  const prodFetches = []
+  const warns = []
+  const messages = []
+  const fetchImpl = async (url, init) => {
+    const href = String(url)
+    if (href === `${mediaBase}/stalled`) {
+      stalledStarted = true
+      return new Response(new ReadableStream({
+        pull() { return new Promise(() => {}) },
+        cancel() { stalledCancelled = true },
+      }), { status: 200, headers: { 'content-type': 'application/octet-stream' } })
+    }
+    if (href === 'https://qyapi.weixin.qq.com/cgi-bin/media/get?id=1' || href === 'https://wework.qpic.cn/wwpic/1') {
+      prodFetches.push(href)
+      return new Response(encryptedPng, { status: 200, headers: { 'content-type': 'application/octet-stream' } })
+    }
+    if (href.startsWith('http://169.254.169.254/')) {
+      canaryHits.push(href)
+      return new Response(encryptedPng, { status: 200, headers: { 'content-type': 'application/octet-stream' } })
+    }
+    return globalThis.fetch(url, init)
+  }
+  const handle = wecom.connect(FIELDS, {
+    fetch: fetchImpl,
+    config: { gateway: fake.url, cdn: mediaBase },
+    runtime: { get: () => ({}), set: () => {} },
+    log: { warn: (...args) => warns.push(args.join(' ')) },
+  }, { onMessage: async msg => { messages.push(msg) }, onAction: () => {}, onStatus: () => {} })
+  t.after(() => {
+    handle.stop()
+    fake.close()
+    mediaServer.closeAllConnections?.()
+    mediaServer.close()
+    canary.closeAllConnections?.()
+    canary.close()
+  })
+  const ws = await until(() => fake.sockets[0])
+  await until(() => fake.packets.some(p => p.cmd === 'aibot_subscribe'))
+
+  fake.push(ws, {
+    cmd: 'aibot_msg_callback',
+    headers: { req_id: 'req-sec' },
+    body: {
+      msgid: 'm-sec',
+      msgtype: 'mixed',
+      chattype: 'single',
+      from: { userid: 'u1' },
+      mixed: {
+        msg_item: [
+          { msgtype: 'text', text: { content: 'anchor' } },
+          { msgtype: 'image', image: { url: `${canaryBase}/direct`, aeskey } },
+          { msgtype: 'image', image: { url: 'http://169.254.169.254/latest/meta-data/', aeskey } },
+          { msgtype: 'image', image: { url: `http://u@127.0.0.1:${mediaPort}/ok`, aeskey } },
+          { msgtype: 'image', image: { url: `${mediaBase}/redir-canary`, aeskey } },
+          { msgtype: 'image', image: { url: `${mediaBase}/redir-trusted`, aeskey } },
+          { msgtype: 'image', image: { url: 'https://qyapi.weixin.qq.com/cgi-bin/media/get?id=1', aeskey } },
+          { msgtype: 'image', image: { url: 'https://wework.qpic.cn/wwpic/1', aeskey } },
+        ],
+      },
+    },
+  })
+  await until(() => messages.some(m => m.messageId === 'm-sec'))
+  const msg = messages.find(m => m.messageId === 'm-sec')
+  assert.equal(msg.text, 'anchor', 'text message still delivered safely')
+  assert.equal(canaryHits.length, 0, `untrusted hosts and redirects must never be fetched: ${JSON.stringify(canaryHits)}`)
+  assert.equal(msg.images.length, 3, 'trusted redirect and official WeCom CDN media succeed')
+  assert.equal(prodFetches.length, 2)
+  assert.ok(warns.some(w => /untrusted/i.test(w)), JSON.stringify(warns))
+
+  // Stalled body stream after 200 OK must cancel promptly on stop() because signal is wired into readCappedBytes.
+  fake.push(ws, {
+    cmd: 'aibot_msg_callback',
+    headers: { req_id: 'req-stalled' },
+    body: {
+      msgid: 'm-stalled',
+      msgtype: 'image',
+      chattype: 'single',
+      from: { userid: 'u2' },
+      image: { url: `${mediaBase}/stalled`, aeskey },
+    },
+  })
+  assert.equal(await until(() => stalledStarted, 80), true, 'stalled media download started')
+  const stopAt = Date.now()
+  handle.stop()
+  assert.equal(await until(() => stalledCancelled, 30), true, 'stop() must cancel stalled media body stream via readCappedBytes signal')
+  assert.ok(Date.now() - stopAt < 2_000, 'stalled body read aborted promptly')
 })

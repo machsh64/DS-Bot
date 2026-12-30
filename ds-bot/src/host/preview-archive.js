@@ -3,7 +3,7 @@
 // TAR (+ GZIP) archives, UTF-16 / GB18030 / Windows-1252 text decoding, safe
 // magic-byte sniffing, and bounded Hex + ASCII inspection.
 import { posix } from 'node:path'
-import { createGunzip, inflateRawSync } from 'node:zlib'
+import { createGunzip, createInflateRaw } from 'node:zlib'
 
 export const MAX_ZIP_ENTRIES = 2_000
 export const MAX_ARCHIVE_LIST_ENTRIES = 1_000
@@ -263,10 +263,105 @@ export function readZipDirectory(buf, maxEntryBytes = MAX_ENTRY_BYTES, { maxEntr
   return entries
 }
 
+const INFLATE_CHUNK_BYTES = 64 * 1024
+
+/**
+ * Asynchronously inflates a raw DEFLATE buffer on the libuv thread pool while enforcing
+ * declared size, per-entry cap, and shared total budget on every chunk.
+ */
+export function inflateRawExact(raw, { expectedSize, maxEntryBytes, budget, messages }) {
+  if (!Number.isSafeInteger(expectedSize) || expectedSize < 0) {
+    return Promise.reject(new Error(messages.sizeMismatch))
+  }
+  if (expectedSize > maxEntryBytes) {
+    return Promise.reject(new Error(messages.overEntryLimit))
+  }
+  if (budget.inflated + expectedSize > budget.maxTotalBytes) {
+    return Promise.reject(new Error(messages.overTotalLimit))
+  }
+
+  return new Promise((resolveInflate, rejectInflate) => {
+    const inflate = createInflateRaw({ chunkSize: INFLATE_CHUNK_BYTES })
+    const chunks = []
+    let total = 0
+    let settled = false
+
+    const doneOk = (buf) => {
+      if (settled) return
+      settled = true
+      resolveInflate(buf)
+    }
+    const doneErr = (err) => {
+      if (settled) return
+      settled = true
+      try { inflate.destroy() } catch { /* ignore */ }
+      rejectInflate(err)
+    }
+
+    inflate.on('data', (chunk) => {
+      if (settled) return
+      const nextTotal = total + chunk.length
+      if (nextTotal > expectedSize) {
+        doneErr(new Error(messages.overDeclared))
+        return
+      }
+      if (nextTotal > maxEntryBytes) {
+        doneErr(new Error(messages.overEntryLimit))
+        return
+      }
+      if (budget.inflated + nextTotal > budget.maxTotalBytes) {
+        doneErr(new Error(messages.overTotalLimit))
+        return
+      }
+      chunks.push(chunk)
+      total = nextTotal
+    })
+
+    inflate.on('end', () => {
+      if (settled) return
+      if (total !== expectedSize) {
+        doneErr(new Error(messages.sizeMismatch))
+        return
+      }
+      if (total === 0) {
+        doneOk(Buffer.alloc(0))
+      } else if (chunks.length === 1) {
+        doneOk(chunks[0])
+      } else {
+        doneOk(Buffer.concat(chunks, total))
+      }
+    })
+
+    inflate.on('error', () => {
+      doneErr(new Error(messages.corrupt))
+    })
+
+    inflate.on('close', () => {
+      if (!settled) doneErr(new Error(messages.corrupt))
+    })
+
+    // Feed compressed input in chunks with backpressure so zip bombs abort before buffering everything.
+    let offset = 0
+    const pump = () => {
+      while (!settled && offset < raw.length) {
+        const nextEnd = Math.min(raw.length, offset + INFLATE_CHUNK_BYTES)
+        const slice = raw.subarray(offset, nextEnd)
+        offset = nextEnd
+        if (!inflate.write(slice)) {
+          inflate.once('drain', pump)
+          return
+        }
+      }
+      if (!settled) inflate.end()
+    }
+    pump()
+  })
+}
+
 /**
  * Inflates a single ZIP member into a bounded Buffer, enforcing per-entry and total budgets.
  */
-export function readZipEntryBuffer(buf, entry, budget = { inflated: 0, maxTotalBytes: MAX_TOTAL_DECOMPRESSED_BYTES }, maxEntryBytes = MAX_ENTRY_BYTES) {
+export async function readZipEntryBuffer(buf, entry, budget = { inflated: 0, maxTotalBytes: MAX_TOTAL_DECOMPRESSED_BYTES }, maxEntryBytes = MAX_ENTRY_BYTES) {
   if (!entry || entry.isDir) throw new Error('Archive entry is not a file')
   if (entry.encrypted) throw new Error(`Archive entry ${entry.name} is encrypted`)
   if (entry.oversized || entry.uncompSize > maxEntryBytes) {
@@ -283,18 +378,18 @@ export function readZipEntryBuffer(buf, entry, budget = { inflated: 0, maxTotalB
     }
     data = Buffer.from(raw)
   } else if (entry.method === 8) {
-    try {
-      const cap = Math.min(maxEntryBytes, Math.max(entry.uncompSize, 1))
-      data = inflateRawSync(raw, { maxOutputLength: cap })
-    } catch (err) {
-      if (err instanceof RangeError || err?.code === 'ERR_OUT_OF_RANGE') {
-        throw new Error(`Archive entry ${entry.name} inflates past its declared size`)
-      }
-      throw new Error(`Corrupt compressed data in ${entry.name}`)
-    }
-    if (data.length !== entry.uncompSize) {
-      throw new Error(`Decompressed size mismatch for ${entry.name}`)
-    }
+    data = await inflateRawExact(raw, {
+      expectedSize: entry.uncompSize,
+      maxEntryBytes,
+      budget,
+      messages: {
+        overDeclared: `Archive entry ${entry.name} inflates past its declared size`,
+        overEntryLimit: `Archive entry ${entry.name} exceeds preview size limit`,
+        overTotalLimit: 'Archive decompressed size exceeds preview limit',
+        sizeMismatch: `Decompressed size mismatch for ${entry.name}`,
+        corrupt: `Corrupt compressed data in ${entry.name}`,
+      },
+    })
   } else {
     throw new Error(`Unsupported compression method ${entry.method} for ${entry.name}`)
   }
@@ -302,8 +397,8 @@ export function readZipEntryBuffer(buf, entry, budget = { inflated: 0, maxTotalB
   return data
 }
 
-export function readZipEntryText(buf, entry, budget, maxEntryBytes = MAX_ENTRY_BYTES) {
-  return readZipEntryBuffer(buf, entry, budget, maxEntryBytes).toString('utf8')
+export async function readZipEntryText(buf, entry, budget, maxEntryBytes = MAX_ENTRY_BYTES) {
+  return (await readZipEntryBuffer(buf, entry, budget, maxEntryBytes)).toString('utf8')
 }
 
 /**

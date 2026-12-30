@@ -383,9 +383,18 @@ test('writeCheckpoint shrinks an oversized model summary during normal steward c
   let turnNum = 0
   class VerboseCheckpointAdapter extends LlmAdapter {
     providerInfo() { return { id: 'mock', name: 'mock' } }
-    async listModels() { return [{ id: 'm', name: 'm', inputModalities: ['text'] }] }
+    async listModels() {
+      return [{
+        provider: 'mock',
+        id: 'm',
+        name: 'm',
+        inputModalities: ['text'],
+        context: { contextWindow: 50_000 },
+        defaultMaxTokens: 4_000,
+      }]
+    }
     async resolveModel(provider, id) {
-      return { provider, id, name: id, inputModalities: ['text'], context: { contextWindow: 20_000 }, defaultMaxTokens: 2_000 }
+      return { provider, id, name: id, inputModalities: ['text'], context: { contextWindow: 50_000 }, defaultMaxTokens: 4_000 }
     }
     async *stream(req) {
       if (['compaction', 'handoff', 'steward'].includes(req.purpose)) {
@@ -407,9 +416,11 @@ test('writeCheckpoint shrinks an oversized model summary during normal steward c
       yield { type: 'block-start', index: 0, blockType: 'text' }
       yield { type: 'text-delta', index: 0, text: reply }
       yield { type: 'block-end', index: 0, block: { type: 'text', text: reply } }
-      // Turn 1 stays below check (9k); Turn 2 crosses check while the shadowed region (~3k tokens)
-      // is much smaller than the verbose ~10k-token summary emitted by the model.
-      yield { type: 'usage', usage: { inputTokens: turnNum === 1 ? 2_000 : 10_000, outputTokens: 1_500 } }
+      // Window=50k, maxTokens=4k -> usable=46k, check=23k, hard=43.7k (leaves headroom
+      // for system prompt + full team/browser/events tool schemas). Turn 1 stays below
+      // check; Turn 2 crosses check (23.5k) while staying well below hard so normal
+      // steward compaction runs against a ~3k-token shadowed region and drops back < check.
+      yield { type: 'usage', usage: { inputTokens: turnNum === 1 ? 2_000 : 22_000, outputTokens: 1_500 } }
       yield { type: 'finish', reason: { kind: 'stop' } }
     }
   }
@@ -448,7 +459,7 @@ test('writeCheckpoint shrinks an oversized model summary during normal steward c
   await rt.load()
   const { agent } = await agents.create({
     sessionId: 'm1',
-    agentOptions: { provider: 'mock', model: 'm', maxTokens: 2_000 },
+    agentOptions: { provider: 'mock', model: 'm', maxTokens: 4_000 },
     meta: { cwd: home },
   })
   t.after(async () => {

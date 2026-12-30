@@ -4,8 +4,11 @@
 // INTERACTION_CREATE and are answered with a deferred update (type 6).
 // Wire details ported from dsh-im (MIT, see NOTICE).
 import { chunkMarkdown } from '../format.js'
-import { discardBody, fetchTimeoutOf, FILE_LIMIT, IMAGE_LIMIT, mediaSignal, readCappedBytes } from './media.js'
-import { retryDelay } from './retry.js'
+import {
+  createChatQueue, detectImageMediaType, discardBody, fetchTimeoutOf, fetchWithDeadline,
+  FILE_LIMIT, IMAGE_LIMIT, isHttpUrl, isPreConnectError, mediaSignal, readCappedBytes, readJson, sanitizeFilename,
+} from './media.js'
+import { MAX_TIMER_MS, parseRetryAfter, retryDelay, retryWait } from './retry.js'
 import { boundPeerClose, CLOSE_GRACE_MS, closeOrTerminate, socketClass, terminateSocket } from './socket.js'
 
 const API = 'https://discord.com/api/v10'
@@ -14,6 +17,12 @@ const GATEWAY = 'wss://gateway.discord.gg/?v=10&encoding=json'
 const INTENTS = (1 << 0) | (1 << 9) | (1 << 12) | (1 << 15)
 const TEXT_LIMIT = 2000
 const CHANNEL_TITLES_MAX = 500
+const RATE_LIMIT_BUCKETS_MAX = 500
+const RATE_LIMIT_CAP_MS = 60_000
+const TYPING_THROTTLE_MS = 8_000
+const DOWNLOAD_MAX_REDIRECTS = 3
+const DISCORD_IMAGE_MAX_BYTES = 10 * 1024 * 1024
+const DISCORD_FILE_MAX_BYTES = 10 * 1024 * 1024
 const FATAL_CLOSE_CODES = new Set([4004, 4010, 4011, 4012, 4013, 4014])
 // Close codes the gateway answers a dead session with: not authenticated (4003),
 // invalid seq (4007) and session timed out (4009) are reconnectable, but the
@@ -25,8 +34,58 @@ const NON_RESUMABLE_CLOSE_CODES = new Set([4003, 4007, 4009])
 // connection in connecting forever: no close event, no heartbeat, no reconnect.
 const SOCKET_TIMEOUT = 30_000
 
+// Retried multi-chunk sends must not repeat chunks already posted: the core
+// retries the same message object, so delivered chunks are tracked here and
+// retries resume at the first chunk that did not complete.
+const delivered = new WeakMap()
+
 const apiBase = env => String(env.config?.api ?? API).replace(/\/+$/, '')
 const wsBase = env => String(env.config?.gateway ?? GATEWAY)
+
+const isTrustedDiscordMediaUrl = (raw, env) => {
+  if (!isHttpUrl(raw)) return undefined
+  let parsed
+  try { parsed = new URL(String(raw)) } catch { return undefined }
+  if (parsed.username !== '' || parsed.password !== '') return undefined
+  const customApiOrigin = (() => {
+    try { return env.config?.api ? new URL(String(env.config.api)).origin : '' } catch { return '' }
+  })()
+  if (customApiOrigin !== '' && parsed.origin === customApiOrigin) return parsed
+  if (parsed.protocol === 'https:'
+    && (parsed.port === '' || parsed.port === '443')
+    && /(^|\.)(discordapp\.com|discordapp\.net|discord\.com)$/i.test(parsed.hostname)) {
+    return parsed
+  }
+  return undefined
+}
+
+// Normalize a REST path to a per-route rate-limit key keeping the major
+// parameter (channel_id) while collapsing message/interaction ids.
+const routeKeyOf = (method, path) => {
+  const normalized = String(path ?? '')
+    .replace(/^(\/channels\/[^/]+\/messages)\/[^/]+$/u, '$1/:id')
+    .replace(/^\/interactions\/[^/]+\/[^/]+\/callback$/u, '/interactions/:id/:token/callback')
+  return `${method} ${normalized}`
+}
+
+// Discord allows up to 5 ActionRows per message and 5 buttons per row (25 max).
+const componentsFor = (buttons) => {
+  if (!Array.isArray(buttons) || buttons.length === 0) return []
+  const capped = buttons.slice(0, 25)
+  const rows = []
+  for (let i = 0; i < capped.length; i += 5) {
+    rows.push({
+      type: 1,
+      components: capped.slice(i, i + 5).map((button, offset) => ({
+        type: 2,
+        style: 1,
+        label: (String(button.label ?? '').trim() || `Option ${i + offset + 1}`).slice(0, 80),
+        custom_id: String(button.data ?? ''),
+      })),
+    })
+  }
+  return rows
+}
 
 // A retry hint is only a hint when it is a finite number of seconds: a malformed
 // body value (`"abc"` numberified to NaN) or one counted in milliseconds by
@@ -39,26 +98,14 @@ const secondsOf = (value) => {
   return Number.isFinite(seconds) && seconds >= 0 ? seconds : undefined
 }
 
-// The Retry-After header is numeric seconds or an HTTP-date; the date form is a
-// delta from now, matching what the body carries. Anything unreadable is no hint.
-const retryAfterHeader = (headers) => {
-  const raw = headers?.get?.('retry-after')?.trim()
-  if (!raw) return undefined
-  const seconds = secondsOf(raw)
-  if (seconds !== undefined) return seconds
-  const at = Date.parse(raw)
-  if (Number.isNaN(at)) return undefined
-  const delta = (at - Date.now()) / 1000
-  return Number.isFinite(delta) && delta >= 0 ? delta : undefined
-}
-
 const errorOf = (body, status, headers) => {
   const error = new Error(String(body?.message ?? `Discord answered ${status}`))
   error.status = status
   // Discord's retry_after is in seconds and may be fractional. The body wins over
   // the header; a body that carries no usable number falls back to the header, and
   // neither means no hint at all — never a NaN dressed up as one.
-  const hint = secondsOf(body?.retry_after ?? body?.errors?.retry_after) ?? retryAfterHeader(headers)
+  const hint = secondsOf(body?.retry_after ?? body?.errors?.retry_after)
+    ?? parseRetryAfter(headers, { allowZero: true, ceil: false, clampPast: false })
   if (hint !== undefined) error.retryAfter = hint
   error.permanent = status >= 400 && status < 500 && status !== 429
   return error
@@ -66,6 +113,9 @@ const errorOf = (body, status, headers) => {
 
 export default {
   id: 'discord',
+  quote: true,
+  imageMaxBytes: DISCORD_IMAGE_MAX_BYTES,
+  fileMaxBytes: DISCORD_FILE_MAX_BYTES,
 
   async check(fields, env) {
     const me = await request(env, fields, '/users/@me')
@@ -88,6 +138,59 @@ export default {
     let reconnectTimer
     let reconnectAttempt = 0
     const self = { id: undefined, name: '' }
+    const stoppedError = () => Object.assign(new Error('stopped'), { stopped: true })
+    const interruptedByStopError = () => new Error('Discord connection stopped before delivery')
+
+    // Lightweight per-route bucket + shared global 429 pacing gate so
+    // multi-chunk sends and concurrent channels wait out Discord's advertised
+    // reset windows instead of storming into 429s.
+    const routeResets = new Map() // routeKey -> epoch ms
+    let globalResetAt = 0
+    const waitRateLimit = async (routeKey, background) => {
+      for (;;) {
+        const now = Date.now()
+        const routeUntil = routeResets.get(routeKey) ?? 0
+        if (routeUntil > 0 && routeUntil <= now) routeResets.delete(routeKey)
+        const waitUntil = Math.max(globalResetAt, routeUntil)
+        if (waitUntil <= now) return
+        if (background && (stopped || stopping.signal.aborted)) throw stoppedError()
+        await retryWait(Math.min(waitUntil - now, RATE_LIMIT_CAP_MS), stopping.signal)
+        if (stopped || stopping.signal.aborted) {
+          throw background ? stoppedError() : interruptedByStopError()
+        }
+      }
+    }
+    const recordRateLimit = (routeKey, headers, body) => {
+      const now = Date.now()
+      const globalHeader = String(headers?.get?.('x-ratelimit-global') ?? '').toLowerCase() === 'true'
+      const isGlobal = globalHeader || body?.global === true
+      if (isGlobal) {
+        const retrySec = secondsOf(body?.retry_after ?? body?.errors?.retry_after)
+          ?? parseRetryAfter(headers, { allowZero: true, ceil: false, clampPast: false })
+          ?? secondsOf(headers?.get?.('x-ratelimit-reset-after'))
+        if (retrySec !== undefined && retrySec > 0) {
+          const until = now + Math.min(retrySec * 1000, RATE_LIMIT_CAP_MS)
+          if (until > globalResetAt) globalResetAt = until
+        }
+      }
+      const remainingRaw = headers?.get?.('x-ratelimit-remaining')
+      const remaining = remainingRaw !== null && remainingRaw !== undefined && String(remainingRaw).trim() !== ''
+        ? Number(remainingRaw)
+        : undefined
+      const resetAfter = secondsOf(headers?.get?.('x-ratelimit-reset-after'))
+      if (remaining === 0 && resetAfter !== undefined && resetAfter > 0) {
+        const until = now + Math.min(resetAfter * 1000, RATE_LIMIT_CAP_MS)
+        const prev = routeResets.get(routeKey) ?? 0
+        if (until > prev) {
+          routeResets.delete(routeKey)
+          routeResets.set(routeKey, until)
+          if (routeResets.size > RATE_LIMIT_BUCKETS_MAX) {
+            routeResets.delete(routeResets.keys().next().value)
+          }
+        }
+      }
+    }
+
     // MESSAGE_CREATE carries a `channel_id`, not a channel object, so a guild
     // message has no name in the payload. Read it once per channel through REST
     // and keep it for the life of the connection. The cache holds the pending
@@ -118,6 +221,8 @@ export default {
       return pending
     }
 
+    const typingAt = new Map()
+
     // Every REST call is bounded: a server that accepts the connection and never
     // answers held a send (or the whole startup) open forever. Connection-scoped
     // background reads (`/gateway/bot`, channel lookups, the interaction callback,
@@ -125,23 +230,54 @@ export default {
     // outliving it. A body read that aborts or times out is rethrown as itself —
     // swallowing it into `{}` misread a truncated answer as a successful empty one.
     const restTimeoutMs = fetchTimeoutOf(env, 30_000)
-    const restSignal = (background) => {
-      const timeout = AbortSignal.timeout(restTimeoutMs)
-      return background === true ? AbortSignal.any([stopping.signal, timeout]) : timeout
-    }
     const rest = async (path, options = {}) => {
-      const response = await env.fetch(`${apiBase(env)}${path}`, {
-        method: options.method ?? 'POST',
-        headers: { 'content-type': 'application/json', authorization: `Bot ${token}` },
-        body: options.body === undefined ? undefined : JSON.stringify(options.body),
-        signal: restSignal(options.background),
-      })
-      const body = await response.json().catch((error) => {
-        if (response.ok && (error?.name === 'AbortError' || error?.name === 'TimeoutError')) throw error
-        return {}
-      })
-      if (!response.ok) throw errorOf(body, response.status, response.headers)
-      return body
+      const method = options.method ?? 'POST'
+      const delivery = options.delivery === true
+      const routeKey = routeKeyOf(method, path)
+      await waitRateLimit(routeKey, options.background === true)
+      let headersReceived = false
+      try {
+        return await fetchWithDeadline(env.fetch, `${apiBase(env)}${path}`, {
+          method,
+          headers: { 'content-type': 'application/json', authorization: `Bot ${token}` },
+          body: options.body === undefined ? undefined : JSON.stringify(options.body),
+          ...(options.background === true ? { signal: stopping.signal } : {}),
+        }, async (response, signal) => {
+          headersReceived = true
+          let jsonOk = false
+          let body
+          try {
+            ({ ok: jsonOk, value: body } = await readJson(response, { allowInvalid: true, signal }))
+          } catch (error) {
+            recordRateLimit(routeKey, response.headers, undefined)
+            if (!response.ok) {
+              const failure = errorOf({}, response.status, response.headers)
+              failure.cause = error
+              throw failure
+            }
+            if (delivery) {
+              throw Object.assign(new Error('Discord did not finish answering the send'), { unknown: true, cause: error })
+            }
+            throw error
+          }
+          recordRateLimit(routeKey, response.headers, body)
+          if (!response.ok) throw errorOf(body, response.status, response.headers)
+          if (delivery && (!jsonOk || body === null || typeof body !== 'object' || Array.isArray(body) || String(body.id ?? '') === '')) {
+            throw Object.assign(new Error('Discord returned an unreadable delivery response'), { unknown: true })
+          }
+          return body
+        }, restTimeoutMs)
+      } catch (error) {
+        if (delivery && !headersReceived && error?.unknown !== true && error?.permanent !== true && error?.status === undefined) {
+          if (error?.name === 'TimeoutError' || error?.name === 'AbortError') {
+            throw Object.assign(new Error('Discord did not answer in time'), { unknown: true, cause: error })
+          }
+          if (!isPreConnectError(error)) {
+            throw Object.assign(new Error('Discord connection broke before answering the send'), { unknown: true, cause: error })
+          }
+        }
+        throw error
+      }
     }
 
     // A delivery that never got its answer may have landed anyway: retrying it
@@ -153,17 +289,9 @@ export default {
       return error
     }
 
-    // Inbound events are handled one at a time in socket order. A guild message
-    // awaits its channel's name and attachments their downloads, and without the
-    // queue a plain DM that arrived after them reached the core first, scrambling
-    // the order Discord delivered. A failed event must not stall the ones behind
-    // it, so the chain continues past rejections; each event logs its own.
-    let inbound = Promise.resolve()
-    const enqueueInbound = (work) => {
-      const run = inbound.then(work)
-      inbound = run.catch(() => {})
-      return run
-    }
+    // Inbound events are serialized per channel so slow downloads or lookups
+    // in one channel never head-of-line block messages in other channels.
+    const enqueueChat = createChatQueue()
 
     // The close of a detached socket whose reconnect is still unclassified: the
     // only close event allowed to decide what happens next. `ws` emits 'close'
@@ -200,12 +328,13 @@ export default {
     }
     const classifyDrop = (target) => {
       if (pendingDrop?.target !== target) return
-      const { gen, attempt } = pendingDrop
+      const { gen, attempt, minDelayMs = 0 } = pendingDrop
       pendingDrop = undefined
       if (stopped) return
       forgetDeadResume(target)
       clearTimeout(reconnectTimer)
-      reconnectTimer = setTimeout(() => { if (!stopped && generation === gen) void open(sessionId !== undefined) }, retryDelay(attempt))
+      const wait = Math.min(Math.max(retryDelay(attempt), minDelayMs), MAX_TIMER_MS)
+      reconnectTimer = setTimeout(() => { if (!stopped && generation === gen) void open(sessionId !== undefined) }, wait)
       reconnectTimer.unref?.()
     }
     // A fatal close on a detached socket is as final as one on the live socket:
@@ -228,7 +357,7 @@ export default {
       closeOrTerminate(previous, 1000, 'fatal close')
       handlers.onStatus({ state: 'error', error: `Discord closed the gateway (${event?.code}${event?.reason ? `: ${event.reason}` : ''})` })
     }
-    const dropSocket = (gen, target, reason) => {
+    const dropSocket = (gen, target, reason, minDelayMs = 0) => {
       if (stopped || generation !== gen || socket !== target) return
       // Detach and advance the generation, but do not reconnect yet: the close
       // code is not known. closeOrTerminate forces the verdict — terminate()
@@ -250,7 +379,7 @@ export default {
       helloTimer = undefined
       clearTimeout(reconnectTimer)
       socket = undefined
-      pendingDrop = { target, gen: nextGen, attempt }
+      pendingDrop = { target, gen: nextGen, attempt, minDelayMs }
       // A socket that is already closing carries its verdict in the close frame
       // it has, so there is nothing to wait for: terminate() at once and the
       // real code is still delivered. A socket that is still open may have a
@@ -261,6 +390,7 @@ export default {
       else terminateSocket(target, 4000, reason)
       handlers.onStatus({ state: 'connecting' })
       if (typeof target.terminate !== 'function') {
+        const fallbackWait = Math.min(CLOSE_GRACE_MS + Math.max(retryDelay(attempt), minDelayMs), MAX_TIMER_MS)
         reconnectTimer = setTimeout(() => {
           if (!stopped && generation === nextGen) {
             // The close event that would classify this drop is not guaranteed
@@ -271,7 +401,7 @@ export default {
             forgetDeadResume(target)
             void open(sessionId !== undefined)
           }
-        }, CLOSE_GRACE_MS + retryDelay(attempt))
+        }, fallbackWait)
         reconnectTimer.unref?.()
       }
     }
@@ -325,10 +455,47 @@ export default {
       heartbeatTimer.unref?.()
     }
 
+    const downloadAttachment = async (rawUrl, limit) => {
+      let currentUrl = isTrustedDiscordMediaUrl(rawUrl, env)
+      if (currentUrl === undefined) return undefined
+      const dlSignal = mediaSignal(stopping.signal)
+      for (let hop = 0; hop <= DOWNLOAD_MAX_REDIRECTS; hop += 1) {
+        const response = await env.fetch(currentUrl.href, { redirect: 'manual', signal: dlSignal })
+        if (response.status >= 300 && response.status < 400) {
+          const location = response.headers?.get?.('location')
+          await discardBody(response)
+          if (!location || hop === DOWNLOAD_MAX_REDIRECTS) return undefined
+          let nextUrl
+          try { nextUrl = new URL(location, currentUrl) } catch { return undefined }
+          const trusted = isTrustedDiscordMediaUrl(nextUrl.href, env)
+          if (trusted === undefined) return undefined
+          currentUrl = trusted
+          continue
+        }
+        if (!response.ok) {
+          await discardBody(response)
+          return undefined
+        }
+        const got = await readCappedBytes(response, limit, dlSignal)
+        if (got.overLimit || got.bytes === undefined || got.bytes.length === 0) return undefined
+        return got.bytes
+      }
+      return undefined
+    }
+
     const onMessageEvent = async (data) => {
       if (data.author?.bot === true) return
       const direct = data.guild_id === undefined
-      const mentioned = direct ? false : (data.mentions ?? []).some(user => String(user.id) === self.id)
+      const replyToBot = self.id !== undefined
+        && data.referenced_message?.author?.id !== undefined
+        && String(data.referenced_message.author.id) === self.id
+      const mentioned = direct
+        ? false
+        : ((data.mentions ?? []).some(user => String(user.id) === self.id) || replyToBot)
+      // Unmentioned guild messages are never addressed to the bot: skip
+      // channelTitle() lookups and attachment downloads immediately so busy
+      // guild channels never waste REST quota or bandwidth.
+      if (!direct && !mentioned) return
       const chat = {
         key: String(data.channel_id),
         kind: direct ? 'direct' : 'group',
@@ -347,26 +514,45 @@ export default {
           const mediaType = String(item.content_type ?? '')
           const asImage = mediaType.startsWith('image/')
           const limit = asImage ? IMAGE_LIMIT : FILE_LIMIT
-          const response = await env.fetch(item.url, { signal: mediaSignal(stopping.signal) })
-          if (!response.ok) {
-            await discardBody(response)
-            continue
-          }
-          const got = await readCappedBytes(response, limit)
-          if (got.overLimit || got.bytes === undefined || got.bytes.length === 0) continue
-          if (asImage) images.push({ mediaType, data: got.bytes.toString('base64') })
-          else files.push({ name: String(item.filename ?? 'file'), data: got.bytes })
+          const bytes = await downloadAttachment(item.url, limit)
+          if (bytes === undefined) continue
+          const name = sanitizeFilename(item.filename, 'file')
+          const detected = asImage ? detectImageMediaType(bytes) : undefined
+          if (detected !== undefined) images.push({ mediaType: detected, data: bytes.toString('base64') })
+          else files.push({ name, data: bytes })
         } catch { /* an attachment that cannot be fetched just does not arrive */ }
       }
       if (stopped) return
-      const text = String(data.content ?? '')
+      // Strip self-mentions by id (works even if username is empty) and resolve
+      // non-self mentions to `@username` directly from the gateway payload.
+      let text = String(data.content ?? '')
+      if (mentioned && self.id) {
+        text = text.replaceAll(`<@${self.id}>`, '').replaceAll(`<@!${self.id}>`, '')
+      }
+      for (const user of data.mentions ?? []) {
+        const uid = user?.id !== undefined && user?.id !== null ? String(user.id) : ''
+        if (!uid || uid === self.id) continue
+        const uname = String(user.username ?? user.global_name ?? '').trim()
+        if (!uname) continue
+        text = text.replaceAll(`<@${uid}>`, `@${uname}`).replaceAll(`<@!${uid}>`, `@${uname}`)
+      }
+      if (mentioned && self.id) text = text.trim()
+      const refMsg = data.referenced_message !== null && typeof data.referenced_message === 'object'
+        ? data.referenced_message
+        : undefined
+      const refId = refMsg?.id ?? data.message_reference?.message_id
+      const quote = refId !== undefined && refId !== null && String(refId) !== ''
+        ? { ids: [String(refId)], text: String(refMsg?.content ?? '') }
+        : undefined
       await handlers.onMessage({
         chat,
         sender: { id: String(data.author?.id ?? ''), name: String(data.author?.username ?? '') },
-        // The mention strip keys off the bot's id, not its name: an empty username
-        // is no reason to leave `<@id>` litter in the text.
-        text: mentioned && self.id ? text.replaceAll(`<@${self.id}>`, '').replaceAll(`<@!${self.id}>`, '').trim() : text,
-        images, files, mentioned, messageId: String(data.id ?? ''),
+        text,
+        images,
+        files,
+        mentioned,
+        messageId: String(data.id ?? ''),
+        ...(quote !== undefined ? { quote } : {}),
       })
     }
 
@@ -388,6 +574,7 @@ export default {
         sender: { id: String(from.id ?? ''), name: String(from.username ?? '') },
         data: String(data.data?.custom_id ?? ''),
         messageId: String(data.message?.id ?? ''),
+        id: data.id !== undefined && data.id !== null ? String(data.id) : undefined,
       })
     }
 
@@ -489,8 +676,12 @@ export default {
           return
         }
         if (packet.op === 9) {
-          if (packet.d !== true) { sessionId = undefined; resumeUrl = undefined; sequence = undefined }
-          dropSocket(gen, next, 'Invalid session')
+          const resumable = packet.d === true
+          if (!resumable) { sessionId = undefined; resumeUrl = undefined; sequence = undefined }
+          // Discord Gateway spec requires waiting 1-5s before re-identifying
+          // after a non-resumable Invalid Session (op 9, d: false).
+          const minDelayMs = resumable ? 0 : 1_000 + Math.floor(Math.random() * 4_000)
+          dropSocket(gen, next, 'Invalid session', minDelayMs)
           return
         }
         if (packet.op !== 0) return
@@ -509,15 +700,18 @@ export default {
           if (attempt !== undefined) attempt.established = true
           handlers.onStatus({ state: 'ready' })
         } else if (packet.t === 'MESSAGE_CREATE') {
-          void enqueueInbound(() => onMessageEvent(packet.d)).catch(error => env.log?.warn?.('ds-bot im: discord message failed: %s', error?.message ?? error))
+          const channelKey = String(packet.d?.channel_id ?? '')
+          void enqueueChat(channelKey, () => onMessageEvent(packet.d)).catch(error => env.log?.warn?.('ds-bot im: discord message failed: %s', error?.message ?? error))
         } else if (packet.t === 'INTERACTION_CREATE') {
           // The three-second ACK cannot wait behind a slow message's downloads,
           // so it goes out where the packet arrives; only the action itself is
-          // serialized with the rest of inbound.
+          // serialized per channel with the rest of inbound.
           if (packet.d?.type === 3 && packet.d.id !== undefined && packet.d.token !== undefined) {
-            void rest(`/interactions/${packet.d.id}/${packet.d.token}/callback`, { body: { type: 6 }, background: true }).catch(() => {})
+            void rest(`/interactions/${packet.d.id}/${packet.d.token}/callback`, { body: { type: 6 }, background: true })
+              .catch(error => env.log?.warn?.('ds-bot im: discord interaction ACK failed: %s', error?.message ?? error))
           }
-          void enqueueInbound(() => onInteraction(packet.d)).catch(error => env.log?.warn?.('ds-bot im: discord action failed: %s', error?.message ?? error))
+          const channelKey = String(packet.d?.channel_id ?? packet.d?.channel?.id ?? '')
+          void enqueueChat(channelKey, () => onInteraction(packet.d)).catch(error => env.log?.warn?.('ds-bot im: discord action failed: %s', error?.message ?? error))
         }
       })
       next.addEventListener('close', (event) => {
@@ -610,66 +804,139 @@ export default {
       else void open(false)
     })()
 
-    return {
-      send: async (chat, { text, buttons }) => {
-        const chunks = chunkMarkdown(String(text ?? ''), TEXT_LIMIT, { unit: 'utf16' })
-        let messageId
-        for (const [index, chunk] of chunks.entries()) {
-          const components = index === chunks.length - 1 && buttons?.length > 0
-            ? [{ type: 1, components: buttons.slice(0, 5).map(button => ({ type: 2, style: 1, label: button.label.slice(0, 80), custom_id: button.data })) }]
-            : []
-          let sent
+    const uploadAttachment = async (chat, item, { fallbackName, fallbackType, maxBytes, label }) => {
+      const bytes = Buffer.isBuffer(item?.data) ? item.data : Buffer.from(item?.data ?? [])
+      if (bytes.byteLength === 0) throw Object.assign(new Error(`Empty ${label}`), { permanent: true })
+      if (bytes.byteLength > maxBytes) throw Object.assign(new Error(`${label === 'image' ? 'Image' : 'File'} too large for Discord`), { permanent: true })
+      if (stopped || stopping.signal.aborted) throw stoppedError()
+      const path = `/channels/${chat.key}/messages`
+      const routeKey = routeKeyOf('POST', path)
+      const form = new FormData()
+      form.append('payload_json', JSON.stringify({ content: '' }))
+      const filename = sanitizeFilename(item.name, fallbackName)
+      form.append('files[0]', new Blob([bytes], { type: item.mediaType || fallbackType }), filename)
+      await waitRateLimit(routeKey, false)
+      let headersReceived = false
+      try {
+        return await fetchWithDeadline(env.fetch, `${apiBase(env)}${path}`, {
+          method: 'POST',
+          headers: { authorization: `Bot ${token}` },
+          body: form,
+        }, async (response, signal) => {
+          headersReceived = true
+          let jsonOk = false
+          let body
           try {
-            sent = await rest(`/channels/${chat.key}/messages`, { body: { content: chunk, components } })
+            ({ ok: jsonOk, value: body } = await readJson(response, { allowInvalid: true, signal }))
           } catch (error) {
-            throw unknownTimeout(error)
+            recordRateLimit(routeKey, response.headers, undefined)
+            if (!response.ok) {
+              const failure = errorOf({}, response.status, response.headers)
+              failure.cause = error
+              throw failure
+            }
+            throw Object.assign(new Error(`Discord did not finish answering the ${label} send`), { unknown: true, cause: error })
           }
-          messageId = String(sent?.id ?? messageId ?? '')
+          recordRateLimit(routeKey, response.headers, body)
+          if (!response.ok) throw errorOf(body, response.status, response.headers)
+          if (!jsonOk || body === null || typeof body !== 'object' || Array.isArray(body) || String(body.id ?? '') === '') {
+            throw Object.assign(new Error(`Discord returned an unreadable ${label} delivery response`), { unknown: true })
+          }
+          return { messageId: String(body.id) }
+        }, restTimeoutMs)
+      } catch (error) {
+        if (error?.unknown === true || error?.permanent === true || error?.status !== undefined) throw error
+        if (error?.name === 'TimeoutError' || error?.name === 'AbortError') {
+          throw Object.assign(new Error(`Discord did not answer the ${label} send in time`), { unknown: true, cause: error })
         }
-        return { messageId }
-      },
-      sendImage: async (chat, image) => {
-        const bytes = Buffer.isBuffer(image?.data) ? image.data : Buffer.from(image?.data ?? [])
-        if (bytes.byteLength === 0) throw Object.assign(new Error('Empty image'), { permanent: true })
-        const form = new FormData()
-        form.append('payload_json', JSON.stringify({ content: '' }))
-        form.append('files[0]', new Blob([bytes], { type: image.mediaType || 'image/png' }), image.name || 'image.png')
-        let response
+        if (!headersReceived && !isPreConnectError(error)) {
+          throw Object.assign(new Error(`Discord connection broke before answering the ${label} send`), { unknown: true, cause: error })
+        }
+        throw error
+      }
+    }
+
+    return {
+      send: async (chat, message) => {
+        if (stopped || stopping.signal.aborted) throw stoppedError()
+        const { text, buttons, deliveryKey } = message
+        const rawText = String(text ?? '')
+        const chunks = chunkMarkdown(rawText, TEXT_LIMIT, { unit: 'utf16' })
+        const prev = delivered.get(message)
+        const done = prev?.text === rawText ? prev : undefined
+        let count = done?.count ?? 0
+        let messageId = done?.messageId
+        const parts = done?.parts ? [...done.parts] : []
         try {
-          response = await env.fetch(`${apiBase(env)}/channels/${chat.key}/messages`, {
-            method: 'POST',
-            headers: { authorization: `Bot ${token}` },
-            body: form,
-            signal: AbortSignal.timeout(restTimeoutMs),
-          })
+          for (const [index, chunk] of chunks.entries()) {
+            if (index < count) continue
+            if (stopped || stopping.signal.aborted) throw interruptedByStopError()
+            const components = index === chunks.length - 1 ? componentsFor(buttons) : []
+            let sent
+            try {
+              // Keep the original chunk index across retries. Discord limits nonces to 25 characters.
+              const nonce = deliveryKey ? `${deliveryKey.replaceAll('-', '').slice(0, 20)}-${index}` : undefined
+              sent = await rest(`/channels/${chat.key}/messages`, {
+                body: { content: chunk, components, ...(nonce ? { nonce, enforce_nonce: true } : {}) },
+                delivery: true,
+              })
+            } catch (error) {
+              throw unknownTimeout(error)
+            }
+            const sentId = String(sent?.id ?? '')
+            if (sentId !== '') {
+              messageId = sentId
+              parts.push({ ids: [sentId], text: chunk })
+            }
+            count += 1
+            delivered.set(message, { text: rawText, count, messageId, parts })
+          }
+          delivered.delete(message)
+          return { messageId: messageId ?? '', parts }
         } catch (error) {
-          if (error?.name === 'TimeoutError' || error?.name === 'AbortError') {
-            throw Object.assign(new Error('Discord did not answer the image send in time'), { unknown: true })
+          if (parts.length > 0 && error && typeof error === 'object' && error.parts === undefined) {
+            error.parts = parts
           }
           throw error
         }
-        const body = await response.json().catch(() => ({}))
-        if (!response.ok) throw errorOf(body, response.status, response.headers)
-        return { messageId: String(body?.id ?? '') }
       },
+      sendImage: (chat, image) => uploadAttachment(chat, image, {
+        fallbackName: 'image.png',
+        fallbackType: 'image/png',
+        maxBytes: DISCORD_IMAGE_MAX_BYTES,
+        label: 'image',
+      }),
+      sendFile: (chat, file) => uploadAttachment(chat, file, {
+        fallbackName: 'file',
+        fallbackType: 'application/octet-stream',
+        maxBytes: DISCORD_FILE_MAX_BYTES,
+        label: 'file',
+      }),
       edit: async (chat, messageId, { text, buttons, sentLength }) => {
-        const components = buttons?.length > 0
-          ? [{ type: 1, components: buttons.slice(0, 5).map(button => ({ type: 2, style: 1, label: button.label.slice(0, 80), custom_id: button.data })) }]
-          : []
+        if (stopped || stopping.signal.aborted) throw stoppedError()
+        const components = componentsFor(buttons)
         // Discord renders Markdown in `content`, so an edit that goes through `toPlain`
         // silently drops every emphasis, code fence and link the message had: a streamed
         // reply looked formatted while it was being sent and plain once it was edited.
         // `send` spreads a long reply over several messages and returns the last one, so
         // the edit has to write that last chunk: the head of the reply belongs to the
         // first message and put it back in the last one, over that message's own tail.
+        // PATCH overwrites the same message idempotently, so a timeout stays retryable.
         const body = editedBody(text, sentLength)
-        try {
-          await rest(`/channels/${chat.key}/messages/${messageId}`, { method: 'PATCH', body: { content: body, components } })
-        } catch (error) {
-          throw unknownTimeout(error)
-        }
+        await rest(`/channels/${chat.key}/messages/${messageId}`, { method: 'PATCH', body: { content: body, components } })
       },
-      typing: async (chat) => rest(`/channels/${chat.key}/typing`, { background: true }).then(() => {}, () => {}),
+      typing: async (chat) => {
+        const key = String(chat?.key ?? '')
+        if (!key) return
+        const now = Date.now()
+        const last = typingAt.get(key)
+        if (last !== undefined && now - last < TYPING_THROTTLE_MS) return
+        typingAt.set(key, now)
+        if (typingAt.size > CHANNEL_TITLES_MAX) {
+          typingAt.delete(typingAt.keys().next().value)
+        }
+        return rest(`/channels/${key}/typing`, { background: true }).then(() => {}, () => {})
+      },
       stop: () => {
         stopped = true
         stopping.abort()
@@ -680,6 +947,8 @@ export default {
         clearTimeout(reconnectTimer)
         pendingDrop = undefined
         channelTitles.clear()
+        routeResets.clear()
+        typingAt.clear()
         const previous = socket
         socket = undefined
         closeOrTerminate(previous, 1000, 'stop')
@@ -689,16 +958,23 @@ export default {
 }
 
 async function request(env, fields, path) {
-  const response = await env.fetch(`${apiBase(env)}${path}`, {
+  return await fetchWithDeadline(env.fetch, `${apiBase(env)}${path}`, {
     headers: { authorization: `Bot ${String(fields.token ?? '').trim()}` },
-    signal: AbortSignal.timeout(fetchTimeoutOf(env, 30_000)),
-  })
-  const body = await response.json().catch((error) => {
-    if (response.ok && (error?.name === 'AbortError' || error?.name === 'TimeoutError')) throw error
-    return {}
-  })
-  if (!response.ok) throw errorOf(body, response.status, response.headers)
-  return body
+  }, async (response, signal) => {
+    let body
+    try {
+      ({ value: body } = await readJson(response, { allowInvalid: true, signal }))
+    } catch (error) {
+      if (!response.ok) {
+        const failure = errorOf({}, response.status, response.headers)
+        failure.cause = error
+        throw failure
+      }
+      throw error
+    }
+    if (!response.ok) throw errorOf(body, response.status, response.headers)
+    return body
+  }, fetchTimeoutOf(env, 30_000))
 }
 
 // The body an edit has to write. `send` spreads a long reply over several messages and

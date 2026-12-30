@@ -1,34 +1,35 @@
-import { createElement as h, useEffect, useRef, useState } from 'react'
-import { stripHeader } from './text.js'
-import { MicIcon, CloseIcon } from './icons.js'
-import { BotMark, RoomAvatar } from './mark.js'
-import { speechApi, useDictation } from './composer.js'
+// Live voice working pod inside DynamicIsland (non-blocking).
+// Replaces the legacy full-pane voice overlay so the user can see and use
+// chat, code previews, terminal, and built-in browser while speaking naturally.
+import { createElement as h, useEffect, useMemo, useRef, useState } from 'react'
+import { CloseIcon, GearIcon, MicIcon, MicOffIcon, MonitorIcon, StopIcon } from './icons.js'
 import { Shimmer } from './cells.js'
-import { useCloseLayer, useEscape } from './overlay-hooks.js'
-import { Dialog } from './ui/dialog.js'
 import { hostText, t } from './i18n.js'
-import { openCapture, preparationStep, selectedSpeechProvider, speechCatalog, transcribeWave, turnDetector } from './speech.js'
-import { createSpeechPlayer, replyVoice, settleSpeech } from './speech-playback.js'
+import { Segmented } from './ui/controls.js'
+import { HoverTip } from './ui/hover.js'
+import { IslandPanel, IslandPod } from './ui/island.js'
+import { frameLayout } from './frame-layout.js'
+import { preparationStep, selectedSpeechProvider, speechCatalog, transcribeWave } from './speech.js'
+import { plainSpeakableText } from './speech-playback.js'
+import { createCascadeLiveSession } from './live/cascade-session.js'
+import { createRealtimeLiveSession } from './live/realtime-session.js'
+import { collectWorkspaceContext, resolveRosterBot } from './live/context-collector.js'
+import { resolveVoicePrefs } from '../shared/voice-prefs.js'
 
-// Voice chat: listen, send what the user said, read the Bot's answer aloud, listen
-// again. With DSH's Voice Input plugin on, its recognizer hears the user: one
-// recording ends after a pause and is transcribed whole. Otherwise the browser's
-// own speech recognition does. The team picks who reads the answer: the
-// browser's speech synthesis, or DeepSeek's TTS endpoint in chunks.
-const plainSpeech = text => stripHeader(text).replace(/```[\s\S]*?```/g, ' ').replace(/\[([^\]]*)\]\([^)]*\)/g, '$1').replace(/[*_`#>|~-]+/g, ' ').replace(/\s+/g, ' ').trim()
-const VOICE_LABELS = {
-  listening: 'Listening', thinking: 'Thinking', speaking: 'Speaking', paused: 'Paused',
-  setup: 'Voice input needs its speech model', preparing: 'Preparing voice input…',
+const LIVE_LABELS = {
+  connecting: 'Connecting…',
+  listening: 'Listening',
+  hearing: 'Hearing…',
+  transcribing: 'Recognizing…',
+  thinking: 'Thinking',
+  speaking: 'Speaking',
+  muted: 'Muted',
+  setup: 'Voice input needs its speech model',
+  preparing: 'Preparing voice input…',
   unsupported: 'Voice chat is not available in this browser',
 }
-const CAPTURE_NOTES = { blocked: 'Microphone access is blocked', unavailable: 'Voice chat is not available in this browser', 'too-long': 'That was too long to recognize', service: "Couldn't reach the speech service" }
 
-// One utterance: finish the recording, transcribe it, submit the text.
-// isCurrent() is the pane's turn guard — a pause, close or session switch that
-// ran since the recording began makes a late transcript drop instead of
-// submitting to a Session the pane left. `ctl` is the shared transcription
-// slot: the abort that pause/close/unmount sends lands on it, and only the
-// utterance that installed it may clear it.
+// Preserved utility for unit-tested utterance transcription lifecycle.
 export async function transcribeUtterance({ speech, catalog, capture, isCurrent, ctl, submit, resume, fail, allowDeepseekAsr }) {
   const controller = new AbortController()
   try {
@@ -47,10 +48,7 @@ export async function transcribeUtterance({ speech, catalog, capture, isCurrent,
   }
 }
 
-// Reads the reply until it lands, then consumes it once. The chat target can
-// publish synchronously inside `watch`, before it returns the disposer, so the
-// consumed flag — not the disposer — is what stops a second pass: a reply
-// already spoken is never spoken again.
+// Preserved utility: reads a reply until it lands, then consumes it once.
 export function watchReply(read, watch, consume) {
   let off = () => {}
   let consumed = false
@@ -67,346 +65,774 @@ export function watchReply(read, watch, consume) {
   return () => { consumed = true; off() }
 }
 
-function useMicLevel(enabled, targetRef) {
-  useEffect(() => {
-    if (!enabled || !navigator.mediaDevices?.getUserMedia) return undefined
-    let stream = null
-    let audio = null
-    let frame = 0
-    let stopped = false
-    let lastLevel = ''
-    const write = (value) => {
-      const next = String(value)
-      if (next === lastLevel) return
-      lastLevel = next
-      targetRef.current?.style.setProperty('--bt-level', next)
-    }
-    navigator.mediaDevices.getUserMedia({ audio: true }).then((media) => {
-      if (stopped) { media.getTracks().forEach(track => track.stop()); return }
-      stream = media
-      try {
-        audio = new AudioContext()
-        const analyser = audio.createAnalyser()
-        analyser.fftSize = 256
-        audio.createMediaStreamSource(media).connect(analyser)
-        const data = new Uint8Array(analyser.frequencyBinCount)
-        let smooth = 0
-        const tick = () => {
-          analyser.getByteTimeDomainData(data)
-          let sum = 0
-          for (const value of data) sum += ((value - 128) / 128) ** 2
-          smooth = smooth * 0.8 + Math.min(1, Math.sqrt(sum / data.length) * 4) * 0.2
-          write(Math.round(smooth * 100) / 100)
-          frame = requestAnimationFrame(tick)
-        }
-        tick()
-      } catch {
-        stream.getTracks().forEach(track => track.stop())
-        stream = null
-        void audio?.close().catch(() => {})
-        audio = null
-      }
-    }).catch(() => {})
-    return () => {
-      stopped = true
-      cancelAnimationFrame(frame)
-      stream?.getTracks().forEach(track => track.stop())
-      void audio?.close().catch(() => {})
-      write(0)
-    }
-  }, [enabled])
+const WAVE_BARS = [0.45, 0.9, 1, 0.78, 0.5]
+const MAX_CAPTION_HISTORY = 6
+const MAX_WORK_SUMMARY = 480
+const useNullHook = () => null
+const useFalseHook = () => false
+const useZeroHook = () => 0
+const useEmptyListHook = () => []
+const isDesktopShell = () => {
+  const scope = typeof window === 'undefined' ? globalThis : window
+  return Boolean(scope?.dsBotApp ?? scope?.dshDesktop ?? globalThis.dsBotApp ?? globalThis.dshDesktop)
+}
+const INTERACTIVE_PTT_SELECTOR = 'input,textarea,select,button,a[href],summary,[contenteditable]:not([contenteditable="false"]),[role="button"],[role="menuitem"],[role="option"],[role="switch"],[role="slider"],[role="tab"],[role="checkbox"],[role="radio"]'
+export const isInteractiveOrEditableTarget = (target) => {
+  if (!target || typeof target !== 'object') return false
+  // Exempt the Hold-to-talk button itself so keyboard users who focus it can hold Space to speak.
+  if (typeof target.closest === 'function' && target.closest('[data-live-ptt-btn]')) return false
+  if (typeof target.hasAttribute === 'function' && target.hasAttribute('data-live-ptt-btn')) return false
+  const tag = String(target.tagName ?? '').toUpperCase()
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || tag === 'BUTTON' || tag === 'A' || tag === 'SUMMARY' || target.isContentEditable === true) {
+    return true
+  }
+  const editableAttr = typeof target.getAttribute === 'function' ? target.getAttribute('contenteditable') : null
+  if (editableAttr !== null && String(editableAttr).toLowerCase() !== 'false') return true
+  const role = typeof target.getAttribute === 'function' ? String(target.getAttribute('role') ?? '').toLowerCase() : ''
+  if (role === 'button' || role === 'menuitem' || role === 'option' || role === 'switch' || role === 'slider' || role === 'tab' || role === 'checkbox' || role === 'radio') {
+    return true
+  }
+  return typeof target.closest === 'function' && Boolean(target.closest(INTERACTIVE_PTT_SELECTOR))
+}
+const clipWorkSummary = (text) => {
+  const clean = plainSpeakableText(text).replace(/\s+/g, ' ').trim()
+  if (!clean) return ''
+  return clean.length > MAX_WORK_SUMMARY ? `${clean.slice(0, MAX_WORK_SUMMARY - 1)}…` : clean
 }
 
-export function VoiceMode({ sessionId, paneLeft, roster, actions, useSessions, useSessionStatus }) {
-  const bot = roster.byId[sessionId]
-  const room = roster.roomsById[sessionId]
-  const name = bot?.name ?? room?.name ?? t('Bot')
-  const running = useSessionStatus(map => map.get(sessionId)?.running === true)
-  const lastReply = useSessions((list) => {
-    const outline = list.projectionsBySession?.[sessionId]?.values?.turnOutline ?? list.byId[sessionId]?.projectionValues?.turnOutline
-    const entry = Array.isArray(outline) ? outline[outline.length - 1] : undefined
-    return entry ? `${outline.length}|${entry.turn}` : '0|'
-  })
-  // The Voice Input plugin's Remote, read once: the engine does not change mid-chat.
-  const [speech] = useState(() => actions.speech())
-  const [phase, setPhase] = useState(speech ? 'starting' : speechApi() ? 'listening' : 'unsupported')
-  const [catalog, setCatalog] = useState(null)
-  const [heard, setHeard] = useState('')
-  const [said, setSaid] = useState('')
+function LiveWaveform({ levelRef, phase }) {
+  return h('span', {
+    ref: levelRef,
+    className: 'bt-live-wave',
+    'data-phase': phase,
+    'aria-hidden': true,
+  }, WAVE_BARS.map((weight, index) => h('i', { key: index, style: { '--live-bar-w': weight } })))
+}
+
+export function LiveVoicePod({
+  sessionId,
+  open = false,
+  onToggle,
+  roster,
+  actions,
+  useUi,
+  useSessionStatus,
+  useWork,
+  useUserQuestions,
+  useBrowserPages,
+  useFrame,
+  useSidebarPref,
+}) {
+  const bot = resolveRosterBot(roster, sessionId)
+  const useReadStatus = useSessionStatus ?? useFalseHook
+  const useReadUi = useUi ?? useNullHook
+  const useReadPages = useBrowserPages ?? useNullHook
+  const useReadWork = useWork ?? useZeroHook
+  const useReadUserQuestions = useUserQuestions ?? useEmptyListHook
+  const useReadFrame = useFrame ?? useNullHook
+  const useReadSidebarPref = useSidebarPref ?? useNullHook
+  const running = useReadStatus(map => map?.get?.(sessionId)?.running === true) === true
+  const runningRef = useRef(running)
+  runningRef.current = running
+  const prefsRef = useRef(roster?.prefs)
+  prefsRef.current = roster?.prefs
+  const voicePrefs = useMemo(() => resolveVoicePrefs(roster?.prefs), [roster?.prefs])
+
+  const [engine, setEngine] = useState('cascade')
+  const [engineResolved, setEngineResolved] = useState(
+    () => !(resolveVoicePrefs(roster?.prefs).liveEngine !== 'cascade' && typeof actions?.liveRealtimeStatus === 'function'),
+  )
+  const [inputMode, setInputMode] = useState(() => voicePrefs.liveInputMode)
+  const [pttActive, setPttActive] = useState(false)
+  const [phase, setPhase] = useState('connecting')
+  const phaseRef = useRef('connecting')
+  const [captions, setCaptions] = useState([])
   const [note, setNote] = useState('')
-  const [cycle, setCycle] = useState(0)
-  const orbRef = useRef(null)
-  const waiting = useRef(null)
-  const reply = useRef(lastReply)
-  reply.current = lastReply
-  // The voice pref is read when a reply is spoken, not when the pane mounted:
-  // the thinking effect does not re-run on a roster poll.
-  const prefs = useRef(roster.prefs)
-  prefs.current = roster.prefs
-  // Bumped on pause and close, so a transcript that arrives later is dropped.
-  const turn = useRef(0)
-  // The cloud speaker's player: one per pane, lazily made on the first reply
-  // spoken through the TTS endpoint.
-  const player = useRef(null)
-  // The in-flight transcription's controller: pause, close and unmount abort it
-  // so a late transcript neither submits to a Session the pane left nor keeps a
-  // paid request running. A normal listen→transcribe cycle clears it itself;
-  // the effect's own cleanup must not abort the transcription it started.
-  const transcribeCtl = useRef(null)
-  // Which cloud speech owns 'speaking': a say replaced or stopped resolves late
-  // and must not touch the phase or write a note under a newer speech.
-  const speechSeq = useRef(0)
-  const stopSpeech = () => {
-    speechSeq.current += 1
-    window.speechSynthesis?.cancel()
-    player.current?.stop()
-  }
-  const close = () => { turn.current += 1; transcribeCtl.current?.abort(); stopSpeech(); actions.closeVoice() }
-  useEscape(close)
-  useCloseLayer(close)
-  const submit = (text) => {
-    setHeard(text)
-    setPhase('thinking')
-    waiting.current = reply.current.split('|')[0]
-    void actions.send(sessionId, text.trim()).catch((error) => {
-      setNote(error?.message || t('Message could not be sent'))
-      setPhase('listening')
-    })
-  }
-  const dictation = useDictation((text, final) => {
-    setHeard(text)
-    if (!final) return
-    dictation.stop()
-    submit(text)
-  })
-  useEffect(() => {
-    if (!note) return undefined
-    const timer = setTimeout(() => setNote(''), 2600)
-    return () => clearTimeout(timer)
-  }, [note])
-  const allowDeepseekAsr = roster?.prefs?.deepseekServices?.asr !== false
-  useEffect(() => {
-    if (!speech) return undefined
-    let live = true
-    speechCatalog(speech, { allowDeepseekAsr }).then(({ catalog: next, usable }) => {
-      if (!live) return
-      setCatalog(next)
-      setPhase(usable ? 'listening' : 'setup')
-    }, () => { if (live) setPhase('setup') })
-    return () => { live = false }
-  }, [speech, allowDeepseekAsr])
-  const listen = phase === 'listening'
-  useEffect(() => {
-    if (speech || !listen || dictation.listening) return undefined
-    const timer = setTimeout(() => {
-      const started = dictation.start({
-        continuous: false,
-        onEnd: () => {},
-        onError: (code) => {
-          if (code === 'not-allowed' || code === 'service-not-allowed' || code === 'audio-capture') {
-            setNote(t(CAPTURE_NOTES.blocked))
-            setPhase('paused')
-          }
-        },
-      })
-      if (!started) setPhase('paused')
-    }, 250)
-    return () => clearTimeout(timer)
-  }, [listen, dictation.listening])
-  // Recognition stops on silence; keep listening until the user pauses or ends.
-  useEffect(() => {
-    if (phase !== 'listening') dictation.stop()
-  }, [phase])
-  // The plugin's recognizer: record one utterance, end it after a pause, transcribe it.
-  useEffect(() => {
-    if (!speech || !catalog || !listen) return undefined
-    const own = turn.current
-    let capture = null
-    let frame = 0
-    let stopped = false
-    let smooth = 0
-    const detect = turnDetector()
-    const limit = Math.max(1, catalog.maxDurationSeconds - 1) * 1000
-    let lastLevel = ''
-    const writeLevel = (value) => {
-      const next = String(value)
-      if (next === lastLevel) return
-      lastLevel = next
-      orbRef.current?.style.setProperty('--bt-level', next)
+  const [micBlocked, setMicBlocked] = useState(false)
+  // Privacy-first: workspace file/browser/selection context is opt-in per Live session.
+  const [attachWorkspace, setAttachWorkspace] = useState(false)
+  const [setupCatalog, setSetupCatalog] = useState(null)
+  const [realtimeProviders, setRealtimeProviders] = useState({ openai: false, gemini: false, wsRelay: false })
+  const waveRef = useRef(null)
+  const sessionRef = useRef(null)
+  const mountedRef = useRef(true)
+  const setupSeqRef = useRef(0)
+  const setLivePhase = (next) => {
+    if (phaseRef.current === 'preparing' && next !== 'preparing') {
+      setupSeqRef.current += 1
     }
-    const finish = (current) => {
-      setPhase('transcribing')
-      void transcribeUtterance({
-        speech, catalog, capture: current,
-        allowDeepseekAsr: roster?.prefs?.deepseekServices?.asr !== false,
-        isCurrent: () => turn.current === own,
-        ctl: transcribeCtl,
-        submit,
-        resume: () => setPhase('listening'),
-        fail: (error) => {
-          setNote(t(CAPTURE_NOTES[error?.kind] ?? "Couldn't hear that"))
-          setPhase('listening')
-        },
-      })
-    }
-    openCapture().then((opened) => {
-      if (stopped) { opened.cancel(); return }
-      capture = opened
-      const began = performance.now()
-      const tick = () => {
-        const now = performance.now()
-        const level = capture.level()
-        smooth = smooth * 0.8 + level * 0.2
-        writeLevel(Math.round(smooth * 100) / 100)
-        const state = detect(level, now)
-        if (state === 'done' || (state === 'speech' && now - began >= limit)) {
-          const current = capture
-          capture = null
-          writeLevel(0)
-          void finish(current)
-          return
-        }
-        // Nothing said for a whole recording: start a fresh one.
-        if (state === 'waiting' && now - began >= limit) { setCycle(value => value + 1); return }
-        frame = requestAnimationFrame(tick)
-      }
-      tick()
-    }, (error) => {
-      if (stopped) return
-      setNote(t(CAPTURE_NOTES[error?.kind] ?? "Couldn't hear that"))
-      setPhase('paused')
-    })
+    phaseRef.current = next
+    setPhase(next)
+  }
+  const attachRef = useRef(attachWorkspace)
+  attachRef.current = attachWorkspace
+  const inputModeRef = useRef(inputMode)
+  inputModeRef.current = inputMode
+  const realtimeProvidersRef = useRef(realtimeProviders)
+  realtimeProvidersRef.current = realtimeProviders
+  const userChoseEngineRef = useRef(false)
+  const latestReplyRef = useRef('')
+  // Persist explicit user mute across engine switches and automatic session restarts.
+  const userMutedRef = useRef(false)
+  const pttActiveRef = useRef(false)
+
+  useEffect(() => {
+    mountedRef.current = true
     return () => {
-      stopped = true
-      cancelAnimationFrame(frame)
-      capture?.cancel()
-      writeLevel(0)
+      mountedRef.current = false
+      setupSeqRef.current += 1
     }
-  }, [speech, catalog, listen, cycle])
+  }, [])
+
   useEffect(() => {
-    if (phase !== 'thinking' || running || waiting.current === null) return undefined
-    const count = lastReply.slice(0, lastReply.indexOf('|'))
-    const turn = Number(lastReply.slice(lastReply.indexOf('|') + 1))
-    if (count === waiting.current) return undefined
-    const speak = (text) => {
-      waiting.current = null
-      const spoken = plainSpeech(text)
-      setSaid(spoken)
-      setHeard('')
-      if (!spoken) { setPhase('listening'); return }
-      // The cloud voice does not need speechSynthesis, and a failure comes back
-      // as a note — the reply text is never read as an error and nothing plays.
-      const cloud = typeof actions.synthesizeSpeech === 'function' ? replyVoice(prefs.current) : null
-      if (cloud) {
-        // A reply spoken by the other engine (the pref changed between replies)
-        // must not overlap this one.
-        window.speechSynthesis?.cancel()
-        // The channel takes the whole request body; the player calls per chunk.
-        player.current ??= createSpeechPlayer((text, voice, signal) => actions.synthesizeSpeech({ text, voice }, signal))
-        const own = ++speechSeq.current
-        setPhase('speaking')
-        void settleSpeech(player.current.say(spoken, cloud), () => speechSeq.current === own, {
-          failed: () => setNote(t("Couldn't read the reply")),
-          done: () => setPhase(current => (current === 'speaking' ? 'listening' : current)),
-        })
+    setInputMode(voicePrefs.liveInputMode)
+  }, [voicePrefs.liveInputMode])
+
+  const appendCaption = (next) => {
+    if (!next?.text) return
+    setCaptions((prev) => {
+      const last = prev.at(-1)
+      if (last && last.role === next.role && (next.text.startsWith(last.text) || last.text === next.text)) {
+        return [...prev.slice(0, -1), { role: next.role, text: next.text }]
+      }
+      return [...prev.slice(-(MAX_CAPTION_HISTORY - 1)), { role: next.role, text: next.text }]
+    })
+  }
+
+  // Read live workspace context snapshot (right panel file / browser page / selection).
+  const uiSnap = useReadUi(state => state)
+  const browserPages = useReadPages(state => state)
+  const frameSnap = useReadFrame(state => state)
+  const sidebarPref = useReadSidebarPref(value => value)
+  const panelVisible = (() => {
+    if (!uiSnap?.details) return false
+    if (!frameSnap) return true
+    const layout = frameLayout({
+      viewport: frameSnap.viewport,
+      sidebarWidth: frameSnap.sidebarWidth,
+      pref: sidebarPref ?? 'open',
+      drawer: uiSnap.leftDrawer === true,
+      panel: { view: uiSnap.view ?? 'details', yielded: uiSnap.panelYield === true },
+    })
+    return layout.panel !== 'folded'
+  })()
+  const [selectionTick, setSelectionTick] = useState(0)
+  const uiSnapRef = useRef(uiSnap)
+  uiSnapRef.current = uiSnap
+  const rosterRef = useRef(roster)
+  rosterRef.current = roster
+  const browserPagesRef = useRef(browserPages)
+  browserPagesRef.current = browserPages
+  const panelVisibleRef = useRef(panelVisible)
+  panelVisibleRef.current = panelVisible
+
+  useEffect(() => {
+    if (typeof document === 'undefined' || typeof document.addEventListener !== 'function') return undefined
+    let timer = null
+    const onSelectionChange = () => {
+      if (timer) clearTimeout(timer)
+      timer = setTimeout(() => { timer = null; setSelectionTick(v => v + 1) }, 120)
+    }
+    document.addEventListener('selectionchange', onSelectionChange)
+    return () => {
+      document.removeEventListener('selectionchange', onSelectionChange)
+      if (timer) clearTimeout(timer)
+    }
+  }, [])
+
+  const workspaceContext = useMemo(
+    () => collectWorkspaceContext({ ui: uiSnap, roster, sessionId, browserPages, panelVisible }),
+    [
+      uiSnap?.details,
+      uiSnap?.view,
+      uiSnap?.tab,
+      uiSnap?.fileTab,
+      uiSnap?.fileTabs,
+      uiSnap?.rightPanel,
+      panelVisible,
+      roster,
+      sessionId,
+      browserPages,
+      selectionTick,
+    ],
+  )
+
+  // Watch pending approvals & questions on this Bot so Live can verbally remind
+  // the user without ever auto-confirming permissions or answers.
+  const approvalCount = useReadWork((work) => {
+    if (!bot || !Array.isArray(work?.approvals)) return 0
+    return work.approvals.filter(a => a.botId === bot.id && !a.roomId && a.answerable !== false).length
+  }) ?? 0
+  const sessionQuestion = useReadStatus((map) => {
+    const pending = map?.get?.(sessionId)?.pendingInteraction
+    if (!pending) return null
+    if (
+      pending.kind === 'question'
+      || pending.kind === 'ask_user_question'
+      || pending.type === 'ask_user_question'
+      || Array.isArray(pending.questions)
+    ) {
+      return pending
+    }
+    return null
+  })
+  const desktopQuestions = useReadUserQuestions((items) => {
+    if (!Array.isArray(items)) return []
+    return items.filter(item => item?.sessionId === sessionId && item.kind !== 'plan-review')
+  })
+  const questionCount = useMemo(() => {
+    const ids = new Set()
+    if (Array.isArray(desktopQuestions)) {
+      desktopQuestions.forEach((item, index) => {
+        const key = item?.callId ?? item?.id ?? `desktop-${index}`
+        ids.add(String(key))
+      })
+    }
+    if (sessionQuestion) {
+      const key = sessionQuestion.callId ?? sessionQuestion.id ?? sessionQuestion.requestId
+      if (key !== undefined && key !== null && key !== '') ids.add(String(key))
+      else if (ids.size === 0) ids.add('session-question')
+    }
+    const rosterQuestion = roster?.questions?.[sessionId]
+    if (rosterQuestion) {
+      const key = rosterQuestion.callId ?? rosterQuestion.id
+      if (key !== undefined && key !== null && key !== '') ids.add(String(key))
+      else if (ids.size === 0) ids.add('roster-question')
+    }
+    return ids.size
+  }, [desktopQuestions, sessionQuestion, roster?.questions, sessionId])
+  const approvalCountRef = useRef(approvalCount)
+  approvalCountRef.current = approvalCount
+  const questionCountRef = useRef(questionCount)
+  questionCountRef.current = questionCount
+  const prevApprovalsRef = useRef(approvalCount)
+  const prevQuestionsRef = useRef(questionCount)
+
+  // Reset per-session transcript, workspace consent, reply memory, and reminder baselines
+  // if `LiveVoicePod` switches to another `sessionId` without unmounting (prevents leaking
+  // a Private Bot's reply or captions into another Bot's Realtime context).
+  const prevSessionIdRef = useRef(sessionId)
+  useEffect(() => {
+    if (prevSessionIdRef.current === sessionId) return
+    prevSessionIdRef.current = sessionId
+    latestReplyRef.current = ''
+    setCaptions([])
+    setAttachWorkspace(false)
+    setNote('')
+    setSetupCatalog(null)
+    prevApprovalsRef.current = approvalCountRef.current
+    prevQuestionsRef.current = questionCountRef.current
+  }, [sessionId])
+
+  useEffect(() => {
+    if (approvalCount > prevApprovalsRef.current && sessionRef.current) {
+      sessionRef.current.notifyWorkEvent(t('A tool approval is waiting for your confirmation on screen.'))
+    }
+    prevApprovalsRef.current = approvalCount
+  }, [approvalCount])
+
+  useEffect(() => {
+    if (questionCount > prevQuestionsRef.current && sessionRef.current) {
+      sessionRef.current.notifyWorkEvent(t('The Bot asked a question on screen and is waiting for your answer.'))
+    }
+    prevQuestionsRef.current = questionCount
+  }, [questionCount])
+
+  useEffect(() => {
+    sessionRef.current?.syncRunning?.(running)
+  }, [running])
+
+  // In Realtime mode, watch the Bot's main chat stream so completed work, replies,
+  // and errors feed back to the Realtime voice front-end automatically.
+  useEffect(() => {
+    if (engine === 'cascade' || typeof actions?.watchStream !== 'function') return undefined
+    let lastNotifiedText = ''
+    const seenItemKeys = new Set()
+    let pendingKind = ''
+    let pendingParts = []
+    let flushTimer = null
+    const flushPending = () => {
+      if (flushTimer !== null) {
+        clearTimeout(flushTimer)
+        flushTimer = null
+      }
+      if (pendingParts.length === 0) return
+      const summary = clipWorkSummary(pendingParts.join(' '))
+      const kind = pendingKind
+      pendingParts = []
+      pendingKind = ''
+      if (!summary) return
+      latestReplyRef.current = summary
+      sessionRef.current?.notifyWorkEvent(
+        kind === 'error'
+          ? `The Bot reported an error: ${summary}`
+          : `The Bot finished and replied: ${summary}`,
+      )
+    }
+    const off = actions.watchStream(sessionId, (event, data) => {
+      if (data?.sessionId !== undefined && data.sessionId !== sessionId) return
+      if (event === 'stream' && data?.phase === 'start') {
+        lastNotifiedText = ''
         return
       }
-      if (!window.speechSynthesis) { setPhase('listening'); return }
-      // Switching to the system engine makes any cloud say still out stale.
-      speechSeq.current += 1
-      player.current?.stop()
-      const utterance = new SpeechSynthesisUtterance(spoken)
-      utterance.lang = /[\u3400-\u9fff]/.test(spoken) ? 'zh-CN' : 'en-US'
-      utterance.onend = () => setPhase(current => (current === 'speaking' ? 'listening' : current))
-      utterance.onerror = utterance.onend
-      setPhase('speaking')
-      window.speechSynthesis.cancel()
-      window.speechSynthesis.speak(utterance)
+      if (event !== 'message') return
+      const item = data?.item
+      const kind = item?.kind
+      if (kind === 'user') {
+        lastNotifiedText = ''
+        return
+      }
+      if (kind !== 'bot' && kind !== 'error') return
+      if (String(item?.text ?? '').trim() === '[PASS]') return
+      const summary = clipWorkSummary(item.text)
+      if (!summary) return
+      const rawItemId = item?.id ?? item?.seq ?? item?.at
+      if (rawItemId !== undefined && rawItemId !== null && rawItemId !== '') {
+        const itemKey = `${kind}:${String(rawItemId)}:${summary}`
+        if (seenItemKeys.has(itemKey)) return
+        seenItemKeys.add(itemKey)
+        if (seenItemKeys.size > 64) {
+          const oldest = seenItemKeys.values().next().value
+          if (oldest !== undefined) seenItemKeys.delete(oldest)
+        }
+      } else if (summary === lastNotifiedText) {
+        return
+      }
+      lastNotifiedText = summary
+      if (pendingKind && pendingKind !== kind) flushPending()
+      pendingKind = kind
+      if (!pendingParts.includes(summary)) pendingParts.push(summary)
+      if (flushTimer !== null) clearTimeout(flushTimer)
+      flushTimer = setTimeout(flushPending, 180)
+    })
+    return () => {
+      if (flushTimer !== null) clearTimeout(flushTimer)
+      off?.()
     }
-    // The outline commits at turn/end but only holds a bounded preview; the
-    // closing Assistant text can trail it, so the answer is read through the
-    // chat view's own changes until it lands (or the Session goes away).
-    return watchReply(
-      () => actions.closingReply(sessionId, turn),
-      listener => actions.watchTurns(sessionId, listener),
-      (text) => {
-        if (text === null) { waiting.current = null; setPhase('listening'); return }
-        speak(text)
-      })
-  }, [phase, running, lastReply])
-  // Unmount (close, or the pane's key moving to another Session) invalidates
-  // every pending completion before it settles: the late transcript drops and
-  // the say's then is stale before its state writes would land.
-  useEffect(() => () => { turn.current += 1; transcribeCtl.current?.abort(); stopSpeech() }, [])
-  useMicLevel(!speech && phase === 'listening' && dictation.listening, orbRef)
-  const markState = phase === 'thinking' || phase === 'transcribing' ? 'thinking' : phase === 'speaking' ? 'sending' : 'idle'
-  const blocked = phase === 'unsupported' || phase === 'setup' || phase === 'starting' || phase === 'preparing'
-  const togglePause = () => {
-    if (phase === 'paused') { setPhase('listening'); return }
-    turn.current += 1
-    transcribeCtl.current?.abort()
-    stopSpeech()
-    setPhase('paused')
-  }
-  // A 'preparing' phase follows the speech Remote's own catalog until the
-  // provider is usable; the plugin-manager path navigates away instead.
+  }, [engine, sessionId, actions])
+
+  // Query host for optional Realtime provider availability (official keys only).
   useEffect(() => {
-    if (phase !== 'preparing' || !speech) return undefined
+    if (typeof actions?.liveRealtimeStatus !== 'function') {
+      setEngineResolved(true)
+      return undefined
+    }
+    let live = true
+    void Promise.resolve(actions.liveRealtimeStatus()).then((res) => {
+      if (!live) return
+      if (res?.providers) {
+        const nextProviders = {
+          openai: res.providers.openai?.configured === true,
+          gemini: res.providers.gemini?.configured === true,
+          wsRelay: res.wsRelay === true,
+        }
+        setRealtimeProviders(nextProviders)
+        if (!userChoseEngineRef.current) {
+          const preferred = resolveVoicePrefs(prefsRef.current).liveEngine
+          const desktop = isDesktopShell()
+          if (preferred === 'openai' && nextProviders.openai) setEngine('openai')
+          else if (preferred === 'gemini' && nextProviders.gemini && (!desktop || nextProviders.wsRelay)) setEngine('gemini')
+        }
+      }
+    }).catch(() => {}).finally(() => {
+      if (live) setEngineResolved(true)
+    })
+    return () => { live = false }
+  }, [actions])
+
+  useEffect(() => {
+    if (!note) return undefined
+    const timer = setTimeout(() => setNote(''), 4200)
+    return () => clearTimeout(timer)
+  }, [note])
+
+  // Mount & drive the active LiveSession (cascade by default, or openai/gemini Realtime).
+  const cascadeAsrKey = engine === 'cascade' ? (voicePrefs.asrEngine ?? 'auto') : ''
+  const liveTransportKey = engine !== 'cascade' ? (voicePrefs.liveTransport ?? 'auto') : ''
+  useEffect(() => {
+    if (!engineResolved) {
+      setLivePhase('connecting')
+      return undefined
+    }
+    setSetupCatalog(null)
+    setNote('')
+    let live = true
+    pttActiveRef.current = false
+    setPttActive(false)
+    setMicBlocked(false)
+    const writeLevel = (val) => {
+      waveRef.current?.style.setProperty('--bt-level', String(val))
+    }
+    const common = {
+      sessionId,
+      botId: bot?.id ?? sessionId,
+      actions,
+      getPrefs: () => prefsRef.current,
+      getRunning: () => runningRef.current,
+      getInputMode: () => inputModeRef.current,
+      getTransport: () => resolveVoicePrefs(prefsRef.current).liveTransport,
+      hasWsRelay: () => realtimeProvidersRef.current.wsRelay === true,
+      getWorkspaceContext: () => collectWorkspaceContext({
+        ui: uiSnapRef.current,
+        roster: rosterRef.current,
+        sessionId,
+        browserPages: browserPagesRef.current,
+        panelVisible: panelVisibleRef.current,
+      }),
+      getAttachWorkspace: () => attachRef.current,
+      getInitialMuted: () => userMutedRef.current,
+      getWorkSummary: () => (
+        approvalCountRef.current > 0 ? 'Waiting for user approval'
+          : questionCountRef.current > 0 ? 'Waiting for user answer'
+            : runningRef.current ? 'Working' : 'Idle'
+      ),
+      getWorkStatus: () => ({
+        running: runningRef.current === true,
+        pendingApprovals: approvalCountRef.current,
+        pendingQuestions: questionCountRef.current,
+        latestReply: latestReplyRef.current || null,
+        summary: approvalCountRef.current > 0
+          ? 'Waiting for user approval on screen'
+          : questionCountRef.current > 0
+            ? 'Waiting for user answer on screen'
+            : runningRef.current
+              ? 'Working'
+              : (latestReplyRef.current ? `Idle. Latest reply: ${latestReplyRef.current}` : 'Idle'),
+      }),
+      onState: (next) => {
+        if (!live) return
+        if (next === 'unsupported' || next === 'setup' || next === 'preparing' || next === 'connecting' || next === 'muted') {
+          pttActiveRef.current = false
+          setPttActive(false)
+        }
+        setLivePhase(next)
+      },
+      onCaption: (next) => { if (live) appendCaption(next) },
+      onLevel: (val) => { if (live) writeLevel(val) },
+      onNote: (msg) => {
+        if (!live) return
+        setMicBlocked(msg === 'Microphone access is blocked')
+        setNote(hostText(msg))
+      },
+      onSetupNeeded: (cat) => { if (live) setSetupCatalog(cat ?? null) },
+    }
+    const session = engine === 'cascade'
+      ? createCascadeLiveSession(common)
+      : createRealtimeLiveSession({ ...common, provider: engine })
+    sessionRef.current = session
+    void session.start()
+    return () => {
+      live = false
+      setupSeqRef.current += 1
+      pttActiveRef.current = false
+      session.stop()
+      if (sessionRef.current === session) sessionRef.current = null
+      writeLevel(0)
+    }
+  }, [sessionId, engine, engineResolved, inputMode, actions, cascadeAsrKey, liveTransportKey])
+
+  const blocked = phase === 'unsupported' || phase === 'setup' || phase === 'preparing' || phase === 'connecting'
+  const muted = phase === 'muted'
+  const pttReady = !blocked && !muted
+  const pttReadyRef = useRef(false)
+  pttReadyRef.current = pttReady
+
+  useEffect(() => {
+    if (!pttReady) {
+      pttActiveRef.current = false
+      setPttActive(false)
+    }
+  }, [pttReady])
+
+  const activatePtt = () => {
+    if (pttActiveRef.current || !pttReadyRef.current) return false
+    const started = sessionRef.current?.beginPushToTalk?.()
+    if (started === false) return false
+    pttActiveRef.current = true
+    setPttActive(true)
+    return true
+  }
+
+  const releasePtt = () => {
+    if (!pttActiveRef.current) return
+    pttActiveRef.current = false
+    setPttActive(false)
+    sessionRef.current?.endPushToTalk?.()
+  }
+
+  // Spacebar Push-to-Talk shortcut when inputMode is 'ptt' and focus is outside editable or interactive controls.
+  useEffect(() => {
+    if (inputMode !== 'ptt' || typeof window === 'undefined' || typeof window.addEventListener !== 'function') return undefined
+    const onKeyDown = (event) => {
+      if (event.code !== 'Space' || event.repeat || event.metaKey || event.ctrlKey || event.altKey) return
+      if (!pttReadyRef.current) return
+      if (isInteractiveOrEditableTarget(event.target)) return
+      if (!activatePtt()) return
+      event.preventDefault()
+    }
+    const onKeyUp = (event) => {
+      if (event.code !== 'Space') return
+      releasePtt()
+    }
+    const onBlur = () => {
+      releasePtt()
+    }
+    window.addEventListener('keydown', onKeyDown)
+    window.addEventListener('keyup', onKeyUp)
+    window.addEventListener('blur', onBlur)
+    return () => {
+      window.removeEventListener('keydown', onKeyDown)
+      window.removeEventListener('keyup', onKeyUp)
+      window.removeEventListener('blur', onBlur)
+    }
+  }, [inputMode])
+
+  // Poll speech model preparation while in 'preparing' phase.
+  const preferredAsrEngine = voicePrefs.asrEngine === 'local' || voicePrefs.asrEngine === 'deepseek' ? voicePrefs.asrEngine : 'auto'
+  const allowDeepseekAsr = preferredAsrEngine !== 'local' && roster?.prefs?.deepseekServices?.asr !== false
+  useEffect(() => {
+    if (phase !== 'preparing' || engine !== 'cascade') return undefined
+    const speech = typeof actions?.speech === 'function' ? actions.speech() : undefined
+    if (!speech) return undefined
     let stopped = false
     let timer
     const tick = async () => {
       try {
-        const { catalog: next } = await speechCatalog(speech, { allowDeepseekAsr })
+        const { catalog: next } = await speechCatalog(speech, { allowDeepseekAsr, preferredEngine: preferredAsrEngine })
         if (stopped) return
-        setCatalog(next)
-        const step = preparationStep(next, { allowDeepseekAsr })
-        if (step.state === 'usable') { setPhase('listening'); return }
+        setSetupCatalog(next)
+        const step = preparationStep(next, { allowDeepseekAsr, preferredEngine: preferredAsrEngine })
+        if (step.state === 'usable') {
+          setLivePhase('connecting')
+          void sessionRef.current?.start()
+          return
+        }
         if (step.state === 'done') {
-          setPhase('setup')
+          setLivePhase('setup')
           if (step.failed) setNote(t("Couldn't prepare voice input"))
           else if (step.reason === 'sign-in-required') setNote(t('Sign in to DeepSeek to use cloud speech recognition'))
           else if (typeof step.reason === 'string' && step.reason !== '') setNote(hostText(step.reason))
           return
         }
         setNote(step.pct === undefined ? '' : t('Downloading the speech model… {pct}%', { pct: step.pct }))
-      } catch { if (!stopped) { setPhase('setup'); return } }
+      } catch {
+        if (!stopped) { setLivePhase('setup'); return }
+      }
       timer = setTimeout(tick, 1500)
     }
     timer = setTimeout(tick, 800)
     return () => { stopped = true; clearTimeout(timer) }
-  }, [phase, speech, allowDeepseekAsr])
-  const setupProviderId = selectedSpeechProvider(catalog, { allowDeepseekAsr })?.id
-  const openSetup = phase === 'setup' ? actions.voiceSetup(setupProviderId) : null
-  const startSetup = () => {
-    if (openSetup?.navigate) { close(); openSetup.navigate(); return }
-    turn.current += 1
-    transcribeCtl.current?.abort()
-    stopSpeech()
-    setPhase('preparing')
-    void Promise.resolve(openSetup.prepare()).then((started) => {
-      if (started === false) { setPhase('setup'); setNote(t("Couldn't prepare voice input")) }
-    })
+  }, [phase, engine, actions, allowDeepseekAsr, preferredAsrEngine])
+
+  const close = (event) => {
+    event?.stopPropagation?.()
+    setupSeqRef.current += 1
+    pttActiveRef.current = false
+    sessionRef.current?.stop()
+    actions?.closeVoice?.()
   }
-  const caption = phase === 'speaking' ? said : heard
-  const shownNote = note || dictation.note
-  return h('div', { className: 'bt-pane bt-voice-pane', style: { left: paneLeft } },
-    h(Dialog, { variant: 'stage', label: t('Voice chat with {name}', { name }), onClose: close, registerEscape: false, dismiss: 'none', className: 'bt-voice-stage', dataAttrs: { 'data-phase': phase === 'transcribing' ? 'thinking' : phase } },
-      h('div', { ref: orbRef, className: 'bt-voice-orb' },
-        h('span', { className: 'bt-voice-ring', 'aria-hidden': true }),
-        h('span', { className: 'bt-voice-ring bt-voice-ring-2', 'aria-hidden': true }),
-        bot ? h(BotMark, { bot, size: 112, state: markState, live: true, gaze: phase === 'listening' }) : room ? h(RoomAvatar, { room, roster, size: 112 }) : null),
-      h('div', { className: 'bt-voice-name' }, name),
-      h('div', { className: 'bt-voice-status', role: 'status' },
-        phase === 'thinking' ? h(Shimmer, null, t('Thinking…'))
-          : phase === 'transcribing' ? h(Shimmer, null, t('Recognizing…'))
-            : VOICE_LABELS[phase] ? t(VOICE_LABELS[phase]) : ''),
-      h('div', { className: 'bt-voice-caption', key: `${phase}:${caption.slice(0, 12)}` }, caption),
-      openSetup ? h('button', { type: 'button', className: 'bt-voice-setup', onClick: startSetup }, t('Set up voice input')) : null,
-      shownNote ? h('div', { className: 'bt-voice-note' }, shownNote) : null),
-    h('div', { className: 'bt-voice-bar' },
+
+  const toggleMute = (event) => {
+    event.stopPropagation()
+    if (phase === 'muted') {
+      userMutedRef.current = false
+      setMicBlocked(false)
+      sessionRef.current?.unmute()
+    } else {
+      userMutedRef.current = true
+      pttActiveRef.current = false
+      setPttActive(false)
+      sessionRef.current?.mute()
+    }
+  }
+
+  const startPtt = (event) => {
+    event.stopPropagation()
+    if (blocked || muted) return
+    if (!activatePtt()) return
+    try { event.currentTarget?.setPointerCapture?.(event.pointerId) } catch {}
+  }
+
+  const endPtt = (event) => {
+    event.stopPropagation()
+    releasePtt()
+  }
+
+  const toggleAttach = (event) => {
+    event.stopPropagation()
+    setAttachWorkspace(value => !value)
+  }
+
+  const interruptSpeech = (event) => {
+    event.stopPropagation()
+    sessionRef.current?.interrupt()
+  }
+
+  const openVoiceSettings = (event) => {
+    event?.stopPropagation?.()
+    actions?.openSettings?.('voice')
+  }
+
+  const openSystemMicSettings = (event) => {
+    event?.stopPropagation?.()
+    void globalThis.dsBotApp?.microphone?.openSettings?.()
+  }
+
+  const setupProviderId = selectedSpeechProvider(setupCatalog, { allowDeepseekAsr, preferredEngine: preferredAsrEngine })?.id
+  const openSetup = phase === 'setup' && typeof actions?.voiceSetup === 'function'
+    ? actions.voiceSetup(setupProviderId)
+    : null
+  const startSetup = () => {
+    if (!openSetup) return
+    if (openSetup.navigate) { close(); openSetup.navigate(); return }
+    const seq = ++setupSeqRef.current
+    setLivePhase('preparing')
+    void Promise.resolve()
+      .then(() => openSetup.prepare())
+      .then((started) => {
+        if (!mountedRef.current || setupSeqRef.current !== seq || phaseRef.current !== 'preparing') return
+        if (started === false) { setLivePhase('setup'); setNote(t("Couldn't prepare voice input")) }
+      })
+      .catch((error) => {
+        if (!mountedRef.current || setupSeqRef.current !== seq || phaseRef.current !== 'preparing') return
+        setLivePhase('setup')
+        const message = typeof error?.message === 'string' && error.message.trim() !== ''
+          ? hostText(error.message)
+          : t("Couldn't prepare voice input")
+        setNote(message)
+      })
+  }
+
+  const speaking = phase === 'speaking'
+  const statusLabel = inputMode === 'ptt' && phase === 'listening'
+    ? t('Hold to talk')
+    : t(LIVE_LABELS[phase] ?? 'Live voice')
+  const labelNode = phase === 'thinking' || phase === 'transcribing'
+    ? h(Shimmer, null, statusLabel)
+    : statusLabel
+
+  const desktopShell = isDesktopShell()
+  const geminiUsable = realtimeProviders.gemini && (!desktopShell || realtimeProviders.wsRelay)
+  const engineOptions = [
+    ['cascade', t('Standard')],
+    ...(realtimeProviders.openai ? [['openai', 'OpenAI Live']] : []),
+    ...(geminiUsable ? [['gemini', 'Gemini Live']] : []),
+  ]
+  const canOpenSystemMic = micBlocked && typeof globalThis.dsBotApp?.microphone?.openSettings === 'function'
+
+  const barActions = h('span', { className: 'bt-live-acts', onClick: event => event.stopPropagation() },
+    speaking ? h(HoverTip, { label: t('Stop speaking') },
       h('button', {
-        type: 'button', className: 'bt-voice-btn', 'aria-pressed': phase === 'paused', disabled: blocked,
-        'aria-label': phase === 'paused' ? t('Resume listening') : t('Pause'), onClick: togglePause,
-      }, h(MicIcon, { size: 20 }), phase === 'paused' ? h('span', { className: 'bt-voice-slash', 'aria-hidden': true }) : null),
-      h('button', { type: 'button', className: 'bt-voice-btn bt-voice-end', 'aria-label': t('End voice chat'), onClick: close }, h(CloseIcon))))
+        type: 'button',
+        className: 'bt-live-act',
+        'aria-label': t('Stop speaking'),
+        onClick: interruptSpeech,
+      }, h(StopIcon))) : null,
+    inputMode === 'ptt' && !blocked && !muted
+      ? h(HoverTip, { label: t('Hold to talk') },
+        h('button', {
+          type: 'button',
+          className: 'bt-live-act',
+          'data-live-ptt-btn': '',
+          'data-accent': pttActive ? '' : undefined,
+          'aria-pressed': pttActive,
+          'aria-label': t('Hold to talk'),
+          onPointerDown: startPtt,
+          onPointerUp: endPtt,
+          onPointerLeave: endPtt,
+          onPointerCancel: endPtt,
+        }, h(MicIcon)))
+      : h(HoverTip, { label: muted ? t('Unmute microphone') : t('Mute microphone') },
+        h('button', {
+          type: 'button',
+          className: 'bt-live-act',
+          'data-active': muted ? '' : undefined,
+          'aria-pressed': muted,
+          'aria-label': muted ? t('Unmute microphone') : t('Mute microphone'),
+          disabled: blocked,
+          onClick: toggleMute,
+        }, muted ? h(MicOffIcon) : h(MicIcon))),
+    h(HoverTip, { label: attachWorkspace ? t('Workspace context attached') : t('Attach workspace context') },
+      h('button', {
+        type: 'button',
+        className: 'bt-live-act',
+        'data-accent': attachWorkspace ? '' : undefined,
+        'aria-pressed': attachWorkspace,
+        'aria-label': attachWorkspace ? t('Detach workspace context') : t('Attach workspace context'),
+        onClick: toggleAttach,
+      }, h(MonitorIcon))),
+    h(HoverTip, { label: t('End live voice') },
+      h('button', {
+        type: 'button',
+        className: 'bt-live-act bt-live-act-end',
+        'aria-label': t('End live voice'),
+        onClick: close,
+      }, h(CloseIcon))))
+
+  const setupAutoOpened = useRef(false)
+  useEffect(() => {
+    if ((phase === 'setup' || micBlocked) && !open && !setupAutoOpened.current) {
+      setupAutoOpened.current = true
+      onToggle?.()
+    }
+    if (phase !== 'setup' && !micBlocked) setupAutoOpened.current = false
+  }, [phase, micBlocked, open, onToggle])
+
+  const hasPanelContent = true
+  const panel = h(IslandPanel, { label: t('Live voice'), className: 'bt-live-panel' },
+    captions.length > 0 ? h('div', { className: 'bt-live-captions' },
+      captions.map((item, idx) => h('div', { key: `${item.role}-${idx}`, className: 'bt-live-caption', 'data-role': item.role }, item.text))) : null,
+    attachWorkspace && workspaceContext?.summary
+      ? h('div', { className: 'bt-live-ctx' },
+        h(MonitorIcon),
+        h('span', { className: 'bt-live-ctx-text' }, workspaceContext.summary))
+      : null,
+    engineOptions.length > 1
+      ? h('div', { className: 'bt-live-engine' },
+        h(Segmented, { label: t('Live voice engine'), value: engine },
+          engineOptions.map(([id, text]) => h('button', {
+            key: id,
+            type: 'button',
+            'aria-pressed': engine === id,
+            onClick: () => { if (engine !== id) { userChoseEngineRef.current = true; setEngine(id) } },
+          }, text))))
+      : null,
+    h('div', { className: 'bt-live-controls' },
+      h(Segmented, { label: t('Input mode'), value: inputMode },
+        h('button', { type: 'button', 'aria-pressed': inputMode === 'vad', onClick: () => setInputMode('vad') }, t('Hands-free')),
+        h('button', { type: 'button', 'aria-pressed': inputMode === 'ptt', onClick: () => setInputMode('ptt') }, t('Push to talk'))),
+      typeof actions?.openSettings === 'function'
+        ? h(HoverTip, { label: t('Voice settings') },
+          h('button', {
+            type: 'button',
+            className: 'bt-live-act',
+            'aria-label': t('Voice settings'),
+            onClick: openVoiceSettings,
+          }, h(GearIcon)))
+        : null),
+    openSetup ? h('div', { className: 'bt-live-setup-row' },
+      h('button', { type: 'button', className: 'bt-soft bt-soft-sm', onClick: startSetup }, t('Set up voice input'))) : null,
+    canOpenSystemMic ? h('div', { className: 'bt-live-setup-row' },
+      h('button', { type: 'button', className: 'bt-soft bt-soft-sm', onClick: openSystemMicSettings }, t('Open system settings'))) : null,
+    note ? h('div', { className: 'bt-live-note', role: 'alert' }, note) : null)
+
+  return h(IslandPod, {
+    icon: h(LiveWaveform, { levelRef: waveRef, phase }),
+    label: labelNode,
+    meta: attachWorkspace && workspaceContext?.label && !open ? workspaceContext.label : null,
+    action: barActions,
+    splitAction: true,
+    open: hasPanelContent && open,
+    expandable: hasPanelContent,
+    onClick: hasPanelContent ? onToggle : null,
+    barClassName: 'bt-live-pod-bar',
+    barAttrs: {
+      'data-live-voice': '',
+      'data-phase': phase,
+    },
+    panel,
+  })
 }
+
+// Keep VoiceMode exported as an alias for any external caller expecting it.
+export const VoiceMode = LiveVoicePod

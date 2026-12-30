@@ -114,7 +114,7 @@ export function defaultPlaywrightExecutablePath() {
   return null
 }
 
-export function resolveBrowserLaunch({
+export function resolveBrowserLaunchCandidates({
   executablePath,
   headless = true,
   playwrightExecutablePath,
@@ -124,37 +124,58 @@ export function resolveBrowserLaunch({
   exists = existsSync,
 } = {}) {
   if (typeof executablePath === 'string' && executablePath.trim() !== '') {
-    if (exists(executablePath)) return { ok: true, executablePath, headless, source: 'config' }
+    if (exists(executablePath)) {
+      return { ok: true, candidates: [{ executablePath, headless, source: 'config' }] }
+    }
     return { ok: false, reason: `Configured browserExecutablePath does not exist: ${executablePath}` }
   }
 
   const hasFullPlaywright = typeof playwrightExecutablePath === 'string' && playwrightExecutablePath !== '' && exists(playwrightExecutablePath)
   const hasHeadlessShell = playwrightHeadlessShellExists(playwrightExecutablePath, { platform, exists })
+  const systemExes = systemChromiumCandidates(platform, env, home).filter(candidate => exists(candidate))
+  const candidates = []
+  const seenPaths = new Set()
+  const addCandidate = (entry) => {
+    const key = `${entry.headless ? 'h' : 'v'}:${entry.executablePath ?? ''}:${entry.source}`
+    if (seenPaths.has(key)) return
+    if (entry.executablePath && candidates.some(c => c.executablePath === entry.executablePath && c.headless === entry.headless)) return
+    seenPaths.add(key)
+    candidates.push(entry)
+  }
 
   if (headless) {
     if (hasHeadlessShell) {
-      return { ok: true, executablePath: undefined, headless: true, source: 'playwright' }
+      addCandidate({ executablePath: undefined, headless: true, source: 'playwright' })
     }
     // Modern Playwright launches `chromium_headless_shell` by default when `headless: true`
-    // and no `executablePath` is passed. If only full Playwright Chromium is installed, pass
-    // its path explicitly so launch does not fail looking for the missing headless shell.
+    // and no `executablePath` is passed. If only full Playwright Chromium is installed, or if
+    // the headless shell binary cannot start in a container, fall back to full Playwright Chromium
+    // and then installed system Chromium-family browsers.
     if (hasFullPlaywright) {
-      return { ok: true, executablePath: playwrightExecutablePath, headless: true, source: 'playwright-full' }
+      addCandidate({ executablePath: playwrightExecutablePath, headless: true, source: 'playwright-full' })
     }
-    const systemExe = findSystemChromiumExecutable({ platform, env, home, exists })
-    if (systemExe) return { ok: true, executablePath: systemExe, headless: true, source: 'system' }
-    return { ok: false, reason: NO_BROWSER_REASON }
+    for (const systemExe of systemExes) {
+      addCandidate({ executablePath: systemExe, headless: true, source: 'system' })
+    }
+    return candidates.length > 0 ? { ok: true, candidates } : { ok: false, reason: NO_BROWSER_REASON }
   }
 
   if (hasFullPlaywright) {
-    return { ok: true, executablePath: undefined, headless: false, source: 'playwright' }
+    addCandidate({ executablePath: undefined, headless: false, source: 'playwright' })
   }
-  const systemExe = findSystemChromiumExecutable({ platform, env, home, exists })
-  if (systemExe) return { ok: true, executablePath: systemExe, headless: false, source: 'system' }
+  for (const systemExe of systemExes) {
+    addCandidate({ executablePath: systemExe, headless: false, source: 'system' })
+  }
   if (hasHeadlessShell) {
-    return { ok: true, executablePath: undefined, headless: true, source: 'playwright-headless-shell' }
+    addCandidate({ executablePath: undefined, headless: true, source: 'playwright-headless-shell' })
   }
-  return { ok: false, reason: NO_BROWSER_REASON }
+  return candidates.length > 0 ? { ok: true, candidates } : { ok: false, reason: NO_BROWSER_REASON }
+}
+
+export function resolveBrowserLaunch(options = {}) {
+  const res = resolveBrowserLaunchCandidates(options)
+  if (!res.ok) return res
+  return { ok: true, ...res.candidates[0] }
 }
 
 // Fast startup availability check: avoids synchronously loading `playwright-core` when

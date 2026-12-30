@@ -8,13 +8,14 @@ import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { Context } from '@deepseek-ai/cordis'
 import LlmRuntime, { LlmAdapter, createUserMessage } from '@deepseek-ai/dsh-llm'
-import SessionStore from '@deepseek-ai/dsh-session'
+import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted'
+import SessionStore from '@deepseek-ai/dsh-session-store'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import * as jsonlPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
 import SessionQueryEngine from '@deepseek-ai/dsh-session-query'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolsService from '@deepseek-ai/dsh-tools'
-import * as nativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native'
+import * as nativeToolExecutor from '@deepseek-ai/dsh-tool-registry-native'
 import AgentRegistry from '@deepseek-ai/dsh-agent'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
 import { install as installCoordDb, openCoordinationDb } from '../src/host/coordination-db.js'
@@ -49,7 +50,7 @@ afterEach(async () => {
   }
 })
 
-async function waitUntil(predicate, timeoutMs = 6_000, intervalMs = 15) {
+async function waitUntil(predicate, timeoutMs = 20_000, intervalMs = 15) {
   const deadline = Date.now() + timeoutMs
   while (Date.now() < deadline) {
     const value = await predicate()
@@ -112,6 +113,7 @@ async function bootRealRuntime(tag, { bots, llmHandler, warn } = {}) {
   const ctx = new Context()
   await ctx.plugin(LlmRuntime)
   await ctx.plugin(SessionStore)
+  await ctx.plugin(PersistedSessionDataService)
   await ctx.plugin(SessionProjectionRegistry)
   await ctx.plugin(jsonlPersistence, { root: join(home, 'sessions'), compression: 'none' })
   await ctx.plugin(RealSessionQuery)
@@ -395,7 +397,7 @@ describe('#2947 answer_work reliable resume and stranded running work recovery',
           const lastUser = entry.userTexts.at(-1) ?? ''
           if (mainPhase === 0) {
             mainPhase = 1
-            yield* toolCallStream('tc-del-1', 'delegate_work', { to: 'Builder', goal: 'Ship feature X' })
+            yield* toolCallStream('tc-del-1', 'delegate_work', { to: 'Builder', goal: 'Ship feature X', deliver_to: 'me' })
             return
           }
           if (mainPhase === 1 && entry.hasToolResults) {

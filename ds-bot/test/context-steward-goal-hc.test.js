@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { createRuntime } from '../index.js'
-import { buildHandoffPack, clipHeadTail, extractToolTrail } from '../src/host/context-pack.js'
+import { clipHeadTail, extractToolTrail } from '../src/host/context-pack.js'
 import { VAULT_SHELL_TOOL } from '../src/host/constants.js'
 import { extractOpenThreads, parseDecision, stewardRequest } from '../src/host/steward.js'
 import { fakeContext } from './fake-ctx.js'
@@ -67,14 +67,6 @@ test('context-pack clipHeadTail preserves tail constraints and DEFAULT_TOOL_SKIP
   const clipped = clipHeadTail(longText, 500, 'use read_own_chat')
   assert.match(clipped, /HEAD_SPEC/)
   assert.match(clipped, /TAIL_CORRECTION_9443/)
-
-  const pack = await buildHandoffPack({
-    lines: [{ seq: 1, time: 1000, who: 'user', text: `User: ${longText}` }],
-    budget: 2000,
-    listBudget: 500,
-    recentLineMax: 600,
-  })
-  assert.match(pack.recent[0], /TAIL_CORRECTION_9443/)
 
   const trail = await extractToolTrail([
     { type: 'tool/call', time: 2, data: { callId: 'v1', name: VAULT_SHELL_TOOL, arguments: { command: 'secret' } } },

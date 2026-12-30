@@ -94,6 +94,24 @@ test('formatNoticeNotification respects message preview privacy, optional hostNa
     { title: 'Chief', body: 'Asks for the secret API_KEY' },
   )
   assert.deepEqual(
+    formatNoticeNotification({ kind: 'secret', need: 'replace', name: 'Chief', text: 'API_KEY' }, { preview: true }),
+    { title: 'Chief', body: 'Asks to update the secret API_KEY' },
+  )
+  assert.deepEqual(
+    formatNoticeNotification({ kind: 'secret', need: 'replace', name: 'Chief', text: 'API_KEY' }, { preview: false }),
+    { title: 'Chief', body: 'Waiting for a secret' },
+  )
+  setLang('zh')
+  assert.deepEqual(
+    formatNoticeNotification({ kind: 'secret', need: 'replace', name: 'Chief', text: 'API_KEY' }, { preview: true }),
+    { title: 'Chief', body: '请求更新密钥 API_KEY' },
+  )
+  assert.deepEqual(
+    formatNoticeNotification({ kind: 'secret', need: 'replace', name: 'Chief', text: 'API_KEY' }, { preview: false }),
+    { title: 'Chief', body: '等待填写密钥' },
+  )
+  setLang('en')
+  assert.deepEqual(
     formatNoticeNotification({ kind: 'message', name: 'Chief', text: 'All green' }, { preview: false }),
     { title: 'Chief', body: 'New reply' },
   )

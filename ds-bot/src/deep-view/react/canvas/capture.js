@@ -8,9 +8,10 @@ const CANVAS_THEME_EVENT = "dvui-canvas-theme";
 const CANVAS_HTML_EVENT = "dvui-canvas-html";
 const CANVAS_HTML_READY_EVENT = "dvui-canvas-html-ready";
 const CANVAS_HTML_PING_EVENT = "dvui-canvas-html-ping";
+const CANVAS_FRAME_LOAD_EVENT = "dvui-canvas-frame-load";
 const CANVAS_ERROR_MESSAGE_LIMIT = 1e3;
 const CANVAS_ERROR_LIMIT = 20;
-const CANVAS_INLINE_MIN_HEIGHT = 80;
+const CANVAS_INLINE_MIN_HEIGHT = 24;
 const CANVAS_INLINE_MAX_HEIGHT = 1600;
 function clampCanvasInlineHeight(value) {
   return Math.round(Math.min(CANVAS_INLINE_MAX_HEIGHT, Math.max(CANVAS_INLINE_MIN_HEIGHT, value)));
@@ -27,7 +28,7 @@ function createCaptureCode(nonce, options) {
     + 'html[data-card-sizing="viewport"],html[data-card-sizing="viewport"]>body{height:100%;margin:0}'
     + 'html[data-card-sizing="content"]{height:auto;overflow-y:hidden}'
     + 'html[data-card-sizing="content"]>body{height:auto;min-height:0;margin:0;overflow-y:hidden}'
-    + 'html:where([data-card-sizing="content"])>:where(body){padding:12px}';
+    + 'html:where([data-card-sizing="content"])>:where(body){padding:var(--dvui-page-inset,12px)}';
   return [
     "(function(nonce,sizing,initTheme,sizingCss,designCss,hostNonce){",
     "function makeMemStorage(){",
@@ -326,6 +327,7 @@ function formatCanvasError(error) {
 }
 export {
   CANVAS_ERROR_EVENT,
+  CANVAS_FRAME_LOAD_EVENT,
   CANVAS_ERROR_LIMIT,
   CANVAS_ERROR_MESSAGE_LIMIT,
   CANVAS_HTML_EVENT,

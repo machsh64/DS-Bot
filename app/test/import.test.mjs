@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
+import fs from 'node:fs'
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import fsp from 'node:fs/promises'
 import { createRequire, syncBuiltinESMExports } from 'node:module'
@@ -8,8 +9,7 @@ import { homedir, tmpdir } from 'node:os'
 import { dirname, join, relative } from 'node:path'
 import { after, before, describe, test } from 'node:test'
 import { setImmediate as nextTurn } from 'node:timers/promises'
-import { entryListSchema } from '@deepseek-ai/cordis-plugin-include'
-import { load } from 'js-yaml'
+import { parseEntryYaml } from '@deepseek-ai/cordis-plugin-include'
 import { parse } from 'yaml'
 import { createWinProcessTimeProbe as hostCreateWinProcessTimeProbe, processStartDefault as hostProcessStart, procStatStart as hostProcStatStart, psLstart as hostPsLstart, WIN_NATIVE_UNAVAILABLE as HOST_WIN_NATIVE_UNAVAILABLE } from '../../ds-bot/src/host/home-lock.js'
 import { disk } from '../src/copy-tree.mjs'
@@ -558,6 +558,144 @@ describe('importTeam', () => {
   test('does not replace a team that is there', async () => {
     await assert.rejects(importTeam({ from, to, workspace }), /already has a Bot team/u)
   })
+
+  test('strips profile-bound DSH bundle plugin state while preserving built-in and MCP plugin settings', async () => {
+    const pluginRoot = mkdtempSync(join(tmpdir(), 'ds-bot-app-import-plugins-'))
+    try {
+      const src = oldHome(join(pluginRoot, 'dsh-bundle'))
+      const teamWithDsh = {
+        ...TEAM,
+        plugins: {
+          slots: { browser: 'dsh:dsh-ego-browser', custom: 'mcp:custom-slot' },
+          slotPackages: { browser: { id: 'dsh:dsh-ego-browser', packageName: 'dsh-ego-browser' } },
+          enabled: { 'mcp:notes': true, 'dsh:ds-headbot': true },
+          offFor: { 'mcp:notes': ['session-b'] },
+          custom: {
+            'mcp:notes': { id: 'mcp:notes', kind: 'mcp', name: 'Notes' },
+            'dsh:custom-pkg': { id: 'dsh:custom-pkg', kind: 'dsh', name: 'Custom Pkg' },
+          },
+          snapshots: {
+            'dsh:dsh-ego-browser': { id: 'dsh:dsh-ego-browser', kind: 'dsh', slot: 'browser' },
+            'mcp:notes': { id: 'mcp:notes', kind: 'mcp', name: 'Notes' },
+          },
+          sources: [{ id: 'src-1', url: 'https://example.com/registry.json' }],
+          knownPrefixes: { 'dsh-ego-browser': ['ego_'] },
+          knownTools: { 'dsh-ego-browser': ['ego_open'] },
+          bundleTools: { 'dsh-ego-browser': ['ego_open'] },
+          consent: {
+            'dsh:dsh-ego-browser': { fingerprint: 'dsh-fp' },
+            'mcp:notes': { fingerprint: 'mcp-fp' },
+          },
+          managedBundles: { 'dsh-ego-browser': true },
+          customRegistries: { 'dsh-ego-browser': true },
+          trustedOfficialBundles: { 'dsh-ego-browser': { version: '1.0.0' } },
+        },
+      }
+      write(join(src, 'bot', 'state.json'), JSON.stringify(teamWithDsh))
+      const dest1 = newHome(join(pluginRoot, 'dsh-bundle'))
+      await importTeam({ from: src, to: dest1.to, workspace: dest1.workspace })
+      const imported1 = readJson(join(dest1.to, 'bot', 'state.json'))
+      assert.deepEqual(imported1.plugins.slots, { custom: 'mcp:custom-slot' })
+      assert.deepEqual(imported1.plugins.slotPackages, {})
+      assert.deepEqual(imported1.plugins.enabled, { 'mcp:notes': true })
+      assert.deepEqual(imported1.plugins.offFor, { 'mcp:notes': ['session-b'] })
+      assert.deepEqual(Object.keys(imported1.plugins.custom), ['mcp:notes', 'dsh:custom-pkg'])
+      assert.deepEqual(Object.keys(imported1.plugins.snapshots), ['mcp:notes'])
+      assert.deepEqual(imported1.plugins.sources, [{ id: 'src-1', url: 'https://example.com/registry.json' }])
+      assert.deepEqual(imported1.plugins.consent, { 'mcp:notes': { fingerprint: 'mcp-fp' } })
+      assert.deepEqual(imported1.plugins.managedBundles, {})
+      assert.deepEqual(imported1.plugins.customRegistries, {})
+      assert.deepEqual(imported1.plugins.trustedOfficialBundles, {})
+      assert.deepEqual(imported1.plugins.knownPrefixes, {})
+      assert.deepEqual(imported1.plugins.knownTools, {})
+      assert.deepEqual(imported1.plugins.bundleTools, {})
+
+      // Explicit `builtin:readonly` browser choice is preserved (never silently escalated).
+      const srcRo = oldHome(join(pluginRoot, 'readonly'))
+      write(join(srcRo, 'bot', 'state.json'), JSON.stringify({
+        ...TEAM,
+        plugins: { slots: { browser: 'builtin:readonly' } },
+      }))
+      const dest2 = newHome(join(pluginRoot, 'readonly'))
+      await importTeam({ from: srcRo, to: dest2.to, workspace: dest2.workspace })
+      assert.equal(readJson(join(dest2.to, 'bot', 'state.json')).plugins.slots.browser, 'builtin:readonly')
+
+      // Legacy `state.browser.active` pointing to an uninstalled DSH bundle is cleared even when
+      // `state.plugins` is absent, so `store.js` migration cannot resurrect it on first launch.
+      const srcLegacyBundle = oldHome(join(pluginRoot, 'legacy-bundle'))
+      write(join(srcLegacyBundle, 'bot', 'state.json'), JSON.stringify({
+        ...TEAM,
+        browser: { active: 'dsh:dsh-ego-browser', keepMe: true },
+      }))
+      const dest3 = newHome(join(pluginRoot, 'legacy-bundle'))
+      await importTeam({ from: srcLegacyBundle, to: dest3.to, workspace: dest3.workspace })
+      const imported3 = readJson(join(dest3.to, 'bot', 'state.json'))
+      assert.equal(imported3.browser.active, undefined)
+      assert.equal(imported3.browser.keepMe, true)
+
+      // Stale legacy `browser.active: 'readonly'` alongside a stripped `plugins.slots.browser`
+      // is cleared so it cannot silently downgrade an interactive browser user to read-only.
+      const srcStaleRo = oldHome(join(pluginRoot, 'stale-legacy-ro'))
+      write(join(srcStaleRo, 'bot', 'state.json'), JSON.stringify({
+        ...TEAM,
+        browser: { active: 'readonly' },
+        plugins: { slots: { browser: 'dsh:dsh-ego-browser' } },
+      }))
+      const dest4 = newHome(join(pluginRoot, 'stale-legacy-ro'))
+      await importTeam({ from: srcStaleRo, to: dest4.to, workspace: dest4.workspace })
+      const imported4 = readJson(join(dest4.to, 'bot', 'state.json'))
+      assert.equal(imported4.plugins.slots.browser, undefined)
+      assert.equal(imported4.browser.active, undefined)
+
+      // Genuine legacy `browser.active: 'readonly'` with no `plugins.slots.browser` is preserved.
+      const srcLegacyRo = oldHome(join(pluginRoot, 'legacy-ro'))
+      write(join(srcLegacyRo, 'bot', 'state.json'), JSON.stringify({
+        ...TEAM,
+        browser: { active: 'readonly' },
+      }))
+      const dest5 = newHome(join(pluginRoot, 'legacy-ro'))
+      await importTeam({ from: srcLegacyRo, to: dest5.to, workspace: dest5.workspace })
+      assert.equal(readJson(join(dest5.to, 'bot', 'state.json')).browser.active, 'readonly')
+
+      // Bare legacy `plugins.slots.browser` aliases are canonicalized to `builtin:*` IDs on import.
+      const srcBareSlotRo = oldHome(join(pluginRoot, 'bare-slot-ro'))
+      write(join(srcBareSlotRo, 'bot', 'state.json'), JSON.stringify({
+        ...TEAM,
+        browser: { active: 'readonly' },
+        plugins: { slots: { browser: 'readonly' } },
+      }))
+      const dest6 = newHome(join(pluginRoot, 'bare-slot-ro'))
+      await importTeam({ from: srcBareSlotRo, to: dest6.to, workspace: dest6.workspace })
+      assert.equal(readJson(join(dest6.to, 'bot', 'state.json')).plugins.slots.browser, 'builtin:readonly')
+      assert.equal(readJson(join(dest6.to, 'bot', 'state.json')).browser.active, 'readonly')
+
+      const srcBareSlotRefs = oldHome(join(pluginRoot, 'bare-slot-refs'))
+      write(join(srcBareSlotRefs, 'bot', 'state.json'), JSON.stringify({
+        ...TEAM,
+        plugins: { slots: { browser: 'refs' } },
+      }))
+      const dest7 = newHome(join(pluginRoot, 'bare-slot-refs'))
+      await importTeam({ from: srcBareSlotRefs, to: dest7.to, workspace: dest7.workspace })
+      assert.equal(readJson(join(dest7.to, 'bot', 'state.json')).plugins.slots.browser, 'builtin:bot-browser')
+
+      // A portable MCP browser whose bare ID collides with a legacy alias (`refs`) is preserved as MCP, not rewritten to built-in.
+      const srcMcpRefs = oldHome(join(pluginRoot, 'mcp-slot-refs'))
+      write(join(srcMcpRefs, 'bot', 'state.json'), JSON.stringify({
+        ...TEAM,
+        plugins: {
+          slots: { browser: 'refs' },
+          snapshots: { refs: { id: 'refs', kind: 'mcp', slot: 'browser', name: 'Refs MCP Browser' } },
+        },
+      }))
+      const dest8 = newHome(join(pluginRoot, 'mcp-slot-refs'))
+      await importTeam({ from: srcMcpRefs, to: dest8.to, workspace: dest8.workspace })
+      const imported8 = readJson(join(dest8.to, 'bot', 'state.json'))
+      assert.equal(imported8.plugins.slots.browser, 'refs')
+      assert.equal(imported8.plugins.snapshots.refs?.kind, 'mcp')
+    } finally {
+      rmSync(pluginRoot, { recursive: true, force: true })
+    }
+  })
 })
 
 describe('a copy that stopped', () => {
@@ -759,7 +897,7 @@ describe('JS expressions in profile patches', () => {
     assert.deepEqual(warnings, [])
     const text = readFileSync(join(to, 'profiles', 'ds-bot', 'cordis.patch.yml'), 'utf8')
     assert.match(text, /!!js/u)
-    const rows = Object.fromEntries(load(text, { schema: entryListSchema }).map(row => [row.id, row]))
+    const rows = Object.fromEntries(parseEntryYaml(text).map(row => [row.id, row]))
     assert.deepEqual(rows['agent-default-model'].config.model, { __jsExpr: "process.env.X ?? 'deepseek-official/deepseek-flash'" })
     assert.deepEqual(rows['ui-settings-general'].config.welcomeNoticeVersion, { __jsExpr: "process.env.NOTICE ?? 'seen'" })
   })
@@ -906,6 +1044,83 @@ describe('finding the team', () => {
     assert.equal(teamInUse(from, elsewhere), false, 'a stale lock of another machine stays gone')
     write(lock, JSON.stringify({ pid: 4242, host: 'here', pidStart: 'start-of-4242' }))
     assert.equal(teamInUse(from, { ...same, now: statSync(lock).mtimeMs + 59_000 }), true, 'a fresh lock is in use as before')
+  })
+
+  test('teamInUse protects Linux hidepid=2 / non-dumpable live holders while reclaiming dead ESRCH and Android/proot stale locks', (t) => {
+    const lock = join(from, 'bot', 'state.lock')
+    write(lock, JSON.stringify({ pid: 4242, host: 'here', pidStart: '424242' }))
+    const stale = statSync(lock).mtimeMs + 120_000
+    const selfTail = ' R 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 987654 19 20'
+    const originalRead = fs.readFileSync
+    const originalKill = process.kill
+    let pidError = 'EACCES'
+    let selfState = 'matching'
+    let tracerComm = null
+    fs.readFileSync = (file, ...args) => {
+      if (typeof file === 'string' && /^\/proc\/(?:self|\d+)\/(?:stat|status|comm|cmdline)$/.test(file)) {
+        if (file === '/proc/self/stat') {
+          if (selfState === 'matching') return `${process.pid} (node)${selfTail}`
+          if (selfState === 'mismatched') return `${process.pid + 10_000} (node)${selfTail}`
+          throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' })
+        }
+        if (file === '/proc/self/status') {
+          return tracerComm === null ? 'Name:\tnode\nTracerPid:\t0\n' : 'Name:\tnode\nTracerPid:\t888\n'
+        }
+        if (file === '/proc/888/comm' && tracerComm !== null) return tracerComm
+        if (file === '/proc/888/cmdline') return ''
+        throw Object.assign(new Error('stat read failed'), { code: pidError })
+      }
+      return originalRead(file, ...args)
+    }
+    syncBuiltinESMExports()
+    t.after(() => {
+      fs.readFileSync = originalRead
+      process.kill = originalKill
+      syncBuiltinESMExports()
+    })
+
+    // 1. EACCES/EPERM stays conservative everywhere (regular Linux, proot, Android).
+    for (const [label, platform, comm] of [['linux', 'linux', null], ['linux proot', 'linux', 'libproot.so\n'], ['android', 'android', null]]) {
+      tracerComm = comm
+      selfState = 'matching'
+      for (pidError of ['EACCES', 'EPERM']) {
+        assert.equal(teamInUse(from, { host: 'here', now: stale, isAlive: () => true, platform }), true, `${label} ${pidError} must keep team in use`)
+      }
+    }
+
+    // 2. Regular Linux hidepid=2 / non-dumpable live holder (ENOENT/ESRCH while kill succeeds or throws EPERM) MUST keep team in use.
+    tracerComm = null
+    selfState = 'matching'
+    for (pidError of ['ENOENT', 'ESRCH']) {
+      assert.equal(teamInUse(from, { host: 'here', now: stale, isAlive: () => true, platform: 'linux' }), true, `linux ${pidError} with injected isAlive must keep team in use`)
+      for (const killMode of ['ok', 'EPERM']) {
+        process.kill = (target, sig) => {
+          if (target === 4242 && sig === 0) {
+            if (killMode === 'EPERM') throw Object.assign(new Error('EPERM'), { code: 'EPERM' })
+            return true
+          }
+          throw Object.assign(new Error('ESRCH'), { code: 'ESRCH' })
+        }
+        assert.equal(teamInUse(from, { host: 'here', now: stale, platform: 'linux' }), true, `linux ${pidError} (${killMode}) must keep team in use`)
+      }
+      // Exit-during-probe race: kill transitions to ESRCH -> unused.
+      let checks = 0
+      assert.equal(teamInUse(from, { host: 'here', now: stale, isAlive: () => ++checks === 1, platform: 'linux' }), false, `linux ${pidError} with ESRCH recheck frees stale lock`)
+    }
+    process.kill = originalKill
+
+    // 3. Android and proot-traced Linux reclaim stale locks on ENOENT/ESRCH only with PID-namespace-matching self stat.
+    for (const [label, platform, comm] of [['android', 'android', null], ['linux proot', 'linux', 'libproot.so\n']]) {
+      tracerComm = comm
+      for (pidError of ['ENOENT', 'ESRCH']) {
+        selfState = 'matching'
+        assert.equal(teamInUse(from, { host: 'here', now: stale, isAlive: () => true, platform }), false, `${label} ${pidError} with matching self stat frees stale lock`)
+        selfState = 'unreadable'
+        assert.equal(teamInUse(from, { host: 'here', now: stale, isAlive: () => true, platform }), true, `${label} ${pidError} with unreadable procfs stays conservative`)
+        selfState = 'mismatched'
+        assert.equal(teamInUse(from, { host: 'here', now: stale, isAlive: () => true, platform }), true, `${label} ${pidError} with mismatched PID namespace stays conservative`)
+      }
+    }
   })
 
   // A process identity must not depend on the machine's timezone: a user crossing timezones,

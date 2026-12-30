@@ -102,6 +102,16 @@ test('a cancelled Full answer does not commit or overwrite the queued downgrade 
   save.restore()
 })
 
+test('an app access card tells the page which call it waits at', async (t) => {
+  const { rt, gate } = await boot(t, { level: 'foreground' })
+  rt.callSeq = (id, callId) => (id === 'w1' && callId === 'call_0' ? 9 : undefined)
+  rt.callTime = (id, callId) => (id === 'w1' && callId === 'call_0' ? 2000 : undefined)
+  const { pending, ask } = await openAsk(rt, gate, { callId: 'call_0' })
+  assert.deepEqual([ask.sessionId, ask.callId, ask.callSeq, ask.callTime], ['w1', 'call_0', 9, 2000])
+  assert.equal(await rt.computerEndpoint('app-answer', { id: ask.id, answer: 'once' }), true)
+  await pending
+})
+
 test('a queued downgrade supersedes an in-flight Full answer and the old card cannot bypass it', async (t) => {
   const { rt, gate } = await boot(t, { level: 'foreground' })
   const { pending, ask } = await openAsk(rt, gate, { callId: 'c-downgrade-race' })
@@ -155,12 +165,14 @@ const deferred = () => {
   return { promise, resolve: () => resolve() }
 }
 
-const waitFor = async (check) => {
-  for (let i = 0; i < 200; i++) {
-    if (check()) return
-    await new Promise(resolve => setTimeout(resolve, 1))
+const waitFor = async (check, timeoutMs = 5_000) => {
+  const deadline = Date.now() + timeoutMs
+  while (!check()) {
+    if (Date.now() >= deadline) {
+      throw new Error(`condition did not become true: ${JSON.stringify(check())}`)
+    }
+    await new Promise(resolve => setTimeout(resolve, 5))
   }
-  throw new Error(`condition did not become true: ${JSON.stringify(check())}`)
 }
 
 test('an Always grant transaction vetoes a cancelled call before commit and never executes it', async (t) => {
@@ -202,17 +214,20 @@ test('a driver Always grant committed while a downgrade queues is still refused 
   const { pending, ask } = await openAsk(rt, gate, { callId: 'c-postgrant-downgrade' })
   const realSave = rt.save
   const hold = deferred()
+  const committed = deferred()
   let delayed = false
   rt.save = async (options = {}) => {
     const result = await realSave(options)
     if (typeof options.stage === 'function' && !delayed) {
       delayed = true
+      committed.resolve()
       await hold.promise
     }
     return result
   }
   assert.equal(await rt.computerEndpoint('app-answer', { id: ask.id, answer: 'always' }), true)
-  await waitFor(() => rt.botOf('w1').computer?.apps?.['/Applications/Notes.app'] !== undefined)
+  await committed.promise
+  assert.notEqual(rt.botOf('w1').computer?.apps?.['/Applications/Notes.app'], undefined)
   const off = rt.computerEndpoint('set-level', { botId: 'w1', level: 'off' })
   hold.resolve()
   assert.equal(await off, true)
@@ -235,17 +250,20 @@ test('the native macOS ask path rechecks a queued downgrade after its grant comm
   const ask = Object.values(rt.computerLive().asks)[0]
   const realSave = rt.save
   const hold = deferred()
+  const committed = deferred()
   let delayed = false
   rt.save = async (options = {}) => {
     const result = await realSave(options)
     if (typeof options.stage === 'function' && !delayed) {
       delayed = true
+      committed.resolve()
       await hold.promise
     }
     return result
   }
   assert.equal(await rt.computerEndpoint('app-answer', { id: ask.id, answer: 'always' }), true)
-  await waitFor(() => rt.botOf('w1').computer?.apps?.['com.apple.Notes'] !== undefined)
+  await committed.promise
+  assert.notEqual(rt.botOf('w1').computer?.apps?.['com.apple.Notes'], undefined)
   const view = rt.computerEndpoint('set-level', { botId: 'w1', level: 'view' })
   hold.resolve()
   assert.equal(await view, true)
@@ -293,17 +311,20 @@ test('setLevel full does not resolve old asks when a newer downgrade queues behi
   const { pending, ask } = await openAsk(rt, gate, { callId: 'c-settings-full-downgrade' })
   const realSave = rt.save
   const hold = deferred()
+  const committed = deferred()
   let delayed = false
   rt.save = async (options = {}) => {
     const result = await realSave(options)
     if (typeof options.stage === 'function' && !delayed) {
       delayed = true
+      committed.resolve()
       await hold.promise
     }
     return result
   }
   const full = rt.computerEndpoint('set-level', { botId: 'w1', level: 'full' })
-  await waitFor(() => rt.botOf('w1').computer?.level === 'full')
+  await committed.promise
+  assert.equal(rt.botOf('w1').computer?.level, 'full')
   const off = rt.computerEndpoint('set-level', { botId: 'w1', level: 'off' })
   hold.resolve()
   assert.equal(await full, true)

@@ -8,6 +8,7 @@ import { redactor } from '../src/logs.mjs'
 import {
   DEFAULT_PROXY_PREFS,
   isLoopbackHost,
+  isMetadataHost,
   matchesBypass,
   parseAuthority,
   parsePacProxyList,
@@ -81,7 +82,12 @@ test('isLoopbackHost and matchesBypass cover loopback, wildcards, suffixes, port
   assert.equal(isLoopbackHost('127.9.8.7'), true)
   assert.equal(isLoopbackHost('::1'), true)
   assert.equal(isLoopbackHost('[::1]'), true)
+  assert.equal(isLoopbackHost('::1%lo0'), true)
+  assert.equal(isLoopbackHost('[::1%lo0]'), true)
   assert.equal(isLoopbackHost('::ffff:127.0.0.1'), true)
+  assert.equal(isLoopbackHost('::ffff:127.0.0.1%en0'), true)
+  assert.equal(isLoopbackHost('::ffff:0:127.0.0.1%en0'), true)
+  assert.equal(isLoopbackHost('example.com%lo0'), false)
   assert.equal(isLoopbackHost('127.1'), true)
   assert.equal(isLoopbackHost('2130706433'), true)
   assert.equal(isLoopbackHost('0x7f000001'), true)
@@ -90,6 +96,63 @@ test('isLoopbackHost and matchesBypass cover loopback, wildcards, suffixes, port
   assert.equal(isLoopbackHost('::ffff:0:7f00:1'), true)
   assert.equal(isLoopbackHost('0:0:0:0:0:0:0:0'), true)
   assert.equal(isLoopbackHost('api.openai.com'), false)
+
+  for (const metaHost of [
+    '169.254.169.254',
+    '169.254.0.1',
+    '168.63.129.16',
+    '100.100.100.200',
+    'metadata.google.internal',
+    'metadata.google.internal.',
+    '::ffff:169.254.169.254',
+    '0::ffff:169.254.169.254',
+    '::169.254.169.254',
+    '::ffff:0:169.254.169.254',
+    '::ffff:0:a9fe:a9fe',
+    '::ffff:0:168.63.129.16',
+    '::100.100.100.200',
+    'fd00:ec2::254',
+    'fd00:0ec2:0:0:0:0:0:254',
+    'fe80::1',
+    'fe80:0000::1%en0',
+    'febf::1',
+    '64:ff9b::a9fe:a9fe',
+    '64:ff9b::169.254.169.254',
+    '0064:ff9b:0:0:0:0:a9fe:a9fe',
+    '64:ff9b::6464:64c8',
+    '64:ff9b::a83f:8110',
+    '64:ff9b:1::a9fe:a9fe',
+    '64:ff9b:1::169.254.169.254',
+    '64:ff9b:1::6464:64c8',
+    '64:ff9b:1::a83f:8110',
+    '64:ff9b:1:1:2:3:a9fe:a9fe',
+    '64:ff9b:1:1:a9:fea9:fe00::',
+    '64:ff9b:1:1:64:6464:c800::',
+    '64:ff9b:1:a9fe:a9:fe00::',
+    '64:ff9b:1:01a9:00fe:a9fe::',
+    '64:ff9b:1:01a8:003f:8110::',
+  ]) {
+    assert.equal(isMetadataHost(metaHost), true, `expected metadata block for ${metaHost}`)
+  }
+  for (const safeHost of [
+    '93.184.216.34',
+    'fec0::1',
+    'fd00:ec2::255',
+    '::ffff:0:93.184.216.34',
+    '64:ff9b::0808:0808',
+    '64:ff9b::8.8.8.8',
+    '64:ff9b:1::0808:0808',
+    '64:ff9b:1::10.0.0.1',
+    '64:ff9b:1:1:08:0808:0800::',
+    '64:ff9b:1:0808:08:0800::',
+    '64:ff9b:1:0108:0008:0808::',
+    '64:ff9b:1:1:1a9:fea9:fe00::',
+    '64:ff9b:2::a9fe:a9fe',
+    '64:ff9b::1:a9fe:a9fe',
+    'example.com',
+  ]) {
+    assert.equal(isMetadataHost(safeHost), false, `expected safe host for ${safeHost}`)
+  }
   assert.deepEqual(parseAuthority('127.1:8080'), { host: '127.0.0.1', port: 8080 })
   assert.deepEqual(parseAuthority('2130706433:8080'), { host: '127.0.0.1', port: 8080 })
   assert.deepEqual(parseAuthority('[0:0:0:0:0:0:0:1]:8080'), { host: '::1', port: 8080 })

@@ -1181,7 +1181,9 @@ test('telemetry blocks noteError and marks private-member rooms and private arch
 async function waitForPing(env, expectedCount, expectedDay) {
   for (let i = 0; i < 400; i += 1) {
     if (env.sent.length >= expectedCount && env.rt.telemetry.status().lastPingDay === expectedDay) {
-      await new Promise(r => setTimeout(r, 20))
+      // lastPingDay becomes visible before the ping's final save releases
+      // the single-flight guard. Do not advance the fake clock mid-write.
+      await env.rt.telemetry.whenSaved()
       return
     }
     await new Promise(r => setTimeout(r, 10))

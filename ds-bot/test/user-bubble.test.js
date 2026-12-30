@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
-import { ACCENT_INKS, INKS, luminance } from '../src/client/inks.js'
+import { ACCENT_INKS, ACCENTS, INKS, luminance } from '../src/shared/inks.js'
 import { allThemes, shellTokens, themeCss } from '../src/client/themes.js'
 
 // The browser bundle holds every style sheet ds-bot installs; the bundle test
@@ -102,7 +102,7 @@ test('the accent ink is the more readable of the two inks for every accent', () 
     for (const dark of [false, true]) cases.push([`${id} ${dark ? 'dark' : 'light'}`, allThemes()[id], undefined, dark])
   }
   for (const ink of ACCENT_INKS) {
-    for (const dark of [false, true]) cases.push([`${ink} ${dark ? 'dark' : 'light'}`, allThemes().deepseek, INKS[ink][0], dark])
+    for (const dark of [false, true]) cases.push([`${ink} ${dark ? 'dark' : 'light'}`, allThemes().deepseek, ink, dark])
   }
   for (const [name, theme, accent, dark] of cases) {
     const vars = varsOf(theme, accent, dark)
@@ -112,19 +112,28 @@ test('the accent ink is the more readable of the two inks for every accent', () 
   }
 })
 
-// A preset accent is saved as its light value. Dark mode used it too, so Charcoal
-// (#141416) was 1.00:1 on the dark background, Graphite 1.34:1 and Cobalt 2.48:1.
-test('a preset accent takes its dark value in dark mode; a custom accent stays the same', () => {
+// A preset accent is saved by its id. Dark mode uses the preset's dark value, so
+// Charcoal did not vanish on the dark background. A custom accent is literal in both
+// modes, even when its hex is all digits and spells a preset's light value.
+test('a preset accent takes its palette in each mode; a custom accent stays the same', () => {
   for (const [id, theme] of Object.entries(allThemes())) {
     for (const ink of ACCENT_INKS) {
-      const [light, dark] = INKS[ink]
-      assert.equal(varsOf(theme, light, false)['--bt-accent'], light)
-      assert.equal(varsOf(theme, light, true)['--bt-accent'], dark, `${id} ${ink}`)
+      const [light, dark] = ACCENTS[ink]
+      assert.equal(varsOf(theme, ink, false)['--bt-accent'], light)
+      assert.equal(varsOf(theme, ink, true)['--bt-accent'], dark, `${id} ${ink}`)
+      // Teams that saved a preset before preset identities hold the ink's light value.
+      assert.equal(varsOf(theme, INKS[ink][0], false)['--bt-accent'], light)
+      assert.equal(varsOf(theme, INKS[ink][0], true)['--bt-accent'], dark)
       const ratio = contrast(dark, theme.dark.bg)
       assert.ok(ratio >= 3, `${id} ${ink}: ${dark} on ${theme.dark.bg} is ${ratio.toFixed(2)}:1`)
     }
-    // A color picked by hand is not a preset, even when it spells one in lower case.
-    for (const custom of ['#123456', INKS.deepseek[0].toLowerCase()]) {
+    // Tangerine's light value reaches the 4.5:1 white-text floor, not the 4.2 floor.
+    const tangerine = contrast('#ffffff', ACCENTS.tangerine[0])
+    assert.ok(tangerine >= 4.5, `white on ${ACCENTS.tangerine[0]} is ${tangerine.toFixed(2)}:1`)
+    // A color picked by hand is not a preset, even when it spells one in lower case or
+    // equals the all-digit light value of Charcoal or Graphite.
+    for (const custom of ['#123456', INKS.deepseek[0].toLowerCase(), ACCENTS.charcoal[0], ACCENTS.graphite[0]]) {
+      assert.equal(varsOf(theme, custom, false)['--bt-accent'], custom)
       assert.equal(varsOf(theme, custom, true)['--bt-accent'], custom)
     }
     assert.equal(varsOf(theme, undefined, true)['--bt-accent'], theme.dark.accent)
@@ -190,4 +199,13 @@ test('a skin that repaints only the bubble background-color leaves the user surf
       assert.equal(parse(vars['--bt-user']).alpha, 1, `${id} ${dark ? 'dark' : 'light'}: the user surface must be opaque`)
     }
   }
+})
+
+test('folded user bodies and DSH quote previews bound their intrinsic width and clamp short fade masks', () => {
+  const { body: bubbleBody } = ruleFor('[class*="_userRow"] [class*="_bubble"]')
+  assert.equal(declared(bubbleBody, 'box-sizing'), 'border-box')
+  assert.match(bundle, /\.bt-fold-body\{[^}]*max-width:100%[^}]*min-width:0/)
+  assert.match(bundle, /\[data-folded\] \.bt-fold-body\{[^}]*calc\(100% - min\(40px,35%\)\)/)
+  assert.match(bundle, /\.bt-uhost \[data-quote-preview\],\[class\*="_userRow"\] \[data-quote-preview\]\{max-width:min\(100%,300px\);color:color-mix\(in srgb,currentColor 82%,transparent\)\}/)
+  assert.match(bundle, /\.bt-uhost \[data-quote-preview-text\],\[class\*="_userRow"\] \[data-quote-preview-text\]\{max-width:280px\}/)
 })

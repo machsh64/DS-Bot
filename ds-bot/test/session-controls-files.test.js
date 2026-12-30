@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url'
 import { runInNewContext } from 'node:vm'
 import { build } from 'esbuild'
 import { install as installFolders } from '../src/host/folders.js'
-import { install as installSessionControls } from '../src/host/session-controls.js'
+import { install as installSessionControls, withinRootDir } from '../src/host/session-controls.js'
 import { install as installWorkspacePanel } from '../src/host/workspace-panel.js'
 import { flushDrafts, keepDraft, readDraftText } from '../src/client/draft-keep.js'
 
@@ -253,4 +253,56 @@ test('W6 PR C: Settings General hides DS Bot Enter-while-running row when DSH ow
   const pluginText = textOf(pluginTree)
   assert.equal(pluginText.includes('Enter while running'), false, 'plugin mode must not render duplicate DS Bot Enter-while-running row')
   assert.equal(pluginText.includes('DSH:composer-enter'), true, 'plugin mode must keep DSH composer-enter control')
+})
+
+test('withinRootDir accepts valid double-dot-prefixed filenames like ..notes.md while still blocking traversal', async (t) => {
+  const base = mkdtempSync(join(tmpdir(), 'dsb-sf-dotdot-'))
+  const rootDir = join(base, 'workspace')
+  const siblingDir = join(base, 'workspace-other')
+  const dshHome = join(base, 'dsh-home')
+  mkdirSync(join(rootDir, '..drafts'), { recursive: true })
+  mkdirSync(siblingDir, { recursive: true })
+  mkdirSync(join(dshHome, 'bot'), { recursive: true })
+  t.after(() => rmSync(base, { recursive: true, force: true }))
+
+  const notesFile = join(rootDir, '..notes.md')
+  const draftFile = join(rootDir, '..drafts', 'plan.md')
+  const siblingFile = join(siblingDir, 'secret.txt')
+  const parentFile = join(base, 'parent.txt')
+  writeFileSync(notesFile, '# Notes\n')
+  writeFileSync(draftFile, '# Plan\n')
+  writeFileSync(siblingFile, 'secret')
+  writeFileSync(parentFile, 'parent')
+
+  // Direct unit checks on withinRootDir.
+  assert.equal(withinRootDir(rootDir, rootDir), true)
+  assert.equal(withinRootDir(notesFile, rootDir), true, '..notes.md inside root must be accepted')
+  assert.equal(withinRootDir(draftFile, rootDir), true, '..drafts/plan.md inside root must be accepted')
+  assert.equal(withinRootDir(base, rootDir), false, 'parent dir (..) must be rejected')
+  assert.equal(withinRootDir(parentFile, rootDir), false, '../parent.txt must be rejected')
+  assert.equal(withinRootDir(siblingFile, rootDir), false, '../workspace-other/secret.txt must be rejected')
+
+  // End-to-end check: Bot dot-query lists ..notes.md and ..drafts/plan.md.
+  const { rt } = createControlsRuntime(rootDir, { dshHome })
+  const dotRes = await rt.sessionControlsEndpoint('files', { sessionId: 'b1', query: '..' })
+  const paths = dotRes.files.map(f => f.path)
+  assert.equal(paths.includes('..notes.md'), true, 'workspace file listing must include ..notes.md')
+  assert.equal(paths.includes('..drafts/plan.md'), true, 'workspace file listing must include ..drafts/plan.md')
+
+  // Live Classic session fileReferences.list keeps ..notes.md and still drops ../parent.txt.
+  const classicSessionId = 'classic-dotdot'
+  const { rt: classicRt } = createControlsRuntime(rootDir, {
+    dshHome,
+    agents: { a1: { id: 'a1', sessions: [classicSessionId], workDir: rootDir } },
+    liveAgents: new Map([[classicSessionId, { id: classicSessionId }]]),
+    fileReferences: {
+      list: async () => [
+        { path: '..notes.md', kind: 'file' },
+        { path: '../parent.txt', kind: 'file' },
+        { path: '../workspace-other/secret.txt', kind: 'file' },
+      ],
+    },
+  })
+  const classicRes = await classicRt.sessionControlsEndpoint('files', { sessionId: classicSessionId, query: '' })
+  assert.deepEqual(classicRes.files, [{ path: '..notes.md', kind: 'file' }])
 })

@@ -1318,3 +1318,615 @@ test('entryLine suppresses persisted auth-like turn provider text while keeping 
   const policy403 = entryLine({ ...base, code: 'CONTENT_POLICY', status: 403, text: 'content_policy_violation: blocked' })
   assert.match(policy403, /content_policy_violation/)
 })
+
+test('cleanText redacts auth_token variants, nested Authorization/URL forms, and unencoded @ in URL passwords', () => {
+  const input = [
+    'wss://user:fake-p@ssword@relay.example.test/v1/link?auth_token=fake-live-secret&authtoken=fake-flat&auth-token=fake-hyphen&api_token=fake-apitok&bearer_token=fake-btok&private_key=fake-pkey',
+    'auth_token=fake-kv-secret auth-token=fake-kv-hyphen authtoken=fake-kv-flat "private_key": "fake-json-pkey"',
+    'Authorization: Bearer https://user:fake-p@ssword@relay.example.test/?auth_token=fake-nested',
+    'https://proxy.example.test/err?next=wss%3A%2F%2Frelay.example.test%2Fv1%2Flink%3Fauth_token%3Dfake-enc-secret%26ok%3D1',
+    '{"url": "wss://relay.example.test", "email": "alice@example.com"} wss://relay.example.test/users/bob@example.com?email=carol@example.com#dave@example.com [custom-relay]',
+  ].join('\n')
+  const out = cleanText(input, { home: '', replacements: [['relay', '[private Bot]', 'name']] })
+  for (const leaked of [
+    'fake-p@ssword', 'ssword', 'fake-live-secret', 'fake-flat', 'fake-hyphen',
+    'fake-apitok', 'fake-btok', 'fake-pkey', 'fake-kv-secret', 'fake-kv-hyphen',
+    'fake-kv-flat', 'fake-json-pkey', 'fake-nested', 'fake-enc-secret',
+  ]) {
+    assert.equal(out.includes(leaked), false, `cleanText leaked ${leaked}: ${out}`)
+  }
+  assert.match(out, /wss:\/\/\[hidden\]@/)
+  assert.match(out, /auth_token=\[hidden\]&authtoken=\[hidden\]&auth-token=\[hidden\]/)
+  assert.match(out, /Authorization: Bearer \[hidden\]/)
+  assert.match(out, /%3Fauth_token%3D\[hidden\]%26ok%3D1/)
+  assert.match(out, /"email": "alice@example\.com"/)
+  assert.match(out, /\/users\/bob@example\.com\?email=carol@example\.com#dave@example\.com/)
+  assert.match(out, /\[custom-relay\]/, 'atomic [custom-relay] placeholder must not be corrupted by private name replacement')
+})
+
+test('cleanText closes nested encoded query, encoded userinfo, query whitespace, key-value ;/)/quote/Cookie, and JWT ReDoS edge cases', () => {
+  const input = [
+    'https://proxy.example.test/err?u=https%3A%2F%2Fproxy.example.test%2Ferr%3Fnext%3D%3Fauth_token%3Dfake-nested-enc',
+    'connect wss%3A%2F%2Fuser%3Afake-enc-pass%40relay.example.test%2Fv1%2Flink%3Ftoken%3Dfake-enc-query',
+    'wss%3A%2F%2Frelay.example.test%2Fusers%2Fbob%40example.com',
+    'wss://relay.example.test/v1/link?auth_token=\nfake-nl-secret&ok=1',
+    'wss://relay.example.test/v1/link?auth_token =fake-sp-secret&ok=2',
+    'password=abc;defgh password=ab)cd123 password=abcdef;ghijkl secret=hunter2;admin999 (password=outerParen123)',
+    'token="abc123,def456" Cookie: sid=aaaaaa; sessionid=bbbbbb; tok=cccccc',
+  ].join('\n')
+  const out = cleanText(input, { home: '' })
+  for (const leaked of [
+    'fake-nested-enc', 'fake-enc-pass', 'fake-enc-query',
+    'fake-nl-secret', 'fake-sp-secret',
+    'abc;defgh', 'ab)cd123', 'ghijkl', 'hunter2', 'admin999', 'outerParen123',
+    'abc123', 'def456', 'aaaaaa', 'bbbbbb', 'cccccc',
+  ]) {
+    assert.equal(out.includes(leaked), false, `cleanText leaked ${leaked}: ${out}`)
+  }
+  assert.match(out, /%3Fnext%3D%3Fauth_token%3D\[hidden\]/)
+  assert.match(out, /wss%3A%2F%2F\[hidden\]%40relay\.example\.test%2Fv1%2Flink%3Ftoken%3D\[hidden\]/)
+  assert.match(out, /wss%3A%2F%2Frelay\.example\.test%2Fusers%2Fbob%40example\.com/)
+  assert.match(out, /\?auth_token=\n\[hidden\]&ok=1/)
+  assert.match(out, /\?auth_token =\[hidden\]&ok=2/)
+  assert.match(out, /password=\[hidden\] password=\[hidden\] password=\[hidden\] secret=\[hidden\] \(password=\[hidden\]\)/)
+  assert.match(out, /token="\[hidden\]" Cookie: \[hidden\]/)
+
+  // JWT ReDoS check on 64 KiB repeated `'eyJ-'` string (diagnostics.js must stay linear, not quadratic).
+  const started = performance.now()
+  cleanText('eyJ-'.repeat(16_000), { home: '' })
+  const elapsed = performance.now() - started
+  assert.ok(elapsed < 1000, `JWT cleanText must not backtrack quadratically (<1000ms), took ${elapsed.toFixed(1)}ms`)
+})
+
+test('cleanText redacts %XX/+ prefixed encoded userinfo, non-Bearer Authorization headers, and bracketed credentials while preserving placeholders', () => {
+  const input = [
+    'https://proxy.example/err?msg=dial%20wss%3A%2F%2Falice%3Asupersecret1%40relay.example%2Fv1%2Flink',
+    'https://proxy.example/err?detail=target%3Dwss%3A%2F%2Falice%3Asupersecret2%40relay.example',
+    'cannot_connect+wss%3A%2F%2Falice%3Asupersecret3%40relay.example',
+    'Authorization: Token my_secret_token_12345 (HTTP 401)',
+    'Authorization: ApiKey my_secret_98765',
+    'Proxy-Authorization: Negotiate YIIFsecretblob==',
+    'Proxy-Authorization: NTLM TlRMTVNTUAABAAAAB4IIog==',
+    'Authorization: Digest username="alice", realm="corp", nonce="dcd98b71", response="deadbeef1234"',
+    'Authorization: AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20261225/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-date, Signature=fe5f80f77d5fa3beca038a248ff027d0',
+    'Authorization: OAuth oauth_consumer_key="ck123", oauth_token="tok456", oauth_signature="sig789"',
+    'Authorization: CustomScheme custom_secret_xyz (HTTP 403)',
+    'connection failed [token=supersecret4] [password=hunter2] [x-api-key: mysecret5] ["token": "supersecret6"] ["password=hunter3"] [secret=rawsec7] [secret: spacedsec8]',
+    'file://[secret:DEMO]/path;token=fileurisek9',
+    'saved [secret:DEMO] [secret:name] [redacted:x] [hidden] [custom-relay]',
+  ].join('\n')
+
+  const out = cleanText(input, { home: '' })
+  for (const leaked of [
+    'supersecret1', 'supersecret2', 'supersecret3', 'supersecret4', 'supersecret6',
+    'my_secret_token_12345', 'my_secret_98765', 'YIIFsecretblob', 'TlRMTVNTUAABAAAAB4IIog',
+    'dcd98b71', 'deadbeef1234', 'AKIAIOSFODNN7EXAMPLE', 'fe5f80f77d5fa3beca038a248ff027d0',
+    'ck123', 'tok456', 'sig789', 'custom_secret_xyz',
+    'hunter2', 'mysecret5', 'hunter3', 'rawsec7', 'spacedsec8', 'fileurisek9',
+  ]) {
+    assert.equal(out.includes(leaked), false, `cleanText leaked ${leaked}:\n${out}`)
+  }
+
+  assert.match(out, /dial%20wss%3A%2F%2F\[hidden\]%40relay\.example/)
+  assert.match(out, /target%3Dwss%3A%2F%2F\[hidden\]%40relay\.example/)
+  assert.match(out, /cannot_connect\+wss%3A%2F%2F\[hidden\]%40relay\.example/)
+  assert.match(out, /Authorization: Token \[hidden\] \(HTTP 401\)/)
+  assert.match(out, /Authorization: ApiKey \[hidden\]/)
+  assert.match(out, /Proxy-Authorization: Negotiate \[hidden\]/)
+  assert.match(out, /Proxy-Authorization: NTLM \[hidden\]/)
+  assert.match(out, /Authorization: Digest \[hidden\]/)
+  assert.match(out, /Authorization: AWS4-HMAC-SHA256 \[hidden\]/)
+  assert.match(out, /Authorization: OAuth \[hidden\]/)
+  assert.match(out, /Authorization: \[hidden\] \(HTTP 403\)/)
+  assert.match(out, /\[token=\[hidden\]\] \[password=\[hidden\]\] \[x-api-key: \[hidden\]\] \["token": "\[hidden\]"\] \["password=\[hidden\]"\] \[secret=\[hidden\]\] \[secret: \[hidden\]\]/)
+  assert.match(out, /file:\/\/\[secret:DEMO\]\/path;token=\[hidden\]/)
+  assert.match(out, /saved \[secret:DEMO\] \[secret:name\] \[redacted:x\] \[hidden\] \[custom-relay\]/)
+
+  // Re-running cleanText (as report() does on stored entries) must be idempotent.
+  assert.equal(cleanText(out, { home: '' }), out)
+})
+
+test('cleanText redacts CLI flag credentials and backslash-escaped JSON/quoted credentials without breaking non-flag keys or placeholders', () => {
+  // 1. CLI flags (`--token=`, `--password=`, `--api-key=`, `--client-secret=`, `-password=`)
+  //    are redacted while hyphenated non-flag keys (`non-secret=ok`, `123-secret=ok`) stay intact.
+  const cliInput = [
+    'Command failed: tool',
+    '--token=mySecret123',
+    '--password=hunter2',
+    '--api-key=customKey999',
+    '--client-secret=cliClientSec42',
+    '-password=shortFlagPass',
+    '--token="quoted flag secret"',
+    '--password=\'single quoted pass\'',
+    '--token=\\"escapedFlagSecret\\"',
+    'non-secret=ok',
+    '123-secret=ok',
+    'my_non-token=ok',
+    '--code=1006',
+  ].join(' ')
+  const cliOut = cleanText(cliInput, { home: '' })
+  for (const leaked of [
+    'mySecret123', 'hunter2', 'customKey999', 'cliClientSec42',
+    'shortFlagPass', 'quoted flag secret', 'single quoted pass', 'escapedFlagSecret',
+  ]) {
+    assert.equal(cliOut.includes(leaked), false, `cleanText CLI flag leaked ${leaked}: ${cliOut}`)
+  }
+  assert.equal(
+    cliOut,
+    'Command failed: tool --token=[hidden] --password=[hidden] --api-key=[hidden] --client-secret=[hidden] -password=[hidden] --token="[hidden]" --password=\'[hidden]\' --token=\\"[hidden]\\" non-secret=ok 123-secret=ok my_non-token=ok --code=1006',
+  )
+  assert.equal(cleanText(cliOut, { home: '' }), cliOut)
+
+  // 2. Backslash-escaped JSON (single-escaped, double-backslash, and true double-JSON-stringified)
+  //    plus escaped-quote key=value and Authorization forms.
+  const singleJson = JSON.stringify(JSON.stringify({
+    token: 'mysecret123',
+    password: 'a"b',
+    api_key: 'end\\',
+  }))
+  const doubleJson = JSON.stringify(singleJson)
+  const escapedInput = [
+    '{\\"token\\":\\"mysecret123\\",\\"password\\":\\"hunter2\\",\\"api_key\\":\\"abc123456\\"}',
+    '{\\\'token\\\':\\\'sqSecret1\\\',\\\'password\\\':\\\'sqPass2\\\'}',
+    'token=\\"mysecret123\\" password=\\\'hunter2\\\' token=\\"abc\\\\\\\\\\" next=1',
+    '{\\\\"token\\\\":\\\\"dblBsTok\\\\",\\\\"password\\\\":\\\\"dblBsPass\\\\"}',
+    `str1: ${singleJson}`,
+    `str2: ${doubleJson}`,
+    '{\\"Authorization\\":\\"Token escAuthTok99\\",\\"Proxy-Authorization\\":\\"Digest username=\\\\\\"alice\\\\\\", response=\\\\\\"deadbeef\\\\\\"\\"}',
+    '{"error": "Authorization: Digest username=\\"alice\\", realm=\\"corp\\", response=\\"deadbeef\\""}',
+    '{\\"msg\\": \\"password=innerPass99\\"}',
+    '{\\"token\\":\\"\\",\\"password\\":\\"afterEmpty99\\"}',
+    '{"msg": "token=\\"unclosedVal", "safe": "visible"}',
+    '{"msg": "Authorization: Bearer "}',
+    'saved [secret:DEMO] [secret:name] [redacted:x] [hidden] [custom-relay]',
+  ].join('\n')
+  const escapedOut = cleanText(escapedInput, { home: '', maxLength: 8192 })
+  for (const leaked of [
+    'mysecret123', 'hunter2', 'abc123456', 'sqSecret1', 'sqPass2',
+    'dblBsTok', 'dblBsPass', 'escAuthTok99', 'alice', 'deadbeef',
+    'innerPass99', 'afterEmpty99', 'unclosedVal', 'a\\"b', 'end\\\\',
+  ]) {
+    assert.equal(escapedOut.includes(leaked), false, `cleanText escaped credential leaked ${leaked}:\n${escapedOut}`)
+  }
+  assert.ok(escapedOut.includes('{\\"token\\":\\"[hidden]\\",\\"password\\":\\"[hidden]\\",\\"api_key\\":\\"[hidden]\\"}'), escapedOut)
+  assert.ok(escapedOut.includes('{\\\'token\\\':\\\'[hidden]\\\',\\\'password\\\':\\\'[hidden]\\\'}'), escapedOut)
+  assert.ok(escapedOut.includes('token=\\"[hidden]\\" password=\\\'[hidden]\\\' token=\\"[hidden]\\" next=1'), escapedOut)
+  assert.ok(escapedOut.includes('{\\\\"token\\\\":\\\\"[hidden]\\\\",\\\\"password\\\\":\\\\"[hidden]\\\\"}'), escapedOut)
+  assert.ok(escapedOut.includes('str1: "{\\"token\\":\\"[hidden]\\",\\"password\\":\\"[hidden]\\",\\"api_key\\":\\"[hidden]\\"}"'), escapedOut)
+  assert.ok(escapedOut.includes('str2: "\\"{\\\\\\"token\\\\\\":\\\\\\"[hidden]\\\\\\",\\\\\\"password\\\\\\":\\\\\\"[hidden]\\\\\\",\\\\\\"api_key\\\\\\":\\\\\\"[hidden]\\\\\\"}\\""'), escapedOut)
+  assert.ok(escapedOut.includes('{\\"Authorization\\":\\"Token [hidden]\\",\\"Proxy-Authorization\\":\\"Digest [hidden]\\"}'), escapedOut)
+  assert.ok(escapedOut.includes('{"error": "Authorization: Digest [hidden]"}'), escapedOut)
+  assert.ok(escapedOut.includes('{\\"msg\\": \\"password=[hidden]\\"}'), escapedOut)
+  assert.ok(escapedOut.includes('{\\"token\\":\\"\\",\\"password\\":\\"[hidden]\\"}'), escapedOut)
+  assert.ok(escapedOut.includes('{"msg": "token=\\"[hidden]", "safe": "visible"}'), escapedOut)
+  assert.ok(escapedOut.includes('{"msg": "Authorization: [hidden] "}'), escapedOut)
+  assert.ok(escapedOut.includes('saved [secret:DEMO] [secret:name] [redacted:x] [hidden] [custom-relay]'), escapedOut)
+  assert.equal(cleanText(escapedOut, { home: '', maxLength: 8192 }), escapedOut)
+
+  // 3. Linear-time ReDoS check for pathological backslash/escaped-quote sequences.
+  const started = performance.now()
+  cleanText(`token=\\"${'a\\\\\\"'.repeat(8_000)}`, { home: '' })
+  cleanText(`${'\\\\\\'.repeat(8_000)}token=ok`, { home: '' })
+  const elapsed = performance.now() - started
+  assert.ok(elapsed < 100, `escaped-quote cleanText must finish in linear time (<100ms), took ${elapsed.toFixed(1)}ms`)
+})
+
+test('cleanText closes keySpans punctuation/entity bypasses and percent-encoded key=value boundaries', () => {
+  // 1. HTML entities (&amp; / %26amp%3B), punctuation delimiters (;, :, ,, /), and # prose
+  //    must never poison keySpans or bypass redaction.
+  const p1Cases = [
+    [
+      'https://relay.example.com/v1/link?a=1&amp;token=supersecret123',
+      ['supersecret123'],
+      'https://relay.example.com/v1/link?a=1&amp;token=[hidden]',
+    ],
+    [
+      'https://relay.example.com/v1/link?a=1&amp;api_key=my_secret_key',
+      ['my_secret_key'],
+      'https://relay.example.com/v1/link?a=1&amp;api_key=[hidden]',
+    ],
+    [
+      'https://relay.example.com/v1/link?a=1&amp;key=supersecret123',
+      ['supersecret123'],
+      'https://relay.example.com/v1/link?a=1&amp;key=[hidden]',
+    ],
+    [
+      'https://relay.example.com/v1/link?a=1&amp;auth=supersecret123',
+      ['supersecret123'],
+      'https://relay.example.com/v1/link?a=1&amp;auth=[hidden]',
+    ],
+    [
+      'https://relay.example.com/v1/link?a=1&AMP;token=upperAmpTok&AMP;key=upperAmpKey&AMP;ok=1',
+      ['upperAmpTok', 'upperAmpKey'],
+      'https://relay.example.com/v1/link?a=1&AMP;token=[hidden]&AMP;key=[hidden]&AMP;ok=1',
+    ],
+    [
+      'https://relay.example.com/v1/link?a=1;access_token=supersecret123',
+      ['supersecret123'],
+      'https://relay.example.com/v1/link?a=1;access_token=[hidden]',
+    ],
+    [
+      'https://relay.example.com/v1/link?a=1&foo;access_token=semiPoison123',
+      ['semiPoison123'],
+      'https://relay.example.com/v1/link?a=1&foo;access_token=[hidden]',
+    ],
+    [
+      'https://relay.example.com/v1/link#v1/token=supersecret123',
+      ['supersecret123'],
+      'https://relay.example.com/v1/link#v1/token=[hidden]',
+    ],
+    [
+      'upstream error #502:password=hunter2',
+      ['hunter2'],
+      'upstream error #502:password=[hidden]',
+    ],
+    [
+      'retry #3,token=supersecret123',
+      ['supersecret123'],
+      'retry #3,token=[hidden]',
+    ],
+    [
+      'JSON {"a":"#1","token":"supersecret123"}',
+      ['supersecret123'],
+      'JSON {"a":"#1","token":"[hidden]"}',
+    ],
+    [
+      'upstream error #502.password=dotPass123 and ?a=1&foo!token=bangTok123 and ?foo%20token=pctKeyTok123',
+      ['dotPass123', 'bangTok123', 'pctKeyTok123'],
+      'upstream error #502.password=[hidden] and ?a=1&foo!token=[hidden] and ?foo%20token=[hidden]',
+    ],
+    [
+      'next=https%3A%2F%2Frelay.example.com%2Fv1%2Flink%3Fa%3D1%26amp%3Btoken%3DencAmpTok%26AMP%3Bkey%3DencAmpKey%26amp;auth%3DmixAmpAuth%26amp%3Bnext%3D1',
+      ['encAmpTok', 'encAmpKey', 'mixAmpAuth'],
+      'next=https%3A%2F%2Frelay.example.com%2Fv1%2Flink%3Fa%3D1%26amp%3Btoken%3D[hidden]%26AMP%3Bkey%3D[hidden]%26amp;auth%3D[hidden]%26amp%3Bnext%3D1',
+    ],
+    [
+      'https://relay.example.com/v1/link?a=1&amp;token=  &amp;ok=1',
+      [],
+      'https://relay.example.com/v1/link?a=1&amp;token=  &amp;ok=1',
+    ],
+    [
+      'https://relay.example.com/v1/link?foo=1&bar=2&public_key=ok&show_password=false&my.password=false&amp;my.password=false&amp;public_key=ok',
+      [],
+      'https://relay.example.com/v1/link?foo=1&bar=2&public_key=ok&show_password=false&my.password=false&amp;my.password=false&amp;public_key=ok',
+    ],
+  ]
+  for (const [input, forbidden, expected] of p1Cases) {
+    const out = cleanText(input, { home: '' })
+    for (const secret of forbidden) {
+      assert.equal(out.includes(secret), false, `cleanText P1 leaked ${secret}: ${out}`)
+    }
+    assert.equal(out, expected)
+    assert.equal(cleanText(out, { home: '' }), expected)
+  }
+
+  // Redacted `&amp;x-api-key=[hidden]` remains atomic during private-name replacement.
+  assert.equal(
+    cleanText('https://relay.example.com/v1/link?a=1&amp;x-api-key=secret123', {
+      home: '',
+      replacements: [['api', '[private Bot]', 'name']],
+    }),
+    'https://relay.example.com/v1/link?a=1&amp;x-api-key=[hidden]',
+  )
+
+  // 2. Percent-encoded whitespace and delimiter escapes act as valid left boundaries for KEY_VALUE_CANDIDATE_RE.
+  const pctDelims = ['%20', '%09', '%0A', '%0a', '%0D', '%0d', '%3F', '%3f', '%26', '%23', '%3B', '%3b', '%2C', '%2c', '%22', '%27', '%3A', '%3a']
+  for (const delim of pctDelims) {
+    const sample = `err${delim}token=pctSecret_${delim.slice(1)}`
+    const out = cleanText(sample, { home: '' })
+    assert.equal(out.includes('pctSecret_'), false, `cleanText leaked after ${delim}: ${out}`)
+    assert.equal(out, `err${delim}token=[hidden]`)
+    assert.equal(cleanText(out, { home: '' }), out)
+  }
+
+  const p2Cases = [
+    [
+      'https://relay.example.com/err?msg=failed%20token=supersecret123',
+      ['supersecret123'],
+      'https://relay.example.com/err?msg=failed%20token=[hidden]',
+    ],
+    [
+      'next=wss%3A%2F%2Frelay.example.com%3Ftoken=supersecret123',
+      ['supersecret123'],
+      'next=wss%3A%2F%2Frelay.example.com%3Ftoken=[hidden]',
+    ],
+    [
+      'cmd%20-password=hunter2 err%20code=1006 err%20non-secret=ok err%20public_key=ok err%20show_token=false',
+      ['hunter2'],
+      'cmd%20-password=[hidden] err%20code=1006 err%20non-secret=ok err%20public_key=ok err%20show_token=false',
+    ],
+  ]
+  for (const [input, forbidden, expected] of p2Cases) {
+    const out = cleanText(input, { home: '' })
+    for (const secret of forbidden) {
+      assert.equal(out.includes(secret), false, `cleanText P2-1 leaked ${secret}: ${out}`)
+    }
+    assert.equal(out, expected)
+    assert.equal(cleanText(out, { home: '' }), expected)
+  }
+
+  // 3. Horizontal whitespace (including NBSP) around `:`/`=` prevents empty multiline headers
+  //    from consuming the next line's header name while still redacting NBSP & Bearer values.
+  const wsCases = [
+    ['Authorization:\r\nX-Api-Key: supersecret123', ['supersecret123'], 'Authorization:\r\nX-Api-Key: [hidden]'],
+    ['Authorization: X-Api-Key: supersecret123', ['supersecret123'], 'Authorization: X-Api-Key: [hidden]'],
+    ['token:\nX-Auth-Token: supersecret123', ['supersecret123'], 'token:\nX-Auth-Token: [hidden]'],
+    ['Authorization:\r\nX-Api-Key:supersecret123', ['supersecret123'], 'Authorization:\r\nX-Api-Key:[hidden]'],
+    ['token:\u00A0nbspSecret789', ['nbspSecret789'], 'token:\u00A0[hidden]'],
+    ['Authorization:\n  Bearer mlBearerTok', ['mlBearerTok'], 'Authorization:\n  Bearer [hidden]'],
+    ['Authorization: Bearer\u00A0nbspBearerTok', ['nbspBearerTok'], 'Authorization: Bearer\u00A0[hidden]'],
+    ['Authorization: Token\u00A0nbspTokenScheme', ['nbspTokenScheme'], 'Authorization: Token\u00A0[hidden]'],
+    ['[secret:a[secret:b] token=afterNestedSecret', ['afterNestedSecret'], '[secret:[hidden] token=[hidden]'],
+    ['prefix [foo[secret:DEMO] [redacted:x] token=afterNestedSecret', ['afterNestedSecret'], 'prefix [foo[secret:DEMO] [redacted:x] token=[hidden]'],
+  ]
+  for (const [input, forbidden, expected] of wsCases) {
+    const out = cleanText(input, { home: '' })
+    for (const secret of forbidden) {
+      assert.equal(out.includes(secret), false, `cleanText whitespace case leaked ${secret}: ${out}`)
+    }
+    assert.equal(out, expected)
+    assert.equal(cleanText(out, { home: '' }), expected)
+  }
+
+  // 4. Linear-time ReDoS check for percent escapes, HTML entities, whitespace, and nested unclosed placeholder brackets.
+  const started = performance.now()
+  cleanText(`${'%20'.repeat(16_000)}token=ok`, { home: '' })
+  cleanText(`${'%20-'.repeat(16_000)}token=ok`, { home: '' })
+  cleanText(`${'&amp;'.repeat(8_000)}token=ok`, { home: '' })
+  cleanText(`${'a'.repeat(40)}${'\n'.repeat(16_000)}`, { home: '' })
+  cleanText(`token${'\u00A0'.repeat(16_000)}!`, { home: '' })
+  const nestedSecretOut = cleanText(`${'[secret:'.repeat(10_000)} token=unclosedBracketSecret`, { home: '', maxLength: 200_000 })
+  const nestedRedactedOut = cleanText(`${'[redacted:'.repeat(10_000)} password=unclosedRedactedPass`, { home: '', maxLength: 200_000 })
+  const elapsed = performance.now() - started
+  assert.ok(elapsed < 200, `percent/entity/placeholder cleanText must finish in linear time (<200ms), took ${elapsed.toFixed(1)}ms`)
+  assert.equal(nestedSecretOut.includes('unclosedBracketSecret'), false)
+  assert.equal(nestedRedactedOut.includes('unclosedRedactedPass'), false)
+  assert.ok(nestedSecretOut.endsWith(' token=[hidden]'))
+  assert.ok(nestedRedactedOut.endsWith(' password=[hidden]'))
+})
+
+test('cleanText redacts multi-param auth schemes and quoted Bearer/Basic values in raw and percent-encoded query/fragment params', () => {
+  const cases = [
+    [
+      'https://relay.example.com/v1/link?authorization=Digest username="alice", realm="corp", nonce="dcd98b71", uri="/v1/link", response="deadbeef123456"&ok=1',
+      ['alice', 'dcd98b71', 'deadbeef123456'],
+      'https://relay.example.com/v1/link?authorization=[hidden]&ok=1',
+    ],
+    [
+      'https://relay.example.com/v1/link?authorization=Digest username=alice, response=deadbeef123456&ok=1',
+      ['alice', 'deadbeef123456'],
+      'https://relay.example.com/v1/link?authorization=[hidden]&ok=1',
+    ],
+    [
+      'https://relay.example.com/v1/link?authorization=OAuth oauth_consumer_key="ck123", oauth_token="tok456", oauth_signature="sig789"&ok=1',
+      ['ck123', 'tok456', 'sig789'],
+      'https://relay.example.com/v1/link?authorization=[hidden]&ok=1',
+    ],
+    [
+      'https://relay.example.com/v1/link?authorization=Hawk id="dh37fgj492je", ts="1353832234", nonce="j4h3g2", mac="6R4rV5iE="&ok=1',
+      ['dh37fgj492je', 'j4h3g2', '6R4rV5iE'],
+      'https://relay.example.com/v1/link?authorization=[hidden]&ok=1',
+    ],
+    [
+      'https://relay.example.com/v1/link?authorization=AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20261225/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-date, Signature=fe5f80f77d5fa3beca038a248ff027d0&ok=1',
+      ['AKIAIOSFODNN7EXAMPLE', 'aws4_request', 'fe5f80f77d5fa3beca038a248ff027d0'],
+      'https://relay.example.com/v1/link?authorization=[hidden]&ok=1',
+    ],
+    [
+      'https://relay.example.com/v1/link?authorization=Bearer "MY_SECRET_TOKEN"&ok=1',
+      ['MY_SECRET_TOKEN'],
+      'https://relay.example.com/v1/link?authorization=[hidden]&ok=1',
+    ],
+    [
+      'https://relay.example.com/v1/link?token=Bearer "MY_SECRET_TOKEN"&auth=Basic \'YTox\'&ok=1',
+      ['MY_SECRET_TOKEN', 'YTox'],
+      'https://relay.example.com/v1/link?token=[hidden]&auth=[hidden]&ok=1',
+    ],
+    [
+      'https://relay.example.com/v1/link?authorization=Bearer+"PLUS_QUOTED_TOK"&proxy_authorization=Token "TOK_SCHEME_VAL"&amp;ok=1',
+      ['PLUS_QUOTED_TOK', 'TOK_SCHEME_VAL'],
+      'https://relay.example.com/v1/link?authorization=[hidden]&proxy_authorization=[hidden]&amp;ok=1',
+    ],
+    [
+      'https://relay.example.com/v1/link?authorization=Bearer "unclosed_secret&ok=1',
+      ['unclosed_secret'],
+      'https://relay.example.com/v1/link?authorization=[hidden]&ok=1',
+    ],
+    [
+      'https://relay.example.com/v1/link#authorization=Digest username="alice", response="fragbeef99"',
+      ['alice', 'fragbeef99'],
+      'https://relay.example.com/v1/link#authorization=[hidden]',
+    ],
+    [
+      'next=https%3A%2F%2Frelay.example.com%2Fv1%2Flink%3Fauthorization%3DDigest%20username%3Dalice%2C%20response%3Ddeadbeef123456%26ok%3D1',
+      ['alice', 'deadbeef123456'],
+      'next=https%3A%2F%2Frelay.example.com%2Fv1%2Flink%3Fauthorization%3D[hidden]%26ok%3D1',
+    ],
+    [
+      'next=https%3A%2F%2Frelay.example.com%2Fv1%2Flink%3Fauthorization%3DDigest%20username%3D%22alice%22%2C%20response%3D%22deadbeef123456%22%26ok%3D1',
+      ['alice', 'deadbeef123456'],
+      'next=https%3A%2F%2Frelay.example.com%2Fv1%2Flink%3Fauthorization%3D[hidden]%26ok%3D1',
+    ],
+    [
+      'next=https%3A%2F%2Frelay.example.com%2Fv1%2Flink%3Fauthorization%3DOAuth%20oauth_consumer_key%3D%22ck123%22%2C%20oauth_token%3D%22tok456%22%2C%20oauth_signature%3D%22sig789%22%26ok%3D1',
+      ['ck123', 'tok456', 'sig789'],
+      'next=https%3A%2F%2Frelay.example.com%2Fv1%2Flink%3Fauthorization%3D[hidden]%26ok%3D1',
+    ],
+    [
+      'next=https%3A%2F%2Frelay.example.com%2Fv1%2Flink%3Fauthorization%3DHawk%20id%3D%22dh37fgj492je%22%2C%20mac%3D%226R4rV5iE%3D%22%26ok%3D1',
+      ['dh37fgj492je', '6R4rV5iE'],
+      'next=https%3A%2F%2Frelay.example.com%2Fv1%2Flink%3Fauthorization%3D[hidden]%26ok%3D1',
+    ],
+    [
+      'next=https%3A%2F%2Frelay.example.com%2Fv1%2Flink%3Fauthorization%3DAWS4-HMAC-SHA256%20Credential%3DAKIAIOSFODNN7EXAMPLE%2F20261225%2Fus-east-1%2Fs3%2Faws4_request%2C%20SignedHeaders%3Dhost%3Bx-amz-date%2C%20Signature%3Dfe5f80f77d5fa3beca038a248ff027d0%26ok%3D1',
+      ['AKIAIOSFODNN7EXAMPLE', 'aws4_request', 'fe5f80f77d5fa3beca038a248ff027d0'],
+      'next=https%3A%2F%2Frelay.example.com%2Fv1%2Flink%3Fauthorization%3D[hidden]%26ok%3D1',
+    ],
+    [
+      'next=https%3A%2F%2Frelay.example.com%2Fv1%2Flink%3Fauthorization%3DBearer%20%22ENC_BEARER_TOK%22%26token%3DBasic%20%27ENC_BASIC_TOK%27%26amp%3Bok%3D1',
+      ['ENC_BEARER_TOK', 'ENC_BASIC_TOK'],
+      'next=https%3A%2F%2Frelay.example.com%2Fv1%2Flink%3Fauthorization%3D[hidden]%26token%3D[hidden]%26amp%3Bok%3D1',
+    ],
+    [
+      '{"url": "https://relay.example.com/v1/link?authorization=Bearer ", "safe": "visible"}',
+      [],
+      '{"url": "https://relay.example.com/v1/link?authorization=[hidden] ", "safe": "visible"}',
+    ],
+  ]
+
+  for (const [input, forbidden, expected] of cases) {
+    const out = cleanText(input, { home: '' })
+    for (const secret of forbidden) {
+      assert.equal(out.includes(secret), false, `cleanText query auth leaked ${secret}: ${out}`)
+    }
+    assert.equal(out, expected)
+    assert.equal(cleanText(out, { home: '' }), expected)
+  }
+
+  // Linear-time ReDoS check for repeated unclosed quoted query auth params.
+  const started = performance.now()
+  cleanText(`${'?authorization=Bearer "a&'.repeat(5_000)}ok=1`, { home: '' })
+  cleanText(`${'%3Fauthorization%3DDigest%20u%3D%22a%26'.repeat(5_000)}ok%3D1`, { home: '' })
+  const elapsed = performance.now() - started
+  assert.ok(elapsed < 150, `query auth cleanText must finish in linear time (<150ms), took ${elapsed.toFixed(1)}ms`)
+})
+
+test('cleanText redacts quoted cookies, prevents empty-header bleed, and redacts quoted query/fragment values', () => {
+  const cases = [
+    [
+      'Cookie: sid="super_secret_session_id"; csrf=tok456',
+      ['super_secret_session_id', 'tok456'],
+      'Cookie: [hidden]',
+    ],
+    [
+      'Set-Cookie: session="super_secret_session_id"; HttpOnly; Path=/',
+      ['super_secret_session_id'],
+      'Set-Cookie: [hidden]; HttpOnly; Path=/',
+    ],
+    [
+      'Cookie: a=1; sid="secret1"; csrf="secret2"',
+      ['secret1', 'secret2'],
+      'Cookie: [hidden]',
+    ],
+    [
+      '{"msg": "Cookie: sid=\\"escSecret\\"; csrf=tok789"}',
+      ['escSecret', 'tok789'],
+      '{"msg": "Cookie: [hidden]"}',
+    ],
+    [
+      'Cookie: sid="unclosedSecret; csrf=tok999',
+      ['unclosedSecret', 'tok999'],
+      'Cookie: [hidden]',
+    ],
+    [
+      'Cookie: sid=""; csrf=tok000',
+      ['tok000'],
+      'Cookie: [hidden]',
+    ],
+    [
+      '{"msg": "Cookie: sid="}',
+      [],
+      '{"msg": "Cookie: [hidden]"}',
+    ],
+    [
+      'Authorization:\r\nX-Api-Key: supersecret123',
+      ['supersecret123'],
+      'Authorization:\r\nX-Api-Key: [hidden]',
+    ],
+    [
+      'Authorization: X-Api-Key: supersecret123',
+      ['supersecret123'],
+      'Authorization: X-Api-Key: [hidden]',
+    ],
+    [
+      'token:\nX-Auth-Token: supersecret123',
+      ['supersecret123'],
+      'token:\nX-Auth-Token: [hidden]',
+    ],
+    [
+      'Authorization: Token: supersecret123',
+      ['supersecret123'],
+      'Authorization: Token: [hidden]',
+    ],
+    [
+      'Authorization: Host: example.com',
+      [],
+      'Authorization: Host: example.com',
+    ],
+    [
+      'password: foo: bar',
+      ['foo', 'bar'],
+      'password: [hidden]',
+    ],
+    [
+      'token: env: abcdef123456',
+      ['env', 'abcdef123456'],
+      'token: [hidden]',
+    ],
+    [
+      'x-api-key: prod: secret98765',
+      ['prod', 'secret98765'],
+      'x-api-key: [hidden]',
+    ],
+    [
+      'secret: myval:',
+      ['myval'],
+      'secret: [hidden]',
+    ],
+    [
+      'secret: myval: (HTTP 401)',
+      ['myval'],
+      'secret: [hidden] (HTTP 401)',
+    ],
+    [
+      'https://example.com/ws?token="supersecret123"',
+      ['supersecret123'],
+      'https://example.com/ws?token=[hidden]',
+    ],
+    [
+      'GET /ws?password=\'my_secret\'&ok=1',
+      ['my_secret'],
+      'GET /ws?password=[hidden]&ok=1',
+    ],
+    [
+      'GET /ws#token="fragSecret"',
+      ['fragSecret'],
+      'GET /ws#token=[hidden]',
+    ],
+    [
+      '{"url": "https://example.com/ws?token=\\"escQuerySec\\"&ok=1"}',
+      ['escQuerySec'],
+      '{"url": "https://example.com/ws?token=[hidden]&ok=1"}',
+    ],
+    [
+      '{"url": "https://example.com/ws?token=", "safe": "visible"}',
+      [],
+      '{"url": "https://example.com/ws?token=", "safe": "visible"}',
+    ],
+    [
+      '{"url": "https://example.com/ws?a=1&amp;token=", "safe": "visible"}',
+      [],
+      '{"url": "https://example.com/ws?a=1&amp;token=", "safe": "visible"}',
+    ],
+    [
+      'next=https%3A%2F%2Fexample.com%2Fws%3Ftoken%3D%22encQuotedSec%22%26ok%3D1',
+      ['encQuotedSec'],
+      'next=https%3A%2F%2Fexample.com%2Fws%3Ftoken%3D[hidden]%26ok%3D1',
+    ],
+  ]
+
+  for (const [input, forbidden, expected] of cases) {
+    const out = cleanText(input, { home: '' })
+    for (const secret of forbidden) {
+      assert.equal(out.includes(secret), false, `cleanText cookie/header/query case leaked ${secret}: ${out}`)
+    }
+    assert.equal(out, expected)
+    assert.equal(cleanText(out, { home: '' }), expected)
+  }
+
+  // Linear-time ReDoS check for repeated quoted cookies.
+  const started = performance.now()
+  cleanText(`${'Cookie: a="x; b=1\n'.repeat(5_000)}`, { home: '' })
+  const elapsed = performance.now() - started
+  assert.ok(elapsed < 150, `quoted cookie cleanText must finish in linear time (<150ms), took ${elapsed.toFixed(1)}ms`)
+})

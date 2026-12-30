@@ -307,7 +307,7 @@ export function ShortcutsPage({ roster, actions, surfaceMode = 'bot', Section, R
         const binding = effectiveBinding(def.id, overrides)
         const caps = formatBindingCaps(binding, mac)
         const customized = store.isCustomized(def.id)
-        const suppressed = !customized && Object.prototype.hasOwnProperty.call(overrides, def.id)
+        const suppressed = !customized && Object.hasOwn(overrides, def.id)
         const isRecording = recordingId === def.id
         const rowNotice = notice?.id === def.id ? notice : null
         const label = labelForDef(def, classic)

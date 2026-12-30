@@ -1,13 +1,31 @@
 // Deterministic, size-balanced sharded runner for ds-bot unit tests.
-// Usage: node scripts/run-tests-shard.mjs --shard <index>/<total> [--concurrency <n>] [--timeout <ms>] [--list] [-- <extra node --test args>]
+// Usage: node scripts/run-tests-shard.mjs --shard <index>/<total> [--concurrency <n>] [--timeout <ms>] [--retries <n>] [--list] [-- <extra node --test args>]
 import { spawnSync } from 'node:child_process'
-import { readdirSync, statSync } from 'node:fs'
+import { existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const PLUGIN_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const DEFAULT_CONCURRENCY = 2
 const DEFAULT_TIMEOUT_MS = 120_000
+const DEFAULT_RETRIES = 0
+
+/**
+ * Node `--test-reporter` generator that emits one unique file path per failing test file.
+ * Used internally when `--retries > 0` so only failing files are retried sequentially.
+ */
+export default async function* failedFilesReporter(source) {
+  const failed = new Set()
+  for await (const event of source) {
+    if (event?.type === 'test:fail' && typeof event.data?.file === 'string' && event.data.file.length > 0) {
+      if (!failed.has(event.data.file)) {
+        failed.add(event.data.file)
+        yield `${event.data.file}\n`
+      }
+    }
+  }
+}
 
 /**
  * Parse a 1-based shard specifier like "1/4".
@@ -87,10 +105,16 @@ export function discoverTopLevelTests(testDir = join(PLUGIN_ROOT, 'test')) {
   return entries
 }
 
+function parseNumericFlag(raw) {
+  if (typeof raw !== 'string' || raw.trim() === '') return Number.NaN
+  return Number(raw)
+}
+
 export function parseCliArgs(argv, env = process.env) {
   let shardRaw = env.TEST_SHARD || ''
   let concurrency = DEFAULT_CONCURRENCY
-  let timeoutMs = DEFAULT_TIMEOUT_MS
+  let timeoutMs = env.TEST_SHARD_TIMEOUT_MS ? parseNumericFlag(env.TEST_SHARD_TIMEOUT_MS) : DEFAULT_TIMEOUT_MS
+  let retries = env.TEST_SHARD_RETRIES ? parseNumericFlag(env.TEST_SHARD_RETRIES) : DEFAULT_RETRIES
   let listOnly = false
   const extraArgs = []
 
@@ -107,13 +131,17 @@ export function parseCliArgs(argv, env = process.env) {
     } else if (arg.startsWith('--shard=')) {
       shardRaw = arg.slice('--shard='.length)
     } else if (arg === '--concurrency') {
-      concurrency = Number(argv[++i])
+      concurrency = parseNumericFlag(argv[++i])
     } else if (arg.startsWith('--concurrency=')) {
-      concurrency = Number(arg.slice('--concurrency='.length))
+      concurrency = parseNumericFlag(arg.slice('--concurrency='.length))
     } else if (arg === '--timeout') {
-      timeoutMs = Number(argv[++i])
+      timeoutMs = parseNumericFlag(argv[++i])
     } else if (arg.startsWith('--timeout=')) {
-      timeoutMs = Number(arg.slice('--timeout='.length))
+      timeoutMs = parseNumericFlag(arg.slice('--timeout='.length))
+    } else if (arg === '--retries') {
+      retries = parseNumericFlag(argv[++i])
+    } else if (arg.startsWith('--retries=')) {
+      retries = parseNumericFlag(arg.slice('--retries='.length))
     } else {
       throw new Error(`Unknown option: ${arg}`)
     }
@@ -126,7 +154,157 @@ export function parseCliArgs(argv, env = process.env) {
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1) {
     throw new Error(`Invalid timeout: ${String(timeoutMs)}`)
   }
-  return { index, total, concurrency, timeoutMs, listOnly, extraArgs }
+  if (!Number.isSafeInteger(retries) || retries < 0) {
+    throw new Error(`Invalid retries: ${String(retries)}`)
+  }
+  return { index, total, concurrency, timeoutMs, retries, listOnly, extraArgs }
+}
+
+function normalizePathKey(filePath, cwd) {
+  // The child reporter can spell a symlinked working directory by its
+  // physical path. Keep full file identity and the original CLI arguments.
+  let abs = resolve(cwd, filePath)
+  try {
+    abs = realpathSync.native(abs)
+  } catch {
+    // A test can remove its own file. Only an exact path can match then.
+  }
+  return process.platform === 'win32' ? abs.toLowerCase() : abs
+}
+
+function hasReporterArg(args) {
+  return args.some(arg => arg === '--test-reporter' || arg.startsWith('--test-reporter='))
+}
+
+function readRecordedFailedFiles(reportPath, selected, cwd) {
+  if (!existsSync(reportPath)) return { matched: [], unmatched: [] }
+  const lines = readFileSync(reportPath, 'utf8')
+    .split(/\r?\n/u)
+    .map(line => line.trim())
+    .filter(Boolean)
+  const byKey = new Map(selected.map(file => [normalizePathKey(file, cwd), file]))
+  const matchedSet = new Set()
+  const unmatched = []
+  for (const rawFile of lines) {
+    const key = normalizePathKey(rawFile, cwd)
+    const canonical = byKey.get(key)
+    if (canonical) matchedSet.add(canonical)
+    else unmatched.push(rawFile)
+  }
+  const matched = selected.filter(file => matchedSet.has(file))
+  return { matched, unmatched }
+}
+
+function formatFlakeWarning(file, attempt, maxRetries, env = process.env) {
+  const msg = `run-tests-shard: flaky test passed on retry (attempt ${String(attempt)}/${String(maxRetries)}): ${file}`
+  return env.GITHUB_ACTIONS === 'true' ? `::warning::${msg}` : `warning: ${msg}`
+}
+
+/**
+ * Execute a list of test files and, when `retries > 0`, sequentially retry only
+ * the files that failed in the initial run.
+ */
+export function runShardFiles({
+  files,
+  concurrency = DEFAULT_CONCURRENCY,
+  timeoutMs = DEFAULT_TIMEOUT_MS,
+  retries = DEFAULT_RETRIES,
+  extraArgs = [],
+  cwd = PLUGIN_ROOT,
+  importModule = './test/harness-resolve.mjs',
+  env = process.env,
+  log = line => console.error(line),
+}) {
+  if (files.length === 0) return { status: 0, flaked: [], failed: [] }
+
+  const baseArgs = []
+  if (importModule) baseArgs.push('--import', importModule)
+  baseArgs.push('--test')
+
+  let reportDir = null
+  let reportPath = null
+  try {
+    const reporterArgs = []
+    if (retries > 0) {
+      reportDir = mkdtempSync(join(tmpdir(), 'dsb-shard-report-'))
+      reportPath = join(reportDir, 'failed-files.txt')
+      if (!hasReporterArg(extraArgs)) {
+        reporterArgs.push('--test-reporter=spec', '--test-reporter-destination=stdout')
+      }
+      reporterArgs.push(`--test-reporter=${import.meta.url}`, `--test-reporter-destination=${reportPath}`)
+    }
+
+    const initialArgs = [
+      ...baseArgs,
+      `--test-concurrency=${String(concurrency)}`,
+      `--test-timeout=${String(timeoutMs)}`,
+      '--test-force-exit',
+      ...reporterArgs,
+      ...extraArgs,
+      ...files,
+    ]
+    const initialRes = spawnSync(process.execPath, initialArgs, { cwd, env, stdio: 'inherit' })
+    if (initialRes.error) {
+      log(`run-tests-shard: failed to spawn node: ${initialRes.error.message}`)
+      return { status: 1, flaked: [], failed: [...files] }
+    }
+    if (initialRes.signal) {
+      log(`run-tests-shard: terminated by signal ${initialRes.signal}`)
+      return { status: 1, flaked: [], failed: [...files] }
+    }
+    const initialStatus = initialRes.status ?? 1
+    if (initialStatus === 0 || retries === 0) {
+      return { status: initialStatus, flaked: [], failed: initialStatus === 0 ? [] : [...files] }
+    }
+
+    const { matched, unmatched } = readRecordedFailedFiles(reportPath, files, cwd)
+    if (matched.length === 0 || unmatched.length > 0) {
+      log(
+        `run-tests-shard: initial run failed (exit ${String(initialStatus)}) without a complete failing-file list (matched=${String(matched.length)}, unmatched=${String(unmatched.length)}); refusing to retry`,
+      )
+      return { status: initialStatus, flaked: [], failed: [...files] }
+    }
+
+    log(
+      `run-tests-shard: retrying ${String(matched.length)} failing test file(s) sequentially (up to ${String(retries)} retr${retries === 1 ? 'y' : 'ies'} each)`,
+    )
+    const flaked = []
+    const stillFailed = []
+    for (const file of matched) {
+      let passed = false
+      for (let attempt = 1; attempt <= retries; attempt += 1) {
+        log(`run-tests-shard: retry ${String(attempt)}/${String(retries)} — ${file}`)
+        const retryArgs = [
+          ...baseArgs,
+          '--test-concurrency=1',
+          `--test-timeout=${String(timeoutMs)}`,
+          '--test-force-exit',
+          ...extraArgs,
+          file,
+        ]
+        const retryRes = spawnSync(process.execPath, retryArgs, { cwd, env, stdio: 'inherit' })
+        if (!retryRes.error && !retryRes.signal && retryRes.status === 0) {
+          passed = true
+          flaked.push(file)
+          log(formatFlakeWarning(file, attempt, retries, env))
+          break
+        }
+      }
+      if (!passed) {
+        stillFailed.push(file)
+        log(`run-tests-shard: persistent failure after ${String(retries)} retr${retries === 1 ? 'y' : 'ies'}: ${file}`)
+      }
+    }
+
+    if (stillFailed.length > 0) {
+      return { status: 1, flaked, failed: stillFailed }
+    }
+    return { status: 0, flaked, failed: [] }
+  } finally {
+    if (reportDir) {
+      try { rmSync(reportDir, { recursive: true, force: true }) } catch {}
+    }
+  }
 }
 
 function main(argv) {
@@ -150,32 +328,16 @@ function main(argv) {
   }
 
   console.error(
-    `run-tests-shard: shard ${String(opts.index)}/${String(opts.total)} — running ${String(selected.length)}/${String(allTests.length)} test files (concurrency=${String(opts.concurrency)}, timeout=${String(opts.timeoutMs)}ms)`,
+    `run-tests-shard: shard ${String(opts.index)}/${String(opts.total)} — running ${String(selected.length)}/${String(allTests.length)} test files (concurrency=${String(opts.concurrency)}, timeout=${String(opts.timeoutMs)}ms, retries=${String(opts.retries)})`,
   )
-  if (selected.length === 0) return
-
-  const nodeArgs = [
-    '--import', './test/harness-resolve.mjs',
-    '--test',
-    `--test-concurrency=${String(opts.concurrency)}`,
-    `--test-timeout=${String(opts.timeoutMs)}`,
-    '--test-force-exit',
-    ...opts.extraArgs,
-    ...selected,
-  ]
-  const res = spawnSync(process.execPath, nodeArgs, {
-    cwd: PLUGIN_ROOT,
-    stdio: 'inherit',
+  const outcome = runShardFiles({
+    files: selected,
+    concurrency: opts.concurrency,
+    timeoutMs: opts.timeoutMs,
+    retries: opts.retries,
+    extraArgs: opts.extraArgs,
   })
-  if (res.error) {
-    console.error(`run-tests-shard: failed to spawn node: ${res.error.message}`)
-    process.exit(1)
-  }
-  if (res.signal) {
-    console.error(`run-tests-shard: terminated by signal ${res.signal}`)
-    process.exit(1)
-  }
-  process.exit(res.status ?? 1)
+  process.exit(outcome.status)
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

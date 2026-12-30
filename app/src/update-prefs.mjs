@@ -77,3 +77,17 @@ export function writeUpdateChannel(file, channel) {
   })
   return normalized
 }
+
+/** Atomically persist both auto-update and update channel preferences together. */
+export function writeUpdatePrefs(file, { autoUpdate, channel }) {
+  const normalized = normalizeUpdateChannel(channel)
+  if (channel !== undefined && normalized === null) {
+    throw new Error(`DS Bot: update channel must be "stable" or "alpha" (got ${String(channel)})`)
+  }
+  const payload = {
+    autoUpdate: autoUpdate === true,
+    ...(normalized !== null ? { channel: normalized } : {}),
+  }
+  writeRawPrefs(file, payload)
+  return payload
+}

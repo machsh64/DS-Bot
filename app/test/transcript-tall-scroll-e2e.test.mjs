@@ -1,50 +1,38 @@
 import assert from 'node:assert/strict'
 import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
-import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
-import { fileURLToPath, pathToFileURL } from 'node:url'
+import { fileURLToPath } from 'node:url'
 import { build as viteBuild } from 'vite'
 import baseConfig, { toVitePath } from '../vite.config.js'
+import { launchTestBrowser, NO_TEST_BROWSER } from './helpers/test-browser.mjs'
 
 const appDir = fileURLToPath(new URL('..', import.meta.url))
 const repoRoot = fileURLToPath(new URL('../..', import.meta.url))
 const uiSrcDir = toVitePath(join(appDir, 'ui/src'))
 const dsClientDir = toVitePath(join(repoRoot, 'ds-bot/src/client'))
-const req = createRequire(join(appDir, 'package.json'))
 
 test('real Chromium: virtualized Bot DM keeps tall Markdown, multi-image turns, EarlierParts, and silent tool rows free of blank gaps and scroll jumps', async (t) => {
-  let chromium
-  try {
-    ({ chromium } = req('playwright-core'))
-  } catch {
-    if (process.env.DSB_REQUIRE_BROWSER === '1') throw new Error('playwright-core missing')
-    t.skip('playwright-core not installed')
-    return
-  }
-  let browser
-  try {
-    browser = await chromium.launch({ headless: true })
-  } catch (err) {
-    if (process.env.DSB_REQUIRE_BROWSER === '1') throw err
-    t.skip(`Chromium unavailable: ${err?.message ?? err}`)
-    return
-  }
+  const browser = await launchTestBrowser()
+  if (!browser) return t.skip(NO_TEST_BROWSER)
 
   const tmp = mkdtempSync(join(tmpdir(), 'dsb-tall-e2e-'))
   try {
-    symlinkSync(join(appDir, 'node_modules'), join(tmp, 'node_modules'))
+    symlinkSync(join(appDir, 'node_modules'), join(tmp, 'node_modules'), 'junction')
     const entry = join(tmp, 'harness.js')
     const outDir = join(tmp, 'dist')
     const appCss = readFileSync(join(appDir, 'ui/src/app.css'), 'utf8')
-    const dsBotStyles = await import(pathToFileURL(join(repoRoot, 'ds-bot/src/client/styles.js')).href)
 
     writeFileSync(entry, `
 import React, { useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { SessionTranscript } from ${JSON.stringify(`${uiSrcDir}/session-chat.js`)}
 import { applyFrame, emptyLog } from ${JSON.stringify(`${dsClientDir}/session-log.js`)}
+import { CONVERSATION_CSS, SHELL_CSS } from ${JSON.stringify(`${dsClientDir}/styles.js`)}
+
+// Bundled with the page: ds-bot's own packages are not installed where the desktop tests run in CI.
+document.getElementById('ds-bot-css').textContent = SHELL_CSS + CONVERSATION_CSS
 
 const h = React.createElement
 const makeStoreHook = (initial) => (sel) => (typeof sel === 'function' ? sel(initial) : initial)
@@ -186,7 +174,7 @@ window.__mount = (config) => {
     })
 
     const bundle = readFileSync(join(outDir, 'bundle.js'), 'utf8')
-    const html = `<!doctype html><html><head><style>${dsBotStyles.CSS || ''}\n${appCss}</style></head><body style="margin:0;background:#18181b"><div id="root"></div><script>${bundle.replace(/<\/script>/gi, '<\\/script>')}</script></body></html>`
+    const html = `<!doctype html><html><head><style id="ds-bot-css"></style><style>${appCss}</style></head><body style="margin:0;background:#18181b"><div id="root"></div><script>${bundle.replace(/<\/script>/gi, '<\\/script>')}</script></body></html>`
 
     const page = await browser.newPage({ viewport: { width: 1000, height: 960 } })
     const errors = []

@@ -1,7 +1,8 @@
-// Automatic Grok CLI binary downloader and device-code login helper for the
+// Automatic Grok Build binary downloader and device-code login helper for the
 // built-in X connector. Downloads directly from xAI's official release CDN
 // without piping shell scripts or modifying user shell rc files, verifies the
-// binary via `--version` before swapping it into `~/.grok/bin`, and runs
+// binary via `--version` before swapping it into the connector's managed
+// install directory (or `~/.grok` when called standalone), and runs
 // `grok login --device-auth` with strict URL origin checks.
 import { execFileSync, spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
@@ -105,7 +106,7 @@ async function fetchPinned(url, { fetchImpl = fetch, signal, timeoutMs = FETCH_M
   let current = url
   for (let hop = 0; hop <= maxRedirects; hop += 1) {
     if (!isAllowedInstallUrl(current)) {
-      throw new Error(`Refused to fetch Grok CLI from disallowed URL: ${current}`)
+      throw new Error(`Refused to fetch Grok Build from disallowed URL: ${current}`)
     }
     const res = await fetchImpl(current, {
       redirect: 'manual',
@@ -120,7 +121,7 @@ async function fetchPinned(url, { fetchImpl = fetch, signal, timeoutMs = FETCH_M
     }
     return res
   }
-  throw new Error('Too many redirects while downloading Grok CLI.')
+  throw new Error('Too many redirects while downloading Grok Build.')
 }
 
 async function resolveLatestVersion({ bases = GROK_CLI_BASES, fetchImpl = fetch, signal } = {}) {
@@ -137,13 +138,13 @@ async function resolveLatestVersion({ bases = GROK_CLI_BASES, fetchImpl = fetch,
       if (raw.length > 0 && raw.length <= 64 && VERSION_RE.test(raw)) {
         return { base, version: raw }
       }
-      lastError = new Error(`Invalid Grok CLI version string from ${base}/stable`)
+      lastError = new Error(`Invalid Grok Build version string from ${base}/stable`)
     } catch (error) {
-      if (signal?.aborted) throw Object.assign(new Error('Grok CLI installation was canceled.'), { code: 'x/aborted' })
+      if (signal?.aborted) throw Object.assign(new Error('Grok Build installation was canceled.'), { code: 'x/aborted' })
       lastError = error
     }
   }
-  throw lastError ?? new Error('Could not reach xAI to look up the latest Grok CLI release.')
+  throw lastError ?? new Error('Could not reach xAI to look up the latest Grok Build release.')
 }
 
 function createDecompressor(ext) {
@@ -167,7 +168,7 @@ async function streamDownloadToFile(url, outPath, {
   let stallTimer = null
   const resetStall = () => {
     if (stallTimer) clearTimeout(stallTimer)
-    stallTimer = setTimeout(() => stallController.abort(new Error('Download stalled while fetching Grok CLI.')), stallTimeoutMs)
+    stallTimer = setTimeout(() => stallController.abort(new Error('Download stalled while fetching Grok Build.')), stallTimeoutMs)
     stallTimer.unref?.()
   }
   const reqSignal = signal
@@ -184,15 +185,15 @@ async function streamDownloadToFile(url, outPath, {
     }
     if (!res.ok) {
       try { await res.body?.cancel?.() } catch {}
-      throw new Error(`HTTP ${res.status} downloading Grok CLI`)
+      throw new Error(`HTTP ${res.status} downloading Grok Build`)
     }
-    if (!res.body) throw new Error('Empty response body while downloading Grok CLI')
+    if (!res.body) throw new Error('Empty response body while downloading Grok Build')
 
     const headerLen = Number(res.headers?.get?.('content-length') ?? 0)
     const totalBytes = Number.isFinite(headerLen) && headerLen > 0 ? headerLen : null
     if (totalBytes !== null && totalBytes > maxCompressedBytes) {
       try { await res.body?.cancel?.() } catch {}
-      throw new Error('Grok CLI download exceeded the maximum allowed size.')
+      throw new Error('Grok Build download exceeded the maximum allowed size.')
     }
 
     let downloadedBytes = 0
@@ -215,7 +216,7 @@ async function streamDownloadToFile(url, outPath, {
         resetStall()
         downloadedBytes += chunk.length
         if (downloadedBytes > maxCompressedBytes) {
-          cb(new Error('Grok CLI download exceeded the maximum allowed size.'))
+          cb(new Error('Grok Build download exceeded the maximum allowed size.'))
           return
         }
         emit(false)
@@ -227,7 +228,7 @@ async function streamDownloadToFile(url, outPath, {
       transform(chunk, _enc, cb) {
         decompressedBytes += chunk.length
         if (decompressedBytes > maxBinaryBytes) {
-          cb(new Error('Decompressed Grok CLI binary exceeded the maximum allowed size.'))
+          cb(new Error('Decompressed Grok Build binary exceeded the maximum allowed size.'))
           return
         }
         cb(null, chunk)
@@ -244,7 +245,7 @@ async function streamDownloadToFile(url, outPath, {
     return { notFound: false, downloadedBytes, decompressedBytes }
   } catch (error) {
     if (signal?.aborted) {
-      throw Object.assign(new Error('Grok CLI installation was canceled.'), { code: 'x/aborted' })
+      throw Object.assign(new Error('Grok Build installation was canceled.'), { code: 'x/aborted' })
     }
     throw error
   } finally {
@@ -277,6 +278,7 @@ export async function installGrokCli({
   platform = process.platform,
   arch = process.arch,
   home = homedir(),
+  installDir,
   env = process.env,
   bases = GROK_CLI_BASES,
   fetchImpl = fetch,
@@ -288,15 +290,17 @@ export async function installGrokCli({
   maxBinaryBytes = MAX_BINARY_BYTES,
 } = {}) {
   if (signal?.aborted) {
-    throw Object.assign(new Error('Grok CLI installation was canceled.'), { code: 'x/aborted' })
+    throw Object.assign(new Error('Grok Build installation was canceled.'), { code: 'x/aborted' })
   }
   const plat = grokPlatformKey(platform, arch, { isRosettaArm64 })
   if (!plat) {
-    throw new Error(`Automatic Grok CLI install is not supported on ${platform}/${arch}.`)
+    throw new Error(`Automatic Grok Build install is not supported on ${platform}/${arch}.`)
   }
   const isWin = platform === 'win32'
   const exe = isWin ? '.exe' : ''
-  const grokRoot = join(home, '.grok')
+  const grokRoot = typeof installDir === 'string' && installDir.trim() !== ''
+    ? installDir
+    : join(home, '.grok')
   const downloadDir = join(grokRoot, 'downloads')
   const binDir = join(grokRoot, 'bin')
   await mkdir(downloadDir, { recursive: true })
@@ -340,23 +344,23 @@ export async function installGrokCli({
       if (downloaded) break
     }
     if (!downloaded) {
-      throw lastError ?? new Error(`Failed to download Grok CLI ${version} for ${plat}.`)
+      throw lastError ?? new Error(`Failed to download Grok Build ${version} for ${plat}.`)
     }
 
     if (!isWin) await chmod(stagedPath, 0o755)
     const info = await stat(stagedPath)
     if (!info.isFile() || info.size === 0) {
-      throw new Error('Downloaded Grok CLI binary was empty.')
+      throw new Error('Downloaded Grok Build binary was empty.')
     }
 
     onProgress?.({ phase: 'verifying', version, downloadedBytes: info.size, totalBytes: info.size, percent: 100 })
     const childEnv = cleanEnv(env === process.env ? {} : env)
     const verified = await probeVersionFn(stagedPath, ['--version'], childEnv, { signal })
     if (signal?.aborted) {
-      throw Object.assign(new Error('Grok CLI installation was canceled.'), { code: 'x/aborted' })
+      throw Object.assign(new Error('Grok Build installation was canceled.'), { code: 'x/aborted' })
     }
     if (verified && typeof verified === 'object' && verified.ok === false) {
-      throw new Error('Downloaded Grok CLI binary failed verification.')
+      throw new Error('Downloaded Grok Build binary failed verification.')
     }
 
     if (isWin) {
@@ -454,14 +458,14 @@ export function startGrokLogin({
   secureSocketDir = ensureSecureSocketDir,
 } = {}) {
   if (!executable) {
-    return Promise.reject(new Error('Grok CLI is not installed.'))
+    return Promise.reject(new Error('Grok Build is not installed.'))
   }
   if (typeof grokHome !== 'string' || grokHome.trim() === '') {
     // Refuse loudly rather than silently sign the personal ~/.grok in.
     return Promise.reject(new Error('The X connector requires its own dedicated GROK_HOME.'))
   }
   if (signal?.aborted) {
-    return Promise.reject(Object.assign(new Error('Grok CLI sign-in was canceled.'), { code: 'x/aborted' }))
+    return Promise.reject(Object.assign(new Error('Grok Build sign-in was canceled.'), { code: 'x/aborted' }))
   }
   // A sign-in written through the shared ~/.grok/leader.sock would interleave
   // with the personal CLI's leader: the connector binds its own isolated
@@ -502,7 +506,7 @@ export function startGrokLogin({
       killLoginChild(child, platform, spawnImpl)
       if (!resolved) {
         resolved = true
-        rejectReady(Object.assign(new Error('Grok CLI sign-in was canceled.'), { code: 'x/aborted' }))
+        rejectReady(Object.assign(new Error('Grok Build sign-in was canceled.'), { code: 'x/aborted' }))
       }
       finishDone({ ok: false, canceled: true, code: null, stderr: '' })
     }
@@ -569,7 +573,7 @@ export function startGrokLogin({
       if (resolved) return
       resolved = true
       killLoginChild(child, platform, spawnImpl)
-      const err = new Error('Timed out waiting for Grok CLI sign-in link.')
+      const err = new Error('Timed out waiting for Grok Build sign-in link.')
       rejectReady(err)
       finishDone({ ok: false, canceled: false, code: null, stderr: buffer.trim() || err.message })
     }, startupTimeoutMs)
@@ -577,7 +581,7 @@ export function startGrokLogin({
 
     sessionTimer = setTimeout(() => {
       killLoginChild(child, platform, spawnImpl)
-      const err = new Error('Grok CLI sign-in timed out.')
+      const err = new Error('Grok Build sign-in timed out.')
       if (!resolved) {
         resolved = true
         rejectReady(err)
@@ -599,12 +603,12 @@ export function startGrokLogin({
       if (!resolved) {
         resolved = true
         if (canceled) {
-          rejectReady(Object.assign(new Error('Grok CLI sign-in was canceled.'), { code: 'x/aborted' }))
+          rejectReady(Object.assign(new Error('Grok Build sign-in was canceled.'), { code: 'x/aborted' }))
         } else if (code === 0) {
           // Rare: CLI already had a valid session and exited 0 immediately.
           resolveReady({ alreadySignedIn: true, cancel, done })
         } else {
-          rejectReady(new Error(cleanOut || `Grok CLI sign-in failed (exit code ${code ?? 'unknown'}).`))
+          rejectReady(new Error(cleanOut || `Grok Build sign-in failed (exit code ${code ?? 'unknown'}).`))
         }
       }
       finishDone({ ok: code === 0 && !canceled, canceled, code, stderr: cleanOut })

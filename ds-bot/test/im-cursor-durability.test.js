@@ -929,7 +929,7 @@ test('telegram P2-1: a 500 on the file download retries the update, a 404 degrad
     onStatus: () => {},
   })
   t.after(async () => { handle.stop(); await api.close() })
-  api.fileBodies['photos/retry-photo'] = Buffer.from('jpeg-bytes')
+  api.fileBodies['photos/retry-photo'] = Buffer.from([0xff, 0xd8, 0xff, 0xe0, ...Buffer.from('jpeg-bytes')])
   api.fileFailures['photos/retry-photo'] = { status: 500, times: 2 }
   api.updates.push({
     update_id: 1,
@@ -1398,11 +1398,10 @@ test('telegram R2 P1-4: null message/callback frames and malformed nested object
     { update_id: 5, callback_query: { id: 'cq-9', from: null, data: 'a:x:allow', message: null } },
     privateMessage(6, 106, 'real'),
   )
-  const done = await until(() => delivered.length === 2 && actions.length === 1 && runtime.offset === 7)
+  const done = await until(() => delivered.length === 1 && runtime.offset === 7)
   assert.ok(done, `valid pieces deliver past malformed frames (got ${delivered.length} messages, ${actions.length} actions, offset ${JSON.stringify(runtime.offset)})`)
-  assert.equal(delivered[0].text, 'bare', 'a message with null chat/from still delivers its text')
-  assert.equal(delivered[1].text, 'real')
-  assert.equal(actions[0].id, 'cq-9', 'a callback with null from/message still delivers as an action')
+  assert.equal(delivered[0].text, 'real', 'valid messages still deliver while frames missing chat.id are skipped cleanly')
+  assert.equal(actions.length, 0, 'callback frames missing chat.id are skipped instead of producing chat.key "undefined"')
 })
 
 // R2 P1-4: weixin file_item nulls and a missing msgs field never throw or
@@ -1645,7 +1644,7 @@ test('telegram R2 P2-1: a 429 on the file download retries the update with the o
     onStatus: () => {},
   })
   t.after(async () => { handle.stop(); await api.close() })
-  api.fileBodies['photos/limited-photo'] = Buffer.from('jpeg-bytes')
+  api.fileBodies['photos/limited-photo'] = Buffer.from([0xff, 0xd8, 0xff, 0xe0, ...Buffer.from('jpeg-bytes')])
   api.fileFailures['photos/limited-photo'] = { status: 429, times: 2 }
   api.updates.push({
     update_id: 1,
@@ -3429,7 +3428,7 @@ test('telegram R6 P1-6: a missing file_path degrades to the note and never block
 // still retry the whole update instead of degrading to the note.
 test('telegram R6 P1-6: a 429 on getFile retries the update with the offset held', async (t) => {
   const api = await fakeTelegram()
-  api.fileBodies['photos/ph-2'] = Buffer.from('jpeg-bytes')
+  api.fileBodies['photos/ph-2'] = Buffer.from([0xff, 0xd8, 0xff, 0xe0, ...Buffer.from('jpeg-bytes')])
   // Serve a 429-shaped error for the first two getFile calls, then succeed.
   let failuresLeft = 2
   api.replies.getFile = (params) => {

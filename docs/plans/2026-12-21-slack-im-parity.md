@@ -37,9 +37,10 @@ DS Bot 的 Slack 适配器原本只认两种触发：私聊消息和 `app_mentio
 ### Socket Mode 存活检测（半开连接自愈）
 
 - 问题：长时间锁屏/网络切换后 Socket Mode 可能变成半开（TCP ESTABLISHED 但没有任何帧），既没有 `close` 也没有 `disconnect`；旧实现只有 `disconnect`/`close` 才重连，status 一直停在 `ready`。
-- 修复（`slack.js`）：`lastFrameAt` 在每次收到 WebSocket 帧时刷新——`message` 事件（`hello`、`events_api`、`interactive`、`disconnect`，甚至无法解析的帧）都会刷新；`ws` 实例若提供 `ping`/`pong` 事件（`addEventListener` 或 `.on`）也一并刷新。
-- `hello` 到达后启动每 **30s** 一次的巡检定时器（`SOCKET_HEALTH_INTERVAL`）；若 `now - lastFrameAt > 60s`（`SOCKET_IDLE_TIMEOUT`，Slack 正常几秒一帧），判定为半开：`generation += 1` → `teardown(previous, 4001, 'idle timeout')`（复用 `terminateSocket`/`ws.terminate()`）→ `handlers.onStatus({ state: 'connecting' })` → `scheduleReconnect(generation)`。生成号与 `socket === next` 守卫保证旧定时器/旧 close 事件不会误伤新连接；定时器 `unref()`；`close`、hello 超时、`open()` 替换 socket、`stop()` 都会清掉巡检定时器。原 30s 的 `hello` 超时（`SOCKET_TIMEOUT`）逻辑不变，空闲判定不会触发 hello timeout 的 error 状态。
-- 测试用 `env.config.socketIdleTimeoutMs` / `env.config.socketHealthIntervalMs` 可选调短时间（生产不配置，走 60s/30s）。
+- 合并 v0.5.0 后的两层机制（`slack.js`）：
+  - 上游 0.5.0 的主动 WS ping/pong 看门狗 `startSocketPing`（`socket.js`）：生产 `ws` socket（有 `.ping()`）在 `hello` 后每 30s 静默发一次 ping，10s 内没有 pong/ping/message 就 `teardown(…, 4002, 'ping timeout')`、`onStatus({ state: 'retrying', error: 'Slack socket ping timed out' })` 并重连（可用 `env.config.pingIntervalMs` / `pingTimeoutMs` 覆盖）。这是生产中半开连接的主要自愈路径。
+  - fork 的帧空闲巡检：`lastFrameAt` 在每次收到 WebSocket 帧时刷新——`message` 事件（`hello`、`events_api`、`interactive`、`disconnect`，甚至无法解析的帧）都会刷新；`ws` 实例若提供 `ping`/`pong` 事件（`addEventListener` 或 `.on`）也一并刷新。`hello` 到达后每 **30s**（`SOCKET_HEALTH_INTERVAL`）巡检，若 `now - lastFrameAt > 60s`（`SOCKET_IDLE_TIMEOUT`）判定为半开：`generation += 1` → `teardown(previous, 4001, 'idle timeout')` → `handlers.onStatus({ state: 'retrying' })` → `scheduleReconnect(generation)`。对没有 `.ping()` 的标准/伪造 WebSocket，这条巡检默认不启动，只有显式配置 `env.config.socketIdleTimeoutMs` 时才启用（fork 的适配器用例即走这个开关）；生产 `ws` socket 两条都启用。生成号与 `socket === next` 守卫保证旧定时器/旧 close 事件不会误伤新连接；定时器 `unref()`；`close`、hello 超时、`open()` 替换 socket、`link_disabled`、`stop()` 都会清掉巡检和看门狗定时器。原 30s 的 `hello` 超时（`SOCKET_TIMEOUT`）逻辑不变（`retrying` + error `Slack socket hello timed out`），空闲判定不会触发 hello timeout 的 error。
+- 测试用 `env.config.socketIdleTimeoutMs` / `env.config.socketHealthIntervalMs` 可选调短空闲巡检；上游用 `pingIntervalMs` / `pingTimeoutMs` 调 ping 看门狗。
 
 ### 收到消息加沙漏 reaction，回复发出后去掉
 
@@ -107,6 +108,7 @@ DS Bot 的 Slack 适配器原本只认两种触发：私聊消息和 `app_mentio
 - 工具在 `ds-bot/src/host/tools.js` 注册（`name: 'im_send_message'`），执行时调用 `rt.imSendMessage(...)`（`ds-bot/src/host/im/index.js` 末尾导出）。
   - 参数：`chat`（必填；连接已知的 chat key，或 Slack 频道 id）、`text`（必填；原样发送，保留 `<@U...>` 原生提及和换行）、`platform`（可选，默认 `slack`）、`connection`（可选；多连接时用连接 id 或账号名指定）。
   - 返回：成功为纯文本 `Sent to slack chat <chat> (message ts <ts>).`（分块发送时 ts 是最后一段的 ts）；失败为纯文本错误（例如 `Only a Main Bot can send an IM message.`、`Unknown chat "…" …`、`the IM send failed: status=… error=…`，不含正文/响应体）。
+  - **动态注册（v0.5.0 合并适配）**：与上游的 `read_document` 一样，`im_send_message` 只在至少配置了一个 IM 连接时才注册进 `rt.teamTools` 并下发给 Bot 会话（`syncImSendMessageTool` 在 store 同步、`sync()`、连接删除时检查；`addTeamTool`/`removeTeamTool` 会把变化同步到已存在的 Bot scope）。没有 IM 连接时隐藏，避免它的 schema 白占所有 Bot 的提示词 token（上游有测试卡在 context 阈值上，没有这个工具时才会在 dead-zone）。`TEAM_TOOLS` 常量仍列出它（和 `read_document` 一样），`agents.test.js` 的列表断言把这两个动态工具过滤掉。
 - 权限：**只允许 Main Bot**（`rt.isMain(self)`）；其他 Bot 调用直接返回拒绝，`rt.imSendMessage` 内部也再检查一次 `callerId`。
 - 连接选择：只从当前已配置且 `enabled !== false`、对应平台适配器存在的连接里选。
   - 指定了 `connection`：按连接 id 或账号名（`account.name`/`account.id`，忽略 `@` 与大小写）匹配，匹配不到报错。
@@ -160,7 +162,7 @@ DS Bot 的 Slack 适配器原本只认两种触发：私聊消息和 `app_mentio
 - **`im_send_message` 的限制**：只允许 Main Bot；连接的 runner 必须在线（不会等待重连）；显式新 chat id 只接受 Slack `C…`/`G…` 频道 id，且不会写进 `conn.chats`；一次调用的长文本由 Slack 适配器拆成多条 `chat.postMessage`，返回的只是最后一段的 ts；工具等待上限 120 秒（超时返回错误，消息可能仍在队列中重试/已进入失败列表，按 chat 查看状态）；工具会出现在所有 Bot 的工具列表里，但非 Main Bot 调用会被拒绝。
 - **沙漏 reaction 需要 `reactions:write` 且已 Reinstall app**：没加 scope / 没 reinstall 时 `reactions.add`/`remove` 返回 `missing_scope` 等错误，适配器只 warn（日志 `ds-bot im: slack reactions.add|remove … failed`），消息与回复照常；补 scope 后需重新安装 Slack app 才生效。
 - **reaction 的 pending 是连接内存态**：进程重启/重连（`connect` 重建）或 `stop()` 后 pending 丢失，之前加上但未去掉的沙漏不会自动移除（下次同 chat 触发也认不出来）；确定性终态失败（permanent/unknown）会去掉，但可重试错误最终耗尽重试时适配器无法知道「终态」，沙漏会留到 15 分钟 TTL 清理（或进程重启丢失）；没有回复的 pending 由 15 分钟 TTL / 下一次同 chat 触发清理；每 chat 最多 50 条 pending，超出时最旧的会立即被去掉。`block_actions` 不参与 reaction。
-- **Socket 存活检测的边界**：只按「收到任何帧」判断存活；如果 Slack 一直不发送任何帧超过 60s 会被当作半开重连（正常 Socket Mode 几秒一帧，不会误触发）；重连前会把状态置为 `connecting`，不会覆盖原有 `hello` 超时的 `error` 状态；`env.config.socketIdleTimeoutMs` / `socketHealthIntervalMs` 仅测试调参使用。
+- **Socket 存活检测的边界**：主动 ping/pong 看门狗只在 socket 支持 `.ping()`（生产 `ws`）时生效；帧空闲巡检对没有 `.ping()` 的 socket 默认关闭、仅在 `env.config.socketIdleTimeoutMs` 显式配置时启用（上游的 liveness 用例断言一个从不发帧的伪 socket 在 hello 后保持打开，故不能默认对这类 socket 启用）。半开判定后状态为上游词汇 `retrying`（不是 `connecting`）；`socketIdleTimeoutMs` / `socketHealthIntervalMs` 仅用于测试调参。
 - `conversations.history` / `conversations.info` 需要相应 scope：缺 scope 时历史上下文缺失（不阻塞消息），频道名回退为频道 id。
 - 被限流拒绝的 bot 消息不会回任何提示（静默丢弃，避免再引发一轮互发）。
 
@@ -191,3 +193,4 @@ npm run lint
 - 2026-12-21：新增 Main Bot 专用 Bot 工具 `im_send_message`（`tools.js` + `rt.imSendMessage`）：以本机已有 IM 连接主动发文本到指定 Slack 频道或已知 chat，始终平铺、保留原生提及、复用发送队列（429/重试/失败日志/`lastSendFailure`），成功返回 message ts；供 Chief 的 08:20 定时任务把运维日报平铺发到 `#ren-agent-home` 并 `@赫萝`。队列终态失败新增可选 `job.onFailed` 钩子。
 - 2026-12-21：`inboundDedupe` 早退清理 —— 未配对群聊未 mentioned、已请求过的发送者、已配对群聊未 mentioned、发完配对请求等「有意忽略」路径会删除刚建的 `pending` 条目并保存，不再占用 200 条日志名额；真实失败仍保留 attempts/retry（`processInbound` 的 catch 语义不变）。
 - 2026-12-21：Slack Socket Mode 半开自愈 —— 收帧刷新 `lastFrameAt`（message/ping/pong），`hello` 后每 30s 巡检，静默超过 60s 则 `terminate` + `generation+1` + `status=connecting` + `scheduleReconnect`；新增 `reactions:write` 相关沙漏 reaction（触发消息 `reactions.add`，回复成功/确定性终态失败后 `reactions.remove`，15 分钟 TTL 清理，失败只 warn），GUIDES 六语补 `reactions:write` 并需 Reinstall Slack app。
+- 2026-12-30：合并上游 v0.5.0-alpha.3（merge commit，`sync/0.5.0-mg`）——Slack 适配器采用上游的连通队列/用户解析/WS ping 看门狗/文件上传/链接格式化等结构，重新适配本 fork 的唤醒词、thread/replyMode、历史上下文、bot 限流与协作、去重退避、reactions 沙漏、半开空闲巡检（对无 ping 的 socket 改为 `socketIdleTimeoutMs` 显式启用）、出站失败记录与 429 重试；`im_send_message` 加入 `TEAM_TOOLS` 并在有 IM 连接时才动态注册；入站去重日志与上游的租约/账号 epoch 检查合并；`agents.test.js` 过滤两个动态工具。

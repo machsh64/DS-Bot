@@ -6,6 +6,7 @@ import { basename, extname, isAbsolute, resolve } from 'node:path'
 import { within } from '../folders.js'
 import { cleanLocalTarget } from '../local-targets.js'
 import { approvedRealDirectory, readFileWithinRoot, rootedAccessPath } from '../safe-file.js'
+import { executionRoomId } from '../threads.js'
 import { FILE_EXTENSIONS } from './outbound-images.js'
 
 const FILE_MAX = 5 * 1024 * 1024
@@ -86,6 +87,7 @@ export async function resolveOutboundFile(rt, { sessionId, path, trustedAuthorId
   const cleanPath = cleanLocalPath(path)
   const groupOwner = rt.groupOwners?.get(sessionId)
   const pastOwner = rt.pastOwners?.get(sessionId)
+  const sourceRoomId = executionRoomId(rt, sessionId, { includePast: true })
   const room = rt.roomOf?.(sessionId) ?? rt.roomOf?.(groupOwner?.roomId ?? pastOwner?.roomId)
   const botId = groupOwner?.botId ?? (pastOwner?.roomId !== undefined ? pastOwner.botId : undefined)
     ?? (room === undefined ? rt.chatOwners?.get(sessionId) ?? pastOwner?.botId ?? rt.botOf?.(sessionId)?.id : undefined)
@@ -158,7 +160,7 @@ export async function resolveOutboundFile(rt, { sessionId, path, trustedAuthorId
         }
         return false
       }
-      const extraRoomId = roomId ?? groupOwner?.roomId ?? pastOwner?.roomId ?? rt.taskOwners?.get(sessionId)?.roomId
+      const extraRoomId = roomId ?? sourceRoomId
       allowed = await containsFile(rt.extraDirsOf?.({ botId: extraRoomId === undefined ? botId : undefined, roomId: extraRoomId }))
       const extraAuthorId = authorId ?? botId
       if (!allowed && extraRoomId !== undefined && typeof extraAuthorId === 'string') {
@@ -210,10 +212,7 @@ export async function resolveOutboundFile(rt, { sessionId, path, trustedAuthorId
   // not of its author, so no Bot is `self` there. A symlink or a case-only
   // spelling can make the opened chain diverge from the real target, so both
   // spellings are checked.
-  const isGroup = room !== undefined
-    || groupOwner?.roomId !== undefined
-    || pastOwner?.roomId !== undefined
-    || rt.taskOwners?.get(sessionId)?.roomId !== undefined
+  const isGroup = room !== undefined || sourceRoomId !== undefined
   const self = isGroup ? undefined : authorId ?? botId
   const privateOwnerOf = typeof rt.privateOwnerOf === 'function'
     ? async (target, base) => rt.privateOwnerOf(target, { self, base })

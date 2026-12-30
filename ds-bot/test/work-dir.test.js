@@ -6,7 +6,7 @@ import { homedir, hostname, tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { test } from 'node:test'
 import { createToolResultMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
-import { Session } from '@deepseek-ai/dsh-session'
+import { createTestSession } from './test-session.js'
 import { Context } from '@deepseek-ai/cordis'
 import LocalFileSystem from '@deepseek-ai/dsh-fs-local'
 import { createRuntime } from '../index.js'
@@ -123,12 +123,15 @@ async function start({ services = {}, workspaces = [], llm, team: saved = TEAM, 
   }))).json()
   const tool = (name, args, sessionId) => rt.teamTools.find(d => d.name === name).execute(args, { agent: agentOf(sessionId), name, callId: 'c1' })
   // Runs the parts check, registered last; 'next' means the step goes on.
-  const preStep = (sessionId, messages = [], step = 1) => ctx.listeners.get('agent/pre-step').at(-1)(
+  const preStep = (sessionId, messages = [], step = 1) => ctx.listeners.get('agent/pre-step').find(fn => /guardTaskInputPreStep/.test(String(fn)))(
     { agent: agentOf(sessionId), messages, step, signal: AbortSignal.timeout(60_000) }, async () => 'next')
   const state = () => JSON.parse(readFileSync(join(home, 'state.json'), 'utf8'))
-  // Waits until the Bot's own chat runs in `dir` and its move has finished.
+  // Waits until the Bot's own chat runs in `dir` and its owner index + move have finished.
   const workingIn = async (botId, dir) => {
-    await until(() => agentOf(state().bots[botId].sessionId).session.header.cwd === dir)
+    await until(() => {
+      const sid = state().bots[botId]?.sessionId
+      return sid !== undefined && rt.chatOwners.get(sid) === botId && agentOf(sid).session.header.cwd === dir
+    })
     await settle()
   }
   const links = new Set()
@@ -1330,7 +1333,7 @@ test('a group\'s earlier parts page like a Bot\'s own chat', async (t) => {
   // user/message events, then the synthesized group_relay tool/call paired by call
   // id with a tool/result whose message holds the round's replies — the tool name
   // is on the call, never on the result.
-  const session = Session.create('r1')
+  const session = await createTestSession(t, 'r1')
   const events = []
   const record = (type, data, opts) => {
     const event = session.append(type, data, opts)

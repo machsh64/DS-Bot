@@ -134,14 +134,45 @@ export const reviewSystem = ({ teamWrites = false, group = false, routes = false
   ...(teamWrites ? [] : [group ? 'Team entries are read only here: keep what this group needs as an entry of the group.' : 'Team entries are read only for you: keep what the whole team needs as an entry of this Bot.']),
 ].join('\n')
 
-// The language the user writes in: Chinese when Han characters outnumber Latin
-// letters in the user's lines, by a share that allows for code and names in them.
+const CJK_HAN_FALLBACKS = new Set(['Traditional Chinese (繁體中文)', 'Japanese (日本語)'])
+// Common characters written only in Simplified Chinese: Traditional Chinese and Japanese
+// both use another form (none is in Shift_JIS or Big5), so they tell the three apart
+// where Han alone cannot.
+const SIMPLIFIED_ONLY_RE = /[这们说话时为对让给过还进开关发问请谢谁讲读语词译简长释欢乐经现实见观觉视频图页项应该户论样标题错误认识记设计试验测运动远连选边达车转轮软键钟钱银铁门间闻闭队际陆阳阴难顾须预领颜风飞饭馆马驱鱼鸟龙东两严丧临举义习书买卖亚产亲亿仅仓仪众传伤伦伪侧]/gu
+const LATIN_FALLBACKS = new Set(['Spanish (Español)', 'French (Français)', 'German (Deutsch)'])
+const OTHER_SCRIPT_LETTER_RE = /(?![\p{Script=Common}\p{Script=Inherited}\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Latin}])\p{L}/gu
+
+// The language the user writes in: detect Japanese (kana), Korean (hangul),
+// Chinese (Han), and English (Latin), allowing for code and names in them, and
+// deferring to the UI language fallback whenever the script is shared or unclear.
 export function writtenIn(texts, fallback) {
   const text = texts.join('\n')
   const han = (text.match(/\p{Script=Han}/gu) ?? []).length
-  const latin = (text.match(/[A-Za-z]/g) ?? []).length
-  if (han + latin === 0) return fallback
-  return han * 3 >= latin ? 'Chinese (简体中文)' : han === 0 ? 'English' : fallback
+  const kana = (text.match(/[\p{Script=Hiragana}\p{Script=Katakana}]/gu) ?? []).length
+  const hangul = (text.match(/\p{Script=Hangul}/gu) ?? []).length
+  const latin = (text.match(/\p{Script=Latin}/gu) ?? []).length
+  const other = (text.match(OTHER_SCRIPT_LETTER_RE) ?? []).length
+  if (han + kana + hangul + latin + other === 0) return fallback
+  const simplified = (text.match(SIMPLIFIED_ONLY_RE) ?? []).length
+  // Korean when Hangul outweighs the rest: a quoted word does not change the language.
+  // Under a Korean interface a third is enough, as Hanja terms and quoted titles add up.
+  const cjk = han + kana
+  if ((hangul > cjk || (fallback === 'Korean (한국어)' && simplified === 0 && hangul * 3 >= cjk))
+    && hangul > 0 && (hangul + han) * 3 >= latin + other) {
+    return 'Korean (한국어)'
+  }
+  // Simplified text that only quotes a kana or two is not Japanese.
+  if (kana > simplified && (kana * 4 >= han || fallback === 'Japanese (日本語)') && (kana + han) * 3 >= latin + other) {
+    return 'Japanese (日本語)'
+  }
+  if (han > 0 && han * 3 >= latin + other) {
+    return simplified === 0 && CJK_HAN_FALLBACKS.has(fallback) ? fallback : 'Chinese (简体中文)'
+  }
+  // A symbol such as θ in English prose is not another language.
+  if (han === 0 && kana === 0 && hangul === 0 && other * 8 <= latin) {
+    return LATIN_FALLBACKS.has(fallback) ? fallback : 'English'
+  }
+  return fallback
 }
 
 // `who` says whose memory it is, and `tag` marks its entries: own or group.

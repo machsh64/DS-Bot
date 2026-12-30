@@ -1,7 +1,7 @@
 // Local agent discovery, CLI logos, CLI pickers and the engine-switch confirmation shared
 // by Create Bot, Bot details and Bot settings.
 import { createElement as h, Fragment, useEffect, useRef, useState } from 'react'
-import { agentAvatar, isLocalRoute, routeOf } from './agent-routes.js'
+import { agentAvatar, isLocalRoute, routeOf } from '../shared/agent-routes.js'
 import { call } from './api.js'
 import { runModeNotes } from './bot-draft.js'
 import { CheckIcon } from './icons.js'
@@ -340,12 +340,14 @@ export const AGENT_CARDS_CSS = `
 .bt-field-label .bt-loading{display:inline-flex;align-items:center;gap:6px;margin-left:8px;font-weight:400;color:var(--bt-ink-3)}
 .bt-loading-spin{flex:none;width:10px;height:10px;border-radius:50%;border:1.5px solid var(--bt-line-2);border-top-color:var(--bt-ink-3);animation:bt-model-spin .7s linear infinite}
 .bt-cli-group-row{display:flex;align-items:center;gap:4px;min-width:0}
-.bt-cli-group-toggle,.bt-cli-group-head{flex:1;min-width:0;display:flex;align-items:center;gap:6px}
+.bt-menu button.bt-cli-group-toggle,.bt-cli-group-toggle,.bt-cli-group-head{flex:1;width:auto;min-width:0;display:flex;align-items:center;gap:6px}
 .bt-cli-menu-logo{flex:none;width:16px;height:16px;border-radius:4px;box-shadow:0 0 0 .5px var(--bt-line-2);object-fit:cover;font-size:8px}
 .bt-cli-menu-dot{flex:none;width:6px;height:6px;border-radius:50%;corner-shape:round;background:var(--bt-ink-3);margin-right:2px}
 .bt-cli-menu-dot[data-state=true]{background:var(--bt-green)}
 .bt-cli-menu-dot[data-state=false]{background:var(--bt-warn)}
-.bt-cli-menu-login{flex:none;min-height:22px;padding:0 6px}
+.bt-cli-menu-login,.bt-menu button.bt-cli-menu-login{flex:none;width:auto;min-height:22px;padding:0 6px;font-size:12px;line-height:18px;color:var(--bt-ink-2);justify-content:center;white-space:nowrap}
+.bt-menu button.bt-cli-menu-login:hover{background:var(--bt-active);color:var(--bt-ink)}
+@media (hover:none){.bt-menu button.bt-cli-menu-login{min-height:44px;padding:0 8px}}
 .bt-menu button.bt-cli-model-item{padding-left:28px}
 .bt-cli-reading{padding:4px 8px 6px 28px;font-size:12px;line-height:16px;color:var(--bt-ink-3)}
 .bt-runmode{display:flex;flex-direction:column;gap:12px;padding:0 12px 12px}

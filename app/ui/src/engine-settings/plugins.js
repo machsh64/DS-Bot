@@ -1,9 +1,10 @@
 import { call } from '../../../../ds-bot/src/client/api.js'
-import { MAIN_LOOK } from '../../../../ds-bot/src/client/characters.js'
+import { MAIN_LOOK } from '../../../../ds-bot/src/shared/characters.js'
 import { hostText, language, t } from '../../../../ds-bot/src/client/i18n.js'
-import { ChevronDownIcon, ChevronLeftIcon, ChevronUpIcon, CodeIcon, FolderIcon, PaletteIcon, PlusIcon, PuzzleIcon, RefreshIcon } from '../../../../ds-bot/src/client/icons.js'
+import { ChevronDownIcon, ChevronLeftIcon, CodeIcon, FolderIcon, PaletteIcon, PlusIcon, PuzzleIcon, RefreshIcon } from '../../../../ds-bot/src/client/icons.js'
 import { BotMark } from '../../../../ds-bot/src/client/mark.js'
 import { ESCAPE_PRIORITY, useEscape } from '../../../../ds-bot/src/client/overlay-hooks.js'
+import { Collapse } from '../../../../ds-bot/src/client/ui/popover.js'
 import { SettingRow as EngineRow, SettingSection as EngineSection, Switch } from '../../../../ds-bot/src/client/ui/controls.js'
 import { pluginRuntime, usePlugins } from '../plugin-runtime.js'
 import { approveExternalUiPlugin, reloadExternalUiPlugins } from '../ui-plugin-loader.js'
@@ -11,7 +12,7 @@ import { createElement as h, Fragment, useCallback, useEffect, useMemo, useRef, 
 import { StagedSchemaGroupForm, StatusAlert } from './form.js'
 import { PluginIconBox, buildDiagnosticConfigItems, normalizeDetailTarget } from './inventory.js'
 import { EXPERIMENTAL_BUNDLES, EXTENSION_BUNDLES, MORE_BUNDLES, MORE_BUNDLE_SET, bundleDisplayMeta, configGroupsForSurface, isBannedNamespace, isCoreDsBotEntry, isExcludedBundle, namespaceTitle, resolveLocalizedMetaText } from './schema.js'
-import { engineCaches } from './state.js'
+import { createEngineSettingsHandlers, engineCaches } from './state.js'
 import { SubagentDetailForm } from './subagent.js'
 
 export function PluginsSettingsPage({ readOnly = false, subTarget = null, jump = 0, surfaceMode = 'bot', runtime = pluginRuntime, onlyWindowPlugins = false }) {
@@ -209,86 +210,16 @@ export function PluginsSettingsPage({ readOnly = false, subTarget = null, jump =
     }
   }
 
-  const mutateField = async (descriptor, op) => {
-    if (busyKey || readOnly || !settingsData?.writable) return
-    const key = `cfg:${descriptor.ns}:${op.path.join('.')}`
-    setBusyKey(key)
-    setError('')
-    try {
-      const updated = await call('engine-settings-mutate', {
-        ns: descriptor.ns,
-        ops: [op],
-        expectedRevision: descriptor.revision,
-      })
-      if (engineCaches.settings) {
-        engineCaches.settings = {
-          ...engineCaches.settings,
-          namespaces: engineCaches.settings.namespaces.map(entry => (entry.ns === updated.ns ? updated : entry)),
-        }
-      }
-      if (mounted.current) {
-        setSettingsData(prev => (prev ? {
-          ...prev,
-          namespaces: prev.namespaces.map(entry => (entry.ns === updated.ns ? updated : entry)),
-        } : prev))
-      }
-    } catch (failure) {
-      if (mounted.current) setError(hostText(failure?.message ?? String(failure)))
-      if (failure?.code === 'bot/stale') await load()
-    } finally {
-      if (mounted.current) setBusyKey('')
-    }
-  }
-
-  const saveNamespaces = async (batch) => {
-    if (busyKey || readOnly || !settingsData?.writable || !Array.isArray(batch) || batch.length === 0) return { ok: false, saved: [] }
-    setBusyKey('cfg:batch')
-    setError('')
-    const saved = []
-    try {
-      for (const { descriptor, ops, expectedRevision } of batch) {
-        if (!Array.isArray(ops) || ops.length === 0) continue
-        const updated = await call('engine-settings-mutate', {
-          ns: descriptor.ns,
-          ops,
-          expectedRevision: expectedRevision ?? descriptor.revision,
-        })
-        saved.push(descriptor.ns)
-        if (engineCaches.settings) {
-          engineCaches.settings = {
-            ...engineCaches.settings,
-            namespaces: engineCaches.settings.namespaces.map(entry => (entry.ns === updated.ns ? updated : entry)),
-          }
-        }
-        if (mounted.current) {
-          setSettingsData(prev => (prev ? {
-            ...prev,
-            namespaces: prev.namespaces.map(entry => (entry.ns === updated.ns ? updated : entry)),
-          } : prev))
-        }
-      }
-      return { ok: true, saved }
-    } catch (failure) {
-      if (mounted.current) setError(hostText(failure?.message ?? String(failure)))
-      if (failure?.code === 'bot/stale') await load()
-      return { ok: false, saved, stale: failure?.code === 'bot/stale' }
-    } finally {
-      if (mounted.current) setBusyKey('')
-    }
-  }
-
-  const openConfigFile = async () => {
-    if (busyKey || !settingsData?.documentPath) return
-    setBusyKey('cfg:open-file')
-    setError('')
-    try {
-      await call('engine-settings-open-file')
-    } catch (failure) {
-      if (mounted.current) setError(hostText(failure?.message ?? String(failure)))
-    } finally {
-      if (mounted.current) setBusyKey('')
-    }
-  }
+  const { mutateField, saveNamespaces, openConfigFile } = createEngineSettingsHandlers({
+    readOnly,
+    settingsData,
+    busyKey,
+    setBusyKey,
+    setError,
+    setSettingsData,
+    mounted,
+    load,
+  })
 
   const configItems = useMemo(() => {
     void activeLang
@@ -414,6 +345,11 @@ export function PluginsSettingsPage({ readOnly = false, subTarget = null, jump =
   const bundleErrorDetail = (bundle) => {
     const err = bundle?.error
     if (!err) return ''
+    if (err.code === 'unsupported-platform') {
+      return typeof err.diagnostic === 'string' && err.diagnostic.trim() && err.diagnostic.trim() !== 'unsupported-platform'
+        ? err.diagnostic
+        : t('Not supported on this platform.')
+    }
     if (err.code === 'incompatible-version' && Array.isArray(err.incompatible) && err.incompatible.length > 0) {
       const item = err.incompatible[0]
       const reqs = Object.entries(item.requirements ?? {}).map(([k, v]) => `${k} ${v}`).join(', ')
@@ -453,7 +389,8 @@ export function PluginsSettingsPage({ readOnly = false, subTarget = null, jump =
           hasDesktopUi ? h('span', { className: 'dsb-ui-plug-status', 'data-status': 'active' }, t('Desktop UI')) : null,
           dshWebOnly ? h('span', { className: 'dsb-ui-plug-status', 'data-status': 'warn' }, t('DSH Web UI only')) : null,
           incompatible ? h('span', { className: 'dsb-ui-plug-status', 'data-status': 'error' }, t('Incompatible')) : null,
-          !incompatible && bundle.error ? h('span', { className: 'dsb-ui-plug-status', 'data-status': 'error' }, t('Failed to load')) : null),
+          !incompatible && unsupported ? h('span', { className: 'dsb-ui-plug-status', 'data-status': 'error' }, t('Not supported')) : null,
+          !incompatible && !unsupported && bundle.error ? h('span', { className: 'dsb-ui-plug-status', 'data-status': 'error' }, t('Failed to load')) : null),
         description ? h('span', { className: 'dsb-plug-desc' }, description) : null,
         dshWebOnly ? h('span', { className: 'dsb-plug-note', 'data-tone': 'warn' }, t('Host tools still run; DSH Web UI and skins are not loaded in Desktop.')) : null,
         errorText ? h('span', { className: 'dsb-plug-note', 'data-tone': 'error', role: 'alert' }, errorText) : null),
@@ -511,7 +448,7 @@ export function PluginsSettingsPage({ readOnly = false, subTarget = null, jump =
             h(Switch, {
               label: title,
               on: bundle.enabled,
-              disabled: Boolean(busyKey) || readOnly || Boolean(bundle.readOnlyReason) || unsupported,
+              disabled: Boolean(busyKey) || readOnly || Boolean(bundle.readOnlyReason) || (unsupported && !bundle.enabled),
               onChange: next => { void toggleBundle(bundle, next) },
             }))))
   }
@@ -660,7 +597,7 @@ export function PluginsSettingsPage({ readOnly = false, subTarget = null, jump =
         onClick: () => setInstallOpen(open => !open),
       }, h(PlusIcon), t('Add plugin')) : null,
     },
-    installOpen ? h('form', { className: 'dsb-engine-install', onSubmit: installBundle },
+    h(Collapse, { open: installOpen }, installOpen ? h('form', { className: 'dsb-engine-install', onSubmit: installBundle },
       h('input', {
         className: 'bt-input',
         type: 'text',
@@ -680,7 +617,7 @@ export function PluginsSettingsPage({ readOnly = false, subTarget = null, jump =
         className: 'bt-soft bt-soft-sm',
         disabled: Boolean(busyKey),
         onClick: () => { setInstallOpen(false); setSpec('') },
-      }, t('Cancel'))) : null,
+      }, t('Cancel'))) : null),
     installedBundles.length > 0
       ? installedBundles.map(bundle => renderBundleRow(bundle, { showExperimentalBadge: true }))
       : (loading && !data
@@ -695,5 +632,5 @@ export function PluginsSettingsPage({ readOnly = false, subTarget = null, jump =
         onClick: () => setShowMoreOptional(open => !open),
       },
       showMoreOptional ? t('Show fewer') : t('More'),
-      showMoreOptional ? h(ChevronUpIcon) : h(ChevronDownIcon)) : null) : null)
+      h('span', { className: 'bt-collapse-chevron', 'data-open': showMoreOptional || undefined, 'aria-hidden': true }, h(ChevronDownIcon))) : null) : null)
 }

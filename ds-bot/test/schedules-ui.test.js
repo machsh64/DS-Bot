@@ -167,7 +167,7 @@ test('SchedulesPage surfaces load errors with Retry instead of hanging on Loadin
   await tick()
   const recovered = harness.render(el())
   assert.equal(calls, 2)
-  assert.match(textOf(recovered), /No scheduled tasks yet\./)
+  assert.match(textOf(recovered), /Scheduled tasks · /)
 })
 
 test('SchedulesPage enables a disabled DSH schedule plugin in one click and opens TaskForm when started for a Bot', async (t) => {

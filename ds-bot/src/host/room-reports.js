@@ -15,7 +15,7 @@ const STOPPED_RELAYS_KEPT = 200
 const REPORT_WORK_PREFIX = 'room-report:'
 const REPORT_CALL_PREFIX = 'call:report:'
 
-const reportWorkId = id => (String(id).startsWith(REPORT_WORK_PREFIX) ? String(id) : `${REPORT_WORK_PREFIX}${id}`)
+export const reportWorkId = id => (String(id).startsWith(REPORT_WORK_PREFIX) ? String(id) : `${REPORT_WORK_PREFIX}${id}`)
 const reportCallId = id => `${REPORT_CALL_PREFIX}${id}`
 const isPrivateBot = bot => bot?.private === true || bot?.privacy === true
 
@@ -26,6 +26,7 @@ export function createRoomReports(rt, deps) {
     activeInRoom,
     runningRound,
     isFinalizing,
+    hasPendingRoomPost,
     isDisposed = () => false,
     laterPostsOf,
     bookOf,
@@ -33,14 +34,60 @@ export function createRoomReports(rt, deps) {
     rowOf,
     saveSoon,
     nextRoomSeq,
+    isRoomIdle,
+    onRoomIdle,
   } = deps
 
   const db = () => rt.coordDb ?? null
   const existingDb = () => (typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : db())
+  const hasCoordDbConfigured = () => db() !== null || typeof rt.existingCoordDb === 'function'
+  const isLedgerDisposed = () => rt.ledger?.isDisposed?.() === true
   const writableDb = () => {
+    if (isDisposed() || isLedgerDisposed() || rt.readOnly?.() !== undefined) return null
     const handle = db()
-    if (handle === null || handle.isClosed?.() || handle.readonly || rt.readOnly?.() !== undefined) return null
+    if (handle === null || handle.isClosed?.() || handle.readonly) return null
     return handle
+  }
+  const sameWriteLease = (left, right) => left === right || (
+    left !== undefined && right !== undefined
+    && left?.epoch === right?.epoch
+    && left?.serial === right?.serial
+    && left?.access === right?.access
+  )
+  const captureWriteLease = () => {
+    if (isDisposed() || isLedgerDisposed() || rt.readOnly?.() !== undefined) return null
+    const expectCoordDb = hasCoordDbConfigured()
+    const handle = writableDb()
+    if (expectCoordDb && handle === null) return null
+    const hasLeaseFence = typeof rt.teamWriteLease === 'function'
+      && (typeof rt.hasLoaded !== 'function' || rt.hasLoaded() === true)
+    const lease = hasLeaseFence ? rt.teamWriteLease() : undefined
+    if (hasLeaseFence && lease === undefined) return null
+    return {
+      expectCoordDb,
+      handle,
+      isStillValid() {
+        if (isDisposed() || isLedgerDisposed() || rt.readOnly?.() !== undefined) return false
+        if (hasLeaseFence) {
+          if (typeof rt.assertTeamWriteLease === 'function') {
+            try {
+              rt.assertTeamWriteLease(lease)
+            } catch {
+              return false
+            }
+          } else if (!sameWriteLease(lease, rt.teamWriteLease())) {
+            return false
+          }
+        }
+        if (handle !== null) {
+          return writableDb() === handle
+        }
+        if (expectCoordDb || hasCoordDbConfigured()) {
+          return writableDb() !== null
+        }
+        return true
+      },
+    }
   }
 
   // In-memory live tracking for relays currently queued in this process (not persisted;
@@ -88,11 +135,27 @@ export function createRoomReports(rt, deps) {
     map.delete(exchangeId)
     if (map.size === 0) queuedRelays.delete(roomId)
   }
-  const enterLate = (roomId) => inFlightLate.set(roomId, (inFlightLate.get(roomId) ?? 0) + 1)
-  const leaveLate = (roomId) => {
-    const next = (inFlightLate.get(roomId) ?? 1) - 1
-    if (next <= 0) inFlightLate.delete(roomId)
-    else inFlightLate.set(roomId, next)
+  const enterLate = (roomId, sessionId = '') => {
+    let bySession = inFlightLate.get(roomId)
+    if (bySession === undefined) inFlightLate.set(roomId, bySession = new Map())
+    bySession.set(sessionId, (bySession.get(sessionId) ?? 0) + 1)
+  }
+  const leaveLate = (roomId, sessionId = '') => {
+    const bySession = inFlightLate.get(roomId)
+    if (bySession === undefined) return
+    const next = (bySession.get(sessionId) ?? 1) - 1
+    if (next <= 0) bySession.delete(sessionId)
+    else bySession.set(sessionId, next)
+    if (bySession.size === 0) inFlightLate.delete(roomId)
+  }
+  const hasInFlightLate = (roomId, excludeSessionId) => {
+    const bySession = inFlightLate.get(roomId)
+    if (bySession === undefined || bySession.size === 0) return false
+    if (excludeSessionId === undefined) return true
+    for (const [sid, count] of bySession) {
+      if (sid !== excludeSessionId && count > 0) return true
+    }
+    return false
   }
 
   // Projects a SQLite `room_work` tracker row into a normalized report record.
@@ -121,6 +184,7 @@ export function createRoomReports(rt, deps) {
       fromSeq: merged.fromSeq,
       ...(Array.isArray(merged.ids) ? { ids: merged.ids } : {}),
       ...(merged.paused === true || work.status === 'paused' ? { paused: true } : {}),
+      ...(merged.paused === true || work.status === 'paused' || work.status === 'needs_verification' ? { held: true } : {}),
       passed: Array.isArray(merged.passed) ? merged.passed : [],
       failed: Array.isArray(merged.failed) ? merged.failed : [],
       worked: merged.worked === true,
@@ -131,6 +195,8 @@ export function createRoomReports(rt, deps) {
       ...(merged.fromTaskId ? { fromTaskId: merged.fromTaskId } : {}),
       ...(merged.fromRoomId ? { fromRoomId: merged.fromRoomId } : {}),
       ...(merged.fromPart ? { fromPart: merged.fromPart } : {}),
+      ...(merged.proactiveOrigin === true ? { proactiveOrigin: true } : {}),
+      ...(typeof merged.proactiveTriggerKind === 'string' && merged.proactiveTriggerKind !== '' ? { proactiveTriggerKind: merged.proactiveTriggerKind } : {}),
       ...(merged.returnAddress ? { returnAddress: merged.returnAddress } : {}),
       ...(imOrigin !== undefined ? { imOrigin } : {}),
       ...(imOriginMixed ? { imOriginMixed: true } : {}),
@@ -208,6 +274,9 @@ export function createRoomReports(rt, deps) {
     fromPart,
     imOrigin,
     imOriginMixed = false,
+    proactiveOrigin = false,
+    proactiveTriggerKind,
+    given,
   }) => {
     const handle = writableDb()
     if (handle === null) return undefined
@@ -256,6 +325,8 @@ export function createRoomReports(rt, deps) {
         returnAddress: lockedReturn,
         ...(effectiveOrigin ? { imOrigin: effectiveOrigin } : {}),
         ...(imOriginMixed ? { imOriginMixed: true } : {}),
+        ...(proactiveOrigin ? { proactiveOrigin: true, ...(typeof proactiveTriggerKind === 'string' && proactiveTriggerKind !== '' ? { proactiveTriggerKind } : {}) } : {}),
+        ...given,
       }
       const created = handle.createWork({
         workId: wId,
@@ -303,7 +374,7 @@ export function createRoomReports(rt, deps) {
     const wId = reportWorkId(id)
     const work = handle.getWork(wId)
     if (!work || ['done', 'failed', 'stopped'].includes(work.status)) return
-    handle.stopWork(wId, { reason: 'Report cancelled before delivery' })
+    handle.stopWork(wId, { reason: 'Report cancelled before delivery', notifyParents: false })
   }
 
   // Only already-tracking non-scoped reports carry whole-room outcomes (such as group_goal
@@ -313,12 +384,15 @@ export function createRoomReports(rt, deps) {
     .some(report => report.botId === botId && report.status === 'tracking' && !Array.isArray(report.ids))
 
   const roomReportImOrigin = (roomId, targetBotId) => {
+    const roomState = roomOrigins.get(roomId)
+    if (roomState?.mixed === true) return undefined
     const active = listActiveReports(roomId).filter(report => rt.botOf(report.botId) !== undefined)
     if (active.length === 0) return undefined
     const first = active[0].imOrigin
     if (first === undefined) return undefined
+    if (roomState?.origin !== undefined && !sameImOrigin(roomState.origin, first)) return undefined
     for (const report of active) {
-      if (!sameImOrigin(report.imOrigin, first)) return undefined
+      if (report.imOriginMixed === true || !sameImOrigin(report.imOrigin, first)) return undefined
     }
     if (targetBotId !== undefined && !active.some(report => !Array.isArray(report.ids) || report.ids.includes(targetBotId))) {
       return undefined
@@ -329,16 +403,55 @@ export function createRoomReports(rt, deps) {
   // Unrelated local Web input or a conflicting Bot post entering a room while an IM-origin
   // report is pending taints the report's IM origin so unrelated replies and local approvals
   // never leak back to the IM chat.
-  const taintRoomReportOrigins = (roomId, incomingOrigin, { excludeReportId } = {}) => {
-    const handle = writableDb()
-    if (handle === null) return
-    for (const report of listActiveReports(roomId)) {
-      if (report.id === excludeReportId) continue
-      if (report.imOrigin === undefined) continue
-      if (!sameImOrigin(report.imOrigin, incomingOrigin)) {
-        patchReport(report.id, { imOrigin: null, imOriginMixed: true })
+  const taintRoomReportOrigins = (roomId, incomingOrigin, { excludeReportId, ignoreHeldForReturn = false } = {}) => {
+    let tainted = false
+    let taintedHeldOnly = false
+    const existing = existingDb()
+    if (existing !== null && !existing.isClosed?.()) {
+      try {
+        const toTaint = []
+        let nonHeldHit = false
+        for (const report of listActiveReports(roomId)) {
+          if (report.id === excludeReportId) continue
+          const isHeld = report.held === true || report.paused === true
+          if (report.proactiveOrigin === true) {
+            if (report.imOriginMixed !== true) toTaint.push(report.id)
+            if (!ignoreHeldForReturn || !isHeld) nonHeldHit = true
+            continue
+          }
+          if (report.imOrigin === undefined) continue
+          if (!sameImOrigin(report.imOrigin, incomingOrigin)) {
+            toTaint.push(report.id)
+            if (!ignoreHeldForReturn || !isHeld) nonHeldHit = true
+          }
+        }
+        if (toTaint.length > 0 && writableDb() !== null) {
+          for (const id of toTaint) patchReport(id, { imOrigin: null, imOriginMixed: true })
+        }
+        if (nonHeldHit) tainted = true
+        else if (ignoreHeldForReturn && toTaint.length > 0) taintedHeldOnly = true
+      } catch {
+        tainted = true
       }
     }
+    const prior = roomOrigins.get(roomId)
+    const priorConflicts = prior !== undefined
+      && prior.mixed !== true
+      && ((prior.origin !== undefined && !sameImOrigin(prior.origin, incomingOrigin))
+        || (prior.proactive === true && excludeReportId === undefined))
+    if (priorConflicts) {
+      const room = rt.roomOf(roomId)
+      const roomBusy = room === undefined
+        || hasRoomPendingWork(room)
+        || room.members.some(id => memberBusyForReport(room, id))
+        || hasActiveRoomCalls(room.id)
+      if (!ignoreHeldForReturn || !taintedHeldOnly || roomBusy) tainted = true
+      roomOrigins.set(roomId, { origin: undefined, mixed: true })
+    } else if (tainted) {
+      roomOrigins.set(roomId, { origin: undefined, mixed: true })
+    }
+    bumpOriginVersion(roomId)
+    return tainted
   }
 
   const memberBusyForReport = (room, botId, ignoreTaskId) => {
@@ -365,60 +478,93 @@ export function createRoomReports(rt, deps) {
     return false
   }
 
-  const hasRoomPendingWork = (room, { includeAllInbox = false } = {}) =>
+  const hasRoomPendingWork = (room, { includeAllInbox = false, ignoreRoomInbox = false, excludeSessionId, excludeInFlightLate = true } = {}) =>
     runningRound(room.id) !== undefined
     || isFinalizing(room.id)
-    || (inFlightLate.get(room.id) ?? 0) > 0
+    || hasPendingRoomPost?.(room.id) === true
+    || hasInFlightLate(room.id, excludeInFlightLate ? excludeSessionId : undefined)
     || laterPostsOf(room.id).some(isBotPendingPost)
-    || (includeAllInbox
+    || (!ignoreRoomInbox && (includeAllInbox
       ? (rt.roomInbox.get(room.id)?.length ?? 0) > 0
-      : (rt.roomInbox.get(room.id) ?? []).some(isBotPendingPost))
+      : (rt.roomInbox.get(room.id) ?? []).some(isBotPendingPost)))
     || (queuedRelays.get(room.id)?.size ?? 0) > 0
 
-  const isRoomWorking = (room) => hasRoomPendingWork(room, { includeAllInbox: true })
+  const isRoomWorking = (room, { ignoreRoomInbox = false } = {}) =>
+    hasRoomPendingWork(room, { includeAllInbox: !ignoreRoomInbox, ignoreRoomInbox })
     || room.members.some(id => memberBusyForReport(room, id))
     || hasActiveRoomCalls(room.id)
+
+  const clearRoomOriginState = (roomId) => {
+    if (roomOrigins.delete(roomId)) bumpOriginVersion(roomId)
+    rt.clearRoomWebRound?.(roomId)
+  }
 
   const clearRoomOriginIfIdle = (room) => {
     if (room === undefined) return
     if (isRoomWorking(room)) return
-    if (listActiveReports(room.id).length > 0) return
-    if (roomOrigins.delete(room.id)) bumpOriginVersion(room.id)
-    rt.clearRoomWebRound?.(room.id)
+    if (listActiveReports(room.id).some(r => r.held !== true && r.paused !== true)) return
+    if (typeof isRoomIdle === 'function' && !isRoomIdle(room)) {
+      onRoomIdle?.(room)
+      return
+    }
+    clearRoomOriginState(room.id)
+    onRoomIdle?.(room)
   }
 
   // Records a new opening post or user message entering `room`, returning whether an
   // incoming IM origin collided with unrelated active/queued work in the same room.
-  const applyIncomingOrigin = (room, incomingOrigin, { excludeReportId, wasWorking } = {}) => {
-    const working = wasWorking ?? isRoomWorking(room)
+  const applyIncomingOrigin = (room, incomingOrigin, { excludeReportId, wasWorking, proactiveOrigin = false, forceTaint = false } = {}) => {
+    const working = wasWorking ?? (isRoomWorking(room) || (typeof isRoomIdle === 'function' && !isRoomIdle(room)))
     const origin = normalizeImOrigin(incomingOrigin)
     const otherReports = listActiveReports(room.id).filter(report => report.id !== excludeReportId)
+    if (forceTaint) {
+      roomOrigins.set(room.id, { origin: undefined, mixed: true })
+      taintRoomReportOrigins(room.id, undefined)
+      return { tainted: true, version: bumpOriginVersion(room.id) }
+    }
     if (!working && otherReports.length === 0) {
-      roomOrigins.set(room.id, { origin, mixed: false })
+      roomOrigins.set(room.id, { origin, mixed: false, ...(proactiveOrigin ? { proactive: true } : {}) })
       return { tainted: false, version: bumpOriginVersion(room.id) }
     }
+    if (proactiveOrigin) {
+      roomOrigins.set(room.id, { origin: undefined, mixed: true })
+      taintRoomReportOrigins(room.id, undefined)
+      return { tainted: true, version: bumpOriginVersion(room.id) }
+    }
     const existingMixed = origin !== undefined && otherReports
-      .some(other => other.imOriginMixed === true || !sameImOrigin(other.imOrigin, origin))
+      .some(other => other.imOriginMixed === true || other.proactiveOrigin === true || !sameImOrigin(other.imOrigin, origin))
     const priorState = roomOrigins.get(room.id)
     const sameAsPrior = origin !== undefined && (priorState !== undefined
-      ? priorState.mixed !== true && sameImOrigin(priorState.origin, origin)
+      ? priorState.mixed !== true && priorState.proactive !== true && sameImOrigin(priorState.origin, origin)
       : sameImOrigin(rt.captureImOrigin?.(rt.sessionOfRoom(room)) ?? roomReportImOrigin(room.id), origin))
     const tainted = origin !== undefined && (existingMixed || !sameAsPrior)
+    let becameMixed = false
     if (origin !== undefined && !tainted) {
       roomOrigins.set(room.id, { origin, mixed: false })
-    } else if (origin === undefined && priorState !== undefined && priorState.mixed !== true && priorState.origin === undefined
-      && !otherReports.some(other => other.imOrigin !== undefined)) {
+    } else if (
+      origin === undefined
+      && (priorState !== undefined
+        ? (priorState.mixed !== true && priorState.proactive !== true && priorState.origin === undefined)
+        : rt.captureImOrigin?.(rt.sessionOfRoom(room)) === undefined)
+      && !otherReports.some(other => other.imOrigin !== undefined || other.imOriginMixed === true || other.proactiveOrigin === true)
+    ) {
       roomOrigins.set(room.id, { origin: undefined, mixed: false })
     } else {
       roomOrigins.set(room.id, { origin: undefined, mixed: true })
+      becameMixed = true
     }
-    taintRoomReportOrigins(room.id, origin, { excludeReportId })
+    if (becameMixed) {
+      taintRoomReportOrigins(room.id, undefined)
+    } else {
+      taintRoomReportOrigins(room.id, origin, { excludeReportId })
+    }
     return { tainted, version: bumpOriginVersion(room.id) }
   }
 
   const noteRoomUserOrigin = (room, incomingOrigin) => {
     if (room === undefined) return
     applyIncomingOrigin(room, incomingOrigin)
+    delete room.forDuty
   }
 
   const snapshotOriginState = (roomId) => {
@@ -431,7 +577,11 @@ export function createRoomReports(rt, deps) {
       })
     }
     return {
-      priorRoom: priorRoom === undefined ? undefined : { origin: priorRoom.origin ? { ...priorRoom.origin } : undefined, mixed: priorRoom.mixed },
+      priorRoom: priorRoom === undefined ? undefined : {
+        origin: priorRoom.origin ? { ...priorRoom.origin } : undefined,
+        mixed: priorRoom.mixed,
+        ...(priorRoom.proactive === true ? { proactive: true } : {}),
+      },
       reportOrigins,
     }
   }
@@ -439,8 +589,8 @@ export function createRoomReports(rt, deps) {
   // Only roll back if no concurrent post, user message, or stop mutated this room's
   // origin state while the failed flush was awaiting (fail-closed against erasing taint).
   const restoreOriginState = (roomId, snapshot, expectedVersion) => {
-    if (snapshot === undefined) return
-    if (expectedVersion !== undefined && (originVersions.get(roomId) ?? 0) !== expectedVersion) return
+    if (snapshot === undefined) return false
+    if (expectedVersion !== undefined && (originVersions.get(roomId) ?? 0) !== expectedVersion) return false
     if (snapshot.priorRoom === undefined) roomOrigins.delete(roomId)
     else roomOrigins.set(roomId, snapshot.priorRoom)
     for (const [id, saved] of snapshot.reportOrigins) {
@@ -448,8 +598,12 @@ export function createRoomReports(rt, deps) {
         imOrigin: saved.imOrigin !== undefined ? saved.imOrigin : null,
         imOriginMixed: saved.imOriginMixed === true,
       })
+      if (saved.imOriginMixed !== true) {
+        rt.untaintCoordReport?.(reportWorkId(id))
+      }
     }
     bumpOriginVersion(roomId)
+    return true
   }
 
   const registerQueuedReport = (room, sender, postExtra, { imOrigin, tainted = false } = {}) => {
@@ -469,6 +623,12 @@ export function createRoomReports(rt, deps) {
       fromPart: postExtra.fromPart,
       imOrigin,
       imOriginMixed: tainted,
+      proactiveOrigin: postExtra.proactiveOrigin === true,
+      proactiveTriggerKind: postExtra.proactiveTriggerKind,
+      // Whether the turn it is asked for in was started by a Bot itself (`givenBy`).
+      given: postExtra.fromTaskId === undefined
+        ? rt.givenBy?.(postExtra.fromRoomId === undefined ? rt.chatOf(sender.id) : rt.roomOf(postExtra.fromRoomId)?.sessions?.[sender.id])
+        : undefined,
     })
     return reportId
   }
@@ -491,6 +651,8 @@ export function createRoomReports(rt, deps) {
         fromTaskId: post.fromTaskId,
         fromRoomId: post.fromRoomId,
         fromPart: post.fromPart,
+        proactiveOrigin: post.proactiveOrigin === true,
+        proactiveTriggerKind: post.proactiveTriggerKind,
       })
     }
   }
@@ -520,6 +682,8 @@ export function createRoomReports(rt, deps) {
         fromTaskId: extra.fromTaskId,
         fromRoomId: extra.fromRoomId,
         fromPart: extra.fromPart,
+        proactiveOrigin: extra.proactiveOrigin === true,
+        proactiveTriggerKind: extra.proactiveTriggerKind,
       })
     }
   }
@@ -552,6 +716,8 @@ export function createRoomReports(rt, deps) {
         fromTaskId: postExtra.fromTaskId,
         fromRoomId: postExtra.fromRoomId,
         fromPart: postExtra.fromPart,
+        proactiveOrigin: postExtra.proactiveOrigin === true,
+        proactiveTriggerKind: postExtra.proactiveTriggerKind,
       })
     }
   }
@@ -642,10 +808,12 @@ export function createRoomReports(rt, deps) {
   }
 
   async function deliverRoomReport(room, report, { deleted = false, neverStarted = false } = {}) {
-    const handle = writableDb()
+    const writeLease = captureWriteLease()
+    if (writeLease === null) return
+    const entryHandle = writeLease.handle
     const bot = rt.botOf(report.botId)
     if (bot === undefined) {
-      if (handle !== null) handle.stopWork(report.workId, { reason: 'Report caller deleted' })
+      if (entryHandle !== null) entryHandle.stopWork(report.workId, { reason: 'Report caller deleted' })
       return
     }
     let text
@@ -656,73 +824,100 @@ export function createRoomReports(rt, deps) {
         ? `Work in "${room.name}" was stopped before your post started.`
         : `Your post in "${room.name}" did not start before DS Bot restarted.`
     } else {
-      ensureRoomLog(room)
-      const from = report.fromSeq ?? (room.seq + 1)
-      // Read the room book directly instead of groupRows: late member replies are logged
-      // with `session: true` (so the group chat does not draw them twice), and must still
-      // be included in the report to the poster, while user lines and other opening posts stay out.
-      const allRows = rt.ledger.range(bookOf(room.id), from, room.seq)
-        .filter(record => record.openingPost !== true && !(record.session === true && record.botId === undefined))
-        .map(rowOf)
-        .filter(Boolean)
-      const rows = Array.isArray(report.ids) ? allRows.filter(row => report.ids.includes(row.botId)) : allRows
-      const presentedLine = file => `[Presented file ${file.path}${file.description ? `: ${file.description}` : ''}]`
-      const lines = rows.filter(row => row.kind === undefined)
-        .map(row => `${row.name}: ${[row.text, ...(row.presented ?? []).map(presentedLine)].filter(Boolean).join('\n')}`)
-      const repliedNames = new Set(rows.filter(row => row.kind === undefined).map(row => row.name))
-      const stoppedNames = [...new Set(rows.filter(row => row.kind === 'stopped').map(row => row.name).filter(Boolean))]
-      const passed = [...new Set(report.passed ?? [])].filter(name => !repliedNames.has(name) && !stoppedNames.includes(name))
-      const failedRows = rows.filter(row => row.kind === 'failed')
-      const failedNames = [...new Set([...(report.failed ?? []), ...failedRows.map(row => row.name).filter(Boolean)])]
-      const waitingCards = (Array.isArray(report.ids) ? report.ids : room.members)
-        .filter(id => waitingForUser(room, id))
-        .map(id => rt.botOf(id)?.name)
-        .filter(Boolean)
-      // If the user cleared a completed/stopped goal before the round settled, recover it from pastGoals.
-      const goal = !Array.isArray(report.ids)
-        ? (room.goal ?? (room.pastGoals ?? []).findLast(past => (past?.endedAt ?? 0) >= report.at))
-        : undefined
-      const goalLine = goal === undefined ? ''
-        : goal.status === 'complete' && (goal.endedAt ?? 0) >= report.at
-          ? `Goal "${goal.title}" completed.\nSummary: ${goal.summary}\nEvidence: ${goal.evidence}`
-          : goal.status === 'stopped' && (goal.endedAt ?? 0) >= report.at
-            ? `Goal "${goal.title}" was stopped${goal.reason ? `: ${goal.reason}` : ''}.`
-            : goal.status === 'paused'
-              ? `Goal "${goal.title}" is paused; waiting for the user in "${room.name}".`
-              : goal.status === 'drafting' || (goal.status === 'active' && goal.idle === true)
-                ? `Goal "${goal.title}" is waiting for input from the user in "${room.name}".`
-                : ''
-      const pausedLine = report.paused === true || (!Array.isArray(report.ids) && hasPausedRoomWork(room.id))
-        ? `Paused in "${room.name}": members made no measurable progress on the same step; waiting for the user there.`
-        : ''
-      const goalStopped = goal?.status === 'stopped' && (goal.endedAt ?? 0) >= report.at
-      const stoppedLine = report.stopped === true && !goalStopped
-        ? `Work in "${room.name}" was stopped before finishing.`
-        : report.stopped !== true && stoppedNames.length > 0
-          ? `Stopped before finishing: ${stoppedNames.join(', ')}.`
+      const book = bookOf(room.id)
+      if (isLedgerDisposed()) return
+      if (typeof rt.ledger?.openAsync === 'function') await rt.ledger.openAsync(book)
+      if (isLedgerDisposed() || !writeLease.isStillValid()) return
+      const liveRoom = typeof rt.roomOf === 'function' ? rt.roomOf(room.id) : room
+      // State adoption replaces the `room` object instance in `state.rooms` while the group
+      // still exists; bail out without settling so the adopted state delivers in a fresh pass.
+      if (liveRoom !== undefined && liveRoom !== room) return
+      if (rt.botOf(report.botId) === undefined) {
+        if (entryHandle !== null) entryHandle.stopWork(report.workId, { reason: 'Report caller deleted' })
+        return
+      }
+      if (rt.deletingRooms?.has(room.id) || liveRoom === undefined) {
+        deleted = true
+        text = `Group "${room.name}" was deleted before it finished.`
+      } else {
+        ensureRoomLog(room)
+        const from = report.fromSeq ?? (room.seq + 1)
+        // Read the room book directly instead of groupRows: late member replies are logged
+        // with `session: true` (so the group chat does not draw them twice), and must still
+        // be included in the report to the poster, while user lines and other opening posts stay out.
+        const allRows = rt.ledger.range(book, from, room.seq)
+          .filter(record => record.openingPost !== true && !(record.session === true && record.botId === undefined))
+          .map(rowOf)
+          .filter(Boolean)
+        const rows = Array.isArray(report.ids) ? allRows.filter(row => report.ids.includes(row.botId)) : allRows
+        const presentedLine = file => `[Presented file ${file.path}${file.description ? `: ${file.description}` : ''}]`
+        const lines = rows.filter(row => row.kind === undefined)
+          .map(row => `${row.name}: ${[row.text, ...(row.presented ?? []).map(presentedLine)].filter(Boolean).join('\n')}`)
+        const repliedNames = new Set(rows.filter(row => row.kind === undefined).map(row => row.name))
+        const stoppedNames = [...new Set(rows.filter(row => row.kind === 'stopped').map(row => row.name).filter(Boolean))]
+        const passed = [...new Set(report.passed ?? [])].filter(name => !repliedNames.has(name) && !stoppedNames.includes(name))
+        const failedRows = rows.filter(row => row.kind === 'failed')
+        const failedNames = [...new Set([...(report.failed ?? []), ...failedRows.map(row => row.name).filter(Boolean)])]
+        const waitingCards = (Array.isArray(report.ids) ? report.ids : room.members)
+          .filter(id => waitingForUser(room, id))
+          .map(id => rt.botOf(id)?.name)
+          .filter(Boolean)
+        // If the user cleared a completed/stopped goal before the round settled, recover it from pastGoals.
+        const goal = !Array.isArray(report.ids)
+          ? (room.goal ?? (room.pastGoals ?? []).findLast(past => (past?.endedAt ?? 0) >= report.at))
+          : undefined
+        const goalLine = goal === undefined ? ''
+          : goal.status === 'complete' && (goal.endedAt ?? 0) >= report.at
+            ? `Goal "${goal.title}" completed.\nSummary: ${goal.summary}\nEvidence: ${goal.evidence}`
+            : goal.status === 'stopped' && (goal.endedAt ?? 0) >= report.at
+              ? `Goal "${goal.title}" was stopped${goal.reason ? `: ${goal.reason}` : ''}.`
+              : goal.status === 'paused'
+                ? `Goal "${goal.title}" is paused; waiting for the user in "${room.name}".`
+                : goal.status === 'drafting' || (goal.status === 'active' && goal.idle === true)
+                  ? `Goal "${goal.title}" is waiting for input from the user in "${room.name}".`
+                  : ''
+        const pausedLine = report.paused === true || (!Array.isArray(report.ids) && hasPausedRoomWork(room.id))
+          ? `Paused in "${room.name}": members made no measurable progress on the same step; waiting for the user there.`
           : ''
-      const failedLine = failedNames.length > 0
-        ? `Could not answer because their model call failed: ${failedNames.map((name) => {
-            const row = failedRows.findLast(item => item.name === name)
-            return row ? `${name} (${failureLine({ code: row.code, status: row.status, message: row.text })})` : name
-          }).join(', ')}.`
-        : ''
-      text = [
-        goalLine,
-        lines.length > 0 ? `Replies to your post (oldest first):\n${lines.join('\n')}` : (goalLine === '' && waitingCards.length === 0 && stoppedLine === '' && pausedLine === '' ? 'Nobody replied to your post.' : ''),
-        waitingCards.length > 0 ? `Waiting for the user's answer in "${room.name}": ${waitingCards.join(', ')}.` : '',
-        pausedLine,
-        stoppedLine,
-        passed.length > 0 ? `Stayed silent: ${passed.join(', ')}.` : '',
-        failedLine,
-      ].filter(Boolean).join('\n\n') || 'Nobody replied to your post.'
+        const goalStopped = goal?.status === 'stopped' && (goal.endedAt ?? 0) >= report.at
+        const stoppedLine = report.stopped === true && !goalStopped
+          ? `Work in "${room.name}" was stopped before finishing.`
+          : report.stopped !== true && stoppedNames.length > 0
+            ? `Stopped before finishing: ${stoppedNames.join(', ')}.`
+            : ''
+        const failedLine = failedNames.length > 0
+          ? `Could not answer because their model call failed: ${failedNames.map((name) => {
+              const row = failedRows.findLast(item => item.name === name)
+              return row ? `${name} (${failureLine({ code: row.code, status: row.status, message: row.text })})` : name
+            }).join(', ')}.`
+          : ''
+        text = [
+          goalLine,
+          lines.length > 0 ? `Replies to your post (oldest first):\n${lines.join('\n')}` : (goalLine === '' && waitingCards.length === 0 && stoppedLine === '' && pausedLine === '' ? 'Nobody replied to your post.' : ''),
+          waitingCards.length > 0 ? `Waiting for the user's answer in "${room.name}": ${waitingCards.join(', ')}.` : '',
+          pausedLine,
+          stoppedLine,
+          passed.length > 0 ? `Stayed silent: ${passed.join(', ')}.` : '',
+          failedLine,
+        ].filter(Boolean).join('\n\n') || 'Nobody replied to your post.'
+      }
     }
 
     // Legacy sub-work compatibility if caller tracked `report.sub` through handoffs.js.
-    const work = report.sub === undefined ? undefined : rt.closeWork?.(report.sub, `Group "${room.name}"`, text, report.worked === true ? { worked: true } : undefined)
+    const work = report.sub === undefined
+      ? undefined
+      : typeof rt.closeWorkAsync === 'function'
+        ? await rt.closeWorkAsync(report.sub, `Group "${room.name}"`, text, report.worked === true ? { worked: true } : undefined)
+        : rt.closeWork?.(report.sub, `Group "${room.name}"`, text, report.worked === true ? { worked: true } : undefined)
+    if (!writeLease.isStillValid()) return
     const late = work === undefined && report.sub !== undefined ? rt.abandonedWork?.(report.sub) : undefined
     const rawBody = late === undefined ? text : LATE_ANSWER + text
     const long = rawBody.length > MESSAGE_INLINE_MAX ? await rt.attachLong?.(rawBody, `Group report from ${room.name}.txt`) : undefined
+    if (!writeLease.isStillValid()) return
+    if (!deleted && typeof rt.roomOf === 'function') {
+      const liveRoom = rt.roomOf(room.id)
+      if (liveRoom !== undefined && liveRoom !== room) return
+    }
     const body = long?.text ?? rawBody
     const reportKey = report.sub ?? report.id
 
@@ -731,29 +926,51 @@ export function createRoomReports(rt, deps) {
     const target = back ?? part
     // Never carry a group IM origin onto the Bot's own chat if the Bot left or the origin group was deleted.
     const replyOrigin = report.imOriginMixed === true ? { mixed: true } : report.imOrigin
-    const safeOrigin = replyOrigin !== undefined && !(report.fromRoomId !== undefined && back === undefined) ? replyOrigin : undefined
+    const orphanedFromRoom = report.fromRoomId !== undefined && back === undefined
+    const safeOrigin = replyOrigin !== undefined && !orphanedFromRoom ? replyOrigin : undefined
+
+    if (!writeLease.isStillValid()) return
+    const liveHandle = entryHandle ?? writableDb()
+    const coordDbExpected = writeLease.expectCoordDb || hasCoordDbConfigured()
+    if (coordDbExpected && liveHandle === null) return
+
+    const hasTrackedOrigin = replyOrigin !== undefined || report.proactiveOrigin === true
+    if (orphanedFromRoom && hasTrackedOrigin) {
+      patchReport(report.id, { imOrigin: null, imOriginMixed: true })
+      if (report.sub !== undefined && report.sub !== report.id) {
+        rt.rememberImReplyOrigin?.(reportKey, { mixed: true })
+        if (liveHandle !== null && typeof liveHandle.updateApiMeta === 'function') {
+          try {
+            liveHandle.updateApiMeta(reportKey, current => ({ ...current, imOrigin: null, imOriginMixed: true }))
+          } catch { /* best-effort: reportKey already tainted in transientImOrigins */ }
+        }
+      }
+    }
     if (safeOrigin !== undefined) {
       rt.rememberImReplyOrigin?.(reportKey, safeOrigin)
     }
+    const metaImOrigin = orphanedFromRoom && hasTrackedOrigin ? { mixed: true } : safeOrigin
 
     // Atomic single-settlement in SQLite: writes `inbox(kind='result')` onto the caller's work,
     // resolves `wait(kind='call')`, and enqueues `ready` in ONE transaction. `dsh-adapter.js`
     // then delivers the result via `rt.kickScheduler()` (never calling `rt.deliver` twice).
-    if (handle !== null && typeof rt.kickScheduler === 'function') {
+    if (liveHandle !== null && typeof rt.kickScheduler === 'function') {
       const outcome = deleted || report.stopped === true ? 'stopped' : 'done'
       const renderedText = `[Group chat "${room.name}" · replies to your post]\n${body}`
       const resultMeta = {
         role: 'report',
         roomId: room.id,
         replyTo: reportKey,
+        ...(report.id !== reportKey ? { reportId: report.id } : {}),
         renderedText,
         ...(target ? { sessionId: target } : {}),
         ...(long?.files ? { files: long.files } : {}),
         ...(long?.length !== undefined ? { length: long.length, ...(Number.isFinite(long?.displayLength) ? { displayLength: long.displayLength } : {}) } : {}),
-        ...(safeOrigin !== undefined ? { imOrigin: safeOrigin } : {}),
+        ...(metaImOrigin !== undefined ? { imOrigin: metaImOrigin } : {}),
         ...(work ? { work } : {}),
         source: {
           replyTo: reportKey,
+          ...(report.id !== reportKey ? { reportId: report.id } : {}),
           ...(work ? { work } : {}),
         },
       }
@@ -765,7 +982,7 @@ export function createRoomReports(rt, deps) {
       // on the terminal parent), but without the reparenting proof — no foreground row is
       // created, no copy is delivered, and no wake is scheduled for a deleted Bot.
       const revalidatedBot = rt.botOf(report.botId)
-      const settled = handle.settleWork({
+      const settled = liveHandle.settleWork({
         workId: report.workId,
         outcome,
         force: true,
@@ -797,20 +1014,20 @@ export function createRoomReports(rt, deps) {
       if (settled.alreadyTerminal) return
       const kickIds = new Set(settled.wokenParents ?? [])
       for (const call of settled.settledCalls ?? []) {
-        if (call?.parentWorkId && handle.getWork(call.parentWorkId)?.status === 'queued') {
+        if (call?.parentWorkId && liveHandle.getWork(call.parentWorkId)?.status === 'queued') {
           kickIds.add(call.parentWorkId)
         }
       }
       // Migrated legacy `state.roomReports` rows (from `importLegacyState`) have a parentWorkId
       // without a `calls` row: deliver the result directly into parent inbox so migration never drops reports.
-      if ((settled.settledCalls?.length ?? 0) === 0) {
-        const fallbackParent = resolveCallerParentWork(handle, report.botId, {
+      if (revalidatedBot !== undefined && (settled.settledCalls?.length ?? 0) === 0) {
+        const fallbackParent = resolveCallerParentWork(liveHandle, report.botId, {
           parentWorkId: report.parentWorkId,
           fromTaskId: report.fromTaskId,
           fromRoomId: report.fromRoomId,
         })
         if (fallbackParent) {
-          const recv = handle.receiveMessage({
+          const recv = liveHandle.receiveMessage({
             workId: fallbackParent.workId,
             kind: 'result',
             dedupKey: `call:${reportCallId(report.id)}:result`,
@@ -827,14 +1044,19 @@ export function createRoomReports(rt, deps) {
         }
       }
       for (const parentId of kickIds) {
+        if (!writeLease.isStillValid()) return
         await rt.kickScheduler({ workId: parentId }).catch(error => rt.warn('ds-bot: kicking scheduler for group report to %s failed: %s', report.name, error))
       }
       return
     }
 
     // Fallback path only when `dsh-adapter.js` scheduler is unavailable (e.g. isolated legacy unit test).
-    if (handle !== null) {
-      const settled = handle.settleWork({
+    // Never fall through when disposed, read-only, or when coordDb was configured/expected but became unwritable.
+    if (!writeLease.isStillValid()) return
+    if (coordDbExpected && liveHandle === null) return
+    const revalidatedFallbackBot = rt.botOf(report.botId)
+    if (liveHandle !== null) {
+      const settled = liveHandle.settleWork({
         workId: report.workId,
         outcome: deleted || report.stopped === true ? 'stopped' : 'done',
         force: true,
@@ -843,6 +1065,7 @@ export function createRoomReports(rt, deps) {
       })
       if (settled.alreadyTerminal) return
     }
+    if (revalidatedFallbackBot === undefined) return
     await rt.deliver({
       toId: report.botId,
       ...(target ? { sessionId: target } : {}),
@@ -898,7 +1121,8 @@ export function createRoomReports(rt, deps) {
   }
 
   async function settleRoomReports(roomId, { startup = false } = {}) {
-    if (writableDb() === null || isDisposed()) return
+    const writeLease = captureWriteLease()
+    if (writeLease === null || writeLease.handle === null) return
     const touchedRoomIds = new Set()
     if (roomId !== undefined) touchedRoomIds.add(roomId)
     const roomStates = new Map()
@@ -912,8 +1136,10 @@ export function createRoomReports(rt, deps) {
       }
       for (const [rId, r] of queuedRooms.entries()) {
         roomStates.set(rId, await roomAgentQueuedReports(r))
+        if (!writeLease.isStillValid()) return
       }
     }
+    if (!writeLease.isStillValid()) return
     const ready = []
     for (const report of listActiveReports(roomId)) {
       touchedRoomIds.add(report.roomId)
@@ -949,8 +1175,10 @@ export function createRoomReports(rt, deps) {
       ready.push({ room, report, deleted: false, neverStarted })
     }
     for (const item of ready) {
+      if (!writeLease.isStillValid()) return
       await deliverRoomReport(item.room, item.report, { deleted: item.deleted, neverStarted: item.neverStarted })
     }
+    if (!writeLease.isStillValid()) return
     for (const id of touchedRoomIds) clearRoomOriginIfIdle(rt.roomOf(id))
   }
 
@@ -960,9 +1188,11 @@ export function createRoomReports(rt, deps) {
     roomOrigins.delete(room.id)
     originVersions.delete(room.id)
     rt.clearRoomWebRound?.(room.id)
+    if (isDisposed() || rt.readOnly?.() !== undefined) return
     const active = listActiveReports(room.id)
     if (active.length === 0) return
     for (const report of active) {
+      if (isDisposed() || (hasCoordDbConfigured() && writableDb() === null) || rt.readOnly?.() !== undefined) return
       await deliverRoomReport(room, report, { deleted: true })
     }
   }
@@ -980,9 +1210,6 @@ export function createRoomReports(rt, deps) {
   function stopRoomReports(roomId) {
     for (const exchangeId of queuedRelays.get(roomId)?.keys() ?? []) rememberStoppedRelay(exchangeId)
     queuedRelays.delete(roomId)
-    roomOrigins.delete(roomId)
-    bumpOriginVersion(roomId)
-    rt.clearRoomWebRound?.(roomId)
     for (const report of listActiveReports(roomId)) {
       if (report.status === 'queued') {
         rememberStoppedRelay(report.id)
@@ -990,6 +1217,21 @@ export function createRoomReports(rt, deps) {
       } else if (report.stopped !== true) {
         patchReport(report.id, { stopped: true })
       }
+    }
+    const room = rt.roomOf(roomId)
+    const roomIdle = room === undefined
+      || (typeof isRoomIdle === 'function' ? isRoomIdle(room) : (!isRoomWorking(room) && rt.roomHasLiveWork?.(roomId) !== true))
+    if (roomIdle) {
+      clearRoomOriginState(roomId)
+      onRoomIdle?.(room)
+    } else {
+      // Preserve `roomWebRounds`, taint all active reports, and mark `roomOrigins` mixed
+      // while live/stopping room work or settling reports are still winding down so stale
+      // IM claims cannot hijack the room or leak into new works/approvals.
+      taintRoomReportOrigins(roomId, undefined)
+      rt.taintRoomImOrigin?.(roomId, undefined)
+      roomOrigins.set(roomId, { origin: undefined, mixed: true })
+      bumpOriginVersion(roomId)
     }
   }
 
@@ -1012,6 +1254,24 @@ export function createRoomReports(rt, deps) {
       }
     }
     void settleRoomReports(source.roomId).catch(error => rt.warn('ds-bot: settling reports after discarded relay failed: %s', error))
+  }
+
+  // Re-run settlement once after writable state adoption so any idle room report whose
+  // prior delivery bailed on room replacement or lease change is not stranded.
+  let adoptSettleScheduled = false
+  const scheduleAdoptedReportSettle = () => {
+    if (adoptSettleScheduled || isDisposed() || isLedgerDisposed() || rt.readOnly?.() !== undefined) return
+    if (typeof rt.hasLoaded === 'function' && !rt.hasLoaded()) return
+    adoptSettleScheduled = true
+    queueMicrotask(() => {
+      adoptSettleScheduled = false
+      if (isDisposed() || isLedgerDisposed() || rt.readOnly?.() !== undefined || writableDb() === null) return
+      void settleRoomReports().catch(error => rt.warn?.('ds-bot: settling reports after state adoption failed: %s', error))
+    })
+  }
+  const offAdopted = rt.onAdopted?.(scheduleAdoptedReportSettle)
+  const dispose = () => {
+    offAdopted?.()
   }
 
   Object.assign(rt, {
@@ -1055,11 +1315,15 @@ export function createRoomReports(rt, deps) {
     settleQueuedReportInRound,
     expandScopedReports,
     recordRoundOnReports,
+    hasRoomPendingWork,
     isRoomWorking,
+    clearRoomOriginState,
+    clearRoomOriginIfIdle,
     settleRoomReports,
     forgetRoomReports,
     forgetBotRoomReports,
     stopRoomReports,
     deliverRoomReport,
+    dispose,
   }
 }

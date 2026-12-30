@@ -88,7 +88,10 @@ test('readFileWithinRoot never serves a partial read of a concurrently truncated
   }
   const root = fixture(t, 'truncate')
   const target = join(root, 'shrinking.bin')
+  // Large enough that Node's multi-chunk read crosses several loop turns,
+  // giving the in-place truncate a real window to land mid-read.
   const original = Buffer.alloc(8 * 1024 * 1024, 'x')
+  const truncatedBuf = original.subarray(0, 3)
 
   // Truncate in place at staggered moments around the open/read window. Any
   // linearization is legitimate: the full content (truncation after the read),
@@ -99,19 +102,20 @@ test('readFileWithinRoot never serves a partial read of a concurrently truncated
   // window exercise the fix; rounds that miss it still assert the invariant.
   for (let round = 0; round < 40; round += 1) {
     writeFileSync(target, original)
-    const truncated = original.subarray(0, 3).toString()
     const attempt = readFileWithinRoot(root, target, 16 * 1024 * 1024).then(
-      bytes => bytes.toString(),
-      error => error?.safeFileReason,
+      bytes => ({ ok: true, bytes }),
+      error => ({ ok: false, reason: error?.safeFileReason }),
     )
     for (let beat = 0; beat < round % 4; beat += 1) await new Promise(resolve => setImmediate(resolve))
     truncateSync(target, 3)
     const outcome = await attempt
-    if (outcome !== 'changed') {
+    if (outcome.ok) {
       assert.ok(
-        outcome === original.toString() || outcome === truncated,
-        `partial read of ${outcome.length} bytes served for a concurrently truncated file`,
+        outcome.bytes.equals(original) || outcome.bytes.equals(truncatedBuf),
+        `partial read of ${outcome.bytes.length} bytes served for a concurrently truncated file`,
       )
+    } else {
+      assert.equal(outcome.reason, 'changed')
     }
   }
 

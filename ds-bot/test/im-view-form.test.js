@@ -12,7 +12,8 @@ const calculator = { type: 'stack', children: [
 
 test('token forms render types, defaults, bounds and an answer example', () => {
   const text = imViewFormText(calculator, 'V3')
-  for (const part of ['Card V3', 'Submit', 'number', 'slider', 'min 1', 'max 10', 'default 2', '1=Fast; 2=Safe', 'Reply example: !card V3\\n1: 2', 'mention the Bot before !card']) assert.ok(text.includes(part), part)
+  for (const part of ['Card V3', 'Submit', 'number', 'slider', 'min 1', 'max 10', 'default 2', '1=Fast; 2=Safe', 'Reply example: !card V3\n1: 2', 'mention the Bot before !card']) assert.ok(text.includes(part), part)
+  assert.ok(!text.includes('\\n means a new line'))
   assert.ok(!text.includes('1. Submit'))
 })
 
@@ -66,4 +67,44 @@ test('several actions require an explicit action and disallow fields from anothe
   assert.ok(parseImViewForm(view, 'cancel').error)
   assert.ok(parseImViewForm(view, '1\n2: wrong').error)
   assert.deepEqual(parseImViewForm(view, '2 cancel').values, { canceled: true })
+})
+
+test('options nodes with allowCustom accept option numbers, exact labels, and custom text', () => {
+  const single = { type: 'options', id: 'route', allowCustom: true, options: [{ label: 'Fast' }, { label: 'Safe' }] }
+  const singleText = imViewFormText(single, 'V5')
+  assert.match(singleText, /enter custom text/)
+  assert.match(singleText, /Reply example: !card V5 1/)
+  assert.deepEqual(parseImViewForm(single, '1').values, { selected: ['Fast'] })
+  assert.deepEqual(parseImViewForm(single, 'Safe').values, { selected: ['Safe'] })
+  assert.deepEqual(parseImViewForm(single, 'Blue green deploy').values, { selected: ['Blue green deploy'] })
+  assert.equal(parseImViewForm(single, 'Blue green deploy').label, 'Blue green deploy')
+  assert.ok(parseImViewForm(single, '').error)
+
+  const multi = { type: 'options', id: 'tags', multi: true, allowCustom: true, options: [{ label: 'Web' }, { label: 'iOS' }] }
+  assert.match(imViewFormText(multi, 'V6'), /select at least 1, or enter custom text/)
+  assert.deepEqual(parseImViewForm(multi, '1 2').values, { selected: ['Web', 'iOS'] })
+  assert.deepEqual(parseImViewForm(multi, '1, Desktop app').values, { selected: ['Web', 'Desktop app'] })
+  assert.deepEqual(parseImViewForm(multi, 'Custom platform only').values, { selected: ['Custom platform only'] })
+  assert.ok(parseImViewForm(multi, 'Custom one, Custom two').error)
+  assert.ok(parseImViewForm(multi, '').error)
+
+  // Custom text starting with 'cancel' on allowCustom options cards is accepted, not rejected as form cancel.
+  assert.deepEqual(parseImViewForm(single, 'cancel').values, { selected: ['cancel'] })
+  assert.deepEqual(parseImViewForm(single, 'cancel deployment').values, { selected: ['cancel deployment'] })
+  const multiAction = {
+    type: 'stack',
+    children: [
+      { type: 'options', id: 'route', allowCustom: true, options: [{ label: 'Fast' }] },
+      { type: 'form', id: 'f1', fields: [{ id: 'a', label: 'A' }], cancelLabel: 'Cancel' },
+    ],
+  }
+  assert.deepEqual(parseImViewForm(multiAction, '1 cancel').values, { selected: ['cancel'] })
+  assert.deepEqual(parseImViewForm(multiAction, '1 cancel deployment').values, { selected: ['cancel deployment'] })
+  assert.deepEqual(parseImViewForm(multiAction, '2 cancel').values, { canceled: true })
+
+  // Displayed 1-based option indices win over numeric option labels (e.g. 1=2; 2=Other -> '2' picks 'Other').
+  const numericLabels = { type: 'options', id: 'num', allowCustom: true, options: [{ label: '2' }, { label: 'Other' }] }
+  assert.deepEqual(parseImViewForm(numericLabels, '2').values, { selected: ['Other'] })
+  const numericMulti = { type: 'options', id: 'numm', multi: true, allowCustom: true, options: [{ label: '2' }, { label: 'Other' }] }
+  assert.deepEqual(parseImViewForm(numericMulti, '2').values, { selected: ['Other'] })
 })

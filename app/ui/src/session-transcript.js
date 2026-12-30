@@ -5,10 +5,11 @@
 // compaction checkpoints, Bot/schedule events, and failed turns.
 import { PartialArguments } from '@deepseek-ai/dsh-util-values'
 import { t } from '../../../ds-bot/src/client/i18n.js'
-import { compactSessionRows, transcriptOf, writingBlocks } from '../../../ds-bot/src/client/session-log.js'
-import { contentText, isHiddenTurn, isScheduleChangeText, reminderPrompts, stripToolCallTags } from '../../../ds-bot/src/client/text.js'
-export { compactSessionRows }
+import { compactSessionRows, transcriptOf, visibleTurnTailSet, writingBlocks } from '../../../ds-bot/src/client/session-log.js'
+import { contentText, isHiddenTurn, isScheduleChangeText, isWorkerResultSource, reminderPrompts, SELF_START_ROLES, stripToolCallTags } from '../../../ds-bot/src/client/text.js'
+export { compactSessionRows, visibleTurnTailSet }
 import { turnActivity, turnReasoning } from '../../../ds-bot/src/client/turn-reasoning.js'
+import { closedOutcome } from '../../../ds-bot/src/shared/closed-cards.js'
 import { contentParts, viaOf } from '../../../ds-bot/src/client/user-message.js'
 
 const ACTIVITY_PREFIX = '▸ '
@@ -21,7 +22,7 @@ const EMPTY_ARRAY = Object.freeze([])
 const PASS_RE = /^[[【]\s*pass\s*[\]】]$/i
 const PASS_STREAM_RE = /^[[【]\s*(?:p(?:a(?:s(?:s\s*[\]】]?)?)?)?)?$/i
 const SILENT_RE = /^(?:[[【(（]\s*(?:pass|silen(?:t|ce)|no\s*reply|nothing\s+to\s+report|done|noop|静默|收工|完毕?|无需?回复|略|跳过|待命)\s*[.。!！]*\s*[\]】)）]|pass\s*[.。!！]?)$/i
-const BOT_ROLE_RE = /^(?:(?:task-)?report|reply|ask_back|answer|request)$/
+const BOT_ROLE_RE = /^(?:(?:task-)?report|reply|ask_back|answer|request|own-time|come-back)$/
 const hideText = (s, b) => PASS_RE.test(s) || (b && SILENT_RE.test(s))
 const chunkOpen = (c) => { const t = (c?.chunk ?? c)?.type; return t === 'text-delta' || t === 'text-chunks' || t === 'block-start' ? 1 : t === 'block-end' || t === 'finish' ? 0 : -1 }
 const isTextChunkOpen = (w) => {
@@ -252,10 +253,11 @@ function classifyUserMessage(event, { turn, roster, sessionId, classic = false }
   if (source.kind === 'bot') {
     if (source.handoff === true) return { kind: 'part-start', key: `part:${event.seq}`, seq: event.seq, time: event.time, turn }
     if (source.role === 'update') return { kind: 'event', key: `ev:${event.seq}`, seq: event.seq, time: event.time, turn, eventKind: 'update' }
-    if (HIDDEN_BOT_ROLES.has(source.role) || source.deferred === true || source.silent === true || source.role === 'note' || source.role === 'cancelled') return null
+    if (HIDDEN_BOT_ROLES.has(source.role) || source.deferred === true || source.silent === true || source.role === 'note' || source.role === 'cancelled' || isWorkerResultSource(source)) return null
     if (source.role === 'resume' || source.resumed === true) return { kind: 'event', key: `ev:${event.seq}`, seq: event.seq, time: event.time, turn, eventKind: 'resume' }
     if (source.role === 'retry' || source.retried === true) return { kind: 'event', key: `ev:${event.seq}`, seq: event.seq, time: event.time, turn, eventKind: 'retry' }
     if (source.role === 'continue') return { kind: 'event', key: `ev:${event.seq}`, seq: event.seq, time: event.time, turn, eventKind: 'continue' }
+    if (SELF_START_ROLES.has(source.role)) return { kind: 'event', key: `ev:${event.seq}`, seq: event.seq, time: event.time, turn, eventKind: source.role, text: source.note }
     if (source.role === 'report') return { kind: 'event', key: `ev:${event.seq}`, seq: event.seq, time: event.time, turn, eventKind: 'report', roomId: source.roomId }
     if (
       source.role === 'request'
@@ -339,6 +341,16 @@ function turnEndFailure(reason) {
   return undefined
 }
 
+// Some models use the same short call ids again and again. A call from another turn, or a settled
+// one from another step, is an earlier one, so a new call with its id gets a row of its own. The
+// id goes to the new call: a form that waits, a request or an approval is looked up by it. The
+// earlier one takes an id with its turn and step, and keeps what the model sent as `modelCallId`.
+const isEarlierCall = (handle, { turn, step }) => (
+  Number.isInteger(turn) && Number.isInteger(step) && Number.isInteger(handle.turn)
+    && (handle.turn !== turn || (handle.phase === 'result' && handle.step !== step))
+)
+const repeatedCallKey = ({ callId, turn, step }) => `call:${callId}@${turn}.${step}`
+
 function toResultBlock(prev, { seq, time, turn, step, content, isError, meta, error }) {
   const name = prev.name ?? ''
   const argsRaw = prev.argsRaw ?? ''
@@ -350,6 +362,8 @@ function toResultBlock(prev, { seq, time, turn, step, content, isError, meta, er
     turn: turn ?? prev.turn,
     step: step ?? prev.step,
     callId: prev.callId,
+    ...(prev.callSeq !== undefined ? { callSeq: prev.callSeq } : {}),
+    ...(prev.modelCallId ? { modelCallId: prev.modelCallId } : {}),
     ...(prev.parentCallId ? { parentCallId: prev.parentCallId } : {}),
     ...(prev.rootCallId ? { rootCallId: prev.rootCallId } : {}),
     name,
@@ -653,7 +667,7 @@ function apiTokensKey(tokens) {
 
 function committedRosterVersion(roster, sessionId, classic = false) {
   const sid = sessionId ?? ''
-  return `${sid}\u0001${classic ? '1' : '0'}\u0001${stableValueKey(sid ? roster?.exchangeTurns?.[sid] : undefined)}\u0001${stableValueKey(sid ? roster?.closedCards?.[sid] : undefined)}\u0001${stableValueKey(sid ? roster?.apiVia?.[sid] : undefined)}\u0001${stableValueKey(sid ? roster?.imVia?.[sid] : undefined)}\u0001${apiTokensKey(roster?.api?.tokens)}`
+  return `${sid}\u0001${classic ? '1' : '0'}\u0001${stableValueKey(sid ? roster?.exchangeTurns?.[sid] : undefined)}\u0001${stableValueKey(sid ? roster?.closedCards?.[sid] : undefined)}\u0001${stableValueKey(sid ? roster?.closedCardSeqs?.[sid] : undefined)}\u0001${stableValueKey(sid ? roster?.apiVia?.[sid] : undefined)}\u0001${stableValueKey(sid ? roster?.imVia?.[sid] : undefined)}\u0001${apiTokensKey(roster?.api?.tokens)}`
 }
 
 function committedRowsOf(events, roster, sessionId, classic = false) {
@@ -687,6 +701,7 @@ function buildCommittedRows(events, roster, sessionId, classic = false) {
   // Maps every callId / subCallId to its handle so upgrades (preparing -> start -> result)
   // and PTC nested dispatches update the exact ToolCallBlock in place without wrapper drift.
   const callsById = new Map()
+  const releasedIds = new Set()
   const retriesById = new Map()
   const turnStarts = new Map()
   const turnReasoningTotals = new Map()
@@ -726,10 +741,20 @@ function buildCommittedRows(events, roster, sessionId, classic = false) {
     }
   }
 
+  const releaseCallId = (handle) => {
+    const { block } = handle
+    // A result whose call is before the loaded window has no step.
+    const callId = `${block.callId}@${handle.turn}.${handle.step ?? `r${block.seq}`}`
+    callsById.delete(block.callId)
+    releasedIds.add(block.callId)
+    handle.update({ ...block, callId, modelCallId: block.callId })
+    if (handle.row !== null) handle.row.callId = callId
+  }
+
   const addTopTool = (block, { seq, time, turn, step }) => {
     const row = {
       kind: 'tool',
-      key: `call:${block.callId}`,
+      key: releasedIds.has(block.callId) ? repeatedCallKey({ callId: block.callId, turn, step: step ?? `r${seq}` }) : `call:${block.callId}`,
       seq,
       time,
       turn,
@@ -808,12 +833,11 @@ function buildCommittedRows(events, roster, sessionId, classic = false) {
     }
   }
 
-  const closedCards = sessionId ? roster?.closedCards?.[sessionId] : undefined
   // Hidden Bot-to-Bot turns keep their own calls out of the chat, except a question or
   // view card closed into `closedCards` (dismissed, answered by message, or superseded),
   // matching plugin-mode `ToolCell` and earlier-part pagination (#2242).
-  const isClosedCard = (name, callId) => (name === 'ask_user' || name === 'show_view')
-    && typeof callId === 'string' && callId !== '' && closedCards?.[callId] !== undefined
+  const isClosedCard = (name, callId, { callSeq, callTime }) => (name === 'ask_user' || name === 'show_view')
+    && closedOutcome(roster, sessionId, { callId, callSeq, callTime }) !== undefined
 
   for (const item of items) {
     if (item.kind === 'compaction') {
@@ -1062,6 +1086,8 @@ function buildCommittedRows(events, roster, sessionId, classic = false) {
         }
       }
       const row = classifyUserMessage(item, { turn, roster, sessionId, classic })
+      // Work the Bot took up by itself and found nothing in leaves no line either.
+      if (row !== null && SELF_START_ROLES.has(item.data?.source?.role) && hidden(turn, item)) continue
       if (row !== null) {
         if (row.kind === 'user') {
           if (row.domKey !== undefined) {
@@ -1154,7 +1180,11 @@ function buildCommittedRows(events, roster, sessionId, classic = false) {
         if (block?.type !== 'tool-call') continue
         const callId = block.id || `msg-${item.seq}-${callIdx}`
         callIdx += 1
-        if (callsById.has(callId)) continue
+        const known = callsById.get(callId)
+        if (known !== undefined) {
+          if (!isEarlierCall(known, { turn, step })) continue
+          releaseCallId(known)
+        }
         const name = typeof block.name === 'string' ? block.name : ''
         const argsRaw = stringifyArgs(block.arguments)
         addTopTool({
@@ -1178,12 +1208,17 @@ function buildCommittedRows(events, roster, sessionId, classic = false) {
       const step = item.data?.step ?? currentStep
       const callId = item.data?.callId ?? `call-${item.seq}`
       const name = typeof item.data?.name === 'string' ? item.data.name : ''
-      if (hidden(turn, item) && !isClosedCard(name, callId)) continue
+      // A hidden call takes its id too, or the earlier row would draw what it asks.
+      const known = callsById.get(callId)
+      const earlier = known !== undefined && isEarlierCall(known, { turn, step })
+      if (earlier) releaseCallId(known)
+      const existing = earlier ? undefined : known
+      if (hidden(turn, item) && !isClosedCard(name, callId, { callSeq: item.seq, callTime: item.time })) continue
       const argsRaw = stringifyArgs(item.data?.arguments)
-      const existing = callsById.get(callId)
       const block = {
         phase: 'start',
         seq: item.seq,
+        callSeq: item.seq,
         time: item.time,
         turn,
         step,
@@ -1254,7 +1289,13 @@ function buildCommittedRows(events, roster, sessionId, classic = false) {
       const parentHandle = parentCallId ? callsById.get(parentCallId) : undefined
       const effectiveTurn = parentHandle?.turn ?? turn
       const effectiveStep = parentHandle?.step ?? step
-      if (hidden(effectiveTurn, item) && !isClosedCard(name, subCallId)) continue
+      // Scripts number their calls from one, so two scripts with one call id share these ids too.
+      // Within one script an id comes once. A script before the loaded window has no parent here.
+      const known = callsById.get(subCallId)
+      const earlier = known !== undefined && (known.parent !== parentHandle || (parentHandle === undefined && known.phase === 'result'))
+      if (earlier) releaseCallId(known)
+      const existing = earlier ? undefined : known
+      if (hidden(effectiveTurn, item) && !isClosedCard(name, subCallId, { callTime: item.time })) continue
       const block = {
         phase: 'start',
         seq: item.seq,
@@ -1269,7 +1310,6 @@ function buildCommittedRows(events, roster, sessionId, classic = false) {
         args: makeToolArgs(data.arguments, { sealed: true }),
         subCalls: [],
       }
-      const existing = callsById.get(subCallId)
       if (existing !== undefined) existing.update(block)
       else if (parentHandle !== undefined) addChildTool(parentHandle, block, { turn: effectiveTurn, step: effectiveStep })
       else addTopTool(block, { seq: item.seq, time: item.time, turn: effectiveTurn, step: effectiveStep })
@@ -1286,7 +1326,7 @@ function buildCommittedRows(events, roster, sessionId, classic = false) {
       const effectiveTurn = existing?.turn ?? parentHandle?.turn ?? currentTurn
       const effectiveStep = existing?.step ?? parentHandle?.step ?? currentStep
       const name = typeof data.name === 'string' ? data.name : (existing?.block?.name ?? '')
-      if (hidden(effectiveTurn, item) && existing === undefined && !isClosedCard(name, subCallId)) continue
+      if (hidden(effectiveTurn, item) && existing === undefined && !isClosedCard(name, subCallId, {})) continue
       const argsRaw = data.arguments !== undefined ? stringifyArgs(data.arguments) : (existing?.block?.argsRaw ?? '')
       const content = Array.isArray(data.content) ? data.content : []
       const isError = data.isError === true
@@ -1365,7 +1405,7 @@ function buildCommittedRows(events, roster, sessionId, classic = false) {
     }
   }
 
-  return { rows, callsById, turnReasoningTotals, turnAssistantSteps, bareHandoffTurns, userInputTurns: bareHandoffState.userTurns, botTurns, openTurn: bareHandoffState.openTurn, seenUserDomKeys }
+  return { rows, callsById, releasedIds, turnReasoningTotals, turnAssistantSteps, bareHandoffTurns, userInputTurns: bareHandoffState.userTurns, botTurns, openTurn: bareHandoffState.openTurn, seenUserDomKeys }
 }
 
 // Live in-progress reply rows from DSH's BlockAssembler, rebuilt per stream chunk. They
@@ -1454,13 +1494,16 @@ function writingRows(log, committed, roster, sessionId, classic = false) {
     if (block?.type !== 'tool-call') continue
     const callId = block.id || `writing-${attemptId}-${toolIdx}`
     toolIdx += 1
-    if (taken.has(callId) || committed.callsById.has(callId)) continue
+    const known = committed.callsById.get(callId)
+    const repeated = known !== undefined && isEarlierCall(known, { turn: writingTurn, step: writingStep })
+    if (taken.has(callId) || (known !== undefined && !repeated)) continue
+    const reused = repeated || committed.releasedIds?.has(callId)
     taken.add(callId)
     const name = typeof block.name === 'string' ? block.name : ''
     const argsRaw = stringifyArgs(block.arguments)
     rows.push({
       kind: 'tool',
-      key: `call:${callId}`,
+      key: reused && Number.isInteger(writingTurn) && Number.isInteger(writingStep) ? repeatedCallKey({ callId, turn: writingTurn, step: writingStep }) : `call:${callId}`,
       seq: null,
       time: null,
       turn: writingTurn,
@@ -1794,156 +1837,4 @@ export function buildSessionRows(log, { roster, sessionId, classic = false } = {
   if (pendingInbox.length === 0) return [...committed, ...live]
   if (live.length === 0) return [...committed, ...pendingInbox]
   return [...committed, ...live, ...pendingInbox]
-}
-
-const PROCESS_STEP_KINDS = new Set(['tool', 'assistant', 'context'])
-
-function isClosingAnswerRow(row) {
-  return row?.kind === 'assistant' && ((row.texts?.length ?? 0) > 0 || (row.images?.length ?? 0) > 0)
-}
-
-/**
- * Groups settled/live Classic-mode rows per turn so intermediate steps (tool calls,
- * pre-answer assistant/reasoning rows, and turn-scoped context injections) fold behind
- * a collapsible `TurnProcessBar` while keeping user messages, the closing final answer,
- * deliverables, changes, and errors outside — matching official DSH's Turn folding.
- */
-export function groupClassicTurnRows(rows) {
-  if (!Array.isArray(rows) || rows.length === 0) return []
-
-  // Collect per-turn metadata (closed tail, errors, input boundaries, last tool / closing answer positions).
-  const turnMeta = new Map()
-  for (let i = 0; i < rows.length; i += 1) {
-    const row = rows[i]
-    if (!Number.isInteger(row?.turn)) continue
-    let info = turnMeta.get(row.turn)
-    if (!info) {
-      info = {
-        turn: row.turn,
-        tail: null,
-        hasError: false,
-        failed: false,
-        stopped: false,
-        firstProcessEvidenceIdx: -1,
-        openingInputIdx: -1,
-        hasInterleavedInput: false,
-        lastToolIdx: -1,
-        closingAnswerIdx: -1,
-        minTime: Infinity,
-        maxTime: -Infinity,
-      }
-      turnMeta.set(row.turn, info)
-    }
-    const startTs = Number.isFinite(row.block?.callTime) ? row.block.callTime : row.time
-    if (Number.isFinite(startTs) && startTs < info.minTime) info.minTime = startTs
-    if (Number.isFinite(row.time) && row.time > info.maxTime) info.maxTime = row.time
-    if (row.kind === 'turn-tail') {
-      info.tail = row
-      if (row.turnInfo?.failed === true) { info.hasError = true; info.failed = true }
-      if (row.turnInfo?.aborted === true) { info.hasError = true; info.stopped = true }
-      if (Number.isFinite(row.turnInfo?.start?.time) && row.turnInfo.start.time < info.minTime) {
-        info.minTime = row.turnInfo.start.time
-      }
-      if (Number.isFinite(row.turnInfo?.end?.time) && row.turnInfo.end.time > info.maxTime) {
-        info.maxTime = row.turnInfo.end.time
-      }
-    } else if (row.kind === 'turn-error') {
-      info.hasError = true
-      info.failed = true
-    } else if (row.kind === 'user' || row.kind === 'turn-trigger') {
-      if (info.firstProcessEvidenceIdx === -1) info.openingInputIdx = i
-      else info.hasInterleavedInput = true
-    } else if (row.kind === 'tool') {
-      if (info.firstProcessEvidenceIdx === -1) info.firstProcessEvidenceIdx = i
-      info.lastToolIdx = i
-      if (row.block?.error?.code === 'interrupted') { info.hasError = true; info.stopped = true }
-    } else if (row.kind === 'assistant') {
-      if (info.firstProcessEvidenceIdx === -1) info.firstProcessEvidenceIdx = i
-      if (isClosingAnswerRow(row)) info.closingAnswerIdx = i
-    }
-  }
-
-  // Decide which rows belong to each turn's collapsible process group.
-  const processIndicesByTurn = new Map()
-  for (let i = 0; i < rows.length; i += 1) {
-    const row = rows[i]
-    if (!Number.isInteger(row?.turn) || !PROCESS_STEP_KINDS.has(row.kind)) continue
-    const info = turnMeta.get(row.turn)
-    if (!info || info.hasInterleavedInput) continue
-    // Keep the closing final answer outside the process bar when it follows all tool calls.
-    const hasClosingAnswer = info.closingAnswerIdx > info.lastToolIdx
-    if (hasClosingAnswer && i === info.closingAnswerIdx) continue
-    // Context injections arriving after the closing answer stay outside the folded process.
-    if (row.kind === 'context' && hasClosingAnswer && i > info.closingAnswerIdx) continue
-    let list = processIndicesByTurn.get(row.turn)
-    if (!list) {
-      list = []
-      processIndicesByTurn.set(row.turn, list)
-    }
-    list.push(i)
-  }
-
-  const emittedTurnGroups = new Set()
-  const groupedIndices = new Set()
-  const groupAtFirstIndex = new Map()
-  const groupAfterIndex = new Map()
-  for (const [turn, indices] of processIndicesByTurn) {
-    if (indices.length === 0) continue
-    const info = turnMeta.get(turn)
-    const groupRows = indices.map(idx => rows[idx])
-    const toolCount = groupRows.filter(r => r.kind === 'tool').length
-    const nonContextCount = groupRows.filter(r => r.kind !== 'context').length
-    const contextCount = groupRows.length - nonContextCount
-    const hasClosingAnswer = info.closingAnswerIdx > info.lastToolIdx
-    // Skip wrapping a turn with zero tool calls and no closing answer (e.g. a lone streaming/thinking reply or standalone context).
-    if (toolCount === 0 && !hasClosingAnswer) continue
-    const running = info.tail === null
-    const errored = info.hasError
-    const tailStart = info.tail?.turnInfo?.start?.time
-    const tailEnd = info.tail?.turnInfo?.end?.time
-    const durationMs = Number.isFinite(tailStart) && Number.isFinite(tailEnd)
-      ? Math.max(0, tailEnd - tailStart)
-      : (Number.isFinite(info.minTime) && Number.isFinite(info.maxTime) && info.maxTime >= info.minTime
-        ? info.maxTime - info.minTime
-        : undefined)
-    for (const idx of indices) groupedIndices.add(idx)
-    const group = {
-      kind: 'turn-process',
-      key: `turn-process:${turn}`,
-      turn,
-      rows: groupRows,
-      running,
-      errored,
-      failed: info.failed,
-      stopped: info.stopped,
-      toolCount,
-      stepCount: nonContextCount,
-      contextCount,
-      durationMs,
-    }
-    // Always keep opening user/trigger inputs above the Turn process control (official DSH order).
-    if (info.openingInputIdx !== -1 && indices[0] < info.openingInputIdx) {
-      groupAfterIndex.set(info.openingInputIdx, group)
-    } else {
-      groupAtFirstIndex.set(indices[0], group)
-    }
-  }
-
-  const out = []
-  for (let i = 0; i < rows.length; i += 1) {
-    const group = groupAtFirstIndex.get(i)
-    if (group && !emittedTurnGroups.has(group.turn)) {
-      emittedTurnGroups.add(group.turn)
-      out.push(group)
-      continue
-    }
-    if (groupedIndices.has(i)) continue
-    out.push({ kind: 'row', row: rows[i] })
-    const trailingGroup = groupAfterIndex.get(i)
-    if (trailingGroup && !emittedTurnGroups.has(trailingGroup.turn)) {
-      emittedTurnGroups.add(trailingGroup.turn)
-      out.push(trailingGroup)
-    }
-  }
-  return out
 }

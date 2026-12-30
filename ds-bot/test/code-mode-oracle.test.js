@@ -91,6 +91,83 @@ describe('code-mode dynamic taint-tracking dry-run oracle', () => {
     pool.dispose()
   })
 
+  it('ranks searchTools() like the real run, so it checks the tool the script will call', async () => {
+    const named = (name, namespace, description) => ({ name, path: name, namespace, description })
+    const catalog = [
+      named('add_reaction', 'chat', 'React to an issue or a message'),
+      named('create_page', 'notes', 'Create a page'),
+      named('issue_create', 'tracker', 'Open a ticket'),
+    ]
+    const bindings = catalog.map(({ name }) => ({ path: [name], toolName: name, dotPath: name }))
+    for (const query of ['create issue', 'issue', 'page', 'open a ticket', '']) {
+      const code = `const { matches } = searchTools(${JSON.stringify(query)})\nawait tools[matches[0].path]({})`
+      const called = []
+      const live = await pool.run({ code, bindings, catalog, onToolCall: async ({ toolName }) => { called.push(toolName); return { value: null } } }).result
+      assert.equal(live.status, 'completed', JSON.stringify(live.error))
+      const dry = await dryRunScript({ workerPool: pool, code, bindings, catalog, toolSchemas: new Map() })
+      assert.deepEqual(dry.calls.map(call => call.toolName), called, `query "${query}"`)
+    }
+  })
+
+  it('knows the saved store keys until the script changes the store itself', async () => {
+    const bindings = [{ path: ['read'], toolName: 'read', dotPath: 'read' }]
+    const toolSchemas = new Map([['read', { type: 'object', properties: { file_path: { type: 'string' } }, required: ['file_path'] }]])
+    const dry = (code, storeKeysMeta) => dryRunScript({ workerPool: pool, code, bindings, toolSchemas, ...(storeKeysMeta ? { storeKeysMeta } : {}) })
+    const saved = [{ key: 'a', bytes: 1, desc: '' }]
+    const wrongWhenEmpty = 'if (storeKeys().length === 0) await tools.read({ file_path: 1 })'
+    assert.equal((await dry(wrongWhenEmpty, [])).ok, false, 'an empty store is known to be empty')
+    assert.equal((await dry(wrongWhenEmpty, saved)).ok, true)
+    // By the time the real run lists it the key exists, so the call must not be refused.
+    const listsItsOwn = 'store("b", 1); await tools.read({ file_path: storeKeys().find(item => item.key === "b")?.key })'
+    assert.equal((await dry(listsItsOwn, [])).ok, true)
+    assert.equal((await dry(listsItsOwn, saved)).ok, true)
+    assert.equal((await dry('await tools.read({ file_path: storeKeys()[0]?.key })')).ok, true, 'without the list nothing is claimed')
+  })
+
+  it('answers tool_search() inside a script, in the real run and the dry run alike', async () => {
+    const catalog = [
+      { name: 'mcp__github__get_issue', path: 'mcp.github.get_issue', namespace: 'mcp.github', description: 'Get an issue' },
+      { name: 'mcp__github__list_issues', path: 'mcp.github.list_issues', namespace: 'mcp.github', description: 'List issues' },
+      { name: 'read', path: 'read', namespace: 'core', description: 'Read a file' },
+    ]
+    const toolDocs = { mcp__github__get_issue: 'DOC get', mcp__github__list_issues: 'DOC list', read: 'DOC read' }
+    const bindings = [{ path: ['echo'], toolName: 'echo', dotPath: 'echo' }]
+    const ask = async (input) => {
+      const code = `await tools.echo({ doc: await tool_search(${JSON.stringify(input)}) })`
+      const real = []
+      const live = await pool.run({ code, bindings, catalog, toolDocs, onToolCall: async ({ input: sent }) => { real.push(sent); return null } }).result
+      assert.equal(live.status, 'completed', JSON.stringify(live.error))
+      const dry = await dryRunScript({ workerPool: pool, code, bindings, catalog, toolDocs, toolSchemas: new Map() })
+      assert.deepEqual(dry.calls.map(call => call.input.value), real)
+      return real[0].doc
+    }
+    const both = await ask({ query: 'issue', namespace: 'mcp.github' })
+    assert.match(both, /^Found 2 of 2 matching tool\(s\) \(ready to call in this script\):\n- mcp\.github\./)
+    assert.ok(both.includes('DOC get') && both.includes('DOC list') && !both.includes('DOC read'))
+    assert.match(await ask('list_issues'), /- mcp\.github\.list_issues \(mcp__github__list_issues\): List issues[\s\S]*DOC list/)
+    assert.doesNotMatch(await ask({ query: 'issue', unlock: false }), /DOC/)
+    assert.match(await ask({ query: 'issue', limit: 1 }), /^Found 1 of 2 /)
+    assert.match(await ask({ query: 'issue', limit: 0 }), /^Found 1 of 2 /, 'the same bounds as at top level')
+    assert.equal(await ask({ query: 'zebra' }), 'No tools matched "zebra". Available namespaces: core, mcp.github.')
+  })
+
+  it('describes tools by path, namespace and closest match like the real run', async () => {
+    const catalog = [
+      { name: 'mcp__github__list_issues', path: 'mcp.github.list_issues', namespace: 'mcp.github', description: 'List issues' },
+      { name: 'read', path: 'read', namespace: 'core', description: 'Read a file' },
+    ]
+    const toolDocs = { mcp__github__list_issues: 'DOC issues', read: 'DOC read' }
+    const bindings = [{ path: ['echo'], toolName: 'echo', dotPath: 'echo' }]
+    for (const selector of ['mcp.github.list_issues', 'MCP__github__list_issues', 'mcp.github', 'mcp', 'issues', ['read', 'nothing']]) {
+      const code = `await tools.echo({ doc: describeTool(${JSON.stringify(selector)}) })`
+      const real = []
+      await pool.run({ code, bindings, catalog, toolDocs, onToolCall: async ({ input }) => { real.push(input); return null } }).result
+      const dry = await dryRunScript({ workerPool: pool, code, bindings, catalog, toolDocs, toolSchemas: new Map() })
+      assert.equal(real.length, 1)
+      assert.deepEqual(dry.calls.map(call => call.input.value), real, `selector ${selector}`)
+    }
+  })
+
   it('exports TAINT_SENTINEL and catches computed untainted schema errors before execution', async () => {
     assert.equal(TAINT_SENTINEL, '\u0000__DS_TAINT__\u0000')
 
@@ -452,9 +529,387 @@ describe('code-mode dynamic taint-tracking dry-run oracle', () => {
     assert.equal(lineNumBad.ok, false)
     assert.match(lineNumBad.message, /tools\.read property "lineNumbers" expects boolean, got integer/)
   })
+
+  it('terminates cleanly on cyclic allOf tool schemas', async () => {
+    const refCyclicSchema = {
+      $defs: {
+        Node: {
+          type: 'object',
+          properties: {
+            id: { type: 'string' },
+            count: { type: 'integer' },
+          },
+          required: ['id'],
+          additionalProperties: false,
+          allOf: [{ $ref: '#/$defs/Node' }],
+        },
+      },
+      $ref: '#/$defs/Node',
+    }
+    const directCyclicSchema = {
+      type: 'object',
+      properties: { label: { type: 'string' } },
+      required: ['label'],
+      additionalProperties: false,
+      allOf: [],
+    }
+    directCyclicSchema.allOf.push(directCyclicSchema)
+
+    const cyclicBindings = [
+      { path: ['cyclic_ref'], toolName: 'cyclic_ref', dotPath: 'cyclic_ref' },
+      { path: ['cyclic_direct'], toolName: 'cyclic_direct', dotPath: 'cyclic_direct' },
+    ]
+    const cyclicSchemas = new Map([
+      ['cyclic_ref', refCyclicSchema],
+      ['cyclic_direct', directCyclicSchema],
+    ])
+
+    const okRes = await dryRunScript({
+      workerPool: pool,
+      code: `
+        const id = 'n' + '1'
+        await tools.cyclic_ref({ id, count: 2 + 1 })
+        await tools.cyclic_direct({ label: 'ok' })
+      `,
+      bindings: cyclicBindings,
+      toolSchemas: cyclicSchemas,
+    })
+    assert.equal(okRes.ok, true, okRes.message)
+    assert.equal(okRes.errors.length, 0)
+
+    const badRes = await dryRunScript({
+      workerPool: pool,
+      code: `
+        await tools.cyclic_ref({ count: 'three' })
+        await tools.cyclic_direct({ extra: 1 })
+      `,
+      bindings: cyclicBindings,
+      toolSchemas: cyclicSchemas,
+    })
+    assert.equal(badRes.ok, false)
+    assert.match(badRes.message, /missing required property "id"/)
+    assert.match(badRes.message, /property "count" expects integer, got string/)
+    assert.match(badRes.message, /missing required property "label"/)
+    assert.match(badRes.message, /unknown property "extra"/)
+  })
+
+  it('preserves taint across trim/split/match/find/destructuring/RegExp/Object helpers while still catching static errors', async () => {
+    // 1. All common parsing chains from tainted tool output pass with zero false positives.
+    const parsingChainsOk = await dryRunScript({
+      workerPool: pool,
+      code: `
+        const txt = await tools.read({ file_path: 'release.txt' })
+        const res = await tools.read({ file_path: 'cmd.out' })
+
+        // Pattern A: split + find
+        const verLine = txt.split('\\n').find(l => l.includes('ver'))
+        await tools.write({ file_path: 'a.txt', content: verLine })
+
+        // Pattern B: trim + split + index [1]
+        const secondCol = res.output.trim().split(':')[1]
+        await tools.write({ file_path: 'b.txt', content: secondCol })
+
+        // Pattern C: trim + match + optional capture group [1] and named group
+        const issueId = res.output.trim().match(/#(\\d+)/)?.[1]
+        const namedId = res.output.trim().match(/#(?<id>\\d+)/)?.groups?.id
+        await tools.write({ file_path: 'c.txt', content: issueId })
+        await tools.write({ file_path: 'c2.txt', content: namedId })
+
+        // Pattern D: multi-element array destructuring from split / match / map
+        const [k, v] = txt.split('=')
+        const [, major, minor, patch] = res.output.trim().match(/(\\d+)\\.(\\d+)\\.(\\d+)/)
+        const [p1, p2] = txt.trimStart().trimEnd().replace(/\\r/g, '').split(',').map(s => s.trim())
+        await tools.write({ file_path: k, content: v })
+        await tools.write({ file_path: 'ver.txt', content: major + '.' + minor + '.' + patch })
+        await tools.write({ file_path: p1, content: p2 })
+
+        // Pattern E: string transforms + matchAll + RegExp.exec (non-global and global while-loop)
+        const cleaned = txt.slice(0, 20).substring(1).substr(0, 10).toLowerCase().toUpperCase()
+          .replaceAll('a', 'b').padStart(12, '0').padEnd(16, ' ').repeat(2).concat('!').normalize()
+        await tools.write({ file_path: 'e.txt', content: cleaned.split(':')[2] })
+        await tools.write({ file_path: 'e2.txt', content: cleaned.split(':').at(-1) })
+
+        for (const m of txt.matchAll(/(\\w+)=(\\w+)/g)) {
+          await tools.write({ file_path: m[1], content: m[2] })
+        }
+
+        const singleExec = /#(\\d+)/.exec(res.output.trim())
+        await tools.write({ file_path: 'exec1.txt', content: singleExec[1] })
+
+        const globalRe = /#(\\d+)/g
+        let gm
+        while ((gm = globalRe.exec(res.output)) !== null) {
+          await tools.write({ file_path: 'exec2.txt', content: gm[1] })
+        }
+
+        // Pattern F: template string interpolation + split, and Object.keys/values/entries + find
+        const interp = \`\${txt}\`.split(':')[1]
+        await tools.write({ file_path: 'f.txt', content: interp })
+
+        const parsed = JSON.parse(txt)
+        const foundKey = Object.keys(parsed).find(key => key.startsWith('v'))
+        const secondVal = Object.values(parsed)[1]
+        const foundEntry = Object.entries(parsed).find(([key]) => key === 'target')?.[1]
+        await tools.write({ file_path: foundKey, content: secondVal })
+        await tools.write({ file_path: 'entry.txt', content: foundEntry })
+
+        // Pattern G: nested for-of loops terminate cleanly without combinatorial blowup
+        for (const line of txt.split('\\n')) {
+          for (const col of line.split('\\t')) {
+            await tools.read({ file_path: col })
+          }
+        }
+      `,
+      bindings: SAMPLE_BINDINGS,
+      toolSchemas: SAMPLE_SCHEMAS,
+    })
+    assert.equal(parsingChainsOk.ok, true, `Expected all tainted parsing chains to pass, got: ${parsingChainsOk.message}`)
+    assert.equal(parsingChainsOk.errors.length, 0)
+
+    // 2. Dynamic helper losing taint to undefined/null after a prior dynamic tool call does NOT false-reject,
+    //    while genuine static errors in the SAME script (wrong type, unknown prop, omitted required key) ARE caught.
+    const dynamicHelperOk = await dryRunScript({
+      workerPool: pool,
+      code: `
+        const raw = await tools.read({ file_path: 'data.txt' })
+        const lookup = new Map([['known', 'val']])
+        const maybeUndef = lookup.get(raw.trim())
+        const maybeNull = typeof raw === 'string' ? raw : null
+        await tools.write({ file_path: 'out.txt', content: maybeUndef })
+        await tools.write({ file_path: 'out2.txt', content: maybeNull })
+      `,
+      bindings: SAMPLE_BINDINGS,
+      toolSchemas: SAMPLE_SCHEMAS,
+    })
+    assert.equal(dynamicHelperOk.ok, true, `Expected dynamic undefined/null after tool call to pass, got: ${dynamicHelperOk.message}`)
+
+    // 3. Untainted static errors AFTER a prior tool call are still rejected strictly.
+    const staticErrorsAfterCall = await dryRunScript({
+      workerPool: pool,
+      code: `
+        const raw = await tools.read({ file_path: 'data.txt' })
+        for (const line of raw.split('\\n')) {
+          await tools.read({ file_path: line, limit: 'not-an-int', bogus: true })
+        }
+        const [k, v] = raw.split('=')
+        await tools.write({ file_path: k, content: v, mode: 'append' })
+        await tools.write({ file_path: 'missing-content-key.txt' })
+        await tools.no_such_tool({})
+      `,
+      bindings: SAMPLE_BINDINGS,
+      toolSchemas: SAMPLE_SCHEMAS,
+    })
+    assert.equal(staticErrorsAfterCall.ok, false)
+    assert.match(staticErrorsAfterCall.message, /tools\.read property "limit" expects integer, got string/)
+    assert.match(staticErrorsAfterCall.message, /tools\.read does not accept unknown property "bogus"/)
+    assert.match(staticErrorsAfterCall.message, /tools\.write property "mode" must equal "overwrite"/)
+    assert.match(staticErrorsAfterCall.message, /tools\.write is missing required property "content"/)
+    assert.match(staticErrorsAfterCall.message, /Unknown tool binding tools\.no_such_tool/)
+
+    // 4. Without any prior dynamic source, passing undefined or null for a required string still fails.
+    const staticUndefFail = await dryRunScript({
+      workerPool: pool,
+      code: `
+        const m = new Map([['a', '1']])
+        await tools.write({ file_path: 'a.txt', content: m.get('missing') })
+      `,
+      bindings: SAMPLE_BINDINGS,
+      toolSchemas: SAMPLE_SCHEMAS,
+    })
+    assert.equal(staticUndefFail.ok, false)
+    assert.match(staticUndefFail.message, /tools\.write is missing required property "content"/)
+
+    const staticNullFail = await dryRunScript({
+      workerPool: pool,
+      code: `await tools.read({ file_path: null })`,
+      bindings: SAMPLE_BINDINGS,
+      toolSchemas: SAMPLE_SCHEMAS,
+    })
+    assert.equal(staticNullFail.ok, false)
+    assert.match(staticNullFail.message, /tools\.read property "file_path" expects string, got null/)
+  })
+
+  it('preserves taint across materialized String(tainted) / template-literal scalar methods while validating untainted strings strictly', async () => {
+    // 1. Materialized tainted strings transformed via slice/substring/trim/replace/concat/etc.
+    //    must keep taint even when slicing off sentinel boundary characters (e.g. .slice(0, -1)),
+    //    so const/enum-constrained parameters do not false-reject.
+    const materializedOk = await dryRunScript({
+      workerPool: pool,
+      code: `
+        const raw = await tools.read({ file_path: 'mode.txt' })
+        const modeFromStringSlice = String(raw).slice(0, -1)
+        const modeFromTemplateSlice = \`\${raw}\\n\`.slice(0, -1)
+        const encFromSubstring = String(raw).substring(1)
+        const encFromTrim = String(raw).trim()
+        const encFromLowerReplace = String(raw).toLowerCase().replace(/^x/, '').trimStart().trimEnd()
+        const encFromConcat = 'utf'.concat(String(raw))
+        const encFromReplaceArg = 'placeholder'.replace('placeholder', String(raw))
+        const encFromCharAt = String(raw).charAt(0)
+        const encFromAt = String(raw).at(-1)
+
+        await tools.write({ file_path: 'out1.txt', content: 'ok', mode: modeFromStringSlice })
+        await tools.write({ file_path: 'out2.txt', content: 'ok', mode: modeFromTemplateSlice })
+        await tools.read({ file_path: 'in1.txt', encoding: encFromSubstring })
+        await tools.read({ file_path: 'in2.txt', encoding: encFromTrim })
+        await tools.read({ file_path: 'in3.txt', encoding: encFromLowerReplace })
+        await tools.read({ file_path: 'in4.txt', encoding: encFromConcat })
+        await tools.read({ file_path: 'in5.txt', encoding: encFromReplaceArg })
+        await tools.read({ file_path: 'in6.txt', encoding: encFromCharAt })
+        await tools.read({ file_path: 'in7.txt', encoding: encFromAt })
+      `,
+      bindings: SAMPLE_BINDINGS,
+      toolSchemas: SAMPLE_SCHEMAS,
+    })
+    assert.equal(materializedOk.ok, true, `Expected materialized tainted strings to pass, got: ${materializedOk.message}`)
+    assert.equal(materializedOk.errors.length, 0)
+
+    // 2. Untainted strings transformed via the exact same methods still fail const/enum validation.
+    const untaintedBad = await dryRunScript({
+      workerPool: pool,
+      code: `
+        const badMode = 'append\\n'.slice(0, -1)
+        const badEnc = 'xutf16'.substring(1).trim()
+        const goodMode = 'overwrite\\n'.slice(0, -1)
+        const goodEnc = '  utf8  '.trim()
+        await tools.write({ file_path: 'good.txt', content: 'ok', mode: goodMode })
+        await tools.read({ file_path: 'good.txt', encoding: goodEnc })
+        await tools.write({ file_path: 'bad.txt', content: 'ok', mode: badMode })
+        await tools.read({ file_path: 'bad.txt', encoding: badEnc })
+      `,
+      bindings: SAMPLE_BINDINGS,
+      toolSchemas: SAMPLE_SCHEMAS,
+    })
+    assert.equal(untaintedBad.ok, false)
+    assert.equal(untaintedBad.errors.length, 2)
+    assert.match(untaintedBad.message, /tools\.write property "mode" must equal "overwrite", got "append"/)
+    assert.match(untaintedBad.message, /tools\.read property "encoding" must be one of "utf8", "latin1", got "utf16"/)
+  })
+
+  it('makeTaintedArray.filter() and find()/findLast() honor falsy predicates and throwing callbacks without false rejections while keeping static validation on kept items', async () => {
+    const customBindings = [
+      ...SAMPLE_BINDINGS,
+      { path: ['list_files'], toolName: 'list_files', dotPath: 'list_files' },
+      { path: ['delete_files'], toolName: 'delete_files', dotPath: 'delete_files' },
+      { path: ['inspect'], toolName: 'inspect', dotPath: 'inspect' },
+    ]
+    const customSchemas = new Map([
+      ...SAMPLE_SCHEMAS,
+      ['list_files', {
+        type: 'object',
+        required: ['dir'],
+        additionalProperties: false,
+        properties: { dir: { type: 'string' } },
+      }],
+      ['delete_files', {
+        type: 'object',
+        required: ['paths'],
+        additionalProperties: false,
+        properties: { paths: { type: 'array', items: { type: 'string' } } },
+      }],
+      ['inspect', {
+        type: 'object',
+        required: ['target'],
+        additionalProperties: false,
+        properties: {
+          target: {
+            type: 'object',
+            required: ['path'],
+            additionalProperties: false,
+            properties: {
+              path: { type: 'string' },
+              mode: { const: 'overwrite' },
+            },
+          },
+        },
+      }],
+    ])
+
+    // 1. Common .map(...).filter(Boolean), .filter(pred), .find(pred), .findLast(pred),
+    //    throwing predicates, and tainted string-arg split/slice must not false-reject.
+    const validRes = await dryRunScript({
+      workerPool: pool,
+      code: `
+        const items = await tools.list_files({ dir: '.' })
+        const paths = items.map(f => !f.archived && f.path).filter(Boolean)
+        await tools.delete_files({ paths })
+
+        const mappedObjs = items.map(f => f.kind === 'file' ? { path: f.path } : false).filter(Boolean)
+        await tools.inspect({ target: mappedObjs[0] })
+
+        const found = items
+          .map(f => f.kind === 'target' ? { path: f.path } : 'skip')
+          .find(e => typeof e === 'object')
+        if (found) await tools.inspect({ target: found })
+
+        const foundLast = items
+          .map(f => f.kind === 'target' ? { path: f.path } : 'skip')
+          .findLast(e => typeof e === 'object')
+        if (foundLast) await tools.inspect({ target: foundLast })
+
+        const filteredAfterThrow = items
+          .map(f => false)
+          .filter(x => x.nested.flag)
+        await tools.delete_files({ paths: filteredAfterThrow })
+
+        const foundAfterThrow = items
+          .map(f => 'skip')
+          .find(x => x.missing.prop === 1)
+        if (foundAfterThrow) await tools.inspect({ target: foundAfterThrow })
+
+        const flatFiltered = items
+          .flatMap(f => ['skip', { path: f.path }])
+          .filter(x => typeof x === 'object')
+        await tools.inspect({ target: flatFiltered[0] })
+
+        // Tainted arguments to split/slice preserve taint rather than producing an untainted literal.
+        const raw = await tools.read({ file_path: 'cfg.txt' })
+        const parts = 'a:b:c'.split(raw.delim)
+        await tools.delete_files({ paths: parts })
+        const slicedMode = 'append_overwrite'.slice(raw.start)
+        await tools.write({ file_path: 'm.txt', content: 'ok', mode: slicedMode })
+      `,
+      bindings: customBindings,
+      toolSchemas: customSchemas,
+    })
+    assert.equal(validRes.ok, true, `Expected valid filter/find/findLast patterns to pass, got: ${validRes.message}`)
+    assert.equal(validRes.errors.length, 0)
+
+    // 2. When a structured mapped element IS kept by filter/find, static invalid properties are still caught.
+    const staticBadRes = await dryRunScript({
+      workerPool: pool,
+      code: `
+        const items = await tools.list_files({ dir: '.' })
+        const badList = items.map(f => ({ path: f.path, mode: 'append' })).filter(Boolean)
+        await tools.inspect({ target: badList[0] })
+        const badFound = items.map(f => ({ path: f.path, mode: 'append' })).find(e => typeof e === 'object')
+        await tools.inspect({ target: badFound })
+      `,
+      bindings: customBindings,
+      toolSchemas: customSchemas,
+    })
+    assert.equal(staticBadRes.ok, false)
+    assert.equal(staticBadRes.errors.length, 2)
+    assert.match(staticBadRes.message, /tools\.inspect property "target\.mode" must equal "overwrite", got "append"/)
+  })
 })
 
 describe('code-mode cross-worker global memory accounting', () => {
+  it('lets a long script read more than the cap as long as it does not keep it', async () => {
+    const MiB = 1024 * 1024
+    const pool = new ScriptWorkerPool({ idleTtlMs: 30_000, graceMs: 400, maxGlobalHeldBytes: 24 * MiB })
+    try {
+      const res = await pool.run({
+        code: 'let read = 0; for (let i = 0; i < 40; i++) read += (await tools.load()).length; return read',
+        bindings: [{ path: ['load'], toolName: 'load' }],
+        limits: { heapBytes: 16 * MiB },
+        onToolCall: async () => 'A'.repeat(MiB),
+      }).result
+      assert.equal(res.returnValue, 40 * MiB, JSON.stringify(res.error))
+    } finally {
+      pool.dispose()
+    }
+  })
+
   it('exports 512 MiB default cap, rejects oversized concurrent payloads across workers, and recovers after worker finishes', async () => {
     assert.equal(DEFAULT_GLOBAL_HELD_BYTES, 512 * 1024 * 1024)
 

@@ -155,6 +155,8 @@ async function bootRealBotRuntime(t, {
 
   root.llm.registerAdapter(['mock'], new ContractAdapter(), retryPolicy ? { retryPolicy } : undefined)
   await mountAgentLoopTestHarness(root)
+  // Participate in DSH `sessions.flush()` durability checkpoints on the in-memory test rig.
+  root.on('session/flush', () => {})
   if (withRetryPlugin) await root.plugin(LlmRetry)
 
   const { agents, tools } = await new Promise(resolve => root.inject(['agents', 'tools'], resolve))
@@ -2324,7 +2326,11 @@ test('heldBackStartupDelayMs validates edge values without Node Timeout*Warning 
       unarchiveSession: async () => {},
     }
     const rtWarnings = []
-    const rt = createRuntime(ctx, { home, memory: false, heldBackStartupDelayMs: delay })
+    // `browserPlugin: false` pins the browser slot to the zero-write read-only fallback so
+    // hosts without a Chromium install (bare CI containers) never emit the asynchronous
+    // plugin-slot fallback warning into `rtWarnings` — that noise is unrelated to the
+    // startup-timer contract this test validates.
+    const rt = createRuntime(ctx, { home, memory: false, heldBackStartupDelayMs: delay, browserPlugin: false })
     rt.warn = (...args) => { rtWarnings.push(args.map(String).join(' ')) }
     disposers.push(() => ctx.dispose())
     return { ctx, rt, rtWarnings }

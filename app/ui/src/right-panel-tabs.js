@@ -97,6 +97,7 @@ export function buildWorkspaceTabs(panel, pluginEntries = [], { hasSubjectDetail
     const base = previewBaseName(entry.path)
     nameCounts.set(base, (nameCounts.get(base) ?? 0) + 1)
   }
+  const collapses = id => panel.peek === id || (panel.tabs?.length === 1 && panel.collapsedPreviewTabs?.includes(id) === true)
   const tabs = []
   const seen = new Set()
   for (const id of openTabIds(panel)) {
@@ -109,7 +110,7 @@ export function buildWorkspaceTabs(panel, pluginEntries = [], { hasSubjectDetail
       const entry = previewById.get(id)
       const base = previewBaseName(entry.path)
       const label = (nameCounts.get(base) ?? 0) > 1 ? previewDisambiguatedLabel(entry.path) : base
-      tabs.push({ id, label, title: entry.path, icon: FileIcon, closable: true })
+      tabs.push({ id, label, title: entry.path, icon: FileIcon, closable: true, ...(collapses(id) ? { collapses: true } : {}) })
     } else if (id === 'changes' && panel?.changes) {
       seen.add(id)
       tabs.push({ id: 'changes', label: t('Changes'), icon: DiffIcon, closable: true })

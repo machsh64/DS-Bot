@@ -250,23 +250,48 @@ export function History({ owner, actions, undo, now }) {
   const [more, setMore] = useState(null)
   const [paging, setPaging] = useState(false)
   const [loadError, setLoadError] = useState('')
+  const latest = useRef(0)
+  const alive = useRef(true)
   const load = useCallback(async (before) => {
+    const ticket = ++latest.current
     try {
       setLoadError('')
       const page = await actions.memoryHistory(owner.id, before)
+      if (!alive.current || ticket !== latest.current) return ticket
       setRows(prev => (before === undefined ? page.rows : [...(prev ?? []), ...page.rows]))
       setMore(page.more)
     } catch (failure) {
+      if (!alive.current || ticket !== latest.current) return ticket
       setLoadError(failure?.message ?? String(failure))
       setRows(prev => prev ?? [])
     }
+    return ticket
   }, [owner.id])
-  useEffect(() => { void load() }, [owner.id])
-  const reload = async () => { setRows(null); setMore(null); await load() }
+  useEffect(() => {
+    alive.current = true
+    setRows(null)
+    setMore(null)
+    setPaging(false)
+    void load()
+    return () => { alive.current = false; latest.current += 1 }
+  }, [owner.id])
+  const reload = async () => {
+    if (!alive.current) return
+    latest.current += 1
+    setPaging(false)
+    setRows(null)
+    setMore(null)
+    await load()
+  }
   const undoRow = async row => (await undo(row) ? reload() : false)
   const moreClick = async () => {
     setPaging(true)
-    try { await load(more) } finally { setPaging(false) }
+    let ticket
+    try {
+      ticket = await load(more)
+    } finally {
+      if (alive.current && ticket === latest.current) setPaging(false)
+    }
   }
   if (rows === null) return h(Skeleton)
   if (loadError) return h('div', { className: 'bt-error', role: 'alert' }, hostText(loadError))

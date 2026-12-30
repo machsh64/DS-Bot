@@ -139,8 +139,9 @@ All relative paths below assume `<DSH_HOME>` unless prefixed with `<userData>` (
    npx ds-bot doctor [--fix] [--home <DSH_HOME>] [--dsh-version <version>]
    ```
    - Scans `<DSH_HOME>/profiles/*/package.json` for exact dependency pins on DSH runtime packages (`CORE`) and `dsh.profile.bundles` that fail `semver.satisfies(dshVersion, spec, { includePrerelease: true })` (leaves ranges, tags, `file:`, and `workspace:` untouched).
+   - Checks the first installed copy of each versioned `@deepseek-ai/*` peer visible to DS Bot, including pnpm virtual-store peers and hoisted packages. For legacy wildcard declarations, doctor knows the first releases of `dsh-llm`, `dsh-tools` and `dsh-typert-protocol` that provide the required exports. It reports incompatible copies even when the host is too old. Reinstall the plugin through DSH with a compatible host and rerun doctor.
    - `--fix` removes stale exact pins and executes `pnpm install --prefer-offline --config.strictDepBuilds=false` inside each changed profile.
-   - **Exit codes:** `0` = clean or repaired; `1` = stale pins remain (without `--fix`) or `pnpm install` failed under `--fix`; `2` = invalid flags, unreadable running DSH version, or malformed `package.json`.
+   - **Exit codes:** `0` = clean or repaired; `1` = unresolved dependencies (including nested peers) or a failed `pnpm install` under `--fix`; `2` = invalid flags, unreadable running DSH version, or malformed `package.json`.
    - **If DSH still fails after exit `0`:** inspect transitive hoists via:
      ```sh
      pnpm --dir <DSH_HOME>/profiles/<profile> why @deepseek-ai/<package>
@@ -199,7 +200,7 @@ Use this checklist when inspecting live Bot behavior, compaction, tools, channel
 9. **Other Host Subsystems to Check (`api/`, `plugins/`, `code-mode/`, `phone-transports.js`, `session-pool.js`, `approval-review.js`, `telemetry.js`):**
    - **Local API & MCP (`src/host/api/`):** off by default (`127.0.0.1:17830`), Bearer tokens hashed in `api-tokens.json`, audit log in `api-audit.jsonl`.
    - **Plugins (`src/host/plugins/`):** consent fingerprints (`ui-plugin-consent.json`) and offline-first kill-list (`plugin-kill-list.json`) gate activation before `setBundleEnabled(true)`.
-   - **Code Mode v2 (`code-mode.js`, `src/host/code-mode/`, `script-schedules.js`):** opt-in (`config.codeMode.enabled: true`), executes scripts in `sandbox-worker.mjs`.
+   - **Code Mode (`code-mode.js`, `src/host/code-mode/`, `script-schedules.js`):** on by default (`config.codeMode.enabled: false` turns it off for Bots without a mode of their own), executes scripts in `sandbox-worker.mjs`.
    - **Remote Transports & Cloud Auth (`phone-transports.js`, `cloud-auth.js`):** supports Relay (`wss://relay.dsbot.app/v1/link`) plus direct LAN / Tailscale / SSH tunnel transports.
    - **Session Pool, Auto-Approval & Telemetry (`session-pool.js`, `approval-review.js`, `telemetry.js`):** idle session recycling, optional risk-driven auto-approval review, and opt-in telemetry gated on `noticeAccepted` + `DS_BOT_TELEMETRY_DISABLED` / `DO_NOT_TRACK`.
 

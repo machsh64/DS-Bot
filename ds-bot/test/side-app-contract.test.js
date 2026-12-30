@@ -247,6 +247,182 @@ test('the registered canvas route answers GET and HEAD, rejects writes and expir
   assert.equal(expired.status, 404)
 })
 
+test('canvas route registers anonymous auth and serves sandboxed null-origin/cross-site requests under DSH 0.3.0 webServer (#4082)', async (t) => {
+  const { root } = copyFixture(t, 'canvas-basic', 'site')
+  const registeredRoutes = []
+  let reqMiddleware = null
+  const webServer = {
+    register(route) {
+      registeredRoutes.push(route)
+      return () => {}
+    },
+    getOrigin: () => 'http://127.0.0.1:4321',
+  }
+  const listeners = new Map()
+  const effects = []
+  const ctx = {
+    on: (name, listener) => {
+      listeners.set(name, [...(listeners.get(name) ?? []), listener])
+      if (name === 'webserver/request') reqMiddleware = listener
+    },
+    effect: (execute, label) => { effects.push({ execute, label }) },
+    get: name => (name === 'webServer' ? webServer : undefined),
+    inject: (deps, fn) => {
+      if (deps.includes('webServer')) {
+        fn({
+          webServer,
+          get: name => (name === 'webServer' ? webServer : undefined),
+          effect: (execute, label) => { effects.push({ execute, label }) },
+          on: (name, listener) => {
+            listeners.set(name, [...(listeners.get(name) ?? []), listener])
+            if (name === 'webserver/request') reqMiddleware = listener
+          },
+        })
+      }
+    },
+  }
+  const rt = {
+    ctx,
+    teamTools: [],
+    live: new Map(),
+    chatOwners: new Map([['s1', 'b1']]),
+    pastOwners: new Map(),
+    groupOwners: new Map(),
+    taskOwners: new Map(),
+    roomOf: () => undefined,
+    roomHasImOrigin: () => false,
+    cardShown: () => {},
+    warn: () => {},
+    load: async () => {},
+    save: async () => {},
+    inData: async () => false,
+    real: path => realpath(path).catch(() => resolve(path)),
+    realBeyond: async path => realpath(path).catch(() => resolve(path)),
+    resolveAgent: async id => ({ id, session: { id, header: { cwd: root } } }),
+    sessionFolder: session => (session?.id === 's1' ? root : undefined),
+  }
+  install(rt)
+  for (const { execute } of effects) execute()
+  const route = registeredRoutes.find(r => r.path === '/api/bot-canvas')
+  assert.ok(route)
+
+  // Faithful DSH 0.3.0-rc.2 webServer pipeline: webserver/request waterfall runs before
+  // route lookup + webserver/authorize (isTrustedApiRequest + route.auth defaulting to required).
+  const TRUSTED_HOSTS = new Set(['dsh.example.test'])
+  const isTrustedRequest = (headers) => {
+    const rawHost = headers.host
+    if (typeof rawHost !== 'string' || rawHost === '') return false
+    let hostUrl
+    try { hostUrl = new URL(`http://${rawHost}`) } catch { return false }
+    const isLoopback = hostUrl.hostname === '127.0.0.1' || hostUrl.hostname === 'localhost' || hostUrl.hostname === '[::1]'
+    if (!isLoopback && !TRUSTED_HOSTS.has(hostUrl.hostname)) return false
+    if (headers['sec-fetch-site'] === 'cross-site') return false
+    if (headers.origin !== undefined) {
+      try {
+        const originUrl = new URL(headers.origin)
+        if ((originUrl.protocol !== 'http:' && originUrl.protocol !== 'https:') || originUrl.host !== hostUrl.host) return false
+      } catch {
+        return false
+      }
+    }
+    return true
+  }
+  const dispatch = (method, pathname, headers = { host: '127.0.0.1:4321' }) => new Promise((resolvePromise, reject) => {
+    const chunks = []
+    const res = {
+      status: undefined,
+      headers: undefined,
+      writeHead(status, h) { this.status = status; this.headers = h },
+      end(body) {
+        if (body !== undefined) chunks.push(Buffer.isBuffer(body) ? body : Buffer.from(body))
+        resolvePromise({ status: this.status, headers: this.headers ?? {}, body: Buffer.concat(chunks) })
+      },
+    }
+    const req = { method, url: pathname, headers }
+    const handleRoute = async () => {
+      if (!pathname.startsWith('/api/bot-canvas')) {
+        if (!isTrustedRequest(headers)) { res.writeHead(403); res.end('forbidden'); return }
+        res.writeHead(404); res.end('not found'); return
+      }
+      if (!isTrustedRequest(headers)) { res.writeHead(403); res.end('forbidden'); return }
+      if ((route.auth ?? 'required') !== 'anonymous') { res.writeHead(401); res.end('unauthorized'); return }
+      await route.handler(req, res)
+    }
+    const run = reqMiddleware
+      ? () => reqMiddleware(req, res, handleRoute)
+      : handleRoute
+    Promise.resolve(run()).catch(reject)
+  })
+
+  const descriptor = await openWithTool(rt, root, 'site/index.html')
+  const preview = await rt.sideAppEndpoint('side-app-preview', fileBody(descriptor))
+  const ticketId = new URL(preview.frameUrl).pathname.split('/')[3]
+
+  // 1. Same-origin wrapper request succeeds without cookies (auth: 'anonymous').
+  assert.equal(route.auth, 'anonymous')
+  const outer = await dispatch('GET', `/api/bot-canvas/${ticketId}/index.html`, {
+    host: '127.0.0.1:4321',
+    'sec-fetch-site': 'same-origin',
+  })
+  assert.equal(outer.status, 200)
+  assert.match(outer.body.toString('utf8'), /\/api\/bot-canvas\/doc\//)
+
+  // 2. Sandboxed wrapper's inner /doc/ iframe & assets (Origin: null, Sec-Fetch-Site: cross-site) succeed.
+  const inner = await dispatch('GET', `/api/bot-canvas/doc/${ticketId}/index.html`, {
+    host: '127.0.0.1:4321',
+    origin: 'null',
+    'sec-fetch-site': 'cross-site',
+  })
+  assert.equal(inner.status, 200)
+  assert.match(inner.body.toString('utf8'), /Draft counter/)
+  const css = await dispatch('GET', `/api/bot-canvas/doc/${ticketId}/style.css`, {
+    host: '127.0.0.1:4321',
+    origin: 'null',
+    'sec-fetch-site': 'cross-site',
+  })
+  assert.equal(css.status, 200)
+
+  // 3. Reverse-proxied trusted host learned from the same-origin wrapper also works for its sandboxed inner frame.
+  const proxiedOuter = await dispatch('GET', `/api/bot-canvas/${ticketId}/index.html`, {
+    host: 'dsh.example.test',
+    'sec-fetch-site': 'same-origin',
+  })
+  assert.equal(proxiedOuter.status, 200)
+  const proxiedInner = await dispatch('GET', `/api/bot-canvas/doc/${ticketId}/index.html`, {
+    host: 'dsh.example.test',
+    origin: 'null',
+    'sec-fetch-site': 'cross-site',
+  })
+  assert.equal(proxiedInner.status, 200)
+
+  // 4. Security fences stay enforced: invalid ticket, evil Origin, DNS-rebinding Host, POST, and non-canvas routes stay 403.
+  assert.equal((await dispatch('GET', '/api/bot-canvas/bogus-ticket/index.html', {
+    host: '127.0.0.1:4321',
+    origin: 'null',
+    'sec-fetch-site': 'cross-site',
+  })).status, 403)
+  assert.equal((await dispatch('GET', `/api/bot-canvas/doc/${ticketId}/index.html`, {
+    host: '127.0.0.1:4321',
+    origin: 'https://evil.example',
+    'sec-fetch-site': 'cross-site',
+  })).status, 403)
+  assert.equal((await dispatch('GET', `/api/bot-canvas/doc/${ticketId}/index.html`, {
+    host: 'evil.example:4321',
+    origin: 'null',
+    'sec-fetch-site': 'cross-site',
+  })).status, 403)
+  assert.equal((await dispatch('POST', `/api/bot-canvas/doc/${ticketId}/index.html`, {
+    host: '127.0.0.1:4321',
+    origin: 'null',
+    'sec-fetch-site': 'cross-site',
+  })).status, 403)
+  assert.equal((await dispatch('GET', '/api/other', {
+    host: '127.0.0.1:4321',
+    origin: 'null',
+    'sec-fetch-site': 'cross-site',
+  })).status, 403)
+})
+
 test('relative links inside the canvas document resolve inside the inner /doc/ route and never re-wrap', async (t) => {
   const { root } = copyFixture(t, 'canvas-basic', 'site')
   write(root, 'site/page1.html', '<!doctype html><a href="page2.html">next</a><a href="../up.html">up</a><a href="sub/deep.html">deep</a>')

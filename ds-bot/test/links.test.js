@@ -46,6 +46,34 @@ test('absolute paths, web links, anchors and code are left as they are', () => {
   assert.equal(absoluteLinks('[a](sub/a.txt)', undefined), '[a](sub/a.txt)')
 })
 
+test('only Windows rewrites a URL pathname with a drive for both clicks and file checks (#4047)', () => {
+  const platform = Object.getOwnPropertyDescriptor(process, 'platform')
+  const text = '[ticket](/G:/My%20Project/ticket.ts#L2-L5 "source") [inbox](<%2Fg%3A%5CMy Project%5Cinbox.ts:4>)'
+  const expected = '[ticket](G:/My%20Project/ticket.ts#L2-L5 "source") [inbox](<g%3A%5CMy Project%5Cinbox.ts:4>)'
+  try {
+    Object.defineProperty(process, 'platform', { value: 'win32' })
+    assert.equal(absoluteLinks(text, 'C:/other'), expected)
+    assert.equal(absoluteLinks(text, undefined), expected)
+    assert.equal(absoluteLinks(expected, 'C:/other'), expected)
+    assert.deepEqual(fileLinks(text), ['G:/My Project/ticket.ts', 'g:\\My Project\\inbox.ts:4'])
+    const encoded = '[doc](/G:/项目%E3%80%80资料/Road%C2%A0Map%20%26copy%3B.ts#L3-L6)'
+    const link = absoluteLinks(encoded, 'C:/other')
+    assert.equal(link, '[doc](G:/项目%E3%80%80资料/Road%C2%A0Map%20%26copy%3B.ts#L3-L6)')
+    assert.deepEqual(fileLinks(link), ['G:/项目\u3000资料/Road\u00a0Map &copy;.ts'])
+    const untouched = [
+      '[posix](/src/ticket.ts)', '[native](G:/src/ticket.ts)', '[relative drive](/G:ticket.ts)',
+      '[web](https://example.test/G:/a)', '[url](file:///G:/src/a)', '[remote](file://server/share/a)',
+      '[net](//server/share/a)', '[double](/G://src/a)', '[query](/G:/a?raw=1)', '[bad](/G:/%zz)', '`[example](/G:/a)`',
+    ].join(' ')
+    assert.equal(absoluteLinks(untouched, 'C:/other'), untouched)
+    Object.defineProperty(process, 'platform', { value: 'linux' })
+    assert.equal(absoluteLinks(text, '/work'), text)
+    assert.deepEqual(fileLinks('[a](/G:/src/a)'), ['/G:/src/a'])
+  } finally {
+    Object.defineProperty(process, 'platform', platform)
+  }
+})
+
 test('only the links outside code change', () => {
   const text = 'Use `[x](x.md)` like [y](y.md).'
   assert.equal(absoluteLinks(text, folder), `Use \`[x](x.md)\` like [y](${full('y.md').replace(/ /g, '%20')}).`)

@@ -17,6 +17,9 @@ class SilentRelay {
   readyState = 0
   readonly sent: string[] = []
   readonly url: string
+  // A real relay socket holds a native network handle while it is open. The mock needs the
+  // same event-loop reference because RelayTransport deliberately unrefs its watchdog timers.
+  private readonly keepAlive = setInterval(() => {}, 60_000)
   private readonly answers: (frame: { type: string }, relay: SilentRelay) => void
 
   constructor(url: string, answers: (frame: { type: string }, relay: SilentRelay) => void = () => {}) {
@@ -39,6 +42,7 @@ class SilentRelay {
   }
 
   close(): void {
+    clearInterval(this.keepAlive)
     if (this.readyState === 3) return
     this.readyState = 3
     this.onclose?.()
@@ -53,7 +57,7 @@ const relays: SilentRelay[] = []
 before(async () => {
   hooks = registerHooks({
     resolve(specifier, context, nextResolve) {
-      if (specifier === 'react-native' || specifier === './team/cloud-auth.ts') {
+      if (specifier === 'react-native' || specifier === './team/cloud-auth.ts' || specifier === './team/dsh-auth.ts') {
         return { url: `mock:${specifier}`, shortCircuit: true }
       }
       return nextResolve(specifier, context)
@@ -76,6 +80,20 @@ before(async () => {
           `,
         }
       }
+      if (url === 'mock:./team/dsh-auth.ts') {
+        return {
+          format: 'module',
+          shortCircuit: true,
+          source: `
+            export const isDshComputer = (c) => Boolean(c && (c.protocol === 'dsh-remote' || /^https?:\\/\\//i.test(c.server || '')))
+            export const loadDshSession = async () => null
+            export const getDshSessionEpoch = () => 0
+            export const clearDshSession = async () => false
+            export const getDshAccessToken = async () => null
+            export const resolveDshClientIdentity = async (_s, id) => id
+          `,
+        }
+      }
       return nextLoad(url, context)
     },
   })
@@ -83,6 +101,7 @@ before(async () => {
 })
 
 after(() => {
+  for (const relay of relays) relay.close()
   hooks?.deregister()
   globalThis.WebSocket = realWebSocket
   relays.length = 0
@@ -156,4 +175,17 @@ test('openLink bounds the encrypted handshake too', async () => {
   assert.ok(elapsed < 1_500, `gave up after ${elapsed}ms`)
   // The encrypted handshake step 1 did leave the phone, so the wait was the host, not the Relay.
   assert.ok(relays.at(-1)?.sent.some(frame => JSON.parse(frame).type === 'secure.handshake'))
+})
+
+test('openLink requires DSH account sign-in before dialing a dsh-remote computer', async () => {
+  await assert.rejects(
+    openLinkFn({
+      protocol: 'dsh-remote',
+      server: 'https://dsh.r2049.cn',
+      hostDeviceId: '00000000-0000-8000-8000-000000000001',
+      hostKey: computer.hostKey,
+      name: 'Studio Mac',
+    }, identity),
+    (error: { code?: string; dshServer?: string }) => error.code === 'ACCOUNT_AUTH_REQUIRED' && error.dshServer === 'https://dsh.r2049.cn',
+  )
 })

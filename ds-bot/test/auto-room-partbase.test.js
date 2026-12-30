@@ -163,7 +163,11 @@ async function bootBot(t, { provider, model, contextWindow, defaultMaxTokens, on
   }))
 
   const warnings = []
-  rt = createRuntime(root, { home })
+  // `browserPlugin: false` pins the browser slot to the zero-write read-only fallback so
+  // hosts without a Chromium install (bare CI containers) never emit the asynchronous
+  // plugin-slot fallback warning into `warnings` — that noise is unrelated to the
+  // context-window compaction contracts this suite validates.
+  rt = createRuntime(root, { home, browserPlugin: false })
   rt.warn = (...args) => warnings.push(args.join(' '))
   await rt.load()
   const { agent } = await agents.create({

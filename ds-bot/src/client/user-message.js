@@ -1,7 +1,8 @@
-import { createElement as h, Fragment, useEffect, useMemo, useRef, useState } from 'react'
+import { createElement as h, Fragment, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import * as ui from './dsh-primitives.js'
+import { createSource } from './sources.js'
 import { fileChunks } from '../shared/file-chunks.js'
-import { presentedFileName } from '../shared/group-replies.js'
+import { presentedFileName } from '../shared/presented-files.js'
 import { imPlatform } from '../shared/im-platforms.js'
 import { resolvedMentionSpans, sliceMentionRefs } from '../shared/mentions.js'
 import { useSessionMentions } from './session-mentions.js'
@@ -9,13 +10,14 @@ import { detectSecrets, maskSecrets, projectSecretsToSlice } from '../shared/sec
 import { call } from './api.js'
 import { BotMark } from './mark.js'
 import { CheckIcon, CloseIcon, CopyIcon, EyeIcon, FileIcon, HideIcon, ImageIcon } from './icons.js'
-import { DeepViewFileRows } from './ui/deep-view-row.js'
+import { DeepViewFileRows } from './ui/file-rows.js'
 import { t } from './i18n.js'
 import { lruGet, lruSet } from './memo.js'
 import { noHover } from './motion.js'
 import { Dialog } from './ui/dialog.js'
 import { messagePopupRoot } from './popup-ownership.js'
-import { clockLabel, clockTime, messageClock } from './text.js'
+import { LIVE_VOICE_HEADER_RE, stripLiveVoiceHeader } from '../shared/live-voice-header.js'
+import { clockLabel } from './text.js'
 import { messageAnchor, sessionEventMessageId } from './message-jump.js'
 import { useFold } from './fold.js'
 import { HoverTip } from './ui/hover.js'
@@ -47,9 +49,15 @@ export const canDrawUserMessages = (drawsUserContent = false) => projects || dra
 // DSH (the marks show, long messages do not fold); otherwise it draws them. Marks can
 // register after DS Bot, so the choice follows the slot.
 export const USER_SOURCE_SLOT = 'conversation.chat.user.before'
+export const USER_TEXT_NODE_SLOT = 'conversation.user.text.node'
+const hostQuotesSource = createSource(false)
+let hostQuotesOwner = null
 
 export function installUserBubble(slots, drawRows) {
   let dispose
+  let active = true
+  const owner = Symbol('user-bubble')
+  hostQuotesOwner = owner
   const refresh = () => {
     const marked = slots.entries(USER_SOURCE_SLOT).length > 0
     if (marked && dispose !== undefined) {
@@ -59,9 +67,39 @@ export function installUserBubble(slots, drawRows) {
       dispose = drawRows()
     }
   }
-  const unsubscribe = slots.subscribe(USER_SOURCE_SLOT, refresh)
-  try { refresh() } catch (error) { unsubscribe(); throw error }
-  return () => { unsubscribe(); dispose?.() }
+  const refreshQuotes = () => {
+    if (hostQuotesOwner === owner) {
+      hostQuotesSource.set(slots.entries(USER_TEXT_NODE_SLOT).some(entry => entry.options?.key === 'quote'))
+    }
+  }
+  let unsubscribe
+  let unsubscribeQuotes
+  const cleanup = () => {
+    if (!active) return
+    active = false
+    const oldDispose = dispose
+    dispose = undefined
+    try { oldDispose?.() } finally {
+      try { unsubscribeQuotes?.() } finally {
+        try { unsubscribe?.() } finally {
+          if (hostQuotesOwner === owner) {
+            hostQuotesOwner = null
+            hostQuotesSource.set(false)
+          }
+        }
+      }
+    }
+  }
+  try {
+    unsubscribe = slots.subscribe(USER_SOURCE_SLOT, refresh)
+    unsubscribeQuotes = slots.subscribe(USER_TEXT_NODE_SLOT, refreshQuotes)
+    refreshQuotes()
+    refresh()
+  } catch (error) {
+    cleanup()
+    throw error
+  }
+  return cleanup
 }
 
 export function contentParts(content) {
@@ -74,7 +112,7 @@ export function contentParts(content) {
     else rest.push(block)
   }
   // Joined as the group host joins them, so a mention never spans two blocks here only.
-  return { text: texts.join('\n'), attachments, rest }
+  return { text: stripLiveVoiceHeader(texts.join('\n')), attachments, rest }
 }
 
 // The contents as DSH's own user row prepares them for its content factory: its text
@@ -89,15 +127,17 @@ export function hostContent(content, { referenceLabels, skillNames, time, mentio
     else if (block?.type === 'file' && block.attachment !== undefined) attachments.push({ type: 'file', file: block.attachment })
     else extraBlocks.push(block)
   }
+  const raw = texts.join('')
+  const text = stripLiveVoiceHeader(raw)
   return {
-    text: texts.join(''),
+    text,
     attachments,
     extraBlocks,
     facts: {
       ...(referenceLabels === undefined ? {} : { sessionLabels: referenceLabels }),
       ...(skillNames === undefined ? {} : { skillNames }),
       ...(Number.isFinite(time) ? { botMentionTime: time } : {}),
-      ...(mentionRefs === undefined ? {} : { botMentionRefs: mentionRefs }),
+      ...(mentionRefs === undefined || text !== raw ? {} : { botMentionRefs: mentionRefs }),
     },
   }
 }
@@ -389,8 +429,6 @@ function CopyButton({ text }) {
     h('button', { type: 'button', className: 'bt-tool', 'aria-label': label, onClick: copy }, copied ? h(CheckIcon) : h(CopyIcon)))
 }
 
-const clock = time => (typeof time === 'number' ? clockTime(time) : undefined)
-
 // A message that came in over IM or the local API names its source: "via Telegram" or "via API · <Token>".
 export const viaOf = (source, roster) => {
   const rpcId = source?.rpcId
@@ -412,7 +450,11 @@ export const ViaTag = ({ via }) => {
 }
 
 // Before DSH 0.2.1-alpha.3: DS Bot draws the attachments, the text and the other blocks.
-function ProjectedContent({ data, text, shown, folded, control, fullSecrets, revealedSecrets, onToggleSecret, roster, sessionId, actions, renderMessageImages, openFile, openSkill, onClick, mentionRefs }) {
+export function userMessageBody(body, tools) {
+  return tools ? h('div', { className: 'bt-ubody-line' }, body, tools) : body
+}
+
+function ProjectedContent({ data, text, shown, folded, control, fullSecrets, revealedSecrets, onToggleSecret, roster, sessionId, actions, renderMessageImages, openFile, openSkill, onClick, mentionRefs, tools }) {
   const { attachments, rest } = contentParts(data.content)
   const referenceLabels = data.referenceLabels ?? []
   const references = openFile && openSkill ? { openFile, openSkill } : undefined
@@ -430,12 +472,15 @@ function ProjectedContent({ data, text, shown, folded, control, fullSecrets, rev
     references,
     actions,
   })
+  const bubble = text !== '' || rest.length > 0
+    ? h('div', { className: 'bt-ubody', 'data-folded': folded || undefined, 'data-text-interaction-source': text !== '' ? '' : undefined, onClick },
+      control ? h('div', { className: 'bt-fold-body' }, body) : body,
+      rest.map((block, index) => (ui.JsonBlock ? h(ui.JsonBlock, { key: index, label: t('Content'), payload: block }) : null)))
+    : null
+  const bubbleLine = userMessageBody(bubble, tools)
   return h(Fragment, null,
     attachments.length > 0 ? h(Attachments, { attachments, renderMessageImages }) : null,
-    text !== '' || rest.length > 0 ? h('div', { className: 'bt-ubody', title: clock(data.time), 'data-folded': folded || undefined, 'data-text-interaction-source': text !== '' ? '' : undefined, onClick },
-      control ? h('div', { className: 'bt-fold-body' }, body) : body,
-      control,
-      rest.map((block, index) => (ui.JsonBlock ? h(ui.JsonBlock, { key: index, label: t('Content'), payload: block }) : null))) : null,
+    control ? h('div', { className: 'bt-uhost' }, bubbleLine, control) : bubbleLine,
     referenceLabels.length > 0 ? h('div', { className: 'bt-urefs' }, t('Referenced {labels}', { labels: referenceLabels.join(t(', ')) })) : null)
 }
 
@@ -444,17 +489,22 @@ function ProjectedContent({ data, text, shown, folded, control, fullSecrets, rev
 // mentions) and the other blocks, in its own bubble. The fold control sits under it.
 // The reference line is DS Bot's, so the fold's fade lands on the text, the last thing
 // the factory draws.
-function HostContent({ data, prepared, shown, folded, control, loadImage, renderFactorySlot, onClick, mentionRefs }) {
+function HostContent({ data, prepared, shown, folded, control, loadImage, renderFactorySlot, onClick, mentionRefs, tools }) {
   const referenceLabels = data.referenceLabels ?? []
-  const content = renderFactorySlot('conversation.chat.user.content', {
-    content: { text: shown, attachments: prepared.attachments, extraBlocks: prepared.extraBlocks },
+  const renderContent = (text, attachments, extraBlocks) => renderFactorySlot('conversation.chat.user.content', {
+    content: { text, attachments, extraBlocks },
     loadImage,
     facts: mentionRefs === undefined ? prepared.facts : { ...prepared.facts, botMentionRefs: mentionRefs },
     interactive: true,
   })
+  // Keep the whole attachment list in one factory call so DSH still lays out image sets together.
+  const separateAttachments = tools !== null && prepared.attachments.length > 0
+  const attachments = separateAttachments ? renderContent('', prepared.attachments, []) : null
+  const content = renderContent(shown, separateAttachments ? [] : prepared.attachments, prepared.extraBlocks)
   return h(Fragment, null,
-    h('div', { className: 'bt-uhost', title: clock(data.time), 'data-folded': folded || undefined, onClick },
-      control ? h('div', { className: 'bt-fold-body' }, content) : content,
+    attachments ? h('div', { className: 'bt-uhost' }, attachments) : null,
+    h('div', { className: 'bt-uhost', 'data-folded': folded || undefined, onClick },
+      userMessageBody(control ? h('div', { className: 'bt-fold-body' }, content) : content, tools),
       control),
     referenceLabels.length > 0 ? h('div', { className: 'bt-urefs' }, t('Referenced {labels}', { labels: referenceLabels.join(t(', ')) })) : null)
 }
@@ -465,6 +515,7 @@ const USER_ROSTER_FIELDS = ['bots', 'byId', 'roomsById', 'imVia', 'apiVia', 'api
 export function UserMessageCell({ node, sessionId, useRoster, actions, renderMessageImages, openFile, openSkill, loadImage, renderFactorySlot }) {
   const data = node.data ?? {}
   const prev = useRef(null)
+  const hostQuotes = useSyncExternalStore(hostQuotesSource.subscribe, hostQuotesSource.getSnapshot, hostQuotesSource.getSnapshot)
   const picked = useRoster((value) => {
     if (!projects) {
       const apiName = value.apiVia?.[sessionId]?.[data.seq]
@@ -479,13 +530,20 @@ export function UserMessageCell({ node, sessionId, useRoster, actions, renderMes
   const apiName = projects ? roster.apiVia?.[sessionId]?.[data.seq] : undefined
   const prepared = projects ? undefined : hostContent(data.content, data)
   const text = prepared?.text ?? contentParts(data.content).text
-  const mentionRefs = useSessionMentions(sessionId, text.includes('@') ? data.seq : undefined)
+  const hasLiveHeader = Array.isArray(data.content) && LIVE_VOICE_HEADER_RE.test(
+    data.content.filter(block => block?.type === 'text' && typeof block.text === 'string').map(block => block.text).join(projects ? '\n' : ''),
+  )
+  const mentionRefs = useSessionMentions(sessionId, !hasLiveHeader && text.includes('@') ? data.seq : undefined)
   const steering = node.kind === 'steering'
-  const sentAt = Number.isFinite(data.time) ? messageClock(data.time) : undefined
+  const timeTitle = Number.isFinite(data.time) ? clockLabel(data.time) : undefined
   const via = projects
     ? ((apiName ? `api:${apiName}` : undefined) ?? viaOf(data.source, roster) ?? roster.imVia?.[sessionId]?.[data.seq])
     : picked
-  const { shown, folded, control, shownMentionRefs } = useFold(text, { markdown: false, mentionRefs: projects ? mentionRefs?.lines : mentionRefs?.joined })
+  const { shown, folded, control, shownMentionRefs } = useFold(text, {
+    markdown: false,
+    mentionRefs: projects ? mentionRefs?.lines : mentionRefs?.joined,
+    compactQuotes: !projects && hostQuotes,
+  })
   const fullSecrets = useMemo(() => detectSecrets(text), [text])
   const [revealedSecrets, setRevealedSecrets] = useState(EMPTY_REVEALED_SECRETS)
   useEffect(() => {
@@ -517,20 +575,23 @@ export function UserMessageCell({ node, sessionId, useRoster, actions, renderMes
     if (!noHover() || event.target instanceof Element && event.target.closest('a,button,input,textarea,select,pre,code,[role=button],[role=link]')) return
     setToolsOpen(value => !value)
   }
-  const fold = { data, text, shown, folded, control, onClick: tapTools }
+  const tools = text === '' ? null : h('div', { className: 'bt-utools', 'data-open': toolsOpen || undefined }, h(CopyButton, { text: copyText }))
+  const fold = { data, text, shown, folded, control, onClick: tapTools, tools }
   return h('div', { ref: row, className: 'bt-umsg', 'data-steering': steering || undefined, ...messageAnchor(sessionId, node.location?.turn?.turn ?? data.turn, 'prompt', sessionEventMessageId(data.seq)) },
-    h('div', { className: 'bt-ustack' },
+    h('div', { className: 'bt-ustack', title: timeTitle },
       prepared === undefined
         ? h(ProjectedContent, { ...fold, fullSecrets, revealedSecrets, onToggleSecret: toggleSecret, roster, sessionId, actions, renderMessageImages, openFile, openSkill, mentionRefs: shownMentionRefs })
         : h(HostContent, { ...fold, prepared, loadImage, renderFactorySlot, mentionRefs: shownMentionRefs }),
-      (sentAt || via) ? h('div', { className: 'bt-utime', title: clockLabel(data.time) }, ...(via ? [h(ViaTag, { key: 'via', via })] : []), sentAt) : null),
-    text === '' ? null : h('div', { className: 'bt-utools', 'data-open': toolsOpen || undefined }, h(CopyButton, { text: copyText })))
+      via ? h('div', { className: 'bt-utime' }, h(ViaTag, { via })) : null))
 }
 
 export const USER_MESSAGE_CSS = `
-.bt-umsg{display:flex;flex-direction:row-reverse;align-items:center;justify-content:flex-start;gap:4px}
-.bt-ustack{min-width:0;max-width:calc(var(--bt-msg-w) * 100%);display:flex;flex-direction:column;align-items:flex-end;gap:8px}
-.bt-ubody{max-width:100%;box-sizing:border-box;background:var(--bt-user);color:var(--bt-user-ink);border-radius:12px;padding:7px 12px;font-size:var(--bt-content-fs,14px);line-height:calc(var(--bt-content-fs,14px) + 10px);white-space:pre-wrap;word-break:break-word;text-wrap:pretty;text-autospace:normal}
+.bt-umsg{display:flex;justify-content:flex-end}
+.bt-umsg:has(.bt-utools){--bt-user-tool-space:28px}
+@media (hover:none){.bt-umsg:has(.bt-utools){--bt-user-tool-space:48px}}
+.bt-ustack{min-width:0;max-width:min(calc(var(--bt-msg-w) * 100%),calc(100% - var(--bt-user-tool-space,0px)));display:flex;flex-direction:column;align-items:flex-end;gap:8px}
+.bt-ubody-line{position:relative;min-width:0;max-width:100%}
+.bt-ubody{max-width:100%;box-sizing:border-box;background:var(--bt-user);color:var(--bt-user-ink);border-radius:16px;padding:8px 14px;font-size:var(--bt-content-fs,14px);line-height:calc(var(--bt-content-fs,14px) + 10px);white-space:pre-wrap;word-break:break-word;text-wrap:pretty;text-autospace:normal}
 .bt-ubody a{color:inherit}
 /* The host's content stack sits in DS Bot's: the width follows --bt-msg-w (the user's
    message width) through .bt-ustack, not the host's own cap. The fold control goes
@@ -543,14 +604,14 @@ export const USER_MESSAGE_CSS = `
 .bt-umention[data-static]:hover{text-decoration:none}
 .bt-umention>:first-child{flex:none}
 .bt-uattach{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:8px;max-width:100%}
-.bt-ufile{display:inline-flex;align-items:center;gap:10px;box-sizing:border-box;width:240px;min-height:64px;padding:8px 12px;border-radius:12px;border:.5px solid var(--bt-line-2);background:var(--bt-card)}
+.bt-ufile{display:inline-flex;align-items:center;gap:10px;box-sizing:border-box;width:240px;max-width:100%;min-height:64px;padding:8px 12px;border-radius:12px;border:.5px solid var(--bt-line-2);background:var(--bt-card)}
 .bt-ufile-icon{flex:none;width:28px;height:28px}
 .bt-ufile-text{display:flex;flex-direction:column;min-width:0}
 .bt-ufile-name{font-size:14px;line-height:22px;font-weight:500;color:var(--bt-ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .bt-ufile-meta{font-size:12px;line-height:15px;color:var(--bt-ink-3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.bt-uimg-btn{padding:0;border:.5px solid var(--bt-line-2);border-radius:12px;overflow:hidden;background:var(--bt-card);cursor:zoom-in;display:block;max-width:240px;max-height:220px;line-height:0}
+.bt-uimg-btn{box-sizing:border-box;padding:0;border:.5px solid var(--bt-line-2);border-radius:12px;overflow:hidden;background:var(--bt-card);cursor:zoom-in;display:block;max-width:min(240px,100%);max-height:220px;line-height:0}
 .bt-uimg-btn:focus-visible{outline:2px solid var(--bt-accent);outline-offset:2px}
-.bt-uimg{display:block;max-width:240px;max-height:220px;width:auto;height:auto;object-fit:cover}
+.bt-uimg{display:block;max-width:min(240px,100%);max-height:220px;width:auto;height:auto;object-fit:cover}
 .bt-lightbox{display:grid;place-items:center}
 .bt-lightbox-close{position:fixed;top:16px;right:16px;width:36px;height:36px;padding:0;border:0;border-radius:50%;display:inline-grid;place-items:center;background:var(--bt-card);color:var(--bt-ink);cursor:pointer;box-shadow:var(--bt-glass-shadow)}
 .bt-lightbox-close:hover{background:var(--bt-hover)}
@@ -569,8 +630,8 @@ body:not([data-bt-layout=flat]) .bt-group-msg>.bt-pfiles{margin-left:30px}
 .bt-pfile-ico svg{width:15px;height:15px}
 .bt-urefs{font-size:13px;line-height:18px;color:var(--bt-ink-3)}
 .bt-uvia{display:inline-block;margin-right:6px;padding:0 6px;border-radius:6px;background:var(--bt-hover);color:var(--bt-ink-3);font-size:11px;line-height:16px;vertical-align:1px}
-.bt-utools{display:flex;flex:none;gap:2px;opacity:0;visibility:hidden;transition:opacity .12s ease,visibility .12s}
-.bt-umsg:hover .bt-utools,.bt-umsg:focus-within .bt-utools{opacity:1;visibility:visible}
+.bt-utools{position:absolute;inset-inline-end:100%;margin-inline-end:4px;top:50%;transform:translateY(-50%);display:flex;opacity:0;pointer-events:none;transition:opacity .12s ease}
+.bt-umsg:hover .bt-utools,.bt-umsg:focus-within .bt-utools{opacity:1;pointer-events:auto}
 .dsb-secret{display:inline;border-radius:4px;padding:1px 4px;background:color-mix(in srgb,currentColor 10%,transparent);box-decoration-break:clone;-webkit-box-decoration-break:clone}
 .dsb-secret.is-revealed{background:color-mix(in srgb,var(--bt-accent) 22%,transparent)}
 .dsb-secret-val{font-family:var(--bt-mono,ui-monospace,"SF Mono",Menlo,Consolas,monospace);font-size:.92em;overflow-wrap:anywhere;word-break:break-word}

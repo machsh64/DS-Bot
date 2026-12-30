@@ -83,6 +83,9 @@ export async function fetchWithDeadline(fetchImpl, url, init, consume, timeoutMs
     throw error
   } finally {
     try {
+      if (failed && !controller.signal.aborted) {
+        controller.abort(new DOMException('Response consumption aborted', 'AbortError'))
+      }
       if (response !== undefined && (failed || response.bodyUsed !== true)) {
         await raceSignal(discardBody(response), signal).catch(() => {})
       }
@@ -146,9 +149,127 @@ export function isHttpUrl(raw) {
   }
 }
 
+// Enforces a single SSRF boundary for server-supplied webhook and media URLs:
+// rejects non-HTTP(S) schemes before origin comparison (so `blob:https://...`
+// cannot inherit inner origin trust), rejects embedded URL userinfo, allows
+// exact origin matches against explicitly configured custom bases, and
+// otherwise requires default-port HTTPS on a known official host suffix.
+export function isTrustedUrl(raw, { hosts, customBases = [] } = {}) {
+  let parsed
+  try {
+    parsed = raw instanceof URL ? raw : new URL(String(raw ?? '').trim())
+  } catch {
+    return undefined
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return undefined
+  if (parsed.username !== '' || parsed.password !== '') return undefined
+  for (const base of customBases) {
+    if (base === undefined || base === null || base === '') continue
+    try {
+      const candidate = base instanceof URL ? base : new URL(String(base).trim())
+      if ((candidate.protocol === 'http:' || candidate.protocol === 'https:')
+        && candidate.username === '' && candidate.password === ''
+        && candidate.origin === parsed.origin) {
+        return parsed
+      }
+    } catch { /* ignore malformed configured base */ }
+  }
+  if (parsed.protocol === 'https:'
+    && (parsed.port === '' || parsed.port === '443')
+    && hosts?.test(parsed.hostname) === true) {
+    return parsed
+  }
+  return undefined
+}
+
+const SENSITIVE_REDIRECT_HEADERS = new Set(['authorization', 'cookie', 'proxy-authorization'])
+
+function stripSensitiveHeaders(headers) {
+  if (headers === undefined || headers === null) return undefined
+  const cleaned = {}
+  const entries = headers instanceof Headers
+    ? headers.entries()
+    : Array.isArray(headers)
+      ? headers
+      : Object.entries(headers)
+  for (const [key, value] of entries) {
+    if (!SENSITIVE_REDIRECT_HEADERS.has(String(key).toLowerCase())) cleaned[key] = value
+  }
+  return cleaned
+}
+
+function resolveTrustedCandidate(candidate, isTrusted) {
+  const result = isTrusted?.(candidate)
+  if (result instanceof URL) return result
+  if (result === true) {
+    try { return candidate instanceof URL ? candidate : new URL(String(candidate)) } catch { return undefined }
+  }
+  return undefined
+}
+
+// Fetches server-supplied media URLs with manual hop-by-hop redirect validation
+// so a trusted host cannot 3xx-redirect the download onto loopback, LAN, cloud
+// metadata, userinfo-smuggled, or downgraded URLs. Strips sensitive headers once
+// a redirect leaves the initial origin.
+export async function fetchTrustedMedia(rawUrl, {
+  fetch: fetchImpl = (...args) => globalThis.fetch(...args),
+  signal,
+  isTrusted,
+  maxRedirects = 3,
+  headers,
+} = {}) {
+  let currentUrl = resolveTrustedCandidate(rawUrl, isTrusted)
+  if (currentUrl === undefined) return { rejected: 'untrusted' }
+  let sameOrigin = true
+  for (let hop = 0; hop <= maxRedirects; hop += 1) {
+    if (signal?.aborted) throw signal.reason
+    const reqHeaders = sameOrigin ? headers : stripSensitiveHeaders(headers)
+    const response = await fetchImpl(currentUrl.href, {
+      redirect: 'manual',
+      ...(reqHeaders !== undefined ? { headers: reqHeaders } : {}),
+      ...(signal !== undefined ? { signal } : {}),
+    })
+    if (response.status >= 300 && response.status < 400) {
+      const location = response.headers?.get?.('location')
+      await discardBody(response)
+      if (!location) return { rejected: 'redirect', status: response.status }
+      if (hop === maxRedirects) return { rejected: 'too-many-redirects', status: response.status }
+      let nextUrl
+      try {
+        nextUrl = new URL(location, currentUrl)
+      } catch {
+        return { rejected: 'untrusted-redirect', status: response.status }
+      }
+      const trusted = resolveTrustedCandidate(nextUrl, isTrusted)
+      if (trusted === undefined) return { rejected: 'untrusted-redirect', status: response.status, url: nextUrl.href }
+      if (trusted.origin !== currentUrl.origin) sameOrigin = false
+      currentUrl = trusted
+      continue
+    }
+    return { response, url: currentUrl }
+  }
+  return { rejected: 'too-many-redirects' }
+}
+
 export function fileExtension(name) {
   const match = /\.([a-z0-9]+)$/i.exec(String(name ?? '').trim())
   return match ? match[1].toLowerCase() : ''
+}
+
+// Strips CR/LF/NUL and path separators from inbound/outbound attachment names
+// and rejects dot-directory names (`.` / `..`) so neither multipart headers nor
+// upload stores ever receive control bytes or path traversal segments.
+export function sanitizeFilename(raw, fallback = 'file') {
+  const base = String(raw ?? '').split(/[\\/]/).pop() ?? ''
+  const cleaned = base
+    .replaceAll('\r', '')
+    .replaceAll('\n', '')
+    .replaceAll('\0', '')
+    .replaceAll('/', '')
+    .replaceAll('\\', '')
+    .trim()
+  if (cleaned === '' || cleaned === '.' || cleaned === '..') return fallback
+  return cleaned
 }
 
 // Strict magic-byte check returning only the four image types accepted by DSH
@@ -169,14 +290,19 @@ export async function discardBody(response) {
   await response?.body?.cancel?.().catch(() => {})
 }
 
-export async function readCappedBytes(response, limit) {
+export async function readCappedBytes(response, limit, signal) {
+  if (signal?.aborted) {
+    await discardBody(response)
+    throw signal.reason
+  }
   const declared = Number(response.headers?.get?.('content-length'))
   if (Number.isFinite(declared) && declared > limit) {
     await discardBody(response)
     return { overLimit: true }
   }
   if (!response.body || typeof response.body.getReader !== 'function') {
-    const buf = Buffer.from(await response.arrayBuffer())
+    const buf = Buffer.from(await raceSignal(response.arrayBuffer(), signal))
+    if (signal?.aborted) throw signal.reason
     return buf.length > limit ? { overLimit: true } : { bytes: buf }
   }
   const reader = response.body.getReader()
@@ -184,7 +310,7 @@ export async function readCappedBytes(response, limit) {
   let total = 0
   try {
     for (;;) {
-      const { done, value } = await reader.read()
+      const { done, value } = await raceSignal(reader.read(), signal)
       if (done) break
       const chunk = Buffer.isBuffer(value)
         ? value
@@ -197,12 +323,44 @@ export async function readCappedBytes(response, limit) {
       chunks.push(chunk)
     }
   } catch (error) {
-    await reader.cancel().catch(() => {})
+    const cancelling = reader.cancel().catch(() => {})
+    if (!signal?.aborted) await cancelling
     throw error
   } finally {
-    reader.releaseLock?.()
+    try { reader.releaseLock?.() } catch { /* pending cancel */ }
   }
   return { bytes: Buffer.concat(chunks, total) }
+}
+
+// Error codes that prove a fetch failed before any HTTP request bytes could
+// reach the peer (DNS, refused/unreachable connect, TLS handshake, invalid URL).
+// Non-idempotent delivery sends may safely retry these; any other pre-headers
+// transport break (e.g. ECONNRESET, EPIPE, UND_ERR_SOCKET, TimeoutError) leaves
+// delivery outcome unknown so the queue never double-posts.
+const PRE_CONNECT_ERROR_CODES = new Set([
+  'ENOTFOUND', 'EAI_AGAIN', 'EAI_NONAME', 'EAI_FAIL', 'EAI_NODATA', 'EAI_ADDRFAMILY',
+  'ECONNREFUSED', 'EHOSTUNREACH', 'EHOSTDOWN', 'ENETUNREACH', 'ENETDOWN',
+  'EADDRNOTAVAIL', 'EACCES', 'EPERM',
+  'UND_ERR_CONNECT_TIMEOUT',
+  'CERT_HAS_EXPIRED', 'CERT_NOT_YET_VALID', 'DEPTH_ZERO_SELF_SIGNED_CERT',
+  'SELF_SIGNED_CERT_IN_CHAIN', 'UNABLE_TO_VERIFY_LEAF_SIGNATURE',
+  'UNABLE_TO_GET_ISSUER_CERT', 'UNABLE_TO_GET_ISSUER_CERT_LOCALLY',
+  'ERR_TLS_CERT_ALTNAME_INVALID', 'ERR_TLS_HANDSHAKE_TIMEOUT',
+  'ERR_SSL_WRONG_VERSION_NUMBER', 'ERR_SSL_UNSUPPORTED_PROTOCOL',
+  'ERR_SSL_NO_PROTOCOLS_AVAILABLE', 'ERR_SSL_VERSION_OR_CIPHER_MISMATCH',
+  'ERR_SSL_TLSV1_ALERT_PROTOCOL_VERSION', 'ERR_SSL_TLSV1_ALERT_UNRECOGNIZED_NAME',
+  'ERR_INVALID_URL', 'ERR_HTTP_INVALID_HEADER_VALUE',
+])
+
+export function isPreConnectError(error, depth = 0) {
+  if (error === null || error === undefined || typeof error !== 'object' || depth > 5) return false
+  const code = typeof error.code === 'string' ? error.code.trim().toUpperCase() : ''
+  if (code !== '') return PRE_CONNECT_ERROR_CODES.has(code)
+  if (Array.isArray(error.errors) && error.errors.length > 0) {
+    return error.errors.every(item => isPreConnectError(item, depth + 1))
+  }
+  if (error.cause !== undefined) return isPreConnectError(error.cause, depth + 1)
+  return false
 }
 
 // Serializes async handlers per chat key without creating an orphan `.finally()`

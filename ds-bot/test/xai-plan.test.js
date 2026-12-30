@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs'
-import { createServer } from 'node:http'
+import { createServer, request as httpRequest } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -329,6 +329,40 @@ test('loopback relay enforces Host/auth/routes/body cap/no-redirects, streams SS
   assert.equal(forbidden.status, 403)
   assert.equal(forbidden.headers.get('retry-after'), '30')
   assert.match(await forbidden.text(), /Subscription tier required/)
+
+  // Premature client disconnect mid-body aborts readBody without calling upstream,
+  // and subsequent normal requests still complete cleanly.
+  const callsBeforeAbort = upstreamCalls.length
+  const relayUrl = new URL(`${info.baseURL}/responses`)
+  await new Promise((resolve) => {
+    const req = httpRequest({
+      host: relayUrl.hostname,
+      port: Number(relayUrl.port),
+      method: 'POST',
+      path: relayUrl.pathname,
+      headers: {
+        host: relayUrl.host,
+        authorization: `Bearer ${info.secret}`,
+        'content-type': 'application/json',
+        'content-length': '100',
+      },
+    })
+    req.on('error', () => resolve())
+    req.on('close', () => resolve())
+    req.write('{"partial":')
+    setTimeout(() => req.destroy(), 20)
+  })
+  await new Promise(resolve => setTimeout(resolve, 40))
+  assert.equal(upstreamCalls.length, callsBeforeAbort)
+
+  mode = 'sse'
+  const afterAbort = await fetch(`${info.baseURL}/responses`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${info.secret}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'grok-4', input: 'after-abort' }),
+  })
+  assert.equal(afterAbort.status, 200)
+  assert.match(await afterAbort.text(), /response\.output_text\.delta/)
 })
 
 test('device code sign-in polls pending/slow_down, persists encrypted tokens, creates xai-plan route, and protects providers guards', async (t) => {

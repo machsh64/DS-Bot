@@ -1,16 +1,15 @@
 // The first-run import: a copy of the Bot team in the user's own DSH home. It only reads there.
-import { execFileSync } from 'node:child_process'
-import { createRequire } from 'node:module'
 import { homedir, hostname } from 'node:os'
-import { join, relative, resolve, win32 } from 'node:path'
+import { join, relative, resolve } from 'node:path'
 import { parseSessionFormatLogFilename } from '@deepseek-ai/dsh-session-format'
 import { sessionFormatCatalog } from '@deepseek-ai/dsh-session-format-catalog'
-import { entryListSchema } from '@deepseek-ai/cordis-plugin-include'
-import { dump, load } from 'js-yaml'
+import { parseEntryYaml, stringifyEntryYaml } from '@deepseek-ai/cordis-plugin-include'
+import { pidAlive, processStartDefault } from 'ds-bot/process-identity'
 import { parse } from 'yaml'
 import { copyTree, disk, within } from './copy-tree.mjs'
 
 export { within }
+export { createWinProcessTimeProbe, processStartDefault, procStatStart, psLstart, WIN_NATIVE_UNAVAILABLE } from 'ds-bot/process-identity'
 
 const { existsSync, readdirSync, readFileSync, statSync } = disk
 const { chmod, cp, lstat, mkdir, readdir, readFile, rename, rm, writeFile } = disk.promises
@@ -80,7 +79,7 @@ function modelProfiles(from) {
     if (!existsSync(file)) return []
     let patch
     try {
-      patch = load(readFileSync(file, 'utf8'), { schema: entryListSchema })
+      patch = parseEntryYaml(readFileSync(file, 'utf8'))
     } catch (error) {
       // An unreadable profile has no model settings to copy; the team is still there.
       console.warn(`DS Bot: skipped the model settings in ${file}: ${error instanceof Error ? error.message : String(error)}`)
@@ -129,7 +128,9 @@ export function teamInUse(from, { host = hostname(), now = Date.now(), isAlive =
   if (holder?.host !== host || typeof holder.pid !== 'number') return false
   const startOf = (pid) => {
     try {
-      const start = processStart(platform, pid)
+      const start = processStart === processStartDefault
+        ? processStart(platform, pid, { isAlive })
+        : processStart(platform, pid)
       if (start === null) return null
       return typeof start === 'string' && start !== '' ? start : undefined
     } catch {
@@ -138,205 +139,18 @@ export function teamInUse(from, { host = hostname(), now = Date.now(), isAlive =
   }
   if (typeof holder.pidStart === 'string' && holder.pidStart !== '') {
     if (!isAlive(holder.pid)) return false
-    // null means the kernel confirmed exit (an unreaped zombie) or a foreign elevated
-    // service on Windows; a match is the stalled holder, still writing; a mismatch is a
-    // reused pid, and the lock is free. An unreadable probe (undefined) rechecks isAlive
-    // to close exit-during-probe races, then stays conservative while the pid still lives.
+    // null means the kernel confirmed exit (an unreaped zombie, ESRCH on recheck, missing
+    // `/proc/<pid>/stat` with matching `/proc/self/stat` inside an Android/proot sandbox,
+    // or a foreign elevated service on Windows); a match is the stalled holder, still
+    // writing; a mismatch is a reused pid, and the lock is free. An unreadable probe
+    // (undefined — including Linux `hidepid`/LSM/non-dumpable hiding a live PID) rechecks
+    // isAlive to close exit-during-probe races, then stays conservative while the pid lives.
     const start = startOf(holder.pid)
     if (start === null) return false
     if (start === undefined) return isAlive(holder.pid)
     return start === holder.pidStart
   }
   return false
-}
-
-// The 22nd field of /proc/<pid>/stat, the process start time in clock ticks since boot; the
-// command in parentheses may itself contain spaces and closing parentheses, so the fields
-// after it count from the LAST ')'. Field 3 (fields[0]) is the run state: an unreaped
-// zombie ('Z') or dead ('X'/'x') process returns null (confirmed exited). Same as in
-// ds-bot's src/host/home-lock.js.
-export function procStatStart(stat, pid) {
-  if (typeof stat !== 'string' || !stat.startsWith(`${pid} (`)) return undefined
-  const close = stat.lastIndexOf(')')
-  if (close === -1) return undefined
-  const fields = stat.slice(close + 1).trim().split(/\s+/)
-  const state = fields[0]
-  const start = fields[19]
-  if (start === undefined || !/^\d+$/.test(start)) return undefined
-  if (state === 'Z' || state === 'X' || state === 'x') return null
-  return start
-}
-
-// `ps -o state=,lstart=` prints one line: BSD run-state flags (first char Z for an
-// unreaped zombie, returning null) followed by the process start time. Same as in
-// ds-bot's src/host/home-lock.js.
-export function psLstart(output) {
-  if (typeof output !== 'string') return undefined
-  const trimmed = output.trim()
-  if (trimmed === '') return undefined
-  const match = /^(\S+)\s+(.+)$/.exec(trimmed)
-  if (match === null) return undefined
-  const [, state, start] = match
-  if (state[0] === 'Z') return null
-  return start
-}
-
-const SYNCHRONIZE = 0x00100000
-const PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-const WIN32_ERROR_ACCESS_DENIED = 5
-const WIN32_ERROR_INVALID_PARAMETER = 87
-const WAIT_OBJECT_0 = 0
-const WAIT_TIMEOUT = 0x00000102
-const STILL_ACTIVE = 259
-export const WIN_NATIVE_UNAVAILABLE = Symbol('win-native-unavailable')
-
-const fileTimeToBigInt = pair => (BigInt(pair[1] >>> 0) << 32n) | BigInt(pair[0] >>> 0)
-
-// Direct Win32 kernel32.dll probe via koffi: reads the same 100ns UTC FILETIME
-// creation timestamp as `(Get-Process -Id <pid>).StartTime.ToFileTimeUtc()` in
-// sub-millisecond time without cold-starting PowerShell's CLR (#2857).
-// Liveness is checked via WaitForSingleObject(handle, 0) (or GetExitCodeProcess when
-// SYNCHRONIZE is denied) — never via GetProcessTimes' lpExitTime, which Microsoft's
-// Win32 contract leaves undefined for live processes.
-export function createWinProcessTimeProbe(koffi) {
-  const kernel32 = koffi.load('kernel32.dll')
-  const openProcess = kernel32.func('void * __stdcall OpenProcess(uint32 dwDesiredAccess, int32 bInheritHandle, uint32 dwProcessId)')
-  const waitForSingleObject = kernel32.func('uint32 __stdcall WaitForSingleObject(void * hHandle, uint32 dwMilliseconds)')
-  const getExitCodeProcess = kernel32.func('int32 __stdcall GetExitCodeProcess(void * hProcess, _Out_ uint32 * lpExitCode)')
-  const getProcessTimes = kernel32.func('int32 __stdcall GetProcessTimes(void * hProcess, _Out_ uint32 * lpCreationTime, _Out_ uint32 * lpExitTime, _Out_ uint32 * lpKernelTime, _Out_ uint32 * lpUserTime)')
-  const closeHandle = kernel32.func('int32 __stdcall CloseHandle(void * hObject)')
-  const getLastError = kernel32.func('uint32 __stdcall GetLastError()')
-  return (pid) => {
-    let canWait = true
-    let handle = openProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid)
-    if (!handle) {
-      const err = getLastError()
-      if (err === WIN32_ERROR_INVALID_PARAMETER) return null
-      if (err !== WIN32_ERROR_ACCESS_DENIED) return undefined
-      canWait = false
-      handle = openProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid)
-      if (!handle) {
-        const retryErr = getLastError()
-        if (retryErr === WIN32_ERROR_INVALID_PARAMETER || retryErr === WIN32_ERROR_ACCESS_DENIED) return null
-        return undefined
-      }
-    }
-    try {
-      if (canWait) {
-        const wait = waitForSingleObject(handle, 0)
-        if (wait === WAIT_OBJECT_0) return null
-        if (wait !== WAIT_TIMEOUT) return undefined
-      } else {
-        const exitCode = new Uint32Array(1)
-        if (!getExitCodeProcess(handle, exitCode)) {
-          return getLastError() === WIN32_ERROR_ACCESS_DENIED ? null : undefined
-        }
-        if (exitCode[0] !== STILL_ACTIVE) return null
-      }
-      const creation = new Uint32Array(2)
-      const exit = new Uint32Array(2)
-      const kernel = new Uint32Array(2)
-      const user = new Uint32Array(2)
-      if (!getProcessTimes(handle, creation, exit, kernel, user)) {
-        return getLastError() === WIN32_ERROR_ACCESS_DENIED ? null : undefined
-      }
-      const created = fileTimeToBigInt(creation)
-      return created > 0n ? created.toString() : undefined
-    } finally {
-      closeHandle(handle)
-    }
-  }
-}
-
-let winNativeProbe
-function nativeWinFileTime(pid) {
-  if (process.platform !== 'win32') return WIN_NATIVE_UNAVAILABLE
-  if (winNativeProbe === undefined) {
-    try {
-      winNativeProbe = createWinProcessTimeProbe(createRequire(import.meta.url)('koffi'))
-    } catch {
-      winNativeProbe = null
-    }
-  }
-  if (winNativeProbe === null) return WIN_NATIVE_UNAVAILABLE
-  try {
-    return winNativeProbe(pid)
-  } catch {
-    return WIN_NATIVE_UNAVAILABLE
-  }
-}
-
-// `(Get-Process -Id <pid>).StartTime.ToFileTimeUtc()` is the kernel start time in 100ns ticks
-// since 1601 UTC: timezone- and locale-free, stable for the life of one process. Used only as
-// a fallback when the native Win32 probe (koffi/kernel32) is unavailable. HasExited,
-// ObjectNotFound and Win32 Access Denied (code 5) return null so exited handles and pid reuse
-// by a higher-privilege service never deadlock import, while a timeout (ETIMEDOUT, a killed
-// probe) or any other failure stays undefined: the identity cannot be known, which never
-// means the process exited. Only a missing shell (ENOENT) earns the one fallback from the
-// absolute powershell.exe under SystemRoot to the bare one. Same as in ds-bot's src/host/home-lock.js.
-const POWERSHELL_PROBE_MS = 20_000
-function powershellFileTime(pid, execFile = execFileSync) {
-  const command = `try { $p = Get-Process -Id ${pid} -ErrorAction Stop; if ($p.HasExited) { 'EXITED' } else { $p.StartTime.ToFileTimeUtc() } } catch { $e = $_.Exception; while ($null -ne $e -and $null -ne $e.InnerException) { $e = $e.InnerException }; if ($_.CategoryInfo.Category -eq 'ObjectNotFound') { 'EXITED' } elseif (($e -is [System.ComponentModel.Win32Exception] -and $e.NativeErrorCode -eq 5) -or $e -is [System.UnauthorizedAccessException]) { 'DENIED' } else { throw } }`
-  const options = { encoding: 'utf8', timeout: POWERSHELL_PROBE_MS, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] }
-  const shell = process.env.SystemRoot
-    ? win32.join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
-    : 'powershell.exe'
-  const candidates = shell === 'powershell.exe' ? [shell] : [shell, 'powershell.exe']
-  for (const candidate of candidates) {
-    try {
-      const trimmed = execFile(candidate, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', command], options).trim()
-      if (trimmed === 'EXITED' || trimmed === 'DENIED') return null
-      return /^\d+$/.test(trimmed) ? trimmed : undefined
-    } catch (error) {
-      if (error?.code !== 'ENOENT' || candidate === 'powershell.exe') return undefined
-    }
-  }
-  return undefined
-}
-
-// The pid must be a positive integer: it ends up in a file path and a shell command line.
-// The `execFile` and `winNative` seams exist for tests; callers pass nothing and get the
-// native kernel32 probe on Windows (falling back to PowerShell if unavailable).
-// Same as in ds-bot's src/host/home-lock.js.
-export function processStartDefault(platform, pid, { execFile, winNative } = {}) {
-  if (!Number.isSafeInteger(pid) || pid <= 0 || pid > 0x7fffffff) return undefined
-  try {
-    if (platform === 'linux' || platform === 'android') {
-      return procStatStart(readFileSync(`/proc/${pid}/stat`, 'utf8'), pid)
-    }
-    if (platform === 'darwin') {
-      const output = (execFile ?? execFileSync)('ps', ['-o', 'state=,lstart=', '-p', String(pid)], {
-        // ps itself starts in milliseconds, but on a runner crawling under load even that
-        // can stall past a heartbeat-sized timeout — and this fork never runs hot.
-        encoding: 'utf8', timeout: 3000, stdio: ['ignore', 'pipe', 'ignore'],
-        // LC_ALL pins the date format, but not the timezone: a machine that changes its
-        // timezone (or lives through a DST jump) would print a different string for the
-        // very same process, and the probe would misread a live holder as a reused pid.
-        env: { ...process.env, LC_ALL: 'C', TZ: 'UTC0' },
-      })
-      return psLstart(output)
-    }
-    if (platform === 'win32') {
-      if (winNative !== undefined || execFile === undefined) {
-        const native = (winNative ?? nativeWinFileTime)(pid)
-        if (native !== WIN_NATIVE_UNAVAILABLE) return typeof native === 'string' ? `win:${native}` : native
-      }
-      const start = powershellFileTime(pid, execFile ?? execFileSync)
-      return typeof start === 'string' ? `win:${start}` : start
-    }
-  } catch {}
-  return undefined
-}
-
-function pidAlive(pid) {
-  if (!Number.isSafeInteger(pid) || pid <= 0) return false
-  try {
-    process.kill(pid, 0)
-    return true
-  } catch (error) {
-    // EPERM: the process exists but belongs to someone else.
-    return error?.code === 'EPERM'
-  }
 }
 
 // sessions/<group>/<id>/: the group is the folder the Session works in.
@@ -597,11 +411,11 @@ async function copyKey(from, to, name) {
 
 async function writeModelRows(to, rows) {
   const file = join(to, 'profiles', 'ds-bot', 'cordis.patch.yml')
-  const current = existsSync(file) ? load(await readFile(file, 'utf8'), { schema: entryListSchema }) : undefined
+  const current = existsSync(file) ? parseEntryYaml(await readFile(file, 'utf8')) : undefined
   const ids = new Set(rows.map(row => row.id))
   const kept = Array.isArray(current) ? current.filter(row => !ids.has(row?.id)) : []
   await mkdir(join(to, 'profiles', 'ds-bot'), { recursive: true })
-  await writeFile(file, dump([...kept, ...rows], { schema: entryListSchema }))
+  await writeFile(file, stringifyEntryYaml([...kept, ...rows]))
 }
 
 /**
@@ -635,6 +449,84 @@ export async function importTeam({ from, to, workspace, profile, dsh, currentVer
   }
 }
 
+const LEGACY_PORTABLE_BROWSER_ACTIVE = new Set(['refs', 'script', 'task', 'bot-browser', 'readonly'])
+
+// DSH npm bundles live in the old DSH home's profile and are not copied into the desktop app's
+// isolated profile. Drop bundle-specific slot selections, caches and provenance so an imported
+// team does not wake up broken on a bundle that is not installed here, while preserving built-in
+// choices (including an explicit `builtin:readonly` opt-out), MCP plugins, custom entries and
+// registry sources.
+function stripProfilePlugins(team) {
+  const plugins = team?.plugins && typeof team.plugins === 'object' && !Array.isArray(team.plugins)
+    ? team.plugins
+    : null
+  const custom = plugins?.custom && typeof plugins.custom === 'object' && !Array.isArray(plugins.custom) ? plugins.custom : {}
+  const snapshots = plugins?.snapshots && typeof plugins.snapshots === 'object' && !Array.isArray(plugins.snapshots) ? plugins.snapshots : {}
+  const mcpSnapshotIds = new Set(
+    Object.entries(snapshots).filter(([, snap]) => snap?.kind === 'mcp').map(([id]) => id),
+  )
+  const isPortableMcpId = (id) => {
+    if (typeof id !== 'string') return false
+    const trimmed = id.trim()
+    if (!trimmed) return false
+    const customKind = Object.hasOwn(custom, trimmed) ? custom[trimmed]?.kind : undefined
+    if (customKind === 'dsh') return false
+    return trimmed.startsWith('mcp:') || customKind === 'mcp' || mcpSnapshotIds.has(trimmed)
+  }
+  const isPortableSlotTarget = (id) => {
+    if (typeof id !== 'string') return false
+    const trimmed = id.trim()
+    return trimmed.startsWith('builtin:') || isPortableMcpId(trimmed)
+  }
+
+  let strippedBrowserSlot = false
+  if (plugins) {
+    if (plugins.slots && typeof plugins.slots === 'object' && !Array.isArray(plugins.slots)) {
+      for (const [slot, target] of Object.entries(plugins.slots)) {
+        if (isPortableSlotTarget(target)) continue
+        const trimmed = typeof target === 'string' ? target.trim() : ''
+        if (slot === 'browser' && LEGACY_PORTABLE_BROWSER_ACTIVE.has(trimmed)) {
+          plugins.slots[slot] = trimmed === 'readonly' ? 'builtin:readonly' : 'builtin:bot-browser'
+        } else {
+          if (slot === 'browser' && trimmed !== '') strippedBrowserSlot = true
+          delete plugins.slots[slot]
+        }
+      }
+    }
+    if (Object.hasOwn(plugins, 'slotPackages')) plugins.slotPackages = {}
+    if (plugins.snapshots && typeof plugins.snapshots === 'object' && !Array.isArray(plugins.snapshots)) {
+      for (const [id, snap] of Object.entries(plugins.snapshots)) {
+        if (snap?.kind !== 'mcp') delete plugins.snapshots[id]
+      }
+    }
+    if (plugins.enabled && typeof plugins.enabled === 'object' && !Array.isArray(plugins.enabled)) {
+      for (const id of Object.keys(plugins.enabled)) {
+        if (!isPortableMcpId(id)) delete plugins.enabled[id]
+      }
+    }
+    if (plugins.consent && typeof plugins.consent === 'object' && !Array.isArray(plugins.consent)) {
+      for (const id of Object.keys(plugins.consent)) {
+        if (!isPortableMcpId(id)) delete plugins.consent[id]
+      }
+    }
+    for (const key of ['managedBundles', 'trustedOfficialBundles', 'customRegistries', 'knownPrefixes', 'knownTools', 'bundleTools']) {
+      if (Object.hasOwn(plugins, key)) plugins[key] = {}
+    }
+  }
+
+  // `ds-bot/src/host/store.js` backfills an absent `plugins.slots.browser` from legacy
+  // `state.browser.active` without deleting `state.browser`. Clear legacy `browser.active`
+  // whenever we stripped a non-portable `plugins.slots.browser` (so neither an uninstalled
+  // bundle nor an abandoned `readonly` can resurrect) or whenever `browser.active` itself
+  // names a non-portable bundle.
+  if (team?.browser && typeof team.browser === 'object' && !Array.isArray(team.browser) && typeof team.browser.active === 'string') {
+    const legacyActive = team.browser.active.trim()
+    if (strippedBrowserSlot || (legacyActive !== '' && !LEGACY_PORTABLE_BROWSER_ACTIVE.has(legacyActive) && !isPortableSlotTarget(legacyActive))) {
+      delete team.browser.active
+    }
+  }
+}
+
 async function copyThroughStage({ found, from, to, workspace, profile, dsh, currentVersion, signal, stage, leaveRegenerable, skipWork, seen }) {
   const oldBot = join(from, 'bot')
   signal?.throwIfAborted()
@@ -644,6 +536,7 @@ async function copyThroughStage({ found, from, to, workspace, profile, dsh, curr
   // to a fresh part, so they would go on working in the old team folder in the user's DSH home.
   delete team.workspaceId
   team.agents = {}
+  stripProfilePlugins(team)
   // First-time import into the desktop app is not an in-place upgrade; seed the current app
   // version on the staged copy so the first launch does not pop an unexpected "What's new" dialog.
   if (typeof currentVersion === 'string' && currentVersion.trim() !== '') {

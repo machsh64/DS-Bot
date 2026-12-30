@@ -7,6 +7,14 @@
 // the main thread and a failure simply means "don't draw".
 
 import { spawn as realSpawn } from 'node:child_process'
+import { win32 } from 'node:path'
+
+function resolveWindowsPowerShell(env = process.env) {
+  const root = env?.SystemRoot || env?.SYSTEMROOT || env?.windir || env?.WINDIR
+  return typeof root === 'string' && root.trim() !== ''
+    ? win32.join(root.trim(), 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+    : 'powershell.exe'
+}
 
 const SIZE = 64
 const TIP = { x: 7, y: 3 }           // where the arrow's tip sits inside the page
@@ -30,9 +38,9 @@ const REPLAY_RIPPLE_JS = "document.body.classList.remove('fade');{const r=docume
  *   log?: Pick<Console, 'warn'>,
  * }} options
  */
-export function createComputerCursor({ BrowserWindow, screen, platform, ownPid = process.pid, spawn = realSpawn, idleMs = CHECKER_IDLE_MS, maxChecks, log = console }) {
+export function createComputerCursor({ BrowserWindow, screen, platform, ownPid = process.pid, spawn = realSpawn, env = process.env, idleMs = CHECKER_IDLE_MS, maxChecks, log = console }) {
   const windows = new Map()
-  const checker = createPointChecker({ platform, ownPid, spawn, idleMs, maxChecks, log })
+  const checker = createPointChecker({ platform, ownPid, spawn, env, idleMs, maxChecks, log })
   let disposed = false
   let pauseGen = 0
   const destroy = (botId) => {
@@ -157,8 +165,10 @@ ${ripple ? '<span class="ring"></span>' : ''}
 
 // The "is this point really on the target window" check. A long-lived helper
 // reads `x y pid seq` lines and answers `<seq> y|n`; anything over CHECK_MS counts as no.
-export function createPointChecker({ platform, ownPid = process.pid, spawn = realSpawn, idleMs = CHECKER_IDLE_MS, maxChecks = platform === 'darwin' ? CHECKER_MAX_CHECKS : Infinity, log = console }) {
+export function createPointChecker({ platform, ownPid = process.pid, spawn = realSpawn, env = process.env, idleMs = CHECKER_IDLE_MS, maxChecks = platform === 'darwin' ? CHECKER_MAX_CHECKS : Infinity, log = console }) {
   if (platform !== 'darwin' && platform !== 'win32') return { check: async () => false, pause() {}, dispose() {} } // Linux: no on-screen cursor
+  const winPowerShell = resolveWindowsPowerShell(env)
+  let useBarePowerShell = winPowerShell === 'powershell.exe'
   let child = null
   let pending = null
   let queue = Promise.resolve()
@@ -196,12 +206,16 @@ export function createPointChecker({ platform, ownPid = process.pid, spawn = rea
     const script = platform === 'darwin' ? JXA_CHECKER : PS_CHECKER
     // The script travels on the command line so stdin stays free for the `x y pid seq`
     // line protocol: osascript takes -e, PowerShell a base64 -EncodedCommand.
-    const file = platform === 'darwin' ? 'osascript' : 'powershell'
+    const file = platform === 'darwin' ? 'osascript' : (useBarePowerShell ? 'powershell.exe' : winPowerShell)
     const args = platform === 'darwin'
       ? ['-l', 'JavaScript', '-e', script]
       : ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')]
     try {
-      const proc = spawn(file, args, { env: { ...process.env, DSBOT_OWN_PID: String(ownPid) }, stdio: ['pipe', 'pipe', 'ignore'] })
+      const proc = spawn(file, args, {
+        env: { ...env, DSBOT_OWN_PID: String(ownPid) },
+        stdio: ['pipe', 'pipe', 'ignore'],
+        windowsHide: true,
+      })
       child = proc
       checksOnChild = 0
       proc.stdin?.on?.('error', () => {})
@@ -228,6 +242,9 @@ export function createPointChecker({ platform, ownPid = process.pid, spawn = rea
         }
       })
       proc.on('error', (error) => {
+        if (platform === 'win32' && error?.code === 'ENOENT' && !useBarePowerShell) {
+          useBarePowerShell = true
+        }
         log.warn(`DS Bot: the point checker failed: ${error instanceof Error ? error.message : String(error)}`)
         if (child === proc) {
           child = null
@@ -249,7 +266,14 @@ export function createPointChecker({ platform, ownPid = process.pid, spawn = rea
         }
       })
       armIdle()
-    } catch (error) { log.warn(`DS Bot: the point checker did not start: ${error instanceof Error ? error.message : String(error)}`); child = null }
+    } catch (error) {
+      if (platform === 'win32' && error?.code === 'ENOENT' && !useBarePowerShell) {
+        useBarePowerShell = true
+        return ensure()
+      }
+      log.warn(`DS Bot: the point checker did not start: ${error instanceof Error ? error.message : String(error)}`)
+      child = null
+    }
     return child
   }
   const check = (x, y, pid) => {

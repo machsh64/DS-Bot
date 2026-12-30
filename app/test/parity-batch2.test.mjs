@@ -424,6 +424,17 @@ test('user-text tokenizes and renders @[label](dsh-session:...) chips and /skill
   assert.equal(decodeSessionRefPayload('not-valid-base64!!!'), null)
 })
 
+test('user-text does not turn trailing segments of API routes or URLs into /skill chips', () => {
+  const text = '检查这些接口 GET /api/v1/users , /v1/models/gpt-4.1 , /v1beta/models/list , /login/callback?file=a.json , /v1.0/robot/oToMessages/batchSend , /api/v1.0 , https://example.com/docs ，以及真实文件 /tmp/users.md 和 /api/tools/README'
+  const segments = tokenizeUserText(text, { detectFiles: true, skillNames: ['users', 'list', 'callback', 'batchSend'] })
+  assert.deepEqual(plain(segments.filter(s => s.kind === 'skill')), [], 'multi-segment paths and URLs never produce skill chips')
+  assert.deepEqual(plain(segments.filter(s => s.kind === 'file').map(s => s.target.display)), ['/tmp/users.md', '/api/tools/README'])
+
+  const withSkills = '执行（/review-pr）和 /users'
+  const skillSegs = tokenizeUserText(withSkills, { detectFiles: true, skillNames: ['users'] }).filter(s => s.kind === 'skill')
+  assert.deepEqual(plain(skillSegs.map(s => s.name)), ['review-pr', 'users'])
+})
+
 test('session-transcript attaches referenceLabels and skillNames onto UserRow and QueueDock renders clean session chips', () => {
   const token = sessionMention('sess-99', 'Design Doc')
   const log = {
@@ -1113,6 +1124,7 @@ test('Transcript caches per-session scroll position and restores it when switchi
     assert.ok(node)
     Object.defineProperty(node, 'scrollHeight', { value: 2000, configurable: true })
     Object.defineProperty(node, 'clientHeight', { value: 500, configurable: true })
+    Object.defineProperty(node, 'clientWidth', { value: 800, configurable: true })
     // Start at the tail (1500), then scroll up to 420.
     node.scrollTop = 1500
     React.act(() => {
@@ -1137,6 +1149,354 @@ test('Transcript caches per-session scroll position and restores it when switchi
     await flush(20)
     assert.equal(node.getAttribute('data-bt-following-tail'), 'false')
     assert.equal(node.scrollTop, 420)
+  } finally {
+    view.unmount()
+    clearScrollPositionCache()
+  }
+})
+
+test('Transcript does not let viewingSubagent scroll or unmount pollute parent scrollPositionCache', async () => {
+  clearScrollPositionCache()
+  const scrollerRef = { current: null }
+  const roster = { bots: [], byId: {}, rooms: [{ id: 'p1', name: 'Parent', members: [] }, { id: 'p2', name: 'Other', members: [] }], roomsById: { p1: { id: 'p1', name: 'Parent', members: [] }, p2: { id: 'p2', name: 'Other', members: [] } }, prefs: {} }
+  const hooks = {
+    useRoster: sel => sel(roster),
+    useSessions: sel => sel({ ids: [], byId: {} }),
+    useSessionStatus: sel => sel(new Map()),
+    useUi: sel => sel({}),
+  }
+  mockFetch = makeBotApiFetch((endpoint) => {
+    if (endpoint === 'room-chat') return { items: [], cursor: null, tip: null }
+    return {}
+  })
+  const makeProps = (id, viewingSubagent = null) => ({
+    sessionId: id,
+    activeSessionId: id,
+    viewedSessionId: viewingSubagent ? viewingSubagent.childSessionId : id,
+    viewingSubagent,
+    subagentStack: viewingSubagent ? [viewingSubagent] : [],
+    room: roster.roomsById[id],
+    isRoom: true,
+    isAgent: false,
+    isClassic: false,
+    name: id,
+    readOnly: false,
+    pending: [],
+    transcriptPending: [],
+    scrollerRef,
+    actions: { finishMessageJump() {} },
+    hooks,
+  })
+  const view = mountDom(h(Transcript, makeProps('p1')))
+  try {
+    await flush(20)
+    const node = scrollerRef.current
+    Object.defineProperty(node, 'scrollHeight', { value: 2000, configurable: true })
+    Object.defineProperty(node, 'clientHeight', { value: 500, configurable: true })
+    Object.defineProperty(node, 'clientWidth', { value: 800, configurable: true })
+    node.scrollTop = 1500
+    React.act(() => {
+      node.dispatchEvent(makeEvent('scroll', { bubbles: false }))
+    })
+    node.scrollTop = 360
+    React.act(() => {
+      node.dispatchEvent(makeEvent('scroll', { bubbles: false }))
+    })
+    assert.equal(getCachedScrollPosition('p1')?.scrollTop, 360)
+
+    // Simulate Chat.openSubagent calling resetFollow({ preserveCache: true }) before prop update.
+    const transcriptRef = { current: null }
+    view.rerender(h(Transcript, { ...makeProps('p1', null), transcriptRef }))
+    await flush(5)
+    transcriptRef.current.resetFollow({ preserveCache: true })
+    assert.equal(getCachedScrollPosition('p1')?.scrollTop, 360, 'resetFollow({ preserveCache: true }) must keep parent cache')
+
+    // Enter subagent view, scroll to a different offset, click Back-to-bottom, then switch directly to p2 (clearing subagent).
+    view.rerender(h(Transcript, { ...makeProps('p1', { parentSessionId: 'p1', childSessionId: 'sub-1', mode: 'read-only' }), transcriptRef }))
+    await flush(10)
+    node.scrollTop = 1234
+    React.act(() => {
+      node.dispatchEvent(makeEvent('scroll', { bubbles: false }))
+    })
+    assert.equal(getCachedScrollPosition('p1')?.scrollTop, 360, 'subagent onScroll must not overwrite parent cache')
+    const toBottomBtn = view.host.querySelector('[data-bt-to-bottom]')
+    assert.ok(toBottomBtn, 'subagent shows Back to bottom when scrolled up')
+    React.act(() => {
+      toBottomBtn.dispatchEvent(makeEvent('click', { bubbles: true }))
+    })
+    assert.equal(getCachedScrollPosition('p1')?.scrollTop, 360, 'subagent scrollToBottom must not overwrite parent cache')
+
+    view.rerender(h(Transcript, { ...makeProps('p2', null), transcriptRef }))
+    await flush(10)
+    assert.equal(getCachedScrollPosition('p1')?.scrollTop, 360, 'leaving subagent directly to another chat must not overwrite parent cache')
+  } finally {
+    view.unmount()
+    clearScrollPositionCache()
+  }
+})
+
+test('Transcript restores preserved parent scroll position when returning from viewingSubagent', async () => {
+  clearScrollPositionCache()
+  const scrollerRef = { current: null }
+  const transcriptRef = { current: null }
+  const roster = { bots: [], byId: {}, rooms: [{ id: 'p1', name: 'Parent', members: [] }], roomsById: { p1: { id: 'p1', name: 'Parent', members: [] } }, prefs: {} }
+  const hooks = {
+    useRoster: sel => sel(roster),
+    useSessions: sel => sel({ ids: [], byId: {} }),
+    useSessionStatus: sel => sel(new Map()),
+    useUi: sel => sel({}),
+  }
+  mockFetch = makeBotApiFetch((endpoint) => {
+    if (endpoint === 'room-chat') return { items: [], cursor: null, tip: null }
+    return {}
+  })
+  const makeProps = (viewingSubagent = null) => ({
+    sessionId: 'p1',
+    activeSessionId: 'p1',
+    viewedSessionId: viewingSubagent ? viewingSubagent.childSessionId : 'p1',
+    viewingSubagent,
+    subagentStack: viewingSubagent ? [viewingSubagent] : [],
+    room: roster.roomsById.p1,
+    isRoom: true,
+    isAgent: false,
+    isClassic: false,
+    name: 'p1',
+    readOnly: false,
+    pending: [],
+    transcriptPending: [],
+    scrollerRef,
+    transcriptRef,
+    actions: { finishMessageJump() {} },
+    hooks,
+  })
+  const view = mountDom(h(Transcript, makeProps(null)))
+  try {
+    await flush(20)
+    const node = scrollerRef.current
+    Object.defineProperty(node, 'scrollHeight', { value: 2000, configurable: true })
+    Object.defineProperty(node, 'clientHeight', { value: 500, configurable: true })
+    Object.defineProperty(node, 'clientWidth', { value: 800, configurable: true })
+    node.scrollTop = 1500
+    React.act(() => { node.dispatchEvent(makeEvent('scroll', { bubbles: false })) })
+    node.scrollTop = 360
+    React.act(() => { node.dispatchEvent(makeEvent('scroll', { bubbles: false })) })
+    assert.equal(getCachedScrollPosition('p1')?.scrollTop, 360)
+
+    // Open subagent (mirrors Chat.openSubagent).
+    transcriptRef.current.resetFollow({ preserveCache: true })
+    view.rerender(h(Transcript, makeProps({ parentSessionId: 'p1', childSessionId: 'sub-1', mode: 'read-only' })))
+    await flush(15)
+    node.scrollTop = 1234
+    React.act(() => { node.dispatchEvent(makeEvent('scroll', { bubbles: false })) })
+
+    // Return to parent (mirrors Chat.popSubagent): activeSessionId stays 'p1'.
+    transcriptRef.current.resetFollow({ preserveCache: true })
+    view.rerender(h(Transcript, makeProps(null)))
+    await flush(20)
+    assert.equal(node.getAttribute('data-bt-following-tail'), 'false', 'returning from subagent must restore non-following state')
+    assert.equal(node.scrollTop, 360, 'returning from subagent must reapply parent scrollTop=360')
+  } finally {
+    view.unmount()
+    clearScrollPositionCache()
+  }
+})
+
+test('Unkeyed Transcript preserves outgoing session snapshot when incoming session DOM is empty', async () => {
+  clearScrollPositionCache()
+  const scrollerRef = { current: null }
+  const roster = {
+    bots: [],
+    byId: {},
+    rooms: [{ id: 'u1', name: 'Room 1', members: [] }, { id: 'u2', name: 'Room 2', members: [] }],
+    roomsById: { u1: { id: 'u1', name: 'Room 1', members: [] }, u2: { id: 'u2', name: 'Room 2', members: [] } },
+    prefs: {},
+  }
+  const hooks = {
+    useRoster: sel => sel(roster),
+    useSessions: sel => sel({ ids: [], byId: {} }),
+    useSessionStatus: sel => sel(new Map()),
+    useUi: sel => sel({}),
+  }
+  mockFetch = makeBotApiFetch((endpoint, payload) => {
+    if (endpoint === 'room-chat') {
+      if (payload?.roomId === 'u1') {
+        return {
+          items: [{ kind: 'user', sessionId: 'u1', seq: 1, turn: 1, text: 'hello', time: 1000 }],
+          cursor: null,
+          tip: null,
+        }
+      }
+      return { items: [], cursor: null, tip: null }
+    }
+    return {}
+  })
+  const makeProps = id => ({
+    sessionId: id,
+    activeSessionId: id,
+    viewedSessionId: id,
+    room: roster.roomsById[id],
+    isRoom: true,
+    isAgent: false,
+    isClassic: false,
+    name: id,
+    readOnly: false,
+    pending: [],
+    transcriptPending: [],
+    scrollerRef,
+    actions: { finishMessageJump() {} },
+    hooks,
+  })
+  const view = mountDom(h(Transcript, makeProps('u1')))
+  try {
+    await flush(20)
+    const node = scrollerRef.current
+    Object.defineProperty(node, 'scrollHeight', { value: 2000, configurable: true })
+    Object.defineProperty(node, 'clientHeight', { value: 500, configurable: true })
+    Object.defineProperty(node, 'clientWidth', { value: 800, configurable: true })
+    node.scrollTop = 1500
+    React.act(() => { node.dispatchEvent(makeEvent('scroll', { bubbles: false })) })
+    node.scrollTop = 420
+    React.act(() => { node.dispatchEvent(makeEvent('scroll', { bubbles: false })) })
+    assert.equal(getCachedScrollPosition('u1')?.scrollTop, 420)
+
+    // Simulate post-mutation browser clamp to scrollTop=0 right as unkeyed Transcript switches to empty u2.
+    node.scrollTop = 0
+    view.rerender(h(Transcript, makeProps('u2')))
+    await flush(20)
+    const saved = getCachedScrollPosition('u1')
+    assert.equal(saved?.atBottom, false, 'outgoing session must remain non-following')
+    assert.equal(saved?.scrollTop, 420, 'unkeyed transition into empty session must not clobber outgoing scrollTop with 0')
+  } finally {
+    view.unmount()
+    clearScrollPositionCache()
+  }
+})
+
+test('Transcript unmount cleanup preserves snapshot when hidden seat reveals at scrollTop=0 before ResizeObserver', async () => {
+  clearScrollPositionCache()
+  const scrollerRef = { current: null }
+  const roster = {
+    bots: [],
+    byId: {},
+    rooms: [{ id: 'h1', name: 'Room 1', members: [] }],
+    roomsById: { h1: { id: 'h1', name: 'Room 1', members: [] } },
+    prefs: {},
+  }
+  const hooks = {
+    useRoster: sel => sel(roster),
+    useSessions: sel => sel({ ids: [], byId: {} }),
+    useSessionStatus: sel => sel(new Map()),
+    useUi: sel => sel({}),
+  }
+  mockFetch = makeBotApiFetch((endpoint) => {
+    if (endpoint === 'room-chat') return { items: [], cursor: null, tip: null }
+    return {}
+  })
+  const view = mountDom(h(Transcript, {
+    sessionId: 'h1',
+    activeSessionId: 'h1',
+    viewedSessionId: 'h1',
+    room: roster.roomsById.h1,
+    isRoom: true,
+    isAgent: false,
+    isClassic: false,
+    name: 'h1',
+    readOnly: false,
+    pending: [],
+    transcriptPending: [],
+    scrollerRef,
+    actions: { finishMessageJump() {} },
+    hooks,
+  }))
+  try {
+    await flush(20)
+    const node = scrollerRef.current
+    Object.defineProperty(node, 'scrollHeight', { value: 2000, configurable: true })
+    Object.defineProperty(node, 'clientHeight', { value: 500, configurable: true })
+    Object.defineProperty(node, 'clientWidth', { value: 800, configurable: true })
+    node.scrollTop = 1500
+    React.act(() => { node.dispatchEvent(makeEvent('scroll', { bubbles: false })) })
+    node.scrollTop = 480
+    React.act(() => { node.dispatchEvent(makeEvent('scroll', { bubbles: false })) })
+    assert.equal(getCachedScrollPosition('h1')?.scrollTop, 480)
+
+    // Hide seat so onScroll records wasHiddenRef=true, then unhide at scrollTop=0 and unmount immediately before ResizeObserver runs.
+    Object.defineProperty(node, 'clientHeight', { value: 0, configurable: true })
+    Object.defineProperty(node, 'clientWidth', { value: 0, configurable: true })
+    node.scrollTop = 0
+    React.act(() => { node.dispatchEvent(makeEvent('scroll', { bubbles: false })) })
+    Object.defineProperty(node, 'clientHeight', { value: 500, configurable: true })
+    Object.defineProperty(node, 'clientWidth', { value: 800, configurable: true })
+  } finally {
+    view.unmount()
+  }
+  const saved = getCachedScrollPosition('h1')
+  assert.equal(saved?.atBottom, false, 'must keep non-following state across reveal+unmount race')
+  assert.equal(saved?.scrollTop, 480, 'unmount cleanup before ResizeObserver must not overwrite scrollTop=480 with 0')
+  clearScrollPositionCache()
+})
+
+test('In-place activeSessionId transition after follow breaks without non-bottom snapshot never stores null', async () => {
+  clearScrollPositionCache()
+  const scrollerRef = { current: null }
+  const roster = {
+    bots: [],
+    byId: {},
+    rooms: [{ id: 'n1', name: 'Room 1', members: [] }, { id: 'n2', name: 'Room 2', members: [] }],
+    roomsById: { n1: { id: 'n1', name: 'Room 1', members: [] }, n2: { id: 'n2', name: 'Room 2', members: [] } },
+    prefs: {},
+  }
+  const hooks = {
+    useRoster: sel => sel(roster),
+    useSessions: sel => sel({ ids: [], byId: {} }),
+    useSessionStatus: sel => sel(new Map()),
+    useUi: sel => sel({}),
+  }
+  mockFetch = makeBotApiFetch((endpoint) => {
+    if (endpoint === 'room-chat') return { items: [], cursor: null, tip: null }
+    return {}
+  })
+  const makeProps = id => ({
+    sessionId: id,
+    activeSessionId: id,
+    viewedSessionId: id,
+    room: roster.roomsById[id],
+    isRoom: true,
+    isAgent: false,
+    isClassic: false,
+    name: id,
+    readOnly: false,
+    pending: [],
+    transcriptPending: [],
+    scrollerRef,
+    actions: { finishMessageJump() {} },
+    hooks,
+  })
+  const view = mountDom(h(Transcript, makeProps('n1')))
+  try {
+    await flush(20)
+    const node = scrollerRef.current
+    Object.defineProperty(node, 'scrollHeight', { value: 2000, configurable: true })
+    Object.defineProperty(node, 'clientHeight', { value: 500, configurable: true })
+    Object.defineProperty(node, 'clientWidth', { value: 800, configurable: true })
+    // Break follow via wheel-up without firing onScroll, then simulate real browser layout clamping
+    // (incoming shorter session collapses scrollTop to 0 during commit, before outgoing cleanup runs).
+    node.scrollTop = 900
+    React.act(() => { node.dispatchEvent(makeEvent('wheel', { bubbles: true, deltaY: -120 })) })
+    let clampedForN2 = false
+    const origUseRoster = hooks.useRoster
+    hooks.useRoster = (sel) => {
+      if (clampedForN2) node.scrollTop = 0
+      return origUseRoster(sel)
+    }
+    clampedForN2 = true
+    view.rerender(h(Transcript, makeProps('n2')))
+    hooks.useRoster = origUseRoster
+    await flush(20)
+    const saved = getCachedScrollPosition('n1')
+    assert.ok(saved !== null && typeof saved === 'object', `cache entry must never be null, got ${JSON.stringify(saved)}`)
+    assert.equal(saved.atBottom, false)
+    assert.equal(saved.scrollTop, 900)
   } finally {
     view.unmount()
     clearScrollPositionCache()

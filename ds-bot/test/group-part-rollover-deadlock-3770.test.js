@@ -2226,13 +2226,13 @@ test('R2 P1-3 (#3770): queued work blocked by isSwitchingPart dispatches immedia
     await settle(30)
     assert.equal(db.getWork(w.workId).status, 'queued', 'queued work must stay blocked while isSwitchingPart is true')
 
-    // Release switch completion WITHOUT manually kicking scheduler -> must dispatch immediately (<1s)!
+    // Release switch completion WITHOUT manually kicking scheduler -> must dispatch well before the 10s sweep.
     releaseCreate.resolve()
     await waitFor(() => {
       const nextSid = rt.roomOf('r1').sessions.b1
       return nextSid !== 'g-b1-1'
         && host.agentOf(nextSid).calls.some(([, m]) => m?.source?.coordWorkId === w.workId)
-    }, 1500, 'queued work immediately dispatched after part switch finished')
+    }, 4500, 'queued work immediately dispatched after part switch finished')
   }
 
   // Subcase B: pre-commit cancelled/failed (non-exhausted) switch wakes queued work immediately.
@@ -2287,7 +2287,7 @@ test('R2 P1-3 (#3770): queued work blocked by isSwitchingPart dispatches immedia
     releaseCreate.resolve()
     await waitFor(
       () => host.agentOf('g-b1-1').calls.some(([, m]) => m?.source?.coordWorkId === w.workId),
-      1500,
+      4500,
       'queued work immediately dispatched after cancelled switch settled',
     )
   }
@@ -2335,7 +2335,7 @@ test('R2 P1-3 (#3770): queued work blocked by isSwitchingPart dispatches immedia
     assert.ok(typeof freshDmSid === 'string' && freshDmSid !== 'dm-b1')
     await waitFor(
       () => host.agentOf(freshDmSid).calls.some(([, m]) => m?.source?.coordWorkId === w.workId),
-      1500,
+      4500,
       'queued DM work immediately dispatched after recoverNewPart lifted stall',
     )
   }

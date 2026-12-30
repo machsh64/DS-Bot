@@ -534,8 +534,7 @@ export function SchedulesPage({ roster, actions, start }) {
     }) : null,
     byChat.length === 0
       ? (!adding ? h('section', { key: 'none', className: 'bt-set-section' },
-          h('div', { className: 'bt-la-sec-head' }, h('h3', null, t('Scheduled tasks · {count}', { count: 0 })), addBar),
-          h('div', { className: 'bt-set-card' }, h('div', { className: 'bt-set-row' }, h('span', { className: 'bt-set-hint' }, t('No scheduled tasks yet.'))))) : null)
+          h('div', { className: 'bt-la-sec-head' }, h('h3', null, t('Scheduled tasks · {count}', { count: 0 })), addBar)) : null)
       : byChat.map(([id, avatar, name, tasks], index) => h('section', { key: id, className: 'bt-set-section' },
           index === 0
             ? h('div', { className: 'bt-la-sec-head' }, h('h3', { className: 'bt-task-head' }, avatar, name), addBar)
@@ -627,7 +626,7 @@ export const SCHEDULE_CSS = `
 .bt-task-badge svg{width:11px;height:11px;flex:none}
 .bt-task-code{font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;font-size:12px;line-height:17px}
 .bt-task-script-detail{flex-direction:column;align-items:stretch;gap:6px;padding-top:6px;padding-bottom:10px}
-.bt-task-code-preview{margin:0;padding:8px 10px;border-radius:8px;border:.5px solid var(--bt-line);background:var(--bt-hover);color:var(--bt-ink);font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;font-size:11.5px;line-height:16px;white-space:pre-wrap;overflow-wrap:anywhere;max-height:180px;overflow:auto;user-select:text}
+.bt-task-code-preview{margin:0;padding:8px 10px;border-radius:8px;border:.5px solid var(--bt-line);background:var(--bt-hover);color:var(--bt-ink);font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;font-size:12px;line-height:16px;white-space:pre-wrap;overflow-wrap:anywhere;max-height:180px;overflow:auto;user-select:text}
 .bt-task-outcome{padding-top:6px;padding-bottom:8px}
 .bt-task-outcome[data-kind=triggered] .bt-set-hint{color:var(--bt-ink)}
 .bt-task-prompt{font-size:12px;line-height:16px;color:var(--bt-ink-2);display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}

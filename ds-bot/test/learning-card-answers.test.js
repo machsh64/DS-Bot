@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { answerFailure, answerKeepsCard, proposalCards, withoutEntry } from '../src/client/learning-card-model.js'
+import { answerFailure, answerKeepsCard, proposalCards, withoutEntry } from '../src/shared/learning-card-model.js'
 
 // A skill proposal card that failed to answer once stays in the chat only while another
 // try could work. `bot/stale` says the host no longer holds the proposal, so the card has

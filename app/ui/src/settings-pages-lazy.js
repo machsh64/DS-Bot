@@ -5,7 +5,7 @@ import { Suspense, createElement as h } from 'react'
 import { t } from '../../../ds-bot/src/client/i18n.js'
 import { PAGE_LOADING } from '../../../ds-bot/src/client/motion.js'
 import { installStyles } from '../../../ds-bot/src/client/style-install.js'
-import { createChunkLoader, createRetryableLazy } from './retryable-lazy.js'
+import { createChunkLoader, createRetryableLazy, scheduleIdlePreload } from './retryable-lazy.js'
 import { SlotErrorBoundary } from './slots.js'
 
 const installedStyles = new Set()
@@ -16,7 +16,7 @@ function ensureStyle(tag, css) {
   installStyles(css, tag)
 }
 
-function lazyPage(load, exportName, { chunkPattern, styles = [], boundary = true } = {}) {
+function lazyPage(load, exportName, { chunkPattern, styles = [] } = {}) {
   const loader = chunkPattern ? createChunkLoader(load, chunkPattern) : load
   const Lazy = createRetryableLazy(async (attempt) => {
     const mod = await loader(attempt)
@@ -25,9 +25,8 @@ function lazyPage(load, exportName, { chunkPattern, styles = [], boundary = true
   }, mod => mod[exportName])
 
   function LazySettingsPage(props) {
-    const fallback = boundary ? h('div', { className: 'dsb-engine-loading', role: 'status', [PAGE_LOADING]: '' }, t('Loading…')) : null
+    const fallback = h('div', { className: 'dsb-engine-loading', role: 'status', [PAGE_LOADING]: '' }, t('Loading…'))
     const content = h(Suspense, { fallback }, h(Lazy, props))
-    if (!boundary) return content
     return h(SlotErrorBoundary, {
       slotName: `settings:${exportName}`,
       resetKey: exportName,
@@ -200,13 +199,6 @@ export const OverviewPage = lazyPage(async (attempt) => {
   ensureStyle('providers', providers.PROVIDERS_CSS)
   return overview
 }, 'OverviewPage')
-// SettingsPalette is isolated by PaletteBoundary in settings.js so a load failure only
-// dismisses the search overlay and surfaces an error while keeping Settings open.
-export const SettingsPalette = lazyPage(
-  () => import('../../../ds-bot/src/client/settings-palette.js'),
-  'SettingsPalette',
-  { chunkPattern: /\/settings-palette(?:-[^/?#]+)?\.js(?:$|[?#])/i, boundary: false },
-)
 export const ShortcutsPage = lazyPage(
   () => import('../../../ds-bot/src/client/shortcuts-page.js'),
   'ShortcutsPage',
@@ -217,3 +209,28 @@ export const UsagePage = lazyPage(
   'UsagePage',
   { chunkPattern: /\/usage-page(?:-[^/?#]+)?\.js(?:$|[?#])/i, styles: [['usage', 'USAGE_CSS']] },
 )
+// VoiceSettingsPage renders its own inline <style data-ds-bot="voice-settings">.
+export const VoiceSettingsPage = lazyPage(
+  () => import('../../../ds-bot/src/client/voice-settings.js'),
+  'VoiceSettingsPage',
+  { chunkPattern: /\/voice-settings(?:-[^/?#]+)?\.js(?:$|[?#])/i },
+)
+
+const PRIMARY_PAGES = [
+  OverviewPage, CloudAccountPage, AppearancePage, ProvidersPage, ProviderPage,
+  LocalAgentsPage, BotModelsPage, DeepSeekServicesPage, ShortcutsPage,
+  BotSettingsForm, GroupSettingsForm, NewGroupForm, CreateBot, KeptPrivateSection,
+]
+const SECONDARY_PAGES = [
+  VoiceSettingsPage, SchedulesPage, PluginsPage, ConnectorsPage, ImPage, PhonePage, ApiPage,
+  ComputerPage, BrowserPage, CapabilitiesPage, SecretsPage, UsagePage,
+  AboutPage, PrivacyPage, FeedbackPage,
+]
+
+export function preloadSettingsPages(loadBridge) {
+  for (const page of PRIMARY_PAGES) page.preload?.()
+  return scheduleIdlePreload(() => {
+    for (const page of SECONDARY_PAGES) page.preload?.()
+    loadBridge?.().then(mod => mod.preloadEngineSettingsChunk?.()).catch(() => {})
+  }, 180, 600)
+}

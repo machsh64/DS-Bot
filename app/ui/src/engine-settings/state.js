@@ -8,36 +8,16 @@ export const engineCaches = {
   settings: null,
 }
 
-export function useEngineSettingsState({ active = true, readOnly = false } = {}) {
-  const [settingsData, setSettingsData] = useState(() => engineCaches.settings)
-  const [loading, setLoading] = useState(() => Boolean(active && !engineCaches.settings))
-  const [busyKey, setBusyKey] = useState('')
-  const [error, setError] = useState('')
-  const mounted = useRef(true)
-
-  useEffect(() => {
-    mounted.current = true
-    return () => { mounted.current = false }
-  }, [])
-
-  const load = useCallback(async () => {
-    if (!engineCaches.settings) setLoading(true)
-    setError('')
-    try {
-      const res = await call('engine-settings-list')
-      engineCaches.settings = res
-      if (mounted.current) setSettingsData(res)
-    } catch (failure) {
-      if (mounted.current) setError(hostText(failure?.message ?? String(failure)))
-    } finally {
-      if (mounted.current) setLoading(false)
-    }
-  }, [])
-
-  useEffect(() => {
-    if (active) void load()
-  }, [active, load])
-
+export function createEngineSettingsHandlers({
+  readOnly,
+  settingsData,
+  busyKey,
+  setBusyKey,
+  setError,
+  setSettingsData,
+  mounted,
+  load,
+}) {
   const mutateField = async (descriptor, op) => {
     if (busyKey || readOnly || !settingsData?.writable) return
     const key = `cfg:${descriptor.ns}:${op.path.join('.')}`
@@ -118,6 +98,50 @@ export function useEngineSettingsState({ active = true, readOnly = false } = {})
       if (mounted.current) setBusyKey('')
     }
   }
+
+  return { mutateField, saveNamespaces, openConfigFile }
+}
+
+export function useEngineSettingsState({ active = true, readOnly = false } = {}) {
+  const [settingsData, setSettingsData] = useState(() => engineCaches.settings)
+  const [loading, setLoading] = useState(() => Boolean(active && !engineCaches.settings))
+  const [busyKey, setBusyKey] = useState('')
+  const [error, setError] = useState('')
+  const mounted = useRef(true)
+
+  useEffect(() => {
+    mounted.current = true
+    return () => { mounted.current = false }
+  }, [])
+
+  const load = useCallback(async () => {
+    if (!engineCaches.settings) setLoading(true)
+    setError('')
+    try {
+      const res = await call('engine-settings-list')
+      engineCaches.settings = res
+      if (mounted.current) setSettingsData(res)
+    } catch (failure) {
+      if (mounted.current) setError(hostText(failure?.message ?? String(failure)))
+    } finally {
+      if (mounted.current) setLoading(false)
+    }
+  }, [])
+
+  useEffect(() => {
+    if (active) void load()
+  }, [active, load])
+
+  const { mutateField, saveNamespaces, openConfigFile } = createEngineSettingsHandlers({
+    readOnly,
+    settingsData,
+    busyKey,
+    setBusyKey,
+    setError,
+    setSettingsData,
+    mounted,
+    load,
+  })
 
   return { settingsData, loading, busyKey, error, load, mutateField, saveNamespaces, openConfigFile }
 }

@@ -571,3 +571,588 @@ test('group-new-part enforces read-only window and input validation, and recover
   assert.equal(ro.ok, false)
   assert.equal(ro.error.code, 'bot/read-only')
 })
+
+test('group-new-part refuses to retire a healthy group session on loose corrupt/missing text or cross-session corrupt code', async (t) => {
+  const { ctx, rt, archived } = openGroupHost(t)
+  const origResolve = ctx.sessionController.resolveAgent
+  let eventsCalls = 0
+  ctx.sessionController.events = async ({ address }) => {
+    assert.equal(address.sessionId, 'g-b2-1')
+    eventsCalls += 1
+    return { cursor: 1, records: [], hasMore: false }
+  }
+
+  const cases = [
+    new Error('startup plugin threw SessionFormatError while booting'),
+    new Error('Session backend not found'),
+    Object.assign(new Error('stored session "s-other" is corrupt'), { code: 'SESSION_QUERY_CORRUPT_SESSION', sessionId: 's-other' }),
+  ]
+
+  for (const injected of cases) {
+    ctx.sessionController.resolveAgent = async (id) => {
+      if (id === 'g-b2-1') throw injected
+      return origResolve(id)
+    }
+    const beforeCalls = eventsCalls
+    const res = await rt.channelCall('group-new-part', { roomId: 'r1', botIds: ['b2'] })
+    assert.equal(res.ok, true)
+    assert.deepEqual(res.value.switched, [], `must not retire healthy g-b2-1 for: ${injected.message}`)
+    assert.deepEqual(res.value.skipped, [{ botId: 'b2', name: 'Writer', reason: 'failed' }])
+    assert.equal(eventsCalls, beforeCalls + 1, `must passively verify g-b2-1 for: ${injected.message}`)
+    assert.equal(rt.roomOf('r1').sessions.b2, 'g-b2-1')
+    assert.equal(archived.includes('g-b2-1'), false)
+    assert.equal((rt.roomOf('r1').segments?.b2 ?? []).some(seg => seg.sessionId === 'g-b2-1'), false)
+  }
+
+  // P1-2: A readable group session that is temporarily in workspaceRegistry.archivedSessionIds
+  // (e.g. during startup unarchive) must still run the passive probe and refuse retirement as missing.
+  archived.push('g-b2-1')
+  ctx.sessionController.resolveAgent = async (id) => {
+    if (id === 'g-b2-1') {
+      throw Object.assign(new Error('session "g-b2-1" is no longer resumable'), { code: 'session/not-found', archived: true })
+    }
+    return origResolve(id)
+  }
+  const beforeArchivedCalls = eventsCalls
+  const archivedRes = await rt.channelCall('group-new-part', { roomId: 'r1', botIds: ['b2'] })
+  assert.equal(archivedRes.ok, true)
+  assert.deepEqual(archivedRes.value.switched, [], 'readable archived group session must not be retired as missing')
+  assert.deepEqual(archivedRes.value.skipped, [{ botId: 'b2', name: 'Writer', reason: 'failed' }])
+  assert.equal(eventsCalls, beforeArchivedCalls + 1, 'archived group session must run passive events probe')
+  assert.equal(rt.roomOf('r1').sessions.b2, 'g-b2-1')
+  assert.equal((rt.roomOf('r1').segments?.b2 ?? []).some(seg => seg.sessionId === 'g-b2-1'), false)
+})
+
+test('group-new-part (live-session moveOn, sessionless, missing-session) and contentBlocked switch exclude pre-reset logged seq 3 while preserving deferred seq 2 across restart', async (t) => {
+  const imgDeferred = { attachmentId: 'att-img-np-2', mimeType: 'image/png', name: 'np-deferred.png' }
+  const team = baseTeam({
+    bots: {
+      b1: { id: 'b1', sessionId: 'dm-b1', name: 'Chief', role: 'Lead', instructions: '', createdAt: 1 },
+      b2: { id: 'b2', sessionId: 'dm-b2', name: 'Writer', role: 'Docs', instructions: '', createdAt: 1 },
+      b3: { id: 'b3', sessionId: 'dm-b3', name: 'Reviewer', role: 'QA', instructions: '', createdAt: 1 },
+      b4: {
+        id: 'b4',
+        sessionId: 'dm-b4',
+        name: 'Scout',
+        role: 'Ops',
+        instructions: '',
+        createdAt: 1,
+        failures: { 'g-b4-1': { code: 'INPUT_CONTENT_BLOCKED', consecutive: 1 } },
+      },
+    },
+    rooms: {
+      r1: {
+        id: 'r1',
+        sessionId: 'r1',
+        name: 'DeferredGapNewPart',
+        named: true,
+        members: ['b1', 'b2', 'b3', 'b4'],
+        admin: 'b1',
+        mode: 'admin',
+        seq: 3,
+        log: [
+          { seq: 1, who: 'User', text: '@Chief pre-reset opener 1' },
+          { seq: 3, who: 'Chief', botId: 'b1', text: 'PRE-RESET-LOGGED-REPLY-3' },
+        ],
+        // b1: live session (moveOn manualClean); b2: sessionless; b3: missing session; b4: live session (contentBlocked).
+        sessions: { b1: 'g-b1-1', b3: 'g-b3-missing', b4: 'g-b4-1' },
+        segments: {},
+        seen: { b1: 1 },
+      },
+    },
+  })
+
+  const { home, ctx, rt, agents } = openGroupHost(t, team, {
+    beforeApply(dir) {
+      const ledgerDir = join(dir, 'ledger')
+      mkdirSync(ledgerDir, { recursive: true })
+      const now = Date.now()
+      const lines = [
+        { seq: 1, who: 'User', text: '@Chief pre-reset opener 1', rpcId: 'rpc-np-1', messageId: 'msg-np-1', dispatch: 'pending', time: now },
+        { event: 'dispatched', targetSeq: 1, all: true, time: now + 2 },
+        { seq: 2, who: 'User', text: '@Chief DEFERRED-PENDING-SEQ-2', images: [imgDeferred], rpcId: 'rpc-np-2', messageId: 'msg-np-2', dispatch: 'pending', time: now + 5 },
+        { seq: 3, who: 'Chief', botId: 'b1', text: 'PRE-RESET-LOGGED-REPLY-3', time: now + 10 },
+      ]
+      writeFileSync(join(ledgerDir, 'group-r1.jsonl'), `${lines.map(l => JSON.stringify(l)).join('\n')}\n`)
+    },
+  })
+
+  // Remove b3's agent so b3 exercises the missing-session retirement path in recoverGroupNewPart.
+  agents.delete('g-b3-missing')
+  ctx.sessionController.events = async ({ address }) => {
+    if (address.sessionId === 'g-b3-missing') {
+      throw Object.assign(new Error('session missing'), { code: 'session/not-found' })
+    }
+    return { cursor: 1, records: [], hasMore: false }
+  }
+
+  const delivered = []
+  const memberEvents = new Map()
+  ctx.sessionPersistence = {
+    open: async sid => ({
+      read: async () => ({ events: [...(memberEvents.get(sid) ?? [])] }),
+      close: async () => {},
+    }),
+  }
+  rt.readSessionEvidence = async sid => ({ status: 'ok', persisted: true, events: [...(memberEvents.get(sid) ?? [])] })
+  rt.deliver = async (args) => {
+    delivered.push(args)
+    const list = memberEvents.get(args.sessionId) ?? []
+    list.push({
+      seq: list.length + 1,
+      type: 'user/message',
+      time: Date.now(),
+      data: {
+        content: [{ type: 'text', text: args.text }],
+        source: {
+          kind: 'bot',
+          role: 'room',
+          roomId: args.roomId,
+          ledgerDispatchSeqs: args.ledgerDispatchSeqs,
+          roomMessageIdentities: args.roomMessageIdentities,
+        },
+      },
+    })
+    memberEvents.set(args.sessionId, list)
+    setImmediate(() => rt.roomWaiters.get(args.exchangeId)?.resolve('ok'))
+    return { ok: true }
+  }
+
+  const room = rt.roomOf('r1')
+  rt.ensureRoomLog(room)
+  assert.deepEqual(rt.roomCursorSnapshot(room), { watermark: 3, gaps: [2] })
+
+  // 1. Run `/new-part` for b1 (live session), b2 (sessionless), and b3 (missing session).
+  const res = await rt.channelCall('group-new-part', { roomId: 'r1', botIds: ['b1', 'b2', 'b3'] })
+  assert.equal(res.ok, true)
+  assert.deepEqual(res.value.skipped, [])
+  assert.equal(res.value.switched.length, 3)
+
+  for (const botId of ['b1', 'b2', 'b3']) {
+    assert.equal(room.seen[botId], 3, `${botId} room.seen must anchor at logged seq 3`)
+    assert.deepEqual(room.seenGaps?.[botId], [2], `${botId} room.seenGaps must preserve withheld seq 2`)
+    assert.equal(room.cleanFloor?.[botId], 3, `${botId} room.cleanFloor must anchor at logged seq 3`)
+    assert.deepEqual(room.cleanFloorGaps?.[botId], [2], `${botId} room.cleanFloorGaps must preserve withheld seq 2`)
+  }
+
+  // 2. Run `contentBlocked` clean switch for b4 (`moveOn` with contentBlocked: true).
+  const blockedRes = await rt.recoverNewPart('b4', 'g-b4-1')
+  assert.match(blockedRes.sessionId, /^fresh-/)
+  assert.equal(room.seen.b4, 3, 'contentBlocked switch must anchor room.seen at logged seq 3')
+  assert.deepEqual(room.seenGaps?.b4, [2], 'contentBlocked switch must preserve withheld seq 2 in room.seenGaps')
+
+  // Verify persistence in state.json AND that channel room view strips internal cursor/gap fields.
+  const persisted = JSON.parse(readFileSync(join(home, 'state.json'), 'utf8'))
+  assert.equal(persisted.rooms.r1.seen.b1, 3)
+  assert.deepEqual(persisted.rooms.r1.seenGaps.b1, [2])
+  assert.equal(persisted.rooms.r1.cleanFloor.b2, 3)
+  assert.deepEqual(persisted.rooms.r1.cleanFloorGaps.b2, [2])
+  assert.equal(persisted.rooms.r1.seen.b4, 3)
+  assert.deepEqual(persisted.rooms.r1.seenGaps.b4, [2])
+
+  const stateRes = await rt.channelCall('state', {})
+  assert.equal(stateRes.ok, true)
+  const roomView = stateRes.value.rooms.find(entry => entry.id === 'r1')
+  assert.ok(roomView, 'room view must include r1')
+  assert.equal('seen' in roomView, false, 'room view must omit internal seen')
+  assert.equal('seenGaps' in roomView, false, 'room view must omit internal seenGaps')
+  assert.equal('cleanFloor' in roomView, false, 'room view must omit internal cleanFloor')
+  assert.equal('cleanFloorGaps' in roomView, false, 'room view must omit internal cleanFloorGaps')
+
+  // Calling `/new-part` again for sessionless b2 while seq 2 is STILL withheld reports alreadyClean.
+  const repeatClean = await rt.channelCall('group-new-part', { roomId: 'r1', botIds: ['b2'] })
+  assert.equal(repeatClean.ok, true)
+  assert.deepEqual(repeatClean.value.switched, [])
+  assert.deepEqual(repeatClean.value.alreadyClean, [{ botId: 'b2', name: 'Writer' }])
+  assert.deepEqual(room.seenGaps?.b2, [2])
+
+  // Verify fault retireGroupSession clears seen + seenGaps while preserving cleanFloor + cleanFloorGaps.
+  rt.retireGroupSession(room, 'b1')
+  assert.equal(room.seen.b1, undefined)
+  assert.equal(room.seenGaps?.b1, undefined)
+  assert.equal(room.cleanFloor?.b1, 3)
+  assert.deepEqual(room.cleanFloorGaps?.b1, [2])
+  await rt.save()
+
+  const waitUntil = async (fn, label) => {
+    const end = Date.now() + 5000
+    while (Date.now() < end) {
+      if (fn()) return
+      await new Promise(r => setTimeout(r, 15))
+    }
+    assert.fail(`timed out waiting for ${label}`)
+  }
+
+  // 3. Recover deferred seq 2 for b1 (whose live session underwent /new-part + fault retireGroupSession,
+  //    leaving only cleanFloor=3 + cleanFloorGaps=[2]): b1 must receive seq 2 without replaying seq 3.
+  const book = 'group-r1'
+  const openedSeq2 = await rt.recoverPendingRoomLedgerDispatches('r1')
+  assert.equal(openedSeq2, 1, 'isolated deferred seq 2 must open in its own round')
+  await waitUntil(
+    () => delivered.length >= 1
+      && !rt.roomActive('r1')
+      && rt.ledger.records(book).some(r => r.event === 'dispatched' && r.targetSeq === 2),
+    'seq 2 recovery round',
+  )
+  assert.equal(delivered[0].toId, 'b1')
+  assert.ok(delivered[0].text.includes('DEFERRED-PENDING-SEQ-2'), 'b1 must receive recovered seq 2')
+  assert.deepEqual(delivered[0].images, [imgDeferred])
+  assert.equal(delivered[0].text.includes('PRE-RESET-LOGGED-REPLY-3'), false, 'b1 after live-session /new-part + retire must NOT replay pre-reset seq 3')
+
+  // 4. Now append a new post-reset message after seq 2 settled (using room.seq + 1 so it does not
+  //    collide with b1's reply seq!) addressed to b2 (sessionless), b3 (retired missing), and b4
+  //    (contentBlocked): ALL THREE must see recovered seq 2 + imgDeferred, and NONE may replay seq 3!
+  const postResetSeq = room.seq + 1
+  rt.ledger.append(book, {
+    seq: postResetSeq,
+    who: 'User',
+    text: '@Writer @Reviewer @Scout post-reset turn after seq 2',
+    rpcId: 'rpc-np-post',
+    messageId: 'msg-np-post',
+    dispatch: 'pending',
+    time: Date.now(),
+  })
+  await rt.ledger.written(book)
+  const openedPost = await rt.recoverPendingRoomLedgerDispatches('r1')
+  assert.equal(openedPost, 1)
+  await waitUntil(
+    () => delivered.length >= 4
+      && !rt.roomActive('r1')
+      && rt.ledger.records(book).some(r => r.event === 'dispatched' && r.targetSeq === postResetSeq),
+    'post-reset delivery to b2, b3, b4',
+  )
+  for (const botId of ['b2', 'b3', 'b4']) {
+    const turn = delivered.find(d => d.toId === botId)
+    assert.ok(turn, `${botId} must receive post-reset turn`)
+    assert.ok(turn.text.includes('DEFERRED-PENDING-SEQ-2'), `${botId} must see recovered deferred seq 2 after /new-part or contentBlocked switch`)
+    assert.deepEqual(turn.images, [imgDeferred], `${botId} must receive recovered seq 2 attachment`)
+    assert.equal(turn.text.includes('PRE-RESET-LOGGED-REPLY-3'), false, `${botId} must NOT replay pre-reset logged seq 3`)
+    assert.equal(room.seenGaps?.[botId], undefined, `${botId} seenGaps must clear after consuming seq 2`)
+  }
+
+  // Follow-up turn for b2 must NOT replay seq 2 once consumed from seenGaps.
+  const secondPostSeq = room.seq + 1
+  rt.ledger.append(book, {
+    seq: secondPostSeq,
+    who: 'User',
+    text: '@Writer second post-reset turn',
+    rpcId: 'rpc-np-post-2',
+    messageId: 'msg-np-post-2',
+    dispatch: 'pending',
+    time: Date.now(),
+  })
+  await rt.ledger.written(book)
+  assert.equal(await rt.recoverPendingRoomLedgerDispatches('r1'), 1)
+  await waitUntil(
+    () => delivered.filter(d => d.toId === 'b2').length >= 2
+      && !rt.roomActive('r1')
+      && rt.ledger.records(book).some(r => r.event === 'dispatched' && r.targetSeq === secondPostSeq),
+    'second post-reset delivery to b2',
+  )
+  const writerTurn2 = delivered.filter(d => d.toId === 'b2')[1]
+  assert.equal(writerTurn2.text.includes('DEFERRED-PENDING-SEQ-2'), false, 'b2 must not replay seq 2 after clearing seenGaps')
+  assert.equal(writerTurn2.text.includes('PRE-RESET-LOGGED-REPLY-3'), false, 'b2 must never replay pre-reset seq 3')
+
+  // 5. Verify second `/new-part` on a sessionless member clears a now-visible gap even if room.seq did not advance.
+  const clearGapBot = { id: 'b5', sessionId: 'dm-b5', name: 'Archivist', role: 'Notes', instructions: '', createdAt: 1 }
+  rt.state.bots.b5 = clearGapBot
+  room.members.push('b5')
+  room.seen.b5 = room.seq
+  room.cleanFloor.b5 = room.seq
+  room.seenGaps = { b5: [2] }
+  room.cleanFloorGaps = { b5: [2] }
+  const clearRes = await rt.channelCall('group-new-part', { roomId: 'r1', botIds: ['b5'] })
+  assert.equal(clearRes.ok, true)
+  assert.equal(
+    clearRes.value.switched.length,
+    1,
+    `sessionless /new-part must clear a now-visible deferred gap even when room.seq did not advance (got=${JSON.stringify(clearRes.value)})`,
+  )
+  assert.equal(clearRes.value.switched[0].anchored, true)
+  assert.equal(room.seenGaps?.b5, undefined)
+  assert.equal(room.cleanFloorGaps?.b5, undefined)
+})
+
+test('group-new-part deferred seenGaps/cleanFloorGaps persist across restart and exclude pre-reset seq 3 even BEFORE seq 2 recovers', async (t) => {
+  const imgDeferred = { attachmentId: 'att-img-np-r2', mimeType: 'image/png', name: 'np-restart-2.png' }
+  const home = mkdtempSync(join(tmpdir(), 'dsb-group-new-part-restart-'))
+  const bootedHosts = []
+  t.after(async () => {
+    for (const host of bootedHosts) {
+      await host.ctx.dispose().catch(() => {})
+    }
+    rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
+  })
+
+  const initialTeam = baseTeam({
+    bots: {
+      b1: { id: 'b1', sessionId: 'dm-b1', name: 'Chief', role: 'Lead', instructions: '', createdAt: 1 },
+      b2: { id: 'b2', sessionId: 'dm-b2', name: 'Writer', role: 'Docs', instructions: '', createdAt: 1 },
+    },
+    rooms: {
+      r1: {
+        id: 'r1',
+        sessionId: 'r1',
+        name: 'RestartGapRoom',
+        named: true,
+        members: ['b1', 'b2'],
+        admin: 'b1',
+        mode: 'admin',
+        seq: 3,
+        log: [
+          { seq: 1, who: 'User', text: '@Chief opener 1' },
+          { seq: 3, who: 'Chief', botId: 'b1', text: 'PRE-RESET-RESTART-REPLY-3' },
+        ],
+        sessions: { b1: 'g-b1-r1' },
+        segments: {},
+        seen: { b1: 1 },
+      },
+    },
+  })
+  writeFileSync(join(home, 'state.json'), JSON.stringify(initialTeam))
+  const ledgerDir = join(home, 'ledger')
+  mkdirSync(ledgerDir, { recursive: true })
+  const now = Date.now()
+  writeFileSync(join(ledgerDir, 'group-r1.jsonl'), `${[
+    { seq: 1, who: 'User', text: '@Chief opener 1', rpcId: 'rpc-npr-1', messageId: 'msg-npr-1', dispatch: 'pending', time: now },
+    { event: 'dispatched', targetSeq: 1, all: true, time: now + 1 },
+    { seq: 2, who: 'User', text: '@Chief DEFERRED-RESTART-SEQ-2', images: [imgDeferred], rpcId: 'rpc-npr-2', messageId: 'msg-npr-2', dispatch: 'pending', time: now + 2 },
+    { seq: 3, who: 'Chief', botId: 'b1', text: 'PRE-RESET-RESTART-REPLY-3', time: now + 3 },
+  ].map(l => JSON.stringify(l)).join('\n')}\n`)
+
+  const boot = () => {
+    const agents = new Map()
+    const ctx = fakeContext({ services: { agents } })
+    let seqCounter = 0
+    const persistedState = JSON.parse(readFileSync(join(home, 'state.json'), 'utf8'))
+    for (const room of Object.values(persistedState.rooms ?? {})) {
+      agents.set(room.sessionId ?? room.id, makeAgent(room.sessionId ?? room.id))
+      for (const sid of Object.values(room.sessions ?? {})) agents.set(sid, makeAgent(sid))
+    }
+    for (const bot of Object.values(persistedState.bots ?? {})) {
+      agents.set(bot.sessionId ?? bot.id, makeAgent(bot.sessionId ?? bot.id))
+    }
+    ctx.workspaceRegistry = {
+      archivedSessionIds: [],
+      get: id => (agents.has(id) ? { id, archived: false } : undefined),
+      list: () => [...agents.keys()].map(id => ({ id, archived: false })),
+      resolveByPath: async path => ({ id: 'ws-1', path }),
+      createSession: async (_title, opts = {}) => {
+        const id = `fresh-${++seqCounter}`
+        agents.set(id, makeAgent(id, { cwd: opts.cwd ?? '/tmp/work' }))
+        return { id }
+      },
+      archiveSession: async () => {},
+      unarchiveSession: async () => {},
+      renameSession: async () => {},
+    }
+    ctx.sessionController = {
+      create: async (request = {}) => {
+        const sessionId = `fresh-${++seqCounter}`
+        agents.set(sessionId, makeAgent(sessionId, { cwd: request.cwd ?? '/tmp/work' }))
+        return { sessionId }
+      },
+      resolveAgent: async (id) => {
+        const agent = agents.get(id)
+        if (!agent) return { error: { code: 'session/not-found', message: `session ${id} not found` } }
+        return { agent }
+      },
+      selectModel: async () => {},
+    }
+    ctx.sessionTitle = { rename: async () => {} }
+    ctx.sessions = { flush: async () => {} }
+    const rt = apply(ctx, { home, github: false })
+    rt.applyPermission = async () => {}
+    const host = { ctx, rt, agents }
+    bootedHosts.push(host)
+    return host
+  }
+
+  // Host 1: run `/new-part` for sessionless b2 while seq 2 is deferred behind logged seq 3, then dispose.
+  const h1 = boot()
+  const res1 = await h1.rt.channelCall('group-new-part', { roomId: 'r1', botIds: ['b2'] })
+  assert.equal(res1.ok, true)
+  assert.equal(res1.value.switched.length, 1)
+  await h1.ctx.dispose()
+
+  // Host 2 (real restart on same home): verify persisted seenGaps/cleanFloorGaps and pre-recovery isolation.
+  const h2 = boot()
+  const delivered = []
+  const memberEvents = new Map()
+  h2.ctx.sessionPersistence = {
+    open: async sid => ({ read: async () => ({ events: [...(memberEvents.get(sid) ?? [])] }), close: async () => {} }),
+  }
+  h2.rt.readSessionEvidence = async sid => ({ status: 'ok', persisted: true, events: [...(memberEvents.get(sid) ?? [])] })
+  h2.rt.deliver = async (args) => {
+    delivered.push(args)
+    const list = memberEvents.get(args.sessionId) ?? []
+    list.push({
+      seq: list.length + 1,
+      type: 'user/message',
+      time: Date.now(),
+      data: {
+        content: [{ type: 'text', text: args.text }],
+        source: { kind: 'bot', role: 'room', roomId: args.roomId, ledgerDispatchSeqs: args.ledgerDispatchSeqs, roomMessageIdentities: args.roomMessageIdentities },
+      },
+    })
+    memberEvents.set(args.sessionId, list)
+    setImmediate(() => h2.rt.roomWaiters.get(args.exchangeId)?.resolve('ok'))
+    return { ok: true }
+  }
+
+  const room2 = h2.rt.roomOf('r1')
+  h2.rt.ensureRoomLog(room2)
+  assert.equal(room2.seen.b2, 3)
+  assert.deepEqual(room2.seenGaps?.b2, [2])
+  assert.equal(room2.cleanFloor?.b2, 3)
+  assert.deepEqual(room2.cleanFloorGaps?.b2, [2])
+  assert.deepEqual(h2.rt.roomCursorSnapshot(room2), { watermark: 3, gaps: [2] })
+
+  // Trigger a preempting bot invite to b2 WHILE seq 2 is STILL withheld: b2 must NOT replay
+  // pre-reset seq 3, must NOT leak seq 2, and must keep [2] in room2.seenGaps.b2.
+  const fakeKey = 'closed-restart-np'
+  h2.rt.roomProgress.set(fakeKey, { roomId: 'r1', starting: false, closed: true, slots: [], started: [], abort: new AbortController(), nudge: () => {} })
+  const { agent: roomAgent } = await h2.ctx.sessionController.resolveAgent('r1')
+  const relay = h2.rt.teamTools.find(tool => tool.name === 'group_relay')
+  h2.rt.roomInbox.set('r1', [
+    { botId: 'b1', text: '@Writer PRE-RECOVERY-CHECK-4', route: { kind: 'invite', to: ['b2'] } },
+    { text: '@Chief DEFERRED-RESTART-SEQ-2', rpcId: 'rpc-npr-2', messageId: 'msg-npr-2' },
+  ])
+  await relay.execute({ roundId: 'restart-pre-seq2' }, { agent: roomAgent })
+  h2.rt.roomProgress.delete(fakeKey)
+
+  assert.equal(await h2.rt.recoverPendingRoomLedgerDispatches('r1'), 1)
+  const waitUntil = async (fn, label) => {
+    const end = Date.now() + 5000
+    while (Date.now() < end) {
+      if (fn()) return
+      await new Promise(r => setTimeout(r, 15))
+    }
+    assert.fail(`timed out waiting for ${label}`)
+  }
+  await waitUntil(
+    () => delivered.some(d => d.toId === 'b2')
+      && delivered.some(d => d.toId === 'b1')
+      && !h2.rt.roomActive('r1')
+      && h2.rt.ledger.records('group-r1').some(r => r.event === 'dispatched' && r.targetSeq === 2),
+    'pre-recovery bot invite followed by seq 2 recovery',
+  )
+  const b2PreRecovery = delivered.find(d => d.toId === 'b2')
+  assert.ok(b2PreRecovery.text.includes('PRE-RECOVERY-CHECK-4'))
+  assert.equal(b2PreRecovery.text.includes('PRE-RESET-RESTART-REPLY-3'), false, 'after restart, b2 must NOT replay pre-reset seq 3 before seq 2 recovers')
+  assert.equal(b2PreRecovery.text.includes('DEFERRED-RESTART-SEQ-2'), false, 'b2 must NOT leak withheld seq 2 before seq 2 starts')
+  assert.deepEqual(b2PreRecovery.images ?? [], [])
+
+  // Now that seq 2 has recovered, a follow-up turn for b2 MUST include seq 2 + imgDeferred and still NOT seq 3.
+  const nextSeq = room2.seq + 1
+  h2.rt.ledger.append('group-r1', {
+    seq: nextSeq, who: 'User', text: '@Writer POST-RECOVERY-AFTER-RESTART', rpcId: 'rpc-npr-post', messageId: 'msg-npr-post', dispatch: 'pending', time: Date.now(),
+  })
+  await h2.rt.ledger.written('group-r1')
+  assert.equal(await h2.rt.recoverPendingRoomLedgerDispatches('r1'), 1)
+  await waitUntil(
+    () => delivered.filter(d => d.toId === 'b2').length >= 2 && !h2.rt.roomActive('r1'),
+    'post-recovery b2 turn after restart',
+  )
+  const b2PostRecovery = delivered.filter(d => d.toId === 'b2')[1]
+  assert.ok(b2PostRecovery.text.includes('DEFERRED-RESTART-SEQ-2'), 'after restart + recovery, b2 must see deferred seq 2 via persisted seenGaps')
+  assert.deepEqual(b2PostRecovery.images, [imgDeferred])
+  assert.equal(b2PostRecovery.text.includes('PRE-RESET-RESTART-REPLY-3'), false)
+  assert.equal(room2.seenGaps?.b2, undefined)
+})
+
+test('roomCursorSnapshot is side-effect-free on persisted cursor gaps so recoverGroupNewPart persists stale-gap cleanup and rolls back cleanly on save failure', async (t) => {
+  const now = Date.now()
+  const team = baseTeam()
+  team.rooms.r1.sessions = { b1: 'g-b1-1' }
+  team.rooms.r1.seen = { b1: 1 }
+  team.rooms.r1.seq = 3
+  team.rooms.r1.log = [
+    { seq: 1, who: 'User', text: '@Chief initial 1', time: now - 30 },
+    { seq: 3, who: 'Chief', botId: 'b1', text: 'logged reply 3', time: now - 10 },
+  ]
+  const { rt, home, agents } = openGroupHost(t, team, {
+    beforeApply(dir) {
+      const ledgerDir = join(dir, 'ledger')
+      mkdirSync(ledgerDir, { recursive: true })
+      const lines = [
+        { seq: 1, who: 'User', text: '@Chief initial 1', session: true, time: now - 30 },
+        { seq: 2, who: 'User', text: '@Chief deferred pending 2', rpcId: 'rpc-se-2', messageId: 'msg-se-2', dispatch: 'pending', time: now - 20 },
+        { seq: 3, who: 'Chief', botId: 'b1', text: 'logged reply 3', time: now - 10 },
+      ]
+      writeFileSync(join(ledgerDir, 'group-r1.jsonl'), `${lines.map(l => JSON.stringify(l)).join('\n')}\n`)
+    },
+  })
+  const room = rt.roomOf('r1')
+  rt.ensureRoomLog(room)
+  assert.deepEqual(rt.roomCursorSnapshot(room), { watermark: 3, gaps: [2] })
+
+  // Anchor sessionless b2 while seq 2 is deferred: persists seenGaps & cleanFloorGaps = [2].
+  const anchorRes = await rt.channelCall('group-new-part', { roomId: 'r1', botIds: ['b2'] })
+  assert.equal(anchorRes.ok, true)
+  assert.equal(room.seen.b2, 3)
+  assert.deepEqual(room.seenGaps?.b2, [2])
+  assert.equal(room.cleanFloor?.b2, 3)
+  assert.deepEqual(room.cleanFloorGaps?.b2, [2])
+
+  // Record gap [2] on b1 as well so we can verify rejected recoverNewPart also does not mutate gaps.
+  rt.advanceRoomCursor(room, 'b1', undefined, { cleanFloor: true })
+  assert.deepEqual(room.seenGaps?.b1, [2])
+  assert.deepEqual(room.cleanFloorGaps?.b1, [2])
+  await rt.save()
+
+  // Now mark seq 2 terminally cancelled in the ledger (without calling backfillSettledDeferredRoomLog).
+  rt.ledger.append('group-r1', {
+    event: 'dispatched', targetSeq: 2, all: true, cancelled: true, rpcId: 'rpc-se-2', messageId: 'msg-se-2', time: now,
+  })
+  await rt.ledger.written('group-r1')
+
+  // 1. roomCursorSnapshot must exclude cancelled seq 2 AND must NOT mutate persisted room cursor maps.
+  assert.deepEqual(
+    rt.roomCursorSnapshot(room),
+    { watermark: 3, gaps: [] },
+    'roomCursorSnapshot must exclude cancelled seq 2 from returned gaps',
+  )
+  assert.deepEqual(room.seenGaps?.b2, [2], 'roomCursorSnapshot must not mutate room.seenGaps in place')
+  assert.deepEqual(room.cleanFloorGaps?.b2, [2], 'roomCursorSnapshot must not mutate room.cleanFloorGaps in place')
+  assert.deepEqual(room.seenGaps?.b1, [2], 'roomCursorSnapshot must not mutate b1 room.seenGaps in place')
+
+  // 2. Rejected recoverNewPart (busy member) must leave room cursor maps untouched.
+  agents.get('g-b1-1').status = 'running'
+  await assert.rejects(
+    () => rt.recoverNewPart('b1', 'g-b1-1', { manual: true, clean: true }),
+    /Wait for the current turn to finish/,
+  )
+  agents.get('g-b1-1').status = 'idle'
+  assert.deepEqual(room.seenGaps?.b1, [2], 'rejected recoverNewPart must leave room.seenGaps untouched')
+  assert.deepEqual(room.cleanFloorGaps?.b1, [2], 'rejected recoverNewPart must leave room.cleanFloorGaps untouched')
+
+  // 3. Failed save during recoverGroupNewPart stale-gap pruning must roll back cursor maps cleanly.
+  const origSave = rt.save
+  let failNextRequired = true
+  rt.save = async (opts) => {
+    if (failNextRequired && opts?.required === true) {
+      failNextRequired = false
+      const undo = opts.stage?.()
+      undo?.()
+      throw new Error('simulated save failure during stale-gap prune')
+    }
+    return origSave(opts)
+  }
+  const failedRes = await rt.channelCall('group-new-part', { roomId: 'r1', botIds: ['b2'] })
+  rt.save = origSave
+  assert.equal(failedRes.ok, true)
+  assert.deepEqual(failedRes.value.skipped, [{ botId: 'b2', name: 'Writer', reason: 'failed' }])
+  assert.deepEqual(room.seenGaps?.b2, [2], 'rolled-back recoverGroupNewPart must restore room.seenGaps')
+  assert.deepEqual(room.cleanFloorGaps?.b2, [2], 'rolled-back recoverGroupNewPart must restore room.cleanFloorGaps')
+
+  // 4. Successful recoverGroupNewPart detects prunesStaleGap and persists cleaned gaps to state.json.
+  const cleanRes = await rt.channelCall('group-new-part', { roomId: 'r1', botIds: ['b2'] })
+  assert.equal(cleanRes.ok, true)
+  assert.equal(cleanRes.value.alreadyClean.some(entry => entry.botId === 'b2'), true)
+  assert.equal(room.seenGaps?.b2, undefined, 'recoverGroupNewPart must prune stale gap from room.seenGaps')
+  assert.equal(room.cleanFloorGaps?.b2, undefined, 'recoverGroupNewPart must prune stale gap from room.cleanFloorGaps')
+  const persisted = JSON.parse(readFileSync(join(home, 'state.json'), 'utf8'))
+  assert.equal(persisted.rooms.r1.seenGaps?.b2, undefined, 'pruned b2 seenGaps must be persisted to state.json')
+  assert.equal(persisted.rooms.r1.cleanFloorGaps?.b2, undefined, 'pruned b2 cleanFloorGaps must be persisted to state.json')
+})

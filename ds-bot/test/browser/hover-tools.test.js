@@ -30,9 +30,9 @@ function page(layout, { reactions = false, width = '.8' } = {}) {
   .bt-tools, .bt-utools { transition:none }
   </style>
   <body data-bt-layout="${layout}"><main>
-    <div class="bt-astack">${message('previous')}${message('tall', { reactions })}${layout === 'flat' ? '' : '<div class="bt-utime">1:40</div>'}</div>
+    <div class="bt-astack">${message('previous')}${message('tall', { reactions })}${layout === 'flat' ? '' : '<div class="bt-utime" title="1:40"></div>'}</div>
     <div class="bt-astack">${message('next')}</div>
-    <div class="bt-umsg"><div class="bt-ustack"><div class="bt-ubody">User message</div><div class="bt-utime">1:41</div></div>
+    <div class="bt-umsg"><div class="bt-ustack"><div class="bt-ubody">User message</div></div>
     <div class="bt-utools"><button>Copy</button></div></div>
   </main></body>`
 }
@@ -200,6 +200,7 @@ test('message hover tools follow the pointer across their geometry without steal
     if (process.env.HOVER_PROBE_OUTPUT) writeFileSync(process.env.HOVER_PROBE_OUTPUT, JSON.stringify(evidence, null, 2) + '\n')
 
     const { wideBubble, flat, interactions, narrowMouse, wideTouch, narrowTouch } = evidence
+    assert.ok(wideBubble.geometry.timestamp.width > 0 && wideBubble.geometry.timestamp.height > 0, 'the empty time strip keeps a real hit area')
     const dropped = samples => samples.filter(sample => !sample.toolVisible).length
     assert.deepEqual({
       diagonals: wideBubble.diagonals.map(dropped),

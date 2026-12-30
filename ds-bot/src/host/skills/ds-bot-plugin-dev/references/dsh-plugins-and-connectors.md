@@ -11,7 +11,7 @@ Connectors provide user-managed OAuth, API-key, or custom MCP integrations share
   - IDE MCP import discovers `claude_desktop_config.json`, `~/.cursor/mcp.json`, and VS Code `mcp.json` when initiated in Settings.
 - **Bot Tools & Per-Bot Filtering:**
   - `list_connectors` inspects configured connectors, connection status, and per-Bot availability (pass `bot` to inspect one visible Bot).
-  - `request_connector` (callable in the Bot's own chat only) asks the user to authorize/connect a needed service in `Settings → Connect → Connectors`.
+  - `request_connector` (callable in the Bot's own chat only) asks the user to authorize/connect a needed service in `Settings → Extensions → Connectors`.
   - `offFor` hides connector tools (`mcp__<id>__*` and `mail_*`) from Bots that should not access a connector.
 - **Loopback Gateway (`gateway.js`):**
   - Exposes each HTTP/SSE connector locally on `http://127.0.0.1:<port>/c/<id>` protected by a 24-byte `base64url` Bearer `nonce` so Bots never hold upstream credentials directly.

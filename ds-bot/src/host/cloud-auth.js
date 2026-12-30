@@ -255,9 +255,9 @@ export function install(rt, { env = process.env, fetchFn, devicePollIntervalMs }
   // started, cancelled or fails changes only what the settings page shows.
   const notifyChanged = () => {
     rt.phoneOnCloudAuthChanged?.()
-    rt.notifyLive?.()
+    rt.notifyLive?.('cloudAuth')
   }
-  const notifyView = () => rt.notifyLive?.()
+  const notifyView = () => rt.notifyLive?.('cloudAuth')
 
   const applyIssuedSession = async (base, json, expectedEpoch) => {
     if (typeof json?.access_token !== 'string' || typeof json?.refresh_token !== 'string') {
@@ -391,6 +391,7 @@ export function install(rt, { env = process.env, fetchFn, devicePollIntervalMs }
           data.updatedAt = Date.now()
           write()
         }
+        notifyView()
         return accessToken
       })
     })().finally(() => {

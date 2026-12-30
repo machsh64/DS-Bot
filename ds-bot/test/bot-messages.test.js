@@ -2,10 +2,11 @@ import assert from 'node:assert/strict'
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { setTimeout as delay } from 'node:timers/promises'
 import { test } from 'node:test'
 import { Context } from '@deepseek-ai/cordis'
-import { Session } from '@deepseek-ai/dsh-session'
+import { createTestSession } from './test-session.js'
 import TokenMeter from '@deepseek-ai/dsh-token-meter'
 import { createRuntime } from '../index.js'
 import { fakeAttachments, fakeContext } from './fake-ctx.js'
@@ -124,12 +125,238 @@ async function start(seed) {
 
 const textOf = content => content.map(block => block.text ?? '').join('\n')
 
+test('delegate_work(deliver_to:user) recovers an abandoned running foreground and delivers earlier unread input (#4867)', async (t) => {
+  const { rt, agentOf, tool, stop } = await start(team())
+  t.after(stop)
+  const agent = agentOf('b')
+  const db = rt.coordDb
+  db.createWork({ workId: 'fg:b', botId: 'b', kind: 'foreground', status: 'running' })
+  db.receiveMessage({
+    workId: 'fg:b',
+    kind: 'request',
+    senderBotId: 'a',
+    dedupKey: 'prior-4867',
+    wake: true,
+    payload: { role: 'request', fromId: 'a', fromName: 'Chief', audience: 'user', text: 'earlier task' },
+  })
+  // Before recovery, list_bots must not misreport a turn-less running foreground as idle.
+  const beforeList = await tool('list_bots', {}, 'a')
+  assert.doesNotMatch(beforeList, /Writer[^\n]*\bidle\b/)
+  assert.match(beforeList, /foreground work held in running without an active turn/)
+
+  const res = await tool('delegate_work', { to: 'Writer', goal: 'write the summary', deliver_to: 'user' }, 'a')
+  assert.match(res, /^Delegated to Writer\./)
+  assert.equal(agent.calls.length, 1)
+  assert.match(textOf(agent.calls[0][1].content), /earlier task/)
+  assert.match(textOf(agent.calls[0][1].content), /write the summary/)
+})
+
+test('delegate_work(deliver_to:user) stays queued and reports busy when the foreground turn is genuinely live (#4867)', async (t) => {
+  const { rt, agentOf, tool, stop } = await start(team())
+  t.after(stop)
+  const agent = agentOf('b')
+  agent.status = 'running'
+  rt.live.set('b', { turn: 1 })
+  rt.coordDb.createWork({ workId: 'fg:b', botId: 'b', kind: 'foreground', status: 'running' })
+  const res = await tool('delegate_work', { to: 'Writer', goal: 'write the summary', deliver_to: 'user' }, 'a')
+  assert.match(res, /queued for Writer, whose chat is still busy \(not delivered yet; do not re-send it\)/i)
+  assert.equal(rt.coordDb.listInbox('fg:b', { unreadOnly: true }).length, 1)
+  assert.equal(agent.calls.length, 0)
+})
+
+test('stopping foreground refuses new user delegations while active, auto-recovers when wedged, and recovers on user message or restart (#4867)', async (t) => {
+  const { rt, agentOf, emit, tool, stop } = await start(team())
+  t.after(stop)
+  const db = rt.coordDb
+  db.createWork({ workId: 'fg:b', botId: 'b', kind: 'foreground', status: 'stopping' })
+
+  // While a live turn is active during stopping, list_bots reports stopping and delegate_work refuses.
+  emit('b', 'turn/start', { turn: 1 })
+  const listed = await tool('list_bots', {}, 'a')
+  assert.doesNotMatch(listed, /Writer[^\n]*\bidle\b/)
+  assert.match(listed, /stopping its chat/)
+
+  const refused = await tool('delegate_work', { to: 'Writer', goal: 'write the summary', deliver_to: 'user' }, 'a')
+  assert.match(refused, /not sent: Writer's chat is stopping/i)
+  assert.equal(db.listInbox('fg:b').length, 0)
+  assert.equal(agentOf('b').calls.length, 0)
+
+  // Clear the live turn without releasing status='stopping' (wedged stopping foreground).
+  rt.live.delete('b')
+  const autoRecovered = await tool('delegate_work', { to: 'Writer', goal: 'write after wedge clears', deliver_to: 'user' }, 'a')
+  assert.doesNotMatch(autoRecovered, /not sent/i)
+  await settled(() => agentOf('b').calls.length >= 1)
+  assert.match(textOf(agentOf('b').calls[0][1].content), /write after wedge clears/)
+
+  // Also confirm resetBotLoops recovers a stranded stopping foreground with queued unread input.
+  emit('b', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
+  const callsBeforeReset = agentOf('b').calls.length
+  const raw = new DatabaseSync(db.path)
+  t.after(() => raw.close())
+  raw.prepare("UPDATE works SET status = 'stopping', claim_token = NULL, active_delivery_key = NULL, active_turn = NULL WHERE work_id = 'fg:b'").run()
+  db.receiveMessage({
+    workId: 'fg:b',
+    kind: 'request',
+    senderBotId: 'a',
+    dedupKey: 'stranded-stop-4867',
+    wake: true,
+    payload: { role: 'request', fromId: 'a', fromName: 'Chief', audience: 'user', text: 'queued before stop wedge' },
+  })
+  assert.equal(db.listInterruptedWorks().some(w => w.workId === 'fg:b'), true, 'listInterruptedWorks must include stopping works for restart recovery')
+
+  rt.resetBotLoops('b')
+  await settled(() => agentOf('b').calls.length > callsBeforeReset)
+  assert.match(textOf(agentOf('b').calls[callsBeforeReset][1].content), /queued before stop wedge/)
+})
+
+test('user message in 1:1 chat does not mutate stranded running foreground mid-turn and recovers once the user turn ends (#4867)', async (t) => {
+  const { rt, agentOf, emit, stop } = await start(team())
+  t.after(stop)
+  const db = rt.coordDb
+  db.createWork({ workId: 'fg:b', botId: 'b', kind: 'foreground', status: 'running' })
+  db.receiveMessage({
+    workId: 'fg:b',
+    kind: 'request',
+    senderBotId: 'a',
+    dedupKey: 'stranded-run-user-msg-4867',
+    wake: true,
+    payload: { role: 'request', fromId: 'a', fromName: 'Chief', audience: 'user', text: 'stuck before user spoke' },
+  })
+
+  // Simulate user writing directly in Writer's 1:1 chat while a live turn is active.
+  // resetBotLoops must NOT mutate SQLite mid-turn; recovery happens safely on turn/end.
+  emit('b', 'turn/start', { turn: 7 })
+  emit('b', 'user/message', { content: [{ type: 'text', text: 'hello writer' }], source: { kind: 'user' } })
+  assert.equal(db.getWork('fg:b').status, 'running', 'must not mutate stranded running foreground while a live turn is in progress')
+  assert.equal(agentOf('b').calls.length, 0, 'must wait for the active user turn to finish before dispatching')
+
+  // Once the user turn ends, the unowned stranded foreground recovers and dispatches automatically.
+  emit('b', 'assistant/message', assistantText('hi!'))
+  emit('b', 'turn/end', { turn: 7, reason: { kind: 'completed' } })
+  await settled(() => agentOf('b').calls.length >= 1)
+  assert.match(textOf(agentOf('b').calls[0][1].content), /stuck before user spoke/)
+})
+
+test('reconcileDeliveryStatus verifies stopping foreground deliveries and recoverStrandedForegroundWork honors required waits (#4867)', async (t) => {
+  const { rt, stop } = await start(team())
+  t.after(stop)
+  const db = rt.coordDb
+  const raw = new DatabaseSync(db.path)
+  t.after(() => raw.close())
+
+  // 1. stopping foreground with activeDeliveryKey + running delivery -> adopt_live (flips to running).
+  db.createWork({ workId: 'fg:b', botId: 'b', kind: 'foreground', status: 'stopping' })
+  raw.prepare("UPDATE works SET active_delivery_key = 'dk-run', claim_token = 'ct-1' WHERE work_id = 'fg:b'").run()
+  const adopted = db.reconcileDeliveryStatus({
+    workId: 'fg:b',
+    deliveryStatus: { status: 'running', turn: 12, consumed: false, idempotencyKey: 'dk-run' },
+  })
+  assert.equal(adopted.action, 'adopt_live')
+  assert.equal(adopted.work.status, 'running')
+  assert.equal(adopted.work.activeTurn, 12)
+
+  // 2. stopping foreground with completed+consumed delivery -> acks inbox via consumeDelivered() and yields idle (not replayed).
+  const msg = db.receiveMessage({
+    workId: 'fg:b',
+    kind: 'request',
+    senderBotId: 'a',
+    dedupKey: 'stop-completed-4867',
+    wake: true,
+    payload: { role: 'request', fromId: 'a', fromName: 'Chief', audience: 'user', text: 'already completed before stop' },
+  })
+  raw.prepare("UPDATE inbox SET dsh_idempotency_key = 'dk-done' WHERE work_id = 'fg:b' AND seq = ?").run(msg.message.seq)
+  raw.prepare("UPDATE works SET status = 'stopping', active_delivery_key = 'dk-done', active_turn = 13, last_delivered_seq = ? WHERE work_id = 'fg:b'").run(msg.message.seq)
+  const completed = db.reconcileDeliveryStatus({
+    workId: 'fg:b',
+    deliveryStatus: { status: 'completed', turn: 13, consumed: true, idempotencyKey: 'dk-done' },
+  })
+  assert.equal(completed.action, 'yielded')
+  assert.equal(completed.work.status, 'idle')
+  assert.equal(db.listInbox('fg:b', { unreadOnly: true }).length, 0, 'completed stopping delivery must ack its consumed inbox row')
+
+  // 3. stopping foreground with truncated delivery -> needs_verification (never replays unverified side effects).
+  raw.prepare("UPDATE works SET status = 'stopping', active_delivery_key = 'dk-trunc', active_turn = 14 WHERE work_id = 'fg:b'").run()
+  const truncated = db.reconcileDeliveryStatus({
+    workId: 'fg:b',
+    deliveryStatus: { status: 'not_found', truncated: true, idempotencyKey: 'dk-trunc' },
+  })
+  assert.equal(truncated.action, 'needs_verification')
+  assert.equal(truncated.work.status, 'needs_verification')
+
+  // 4. recoverStrandedForegroundWork refuses integer activeTurn, accepts empty-string activeDeliveryKey,
+  // and preserves 'waiting' when open required waits remain.
+  raw.prepare("UPDATE works SET status = 'stopping', active_delivery_key = NULL, active_turn = 15 WHERE work_id = 'fg:b'").run()
+  const refusedTurn = db.recoverStrandedForegroundWork('fg:b', { allowStopping: true })
+  assert.equal(refusedTurn.recovered, false)
+  assert.equal(refusedTurn.reason, 'delivery_unverified')
+
+  db.createWork({ workId: 'child-wait-4867', botId: 'a', kind: 'task', status: 'running', parentWorkId: 'fg:b' })
+  db.addWait({ workId: 'fg:b', kind: 'call', targetId: 'call-wait-4867', targetWorkId: 'child-wait-4867', required: true })
+  raw.prepare("UPDATE works SET status = 'stopping', active_delivery_key = '', active_turn = NULL WHERE work_id = 'fg:b'").run()
+  const waited = db.recoverStrandedForegroundWork('fg:b', { allowStopping: true })
+  assert.equal(waited.recovered, true)
+  assert.equal(waited.action, 'yielded')
+  assert.equal(waited.work.status, 'waiting', 'foreground with open required wait must recover to waiting, not idle')
+})
+
+test('delegate_work(deliver_to: user) deduplicated retry against busy running foreground stays honest (#4867)', async (t) => {
+  const { rt, agentOf, emit, tool, stop } = await start(team())
+  t.after(stop)
+  const agent = agentOf('b')
+  agent.status = 'running'
+  emit('b', 'turn/start', { turn: 9 })
+  rt.coordDb.createWork({ workId: 'fg:b', botId: 'b', kind: 'foreground', status: 'running' })
+  const seeded = rt.coordDb.receiveMessage({
+    workId: 'fg:b',
+    kind: 'request',
+    senderBotId: 'a',
+    dedupKey: 'dup-busy-4867',
+    wake: true,
+    payload: { role: 'request', fromId: 'a', fromName: 'Chief', audience: 'user', text: 'deduped busy task' },
+  })
+  const origAdmit = rt.admitUserDelegation
+  rt.admitUserDelegation = () => ({ admitted: true, deduplicated: true, seq: seeded.message.seq })
+  t.after(() => { rt.admitUserDelegation = origAdmit })
+
+  const retry = await tool('delegate_work', { to: 'Writer', goal: 'deduped busy task', deliver_to: 'user' }, 'a')
+  assert.match(retry, /whose chat is still busy/i)
+  assert.doesNotMatch(retry, /^Delegated to Writer\./)
+})
+
+test('reconcileScheduler still runs async D2 verification for running foreground with activeDeliveryKey (#4867)', async (t) => {
+  const { rt, agentOf, stop } = await start(team())
+  t.after(stop)
+  const db = rt.coordDb
+  const raw = new DatabaseSync(db.path)
+  t.after(() => raw.close())
+
+  // Ensure live idle agent is mounted for 'b' and seed a running foreground carrying an activeDeliveryKey
+  // whose delivery completed on DSH (with no newer unread inbox rows past claimed_inbox_seq).
+  const agent = agentOf('b')
+  agent.status = 'idle'
+  db.createWork({ workId: 'fg:b', botId: 'b', kind: 'foreground', status: 'running' })
+  raw.prepare("UPDATE works SET active_delivery_key = 'dk-live-fg', claim_token = 'ct-live', claimed_inbox_seq = 0 WHERE work_id = 'fg:b'").run()
+
+  let queriedKey
+  const origQuery = rt.ctx.sessionController.deliveryStatus
+  rt.ctx.sessionController.deliveryStatus = async (req) => {
+    queriedKey = req?.idempotencyKey
+    return { status: 'completed', turn: 21, consumed: true, idempotencyKey: 'dk-live-fg' }
+  }
+  t.after(() => { rt.ctx.sessionController.deliveryStatus = origQuery })
+
+  rt.reconcileScheduler({ reason: 'test_fg_d2', kick: false })
+  await settled(() => db.getWork('fg:b')?.status === 'idle')
+  assert.equal(queriedKey, 'dk-live-fg', 'reconcileScheduler must not shadow recoverStrandedRunningWorkAsync when activeDeliveryKey is set')
+  assert.equal(db.getWork('fg:b').status, 'idle')
+})
+
 test('delegate_work opens a turn on an idle Bot and queues a second request without interrupting a busy turn', async (t) => {
   const { rt, agents, emit, tool, stop } = await start(team())
   t.after(stop)
 
   // Idle: the work goes to the Bot's own chat via followup and starts its next turn.
-  const idle = await tool('delegate_work', { to: 'Writer', goal: 'how are you' }, 'a')
+  const idle = await tool('delegate_work', { to: 'Writer', goal: 'how are you', deliver_to: 'me' }, 'a')
   assert.match(idle, /^Delegated work #W\d+ to Writer\. Its result returns automatically and closes work #W\d+ when done; do not wait or poll\.$/)
   assert.deepEqual(agents.get('b').calls.map(([kind]) => kind), ['followup'])
   assert.match(textOf(agents.get('b').calls[0][1].content), /^\[Work #W\d+ from Chief/)
@@ -139,7 +366,7 @@ test('delegate_work opens a turn on an idle Bot and queues a second request with
   const firstMsg = agents.get('b').calls[0][1]
   emit('b', 'turn/start', { turn: 1 })
   emit('b', 'user/message', { content: firstMsg.content, source: firstMsg.source })
-  const busy = await tool('delegate_work', { to: 'Writer', goal: 'watch out', when: 'queue' }, 'a')
+  const busy = await tool('delegate_work', { to: 'Writer', goal: 'watch out', when: 'queue', deliver_to: 'me' }, 'a')
   assert.match(busy, /^Queued work #W\d+ for Writer: it will run and return the result once done\. Do not wait or poll\./)
   assert.deepEqual(agents.get('b').calls.map(([kind]) => kind), ['followup'])
   assert.equal(rt.coordDb.peekReady({ botId: 'b' }).length, 1)
@@ -156,7 +383,7 @@ test('delegate_work when "queue" waits for the current work, and deliver_to "use
   t.after(stop)
 
   emit('b', 'turn/start', { turn: 1 })
-  const queued = await tool('delegate_work', { to: 'Writer', goal: 'later', when: 'queue' }, 'a')
+  const queued = await tool('delegate_work', { to: 'Writer', goal: 'later', when: 'queue', deliver_to: 'me' }, 'a')
   assert.match(queued, /^Queued work #W\d+ for Writer: it will run and return the result once done\. Do not wait or poll\. Writer now: working in its own chat for less than a minute, for the user\.$/)
   assert.deepEqual(agents.get('b').calls.map(([kind]) => kind), ['followup'])
 
@@ -180,7 +407,7 @@ test('a Bot busy in a group gets the work in its own chat, and the sender is tol
   t.after(stop)
 
   emit('gb', 'turn/start', { turn: 1 })
-  const out = await tool('delegate_work', { to: 'Writer', goal: 'status?' }, 'a')
+  const out = await tool('delegate_work', { to: 'Writer', goal: 'status?', deliver_to: 'me' }, 'a')
   assert.match(out, /^Delegated work #W\d+ to Writer\. Its result returns automatically and closes work #W\d+ when done; do not wait or poll\. Writer now: working in group "Ops" for less than a minute\. This request does not reach its work in group "Ops"\. If it must not go on there, use stop_bot\.$/)
   assert.deepEqual(agents.get('b').calls.map(([kind]) => kind), ['followup'])
   assert.deepEqual(agents.get('gb')?.calls ?? [], [])
@@ -197,7 +424,7 @@ test('a Bot busy in a group gets the work in its own chat, and the sender is tol
 
   // A non-Main sender gets no stop_bot hint.
   emit('ga', 'turn/start', { turn: 1 })
-  const back = await tool('delegate_work', { to: 'Chief', goal: 'done' }, 'b')
+  const back = await tool('delegate_work', { to: 'Chief', goal: 'done', deliver_to: 'me' }, 'b')
   assert.match(back, /^Delegated work #W\d+ to Chief\. Its result returns automatically and closes work #W\d+ when done; do not wait or poll\. Chief now: working in group "Ops" for less than a minute\. This request does not reach its work in group "Ops"\.$/)
 })
 
@@ -207,7 +434,7 @@ test('a request steered into a running turn is recorded once and answered in a t
 
   emit('b', 'turn/start', { turn: 1 })
   emit('b', 'user/message', { content: textBlock('write the letter'), source: { kind: 'user' } })
-  await tool('delegate_work', { to: 'Writer', goal: 'which year is the data?' }, 'a')
+  await tool('delegate_work', { to: 'Writer', goal: 'which year is the data?', deliver_to: 'me' }, 'a')
   const steered = agents.get('b').calls[0][1]
   emit('b', 'user/message', { content: steered.content, source: steered.source })
   emit('b', 'assistant/message', assistantText('the letter, for the user'))
@@ -315,7 +542,7 @@ test('a request from a name with brackets keeps its body when replayed after the
   const body = 'Check [notes](https://example.test)\n[Keep this line]'
   emit('b', 'turn/start', { turn: 1 })
   emit('b', 'user/message', { content: textBlock('write the letter'), source: { kind: 'user' } })
-  await tool('delegate_work', { to: 'Writer', goal: body }, 'a')
+  await tool('delegate_work', { to: 'Writer', goal: body, deliver_to: 'me' }, 'a')
   const steered = agents.get('b').calls[0][1]
   assert.equal(steered.source.senderName, 'R]2')
   emit('b', 'user/message', { content: steered.content, source: steered.source })
@@ -337,13 +564,13 @@ test('a busy worker admits each unread assignment separately and in order', asyn
   writer.followup = (message) => { writer.calls.push(['followup', message]); writer.inbox.nextTurn.push(message) }
   emit('b', 'turn/start', { turn: 1 })
 
-  await tool('delegate_work', { to: 'Writer', goal: 'task 1', when: 'queue' }, 'a')
+  await tool('delegate_work', { to: 'Writer', goal: 'task 1', when: 'queue', deliver_to: 'me' }, 'a')
   await delay(2)
-  const second = await tool('delegate_work', { to: 'Writer', goal: 'task 2', when: 'queue' }, 'a')
+  const second = await tool('delegate_work', { to: 'Writer', goal: 'task 2', when: 'queue', deliver_to: 'me' }, 'a')
   assert.match(second, /^Queued work #W2 for Writer/)
   for (let index = 3; index <= 12; index += 1) {
     await delay(2)
-    await tool('delegate_work', { to: 'Writer', goal: `task ${index}`, when: 'queue' }, 'a')
+    await tool('delegate_work', { to: 'Writer', goal: `task ${index}`, when: 'queue', deliver_to: 'me' }, 'a')
   }
   assert.equal(writer.inbox.nextTurn.length, 1)
   assert.equal(rt.coordDb.peekReady({ botId: 'b' }).length, 11)
@@ -366,12 +593,12 @@ test('a busy worker admits each unread assignment separately and in order', asyn
   assert.equal(new Set(writer.calls.map(([, m]) => m.source.exchangeId)).size, 12)
 
   // Next message gets a fresh work ref (#W13).
-  assert.match(await tool('delegate_work', { to: 'Writer', goal: 'task 13', when: 'queue' }, 'a'), /^Queued work #W13 for Writer/)
+  assert.match(await tool('delegate_work', { to: 'Writer', goal: 'task 13', when: 'queue', deliver_to: 'me' }, 'a'), /^Queued work #W13 for Writer/)
   assert.equal((await exchanges()).filter(e => e.role === 'request').length, 13)
 
   // An approval the Bot waits for shows in what the sender is told.
   for (const listener of ctx.listeners.get('approval/request')) void listener({ agent: { session: { id: 'b' } }, toolName: 'bash', reason: 'rm' }, () => new Promise(() => {}))
-  assert.match(await tool('delegate_work', { to: 'Writer', goal: 'task 14', when: 'queue' }, 'a'), /Writer now: waiting for the user's approval to run bash in its own chat/)
+  assert.match(await tool('delegate_work', { to: 'Writer', goal: 'task 14', when: 'queue', deliver_to: 'me' }, 'a'), /Writer now: waiting for the user's approval to run bash in its own chat/)
 })
 
 test('requests from two Bots, or for different work, stay apart', async (t) => {
@@ -383,14 +610,14 @@ test('requests from two Bots, or for different work, stay apart', async (t) => {
   writer.followup = (message) => { writer.calls.push(['followup', message]); writer.inbox.nextTurn.push(message) }
   emit('b', 'turn/start', { turn: 1 })
 
-  await tool('delegate_work', { to: 'Writer', goal: 'from Chief', when: 'queue' }, 'a')
-  assert.doesNotMatch(await tool('delegate_work', { to: 'Writer', goal: 'from Tester', when: 'queue' }, 'c'), /added to it/)
+  await tool('delegate_work', { to: 'Writer', goal: 'from Chief', when: 'queue', deliver_to: 'me' }, 'a')
+  assert.doesNotMatch(await tool('delegate_work', { to: 'Writer', goal: 'from Tester', when: 'queue', deliver_to: 'me' }, 'c'), /added to it/)
   // Tester, now working on what Chief asked it for, writes for that work.
-  await tool('delegate_work', { to: 'Tester', goal: 'check it' }, 'a')
+  await tool('delegate_work', { to: 'Tester', goal: 'check it', deliver_to: 'me' }, 'a')
   const ask = agentOf('c').calls.at(-1)[1]
   emit('c', 'turn/start', { turn: 1 })
   emit('c', 'user/message', { content: ask.content, source: ask.source })
-  assert.doesNotMatch(await tool('delegate_work', { to: 'Writer', goal: 'for that check', when: 'queue' }, 'c'), /added to it/)
+  assert.doesNotMatch(await tool('delegate_work', { to: 'Writer', goal: 'for that check', when: 'queue', deliver_to: 'me' }, 'c'), /added to it/)
   // All 3 assignments stay distinct works (1 claimed + 2 queued in SQLite `ready`).
   const writerWorks = rt.coordDb.listWorks({ botId: 'b', activeOnly: true }).filter(w => w.kind === 'task')
   assert.equal(writerWorks.length, 3)
@@ -402,7 +629,7 @@ test('a non-Main Bot can delegate a request to a Main Bot', async (t) => {
   const { agents, tool, stop } = await start(team())
   t.after(stop)
 
-  const out = await tool('delegate_work', { to: 'Chief', goal: 'heads up' }, 'b')
+  const out = await tool('delegate_work', { to: 'Chief', goal: 'heads up', deliver_to: 'me' }, 'b')
   assert.match(out, /^Delegated work #W\d+ to Chief\./)
   assert.deepEqual(agents.get('a').calls.map(([kind]) => kind), ['followup'])
   assert.equal(agents.get('a').calls[0][1].source.senderSessionId, 'b')
@@ -734,10 +961,10 @@ const worksIn = async ({ rt }) => {
 async function handedOn({ agents, emit, tool }) {
   const turns = turnTaker(agents, emit)
   turns.userTurn('a', 'have Writer do it')
-  await tool('delegate_work', { to: 'Writer', goal: 'carry out the plan' }, 'a')
+  await tool('delegate_work', { to: 'Writer', goal: 'carry out the plan', deliver_to: 'me' }, 'a')
   turns.end('a', 'asked Writer')
   turns.take('b')
-  const handed = await tool('delegate_work', { to: 'Tester', goal: 'review my work' }, 'b')
+  const handed = await tool('delegate_work', { to: 'Tester', goal: 'review my work', deliver_to: 'me' }, 'b')
   return { ...turns, handed }
 }
 
@@ -793,8 +1020,8 @@ test('a Bot may take part in the same work again, but not delegate back to one t
   // The guard answers with a result, not a failed call: the turn goes on with the
   // work, and the result says where its answer goes.
   const refused = /^Not sent: (Chief|Writer) is waiting for the result of the work you are doing, and your answer reaches it by itself once everything you handed on is back\./
-  assert.match(await tool('delegate_work', { to: 'Chief', goal: 'please accept it' }, 'c'), refused)
-  assert.match(await tool('delegate_work', { to: 'Writer', goal: 'it passes' }, 'c'), refused)
+  assert.match(await tool('delegate_work', { to: 'Chief', goal: 'please accept it', deliver_to: 'me' }, 'c'), refused)
+  assert.match(await tool('delegate_work', { to: 'Writer', goal: 'it passes', deliver_to: 'me' }, 'c'), refused)
   assert.deepEqual(callsOf(agents, 'a'), [])
   assert.equal(callsOf(agents, 'b').length, 1)
   emit('c', 'tool/call', { callId: 't1', name: 'read', arguments: '{}' })
@@ -806,11 +1033,11 @@ test('a Bot may take part in the same work again, but not delegate back to one t
   await settled(() => callsOf(agents, 'a').length === 1)
   take('a')
   // With the result in hand, Chief asks Tester again, and Tester may ask Writer.
-  assert.match(await tool('delegate_work', { to: 'Tester', goal: 'check the last part once more', follow_up_to: callsOf(agents, 'a').at(-1)[1].source.workRef }, 'a'), /^Delegated work #W\d+ to Tester/)
+  assert.match(await tool('delegate_work', { to: 'Tester', goal: 'check the last part once more', follow_up_to: callsOf(agents, 'a').at(-1)[1].source.workRef, deliver_to: 'me' }, 'a'), /^Delegated work #W\d+ to Tester/)
   end('a')
   take('c')
-  assert.match(await tool('delegate_work', { to: 'Writer', goal: 'what did you change last?' }, 'c'), /^Delegated work #W\d+ to Writer/)
-  assert.match(await tool('delegate_work', { to: 'Chief', goal: 'done' }, 'c'), refused)
+  assert.match(await tool('delegate_work', { to: 'Writer', goal: 'what did you change last?', deliver_to: 'me' }, 'c'), /^Delegated work #W\d+ to Writer/)
+  assert.match(await tool('delegate_work', { to: 'Chief', goal: 'done', deliver_to: 'me' }, 'c'), refused)
 })
 
 test('delegate_work tells the Bot not to delegate back to one that waits for its result', async (t) => {
@@ -824,10 +1051,10 @@ test('delegate_work tells the Bot not to delegate back to one that waits for its
 async function refusedUp({ agents, emit, tool }) {
   const turns = turnTaker(agents, emit)
   turns.userTurn('a', 'have Writer do it')
-  await tool('delegate_work', { to: 'Writer', goal: 'write the summary' }, 'a')
+  await tool('delegate_work', { to: 'Writer', goal: 'write the summary', deliver_to: 'me' }, 'a')
   turns.end('a', 'asked Writer')
   turns.take('b')
-  const refused = await tool('delegate_work', { to: 'Chief', goal: 'Here is the summary: all three parts are done.' }, 'b')
+  const refused = await tool('delegate_work', { to: 'Chief', goal: 'Here is the summary: all three parts are done.', deliver_to: 'me' }, 'b')
   return { ...turns, refused }
 }
 
@@ -860,7 +1087,7 @@ test('messages refused in one turn add up to the answer, and the refusal says so
   t.after(team.stop)
   const { agents, tool } = team
   const { end } = await refusedUp(team)
-  assert.equal(await tool('delegate_work', { to: 'Chief', goal: 'One more thing: part two needs a review.' }, 'b'), 'Not sent: Chief is waiting for the result of the work you are doing, and your answer reaches it by itself once everything you handed on is back. Your message was kept as your answer, after what was kept before in this turn. If you end your turn without writing any text, it goes up to Chief; any text you write for this work from now on goes up instead.')
+  assert.equal(await tool('delegate_work', { to: 'Chief', goal: 'One more thing: part two needs a review.', deliver_to: 'me' }, 'b'), 'Not sent: Chief is waiting for the result of the work you are doing, and your answer reaches it by itself once everything you handed on is back. Your message was kept as your answer, after what was kept before in this turn. If you end your turn without writing any text, it goes up to Chief; any text you write for this work from now on goes up instead.')
   end('b')
   await settled(() => callsOf(agents, 'a').length === 1)
   assert.match(textOf(callsOf(agents, 'a')[0][1].content), /^\[Work #W\d+ completed by Writer[^\n]*\]\nHere is the summary: all three parts are done\.\n\nOne more thing: part two needs a review\.$/)
@@ -871,13 +1098,13 @@ test('a message refused in a later turn replaces what an earlier turn kept, and 
   t.after(team.stop)
   const { agents, tool } = team
   const { take, end } = await handedOn(team)
-  assert.match(await tool('delegate_work', { to: 'Chief', goal: 'Built it; Tester is reviewing.' }, 'b'), /^Not sent: Chief is waiting/)
+  assert.match(await tool('delegate_work', { to: 'Chief', goal: 'Built it; Tester is reviewing.', deliver_to: 'me' }, 'b'), /^Not sent: Chief is waiting/)
   end('b')
   take('c')
   end('c', 'looks good')
   await settled(() => callsOf(agents, 'b').length === 2)
   take('b')
-  assert.equal(await tool('delegate_work', { to: 'Chief', goal: 'Built and reviewed.' }, 'b'), 'Not sent: Chief is waiting for the result of the work you are doing, and your answer reaches it by itself once everything you handed on is back. Your message was kept as your answer, in place of what was kept for this work before this turn. If you end your turn without writing any text, it goes up to Chief; any text you write for this work from now on goes up instead.')
+  assert.equal(await tool('delegate_work', { to: 'Chief', goal: 'Built and reviewed.', deliver_to: 'me' }, 'b'), 'Not sent: Chief is waiting for the result of the work you are doing, and your answer reaches it by itself once everything you handed on is back. Your message was kept as your answer, in place of what was kept for this work before this turn. If you end your turn without writing any text, it goes up to Chief; any text you write for this work from now on goes up instead.')
   end('b')
   await settled(() => callsOf(agents, 'a').length === 1)
   assert.match(textOf(callsOf(agents, 'a')[0][1].content), /^\[Work #W\d+ completed by Writer[^\n]*\]\nBuilt and reviewed\.\n\n\[Handed back to Writer for this work\]\n\nTester:\nlooks good$/)
@@ -888,7 +1115,7 @@ test('a refused message stays the answer while the work waits for what was hande
   t.after(team.stop)
   const { agents, tool } = team
   const { take, end } = await handedOn(team)
-  assert.match(await tool('delegate_work', { to: 'Chief', goal: 'Built it; Tester is reviewing.' }, 'b'), /^Not sent: Chief is waiting/)
+  assert.match(await tool('delegate_work', { to: 'Chief', goal: 'Built it; Tester is reviewing.', deliver_to: 'me' }, 'b'), /^Not sent: Chief is waiting/)
   end('b')
   assert.ok(Object.values(await worksIn(team)).some(work => work.to === 'b'))
   take('c')
@@ -906,11 +1133,11 @@ test('a long refused message keeps its start as the answer, and the refusal says
   const { agents, emit, tool } = team
   const turns = turnTaker(agents, emit)
   turns.userTurn('a', 'have Writer do it')
-  await tool('delegate_work', { to: 'Writer', goal: 'write the report' }, 'a')
+  await tool('delegate_work', { to: 'Writer', goal: 'write the report', deliver_to: 'me' }, 'a')
   turns.end('a')
   turns.take('b')
   const report = 'x'.repeat(2500)
-  const refused = await tool('delegate_work', { to: 'Chief', goal: report }, 'b')
+  const refused = await tool('delegate_work', { to: 'Chief', goal: report, deliver_to: 'me' }, 'b')
   assert.match(refused, /Only its first 2000 characters were kept as your answer\. To send all of it, write it in full as your answer\. If you end your turn without writing any text, that part goes up to Chief;/)
   turns.end('b')
   await settled(() => callsOf(agents, 'a').length === 1)
@@ -924,12 +1151,12 @@ test('a message refused after a long one in the same turn keeps the start of bot
   const { agents, emit, tool } = team
   const turns = turnTaker(agents, emit)
   turns.userTurn('a', 'have Writer do it')
-  await tool('delegate_work', { to: 'Writer', goal: 'write the report' }, 'a')
+  await tool('delegate_work', { to: 'Writer', goal: 'write the report', deliver_to: 'me' }, 'a')
   turns.end('a')
   turns.take('b')
   const report = `${'x'.repeat(1990)}${'y'.repeat(510)}`
-  await tool('delegate_work', { to: 'Chief', goal: report }, 'b')
-  const refused = await tool('delegate_work', { to: 'Chief', goal: 'One more thing.' }, 'b')
+  await tool('delegate_work', { to: 'Chief', goal: report, deliver_to: 'me' }, 'b')
+  const refused = await tool('delegate_work', { to: 'Chief', goal: 'One more thing.', deliver_to: 'me' }, 'b')
   assert.match(refused, /Your message was kept as your answer, after what was kept before in this turn, but only the first 2000 characters of all of it\. To send all of it, write it in full as your answer\./)
   turns.end('b')
   await settled(() => callsOf(agents, 'a').length === 1)
@@ -944,7 +1171,7 @@ test('a message refused because a Bot further up waits goes to the direct asker,
   const { take, end } = await handedOn(team)
   end('b')
   take('c')
-  assert.equal(await tool('delegate_work', { to: 'Chief', goal: 'Chief, it passes.' }, 'c'), 'Not sent: Chief is waiting for the result of the work you are doing, and your answer reaches it by itself once everything you handed on is back. Your message was kept as your answer. If you end your turn without writing any text, it goes up to Writer as your answer, and reaches Chief with Writer\'s answer; any text you write for this work from now on goes up instead.')
+  assert.equal(await tool('delegate_work', { to: 'Chief', goal: 'Chief, it passes.', deliver_to: 'me' }, 'c'), 'Not sent: Chief is waiting for the result of the work you are doing, and your answer reaches it by itself once everything you handed on is back. Your message was kept as your answer. If you end your turn without writing any text, it goes up to Writer as your answer, and reaches Chief with Writer\'s answer; any text you write for this work from now on goes up instead.')
   end('c')
   await settled(() => callsOf(agents, 'b').length === 2)
   assert.match(textOf(take('b').content), /^\[Work #W\d+ completed by Tester · closed · for the work Chief asked you for; your answer goes to Chief once everything you handed on is back[^\n]*\]\nChief, it passes\.$/)
@@ -957,11 +1184,11 @@ test('a message refused after the turn wrote text is not kept, and the refusal s
   const { agents, emit, tool } = team
   const turns = turnTaker(agents, emit)
   turns.userTurn('a', 'have Writer do it')
-  await tool('delegate_work', { to: 'Writer', goal: 'write the summary' }, 'a')
+  await tool('delegate_work', { to: 'Writer', goal: 'write the summary', deliver_to: 'me' }, 'a')
   turns.end('a')
   turns.take('b')
   emit('b', 'assistant/message', assistantText('Let me send Chief the summary.'))
-  assert.equal(await tool('delegate_work', { to: 'Chief', goal: 'The summary.' }, 'b'), 'Not sent: Chief is waiting for the result of the work you are doing, and your answer reaches it by itself once everything you handed on is back. Your message was not kept: this turn already wrote text, and that goes up to Chief. Write the message in your final answer, or call ask_back if you need input.')
+  assert.equal(await tool('delegate_work', { to: 'Chief', goal: 'The summary.', deliver_to: 'me' }, 'b'), 'Not sent: Chief is waiting for the result of the work you are doing, and your answer reaches it by itself once everything you handed on is back. Your message was not kept: this turn already wrote text, and that goes up to Chief. Write the message in your final answer, or call ask_back if you need input.')
   turns.end('b')
   await settled(() => callsOf(agents, 'a').length === 1)
   assert.match(textOf(callsOf(agents, 'a')[0][1].content), /^\[Work #W\d+ completed by Writer[^\n]*\]\nLet me send Chief the summary\.$/)
@@ -973,11 +1200,11 @@ test('a queued or user-facing message to a Bot that waits for the result is not 
   const { agents, emit, tool } = team
   const turns = turnTaker(agents, emit)
   turns.userTurn('a', 'have Writer do it')
-  await tool('delegate_work', { to: 'Writer', goal: 'write the summary' }, 'a')
+  await tool('delegate_work', { to: 'Writer', goal: 'write the summary', deliver_to: 'me' }, 'a')
   turns.end('a')
   turns.take('b')
   const plain = 'Not sent: Chief is waiting for the result of the work you are doing, and your answer reaches it by itself once everything you handed on is back. Finish the work and end your turn; to ask Chief a blocking question, call ask_back.'
-  assert.equal(await tool('delegate_work', { to: 'Chief', goal: 'Unrelated: review doc Z later?', when: 'queue' }, 'b'), plain)
+  assert.equal(await tool('delegate_work', { to: 'Chief', goal: 'Unrelated: review doc Z later?', when: 'queue', deliver_to: 'me' }, 'b'), plain)
   assert.equal(await tool('delegate_work', { to: 'Chief', goal: 'Tell the user hi', deliver_to: 'user' }, 'b'), plain)
   turns.end('b')
   await settled(() => callsOf(agents, 'a').length === 1)
@@ -1071,7 +1298,7 @@ test('Bots keep delegating and posting with no count of messages or rounds', asy
   const { rt, agents, emit, tool, stop } = await start(team({ group: true }))
   t.after(stop)
   for (let count = 0; count < 60; count += 1) {
-    assert.match(await tool('delegate_work', { to: 'Writer', goal: `ping ${count}` }, 'a'), /^Delegated work #W\d+ to Writer/)
+    assert.match(await tool('delegate_work', { to: 'Writer', goal: `ping ${count}`, deliver_to: 'me' }, 'a'), /^Delegated work #W\d+ to Writer/)
     if (count === 0) {
       // Mark Writer running once #W1 is dispatched so a slow runner (>10s reconcile tick)
       // does not prune #W1 as an abandoned claim on an idle stub agent and dispatch #W2.
@@ -1541,7 +1768,7 @@ for (const id of ['b', 'gb']) {
     let made = 0
     ctx.sessionController.create = async () => ({ sessionId: `s${++made}` })
     const agent = agentOf(id)
-    const session = Session.create(id)
+    const session = await createTestSession(t, id)
     agent.session = session
     const events = []
     const record = (type, data, surface) => {
@@ -1579,7 +1806,7 @@ for (const id of ['b', 'gb']) {
     const handoff = agentOf('s1').calls.find(([, message]) => message.source?.handoff)?.[1]
     assert.ok(handoff, 'the shorter part can replace the model-priced images')
     assert.equal(made, 1)
-    const replacement = Session.create('replacement')
+    const replacement = await createTestSession(t, 'replacement')
     replacement.append('request/header', { header })
     replacement.append('system/message', { turn: 1, step: 1, message: system }, { surfaceOp: 'append' })
     replacement.append('user/message', handoff, { surfaceOp: 'append' })
@@ -1603,7 +1830,7 @@ for (const id of ['b', 'gb']) {
     ctx.llm.resolveModelInfo = async () => ({ context: { contextWindow: 192_000 } })
     const preStep = async (agent) => {
       agent.session.requestHeader = () => ({ config: { provider: 'custom', model: 'model' } })
-      return ctx.listeners.get('agent/pre-step').at(-1)({ agent, messages: [], step: 1, signal: AbortSignal.timeout(60_000) }, async () => 'next')
+      return ctx.listeners.get('agent/pre-step').find(fn => /guardTaskInputPreStep/.test(String(fn)))({ agent, messages: [], step: 1, signal: AbortSignal.timeout(60_000) }, async () => 'next')
     }
     const overflow = agent => fire('agent/request-error', { agent, failure: { code: 'CONTEXT_WINDOW_EXCEEDED', message: 'Tools exceed the context window' }, signal: AbortSignal.timeout(60_000) })
     const waitForHandoff = async (sessionId) => {
@@ -1683,7 +1910,7 @@ for (const id of ['b', 'gb']) {
       assert.ok(ctx.get('tokenMeter').measure(agent.session).totalTokens + estimateTokens(textOf(input.content)) > 50_000, 'it overflows together with the handoff')
 
       if (pending) {
-        const decision = await ctx.listeners.get('agent/pre-step').at(-1)({ agent, messages: [input], step: 1, signal: AbortSignal.timeout(60_000) }, async () => 'next')
+        const decision = await ctx.listeners.get('agent/pre-step').find(fn => /guardTaskInputPreStep/.test(String(fn)))({ agent, messages: [input], step: 1, signal: AbortSignal.timeout(60_000) }, async () => 'next')
         assert.deepEqual(decision, { kind: 'enter', messages: [] })
       } else {
         record('user/message', input)
@@ -1705,7 +1932,7 @@ for (const id of ['b', 'gb']) {
 test('delegate_work turns down an empty goal', async (t) => {
   const { agentOf, tool, exchanges, stop } = await start(team())
   t.after(stop)
-  for (const goal of ['', '   \n\t ']) assert.equal(await tool('delegate_work', { to: 'Writer', goal }, 'a'), 'Specify a concrete goal or question to delegate.')
+  for (const goal of ['', '   \n\t ']) assert.equal(await tool('delegate_work', { to: 'Writer', goal, deliver_to: 'me' }, 'a'), 'Specify a concrete goal or question to delegate.')
   assert.deepEqual(agentOf('b').calls, [])
   assert.deepEqual(await exchanges(), [])
 })
@@ -1715,7 +1942,7 @@ test('a long message between Bots is kept whole in the book of the pair, not in 
   const { agentOf, tool, call, exchanges, home, stop } = await start(team())
   t.after(stop)
   const long = `${'长'.repeat(15_000)}结尾`
-  await tool('delegate_work', { to: 'Writer', goal: long }, 'a')
+  await tool('delegate_work', { to: 'Writer', goal: long, deliver_to: 'me' }, 'a')
   const [, delivered] = agentOf('b').calls.find(([kind]) => kind === 'steer' || kind === 'followup')
   assert.ok(delivered.content[0].text.endsWith(long), 'the recipient gets it whole')
   const [entry] = await exchanges()
@@ -1754,7 +1981,7 @@ test('a message past 20,000 characters goes as a file, which the exchange dialog
   const lines = Array.from({ length: 400 }, (_, at) => `第 ${at + 1} 行：${'长消息的一行。'.repeat(8)}`)
   const long = `${lines.join('\n')}\n结尾`
   assert.ok(long.length > 20_000)
-  const answer = await tool('delegate_work', { to: 'Writer', goal: long }, 'a')
+  const answer = await tool('delegate_work', { to: 'Writer', goal: long, deliver_to: 'me' }, 'a')
   assert.match(answer, /^Delegated work #W\d+ to Writer/)
   const [, delivered] = agentOf('b').calls.find(([kind]) => kind === 'steer' || kind === 'followup')
   const [text, file] = delivered.content
@@ -1776,7 +2003,7 @@ test('a long message with a line past what the read tool shows says how to read 
   const { ctx, agentOf, tool, stop } = await start(team())
   t.after(stop)
   ctx.get = name => (name === 'attachments' ? fakeAttachments() : undefined)
-  await tool('delegate_work', { to: 'Writer', goal: 'x'.repeat(25_000) }, 'a')
+  await tool('delegate_work', { to: 'Writer', goal: 'x'.repeat(25_000), deliver_to: 'me' }, 'a')
   const [, delivered] = agentOf('b').calls.find(([kind]) => kind === 'steer' || kind === 'followup')
   assert.match(delivered.content[0].text, /Some lines are longer than the 2000 characters the read tool shows of a line; read those with a shell command\./)
 })
@@ -1784,12 +2011,12 @@ test('a long message with a line past what the read tool shows says how to read 
 test('without file storage a message past 20,000 characters is not sent', async (t) => {
   const { agentOf, tool, exchanges, stop } = await start(team())
   t.after(stop)
-  const answer = await tool('delegate_work', { to: 'Writer', goal: 'x'.repeat(20_001) }, 'a')
+  const answer = await tool('delegate_work', { to: 'Writer', goal: 'x'.repeat(20_001), deliver_to: 'me' }, 'a')
   assert.equal(answer, 'Not sent: the message has 20001 characters, more than 20000, and this DeepSeek Harness cannot send it as a file. Write it to a file in your working folder and send its path instead.')
   assert.deepEqual(agentOf('b').calls, [])
   assert.deepEqual(await exchanges(), [])
   // 20,000 characters still go as they are.
-  await tool('delegate_work', { to: 'Writer', goal: 'x'.repeat(20_000) }, 'a')
+  await tool('delegate_work', { to: 'Writer', goal: 'x'.repeat(20_000), deliver_to: 'me' }, 'a')
   assert.equal(agentOf('b').calls.length, 1)
 })
 
@@ -1813,10 +2040,208 @@ test('a message between Bots that the book cannot keep is not sent', { skip: pro
   mkdirSync(join(home, 'ledger'), { recursive: true })
   chmodSync(join(home, 'ledger'), 0o500)
   try {
-    await assert.rejects(tool('delegate_work', { to: 'Writer', goal: 'Hello' }, 'a'))
+    await assert.rejects(tool('delegate_work', { to: 'Writer', goal: 'Hello', deliver_to: 'me' }, 'a'))
     assert.equal(agentOf('b').calls.filter(([kind]) => kind === 'steer' || kind === 'followup').length, 0)
   } finally {
     chmodSync(join(home, 'ledger'), 0o700)
   }
   assert.deepEqual(await exchanges(), [])
+})
+
+test('still_blocked foreground work with activeDeliveryKey verifies via D2 and delivers interrupting ask_back (#4867)', async (t) => {
+  const { ctx, rt, agentOf, stop } = await start(team())
+  t.after(stop)
+  const db = rt.coordDb
+  const raw = new DatabaseSync(db.path)
+  t.after(() => raw.close())
+
+  // Ensure live idle agent exists on Chief ('a') AND D2 deliveryStatus reports completed.
+  agentOf('a')
+  const d2Queries = []
+  ctx.sessionController.deliveryStatus = async (req) => {
+    d2Queries.push(req)
+    return { status: 'completed', consumed: true, turn: 4, assistantText: 'delegated' }
+  }
+
+  // Create fg:a with an open required wait on a child task, left in `running` with activeDeliveryKey.
+  db.createWork({ workId: 'fg:a', botId: 'a', kind: 'foreground', sessionId: 'a' })
+  const child = db.createWork({ workId: 'w-child-4867', botId: 'b', kind: 'task', parentWorkId: 'fg:a', sessionId: 'b' }).work
+  db.receiveMessage({
+    workId: 'fg:a',
+    kind: 'request',
+    senderBotId: 'b',
+    dedupKey: 'fg-init-req-4867',
+    wake: true,
+    payload: { role: 'request', fromId: 'b', fromName: 'Writer', text: 'initial batch' },
+  })
+  const claim = db.claimReady({ workId: 'fg:a' })
+  const { deliveryKey } = db.beginDeliveryAttempt({ workId: 'fg:a', claimToken: claim.claimToken, throughSeq: claim.claimedInboxSeq, sessionId: 'a' })
+  db.addWait({ workId: 'fg:a', kind: 'call', targetId: child.workId, targetWorkId: child.workId, required: true })
+
+  // Child calls ask_back while fg:a is wedged in `running` with still_blocked required wait.
+  db.receiveMessage({
+    workId: 'fg:a',
+    kind: 'ask',
+    senderBotId: 'b',
+    dedupKey: 'ask-back-4867',
+    wake: true,
+    payload: { role: 'ask', fromId: 'b', fromName: 'Writer', text: 'Need clarification from Chief' },
+  })
+  assert.equal(db.getWork('fg:a').status, 'running')
+  assert.equal(db.getWork('fg:a').activeDeliveryKey, deliveryKey)
+
+  // reconcileScheduler must NOT bail on still_blocked; it triggers async D2 verification and delivers ask_back.
+  rt.reconcileScheduler({ reason: 'test_still_blocked_ask_back', kick: true })
+  await settled(() => agentOf('a').calls.length >= 1)
+  assert.equal(d2Queries.some(q => q.idempotencyKey === deliveryKey), true, 'must verify activeDeliveryKey via D2')
+  assert.match(textOf(agentOf('a').calls[0][1].content), /Need clarification from Chief/)
+})
+
+test('runtime recovery verifies stopping foreground works with activeDeliveryKey and running foreground works with activeTurn only (#4867)', async (t) => {
+  const { ctx, rt, agentOf, emit, stop } = await start(team())
+  t.after(stop)
+  const db = rt.coordDb
+  const raw = new DatabaseSync(db.path)
+  t.after(() => raw.close())
+
+  const d2Queries = []
+  ctx.sessionController.deliveryStatus = async (req) => {
+    d2Queries.push(req)
+    return { status: 'not_found', consumed: false }
+  }
+
+  // 1. Stopping foreground work retaining activeDeliveryKey recovers via reconcileScheduler without restart.
+  db.createWork({ workId: 'fg:b', botId: 'b', kind: 'foreground', sessionId: 'b' })
+  db.receiveMessage({
+    workId: 'fg:b',
+    kind: 'request',
+    senderBotId: 'a',
+    dedupKey: 'stop-key-reconcile-4867',
+    wake: true,
+    payload: { role: 'request', fromId: 'a', fromName: 'Chief', audience: 'user', text: 'deliver after stopping key verify' },
+  })
+  raw.prepare("UPDATE works SET status = 'stopping', claim_token = 'tok-stop-1', active_delivery_key = 'coord:stop-key-1', active_turn = NULL WHERE work_id = 'fg:b'").run()
+
+  rt.reconcileScheduler({ reason: 'test_stopping_key', kick: true })
+  await settled(() => agentOf('b').calls.length >= 1)
+  assert.equal(d2Queries.some(q => q.idempotencyKey === 'coord:stop-key-1'), true, 'reconcileScheduler must query D2 for stopping foreground activeDeliveryKey')
+  assert.match(textOf(agentOf('b').calls[0][1].content), /deliver after stopping key verify/)
+
+  // 2. Running foreground work retaining only activeTurn (null activeDeliveryKey) recovers via user turn/end without restart.
+  emit('b', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
+  const callsBeforeTurnOnly = agentOf('b').calls.length
+  db.receiveMessage({
+    workId: 'fg:b',
+    kind: 'request',
+    senderBotId: 'a',
+    dedupKey: 'turn-only-4867',
+    wake: true,
+    payload: { role: 'request', fromId: 'a', fromName: 'Chief', audience: 'user', text: 'deliver after activeTurn verify' },
+  })
+  raw.prepare("UPDATE works SET status = 'running', claim_token = 'tok-turn-only', active_delivery_key = NULL, active_turn = 9 WHERE work_id = 'fg:b'").run()
+
+  emit('b', 'turn/start', { turn: 10 })
+  emit('b', 'user/message', { content: [{ type: 'text', text: 'ping' }], source: { kind: 'user' } })
+  emit('b', 'assistant/message', assistantText('pong'))
+  emit('b', 'turn/end', { turn: 10, reason: { kind: 'completed' } })
+  await settled(() => agentOf('b').calls.length > callsBeforeTurnOnly)
+  assert.equal(d2Queries.some(q => q.turn === 9), true, 'user turn/end must query D2 by { turn } when only activeTurn is set')
+  assert.match(textOf(agentOf('b').calls[callsBeforeTurnOnly][1].content), /deliver after activeTurn verify/)
+
+  // 3. Stopping foreground work with activeTurn only recovers via resetBotLoops (no live turn).
+  emit('b', 'turn/end', { turn: 11, reason: { kind: 'completed' } })
+  const callsBeforeStopTurn = agentOf('b').calls.length
+  db.receiveMessage({
+    workId: 'fg:b',
+    kind: 'request',
+    senderBotId: 'a',
+    dedupKey: 'stop-turn-only-4867',
+    wake: true,
+    payload: { role: 'request', fromId: 'a', fromName: 'Chief', audience: 'user', text: 'deliver after stopping activeTurn verify' },
+  })
+  raw.prepare("UPDATE works SET status = 'stopping', claim_token = 'tok-stop-turn', active_delivery_key = NULL, active_turn = 12 WHERE work_id = 'fg:b'").run()
+
+  rt.resetBotLoops('b')
+  await settled(() => agentOf('b').calls.length > callsBeforeStopTurn)
+  assert.equal(d2Queries.some(q => q.turn === 12), true, 'resetBotLoops must query D2 by { turn } for stopping foreground with activeTurn')
+  assert.match(textOf(agentOf('b').calls[callsBeforeStopTurn][1].content), /deliver after stopping activeTurn verify/)
+})
+
+test('stale activeWorkClaims on stopping foreground recovers via reconcileScheduler and aborted+consumed empty foreground yields to idle (#4867)', async (t) => {
+  const { ctx, rt, agentOf, tool, stop } = await start(team())
+  t.after(stop)
+  const db = rt.coordDb
+  const raw = new DatabaseSync(db.path)
+  t.after(() => raw.close())
+
+  // 1. Dispatch a real foreground delegation so activeClaims & activeWorkClaims hold fg:b -> b.
+  ctx.sessionController.deliveryStatus = async () => ({ status: 'completed', consumed: true, turn: 1 })
+  await tool('delegate_work', { to: 'Writer', goal: 'first turn with missed end', deliver_to: 'user' }, 'a')
+  await settled(() => agentOf('b').calls.length >= 1)
+  assert.equal(rt.hasActiveWorkClaim('fg:b'), true, 'activeWorkClaims should hold fg:b after dispatch')
+
+  // Simulate direct stopWork leaving status='stopping' while turn/end was missed (stale claim stays in memory, agent idle).
+  raw.prepare("UPDATE works SET status = 'stopping' WHERE work_id = 'fg:b'").run()
+  const callsAfterFirst = agentOf('b').calls.length
+  db.receiveMessage({
+    workId: 'fg:b',
+    kind: 'request',
+    senderBotId: 'a',
+    dedupKey: 'stale-claim-stop-4867',
+    wake: true,
+    payload: { role: 'request', fromId: 'a', fromName: 'Chief', audience: 'user', text: 'delivered after stale stopping claim healed' },
+  })
+
+  // reconcileScheduler must verify via D2, clear the stale activeWorkClaims entry, and dispatch the queued request.
+  rt.reconcileScheduler({ reason: 'test_stale_claim_stopping', kick: true })
+  await settled(() => agentOf('b').calls.length > callsAfterFirst)
+  assert.match(textOf(agentOf('b').calls[callsAfterFirst][1].content), /delivered after stale stopping claim healed/)
+
+  // 2. reconcileDeliveryStatus on aborted+consumed for running foreground with zero unread waking input yields to idle.
+  const fgA = db.createWork({ workId: 'fg:a', botId: 'a', kind: 'foreground', sessionId: 'a' }).work
+  db.receiveMessage({ workId: fgA.workId, kind: 'request', senderBotId: 'b', dedupKey: 'abort-empty-4867', wake: true, payload: { text: 'only msg' } })
+  const cA = db.claimReady({ workId: fgA.workId })
+  const { deliveryKey: kA } = db.beginDeliveryAttempt({ workId: fgA.workId, claimToken: cA.claimToken, throughSeq: cA.claimedInboxSeq, sessionId: 'a' })
+  const recAborted = db.reconcileDeliveryStatus({
+    workId: fgA.workId,
+    deliveryStatus: { status: 'aborted', consumed: true, idempotencyKey: kA, interruptedTools: [] },
+    autoSettle: true,
+  })
+  assert.equal(recAborted.action, 'yielded')
+  assert.equal(db.getWork(fgA.workId).status, 'idle', 'aborted+consumed foreground with no remaining unread input must yield to idle, not queue')
+})
+
+test('running foreground with activeDeliveryKey verifies via D2 even when live agent is mounted and newer unread input exists (#4867)', async (t) => {
+  const { ctx, rt, agentOf, tool, stop } = await start(team())
+  t.after(stop)
+  const db = rt.coordDb
+
+  // Mount idle live agent on Writer ('b') and stub D2 to report the old delivery completed & consumed.
+  agentOf('b')
+  const d2Queries = []
+  ctx.sessionController.deliveryStatus = async (req) => {
+    d2Queries.push(req)
+    return { status: 'completed', consumed: true, turn: 1, assistantText: 'already answered seq 1' }
+  }
+
+  db.createWork({ workId: 'fg:b', botId: 'b', kind: 'foreground', sessionId: 'b' })
+  db.receiveMessage({
+    workId: 'fg:b',
+    kind: 'request',
+    senderBotId: 'a',
+    dedupKey: 'already-done-seq1-4867',
+    wake: true,
+    payload: { role: 'request', fromId: 'a', fromName: 'Chief', audience: 'user', text: 'OLD_ALREADY_COMPLETED_SEQ1' },
+  })
+  const c1 = db.claimReady({ workId: 'fg:b' })
+  const { deliveryKey } = db.beginDeliveryAttempt({ workId: 'fg:b', claimToken: c1.claimToken, throughSeq: c1.claimedInboxSeq, sessionId: 'b' })
+
+  // A brand-new user delegation inserts seq=2 > claimedInboxSeq while liveAgent is idle.
+  // Recovery MUST verify `deliveryKey` via D2 so seq=1 is acknowledged and NEVER replayed!
+  await tool('delegate_work', { to: 'Writer', goal: 'FRESH_SEQ2_DELEGATION', deliver_to: 'user' }, 'a')
+  await settled(() => agentOf('b').calls.length >= 1)
+  assert.equal(d2Queries.some(q => q.idempotencyKey === deliveryKey), true, 'must verify activeDeliveryKey via D2 before requeuing')
+  const delivered = textOf(agentOf('b').calls[0][1].content)
+  assert.match(delivered, /FRESH_SEQ2_DELEGATION/)
+  assert.doesNotMatch(delivered, /OLD_ALREADY_COMPLETED_SEQ1/, 'already-completed seq=1 must NOT be replayed')
 })

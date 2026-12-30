@@ -20,6 +20,39 @@
     path: ':memory:'
     openAt: never
 
+- id: session-search-sqlite
+  config:
+    warmup: false
+
+# Lock all auxiliary model slots to each Session's own primary model so DSH
+# never silently routes background tasks or Private Bot prompts to another provider.
+- id: auxiliary-model
+  config:
+    model: automatic
+    candidates: []
+
+- id: auxiliary-model-session-title
+  config:
+    model: primary
+
+- id: auxiliary-model-timeline-report
+  config:
+    model: primary
+
+- id: auxiliary-model-translation
+  config:
+    model: primary
+
+- id: auxiliary-model-auto-review
+  config:
+    model: primary
+
+# DS Bot manages per-Bot workDir and extraDirs via extra-folders.js; disable
+# session-environment so workspace-attached Bots with isolated folders never
+# inherit extra writable roots or prompt hints from the shared team workspace.
+- id: session-environment
+  disabled: true
+
 - insert:
     # Loopback HTTP transport for the desktop window and ds-bot's /api/bot
     # channel. Binds the sticky port chosen by the Electron shell (DS_BOT_PORT)
@@ -38,8 +71,10 @@
       config:
         trustedHosts: []
 
-    # This package's own plugin (index.js): launch-token exchange and static
-    # asset server for DS Bot's built frontend (app/ui/dist).
+    - id: authentication-token
+      name: '@deepseek-ai/dsh-host-authentication-token'
+
+    # Static asset server for DS Bot's built frontend (app/ui/dist).
     - id: engine-index
       name: dsbot-engine
 
@@ -55,6 +90,9 @@
 
     - id: workspace-changes
       name: '@deepseek-ai/dsh-workspace-changes'
+      config:
+        # Tools wait for the baseline snapshot; use DSH's newer default on the pinned engine.
+        timeoutMs: 3000
 
     - id: session-controller
       name: '@deepseek-ai/dsh-api-session-controller'
@@ -62,9 +100,6 @@
     # Host-only Cordis runtime & inspect providers for the cordis preset (Creator Mode).
     - id: cordis-host-runner
       name: '@deepseek-ai/dsh-cordis-host-runner'
-
-    - id: cordis-inspect-providers
-      name: '@deepseek-ai/dsh-tool-cordis/host'
 
     # Session projections read by DS Bot's own UI and sidebar.
     - id: session-stats
@@ -158,12 +193,6 @@
 - id: tool-subagent-fork
   disabled: true
 
-- id: workflow-ptc
-  disabled: true
-
-- id: tool-workflow
-  disabled: true
-
 - id: agent-instructions
   disabled: true
 
@@ -173,8 +202,7 @@
 - id: tool-web
   disabled: true
 
-- insert:
-    - id: agent-preset-registry
-      name: '@deepseek-ai/dsh-agent-preset-registry'
-      config:
-        default: standard
+- id: agent-preset-registry
+  disabled: false
+  config:
+    default: standard

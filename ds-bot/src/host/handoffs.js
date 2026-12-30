@@ -6,11 +6,11 @@
 // and no hardcoded WORK_ASK_BACK_LIMIT or WORK_REWORK_CHECKPOINT counters.
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, rmSync, unlinkSync } from 'node:fs'
-import { readdir } from 'node:fs/promises'
+import { access, mkdir, readdir, rm, unlink } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 import { LATE_ANSWER, TEXT_KEPT } from './constants.js'
 import { CoordinationError } from './coordination-db.js'
-import { replaceFileSync, syncDirSync, writeFileFlushedSync } from './files.js'
+import { replaceFile, replaceFileSync, syncDir, syncDirSync, writeFileFlushed, writeFileFlushedSync } from './files.js'
 import { normalizeImOrigin, sameImOrigin } from './im/origin.js'
 import { headOf, textOf } from './text.js'
 import { terminalWorkContinuation, terminalWorkResultText } from './work-result.js'
@@ -242,7 +242,7 @@ export function install(rt) {
   const hasCoordDb = () => rt.coordDb != null && !rt.coordDb.isClosed?.()
   const existingCoordDb = () => (typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : (hasCoordDb() ? rt.coordDb : null))
   const hasExistingCoordDb = () => existingCoordDb() !== null
-  const writableCoordDb = () => hasCoordDb() && rt.coordDb.readonly !== true && writes()
+  const writableCoordDb = () => !disposed && hasCoordDb() && rt.coordDb.readonly !== true && writes()
 
   // Bounded LRU in-memory cache of full result bodies written during this process lifetime
   // (resultText() transparently falls back to <home>/handoff-results/<id>.txt on eviction),
@@ -293,6 +293,7 @@ export function install(rt) {
   const heldAnswers = new Map()
   let disposed = false
   const activePrunes = new Set()
+  const activeResultWrites = new Set()
 
   let workRefSeq = null
   const resetWorkRefSeq = () => { workRefSeq = null }
@@ -353,14 +354,323 @@ export function install(rt) {
   let startupSweepDone = typeof ctx?.effect !== 'function'
   // A new file is not a crash orphan while its result is still being committed.
   const uncommittedStartupResults = new Set()
+  // Ref-counted filenames currently staged or being written asynchronously before SQLite commit.
+  const stagedResultFiles = new Map()
+  // Monotonic per-name generation counter and serialization chain so a losing async discard
+  // can never unlink a file republished or committed by a concurrent winner for the same name,
+  // and a yielded async stage can never overwrite or poison a newer synchronous `keepResult`.
+  // Each tracking map is LRU-bounded for inactive files while pinning currently staged or
+  // in-flight filenames until their operations settle.
+  const RESULT_FILE_TRACKING_MAX = 1024
+  let resultFileGenSeq = 0
+  let syncResultFileGenSeq = 0
+  let publishedFileGenSeq = 0
+  const resultFileGen = new Map()
+  const syncResultFileGen = new Map()
+  const publishedFileGen = new Map()
+  const publishedFileDigest = new Map()
+  const resultFileOps = new Map()
+  const isResultFileActive = name => (stagedResultFiles.get(name) ?? 0) > 0 || resultFileOps.has(name)
+  const pruneBoundedResultMap = (map, keep) => {
+    if (map.size <= RESULT_FILE_TRACKING_MAX) return
+    for (const key of map.keys()) {
+      if (map.size <= RESULT_FILE_TRACKING_MAX) break
+      if (key === keep || isResultFileActive(key)) continue
+      map.delete(key)
+    }
+  }
+  const setBoundedResultMeta = (map, name, value) => {
+    map.delete(name)
+    map.set(name, value)
+    pruneBoundedResultMap(map, name)
+  }
+  const pruneAllResultMeta = () => {
+    pruneBoundedResultMap(resultFileGen)
+    pruneBoundedResultMap(syncResultFileGen)
+    pruneBoundedResultMap(publishedFileGen)
+    pruneBoundedResultMap(publishedFileDigest)
+  }
+  const digestText = text => createHash('sha256').update(text).digest('hex')
+  const isWorkAlreadyCommitted = (id, name) => {
+    if (id === undefined || !hasCoordDb()) return false
+    try {
+      const work = rt.coordDb.getWork(id)
+      if (!work) return false
+      return work.status === 'done' || keptName(work.resultRef) === name
+    } catch {
+      // Fail closed on SQLite error (e.g. SQLITE_BUSY / closed mid-flight):
+      // never risk overwriting a potentially committed result file on disk.
+      return true
+    }
+  }
+  const retainStagedResult = (name) => {
+    stagedResultFiles.set(name, (stagedResultFiles.get(name) ?? 0) + 1)
+  }
+  const releaseStagedResult = (name, { prune = true } = {}) => {
+    const next = (stagedResultFiles.get(name) ?? 0) - 1
+    if (next <= 0) {
+      stagedResultFiles.delete(name)
+      if (prune) pruneAllResultMeta()
+      return true
+    }
+    stagedResultFiles.set(name, next)
+    return false
+  }
+  const bumpResultFileGen = (name) => {
+    const next = ++resultFileGenSeq
+    setBoundedResultMeta(resultFileGen, name, next)
+    return next
+  }
+  const bumpSyncResultFileGen = (name) => {
+    const next = ++syncResultFileGenSeq
+    setBoundedResultMeta(syncResultFileGen, name, next)
+    return next
+  }
+  const bumpPublishedFileGen = (name) => {
+    const next = ++publishedFileGenSeq
+    setBoundedResultMeta(publishedFileGen, name, next)
+    return next
+  }
+  const enqueueResultFileOp = (name, fn) => {
+    const prev = resultFileOps.get(name)
+    const run = (prev ? prev.then(fn, fn) : Promise.resolve().then(fn))
+    resultFileOps.set(name, run)
+    const clearOp = () => {
+      if (resultFileOps.get(name) === run) {
+        resultFileOps.delete(name)
+        pruneAllResultMeta()
+      }
+    }
+    run.then(clearOp, clearOp)
+    activeResultWrites.add(run)
+    run.then(
+      () => activeResultWrites.delete(run),
+      () => activeResultWrites.delete(run),
+    )
+    return run
+  }
   const finishStartupSweep = () => {
     startupSweepDone = true
     uncommittedStartupResults.clear()
   }
 
+  const RESULT_WRITE_ABORT = Symbol('keepResultAsync-abort')
+
+  function commitStagedResultFile(id, refOrName, text, { expectedGen } = {}) {
+    const name = keptName(refOrName)
+    if (name !== undefined) {
+      releaseStagedResult(name, { prune: false })
+      uncommittedStartupResults.delete(name)
+      try {
+        if (expectedGen !== undefined && (publishedFileGen.get(name) ?? 0) !== expectedGen) return
+        bumpResultFileGen(name)
+        bumpSyncResultFileGen(name)
+        if (!disposed && id !== undefined && text !== undefined) setWhole(id, String(text))
+      } finally {
+        pruneAllResultMeta()
+      }
+    } else if (!disposed && id !== undefined && text !== undefined) {
+      setUnbackedWhole(id, String(text))
+    }
+  }
+
+  // Verify right before SQLite commit that a staged file on disk still holds this caller's
+  // exact staged publish. If a competing staged write overwrote `name` between staging and
+  // commit, synchronously re-publish the winning text via `keepResult` (bumping
+  // syncResultFileGen & publishedFileGen) before SQLite commits `resultRef`.
+  function ensureStagedResultFile(id, refOrName, text, { expectedGen } = {}) {
+    if (typeof rt.keepResultFile === 'function' && rt.keepResultFile !== keepResult) {
+      return refOrName === undefined ? undefined : { ref: refOrName, gen: expectedGen }
+    }
+    const name = keptName(refOrName)
+    if (name === undefined) return undefined
+    const body = String(text ?? '')
+    const currentGen = publishedFileGen.get(name) ?? 0
+    if (expectedGen !== undefined) {
+      if (currentGen === expectedGen) return { ref: name, gen: expectedGen }
+    } else if (currentGen === 0 || publishedFileDigest.get(name) === digestText(body)) {
+      return { ref: name, gen: currentGen === 0 ? undefined : currentGen }
+    }
+    const republished = keepResult(id, body)
+    if (republished === undefined) {
+      releaseStagedResult(name)
+      return undefined
+    }
+    return { ref: republished, gen: publishedFileGen.get(republished) }
+  }
+
+  function discardStagedResultFile(id, refOrName) {
+    const name = keptName(refOrName)
+    if (name === undefined) return Promise.resolve(false)
+    const gen = resultFileGen.get(name) ?? 0
+    const unreferenced = releaseStagedResult(name, { prune: false })
+    uncommittedStartupResults.delete(name)
+    if (!unreferenced || disposed || !writes()) {
+      pruneAllResultMeta()
+      return Promise.resolve(false)
+    }
+    const run = enqueueResultFileOp(name, async () => {
+      // Re-check lifecycle/write-lease, refcount, generation, and committed SQLite state
+      // right before unlink. Fail closed if coordDb is closed or throws: real crash orphans
+      // are safely cleaned on next startup by pruneOrphanResultFiles while holding the lock.
+      if (disposed || !writes()) return false
+      if ((stagedResultFiles.get(name) ?? 0) > 0) return false
+      if ((resultFileGen.get(name) ?? 0) !== gen) return false
+      if (id !== undefined) {
+        if (!hasCoordDb()) return false
+        try {
+          const work = rt.coordDb.getWork(id)
+          if (keptName(work?.resultRef) === name) return false
+        } catch {
+          return false
+        }
+      }
+      return unlink(resultPath(name)).then(() => true, () => false)
+    })
+    pruneAllResultMeta()
+    return run
+  }
+
+  function keepResultAsyncInternal(id, text, { stage = false } = {}) {
+    if (typeof rt.keepResultFile === 'function' && rt.keepResultFile !== keepResult) {
+      const ref = rt.keepResultFile(id, text)
+      return Promise.resolve(ref === undefined ? undefined : { ref, gen: undefined })
+    }
+    const body = String(text ?? '')
+    if (body.length <= TEXT_KEPT || disposed || !writes()) return Promise.resolve(undefined)
+    const name = resultName(id)
+    if (isWorkAlreadyCommitted(id, name)) return Promise.resolve(undefined)
+    const myGen = bumpResultFileGen(name)
+    const mySyncGen = syncResultFileGen.get(name) ?? 0
+    const isStaleWrite = () => (stage
+      ? (syncResultFileGen.get(name) ?? 0) !== mySyncGen || isWorkAlreadyCommitted(id, name)
+      : (resultFileGen.get(name) ?? 0) !== myGen || (syncResultFileGen.get(name) ?? 0) !== mySyncGen || isWorkAlreadyCommitted(id, name))
+    const run = enqueueResultFileOp(name, async () => {
+      if (disposed || !writes() || isStaleWrite()) return undefined
+      const path = resultPath(name)
+      const temp = `${path}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`
+      let deepestExisting = resultsDir
+      while (true) {
+        try {
+          await access(deepestExisting)
+          break
+        } catch {
+          const parent = dirname(deepestExisting)
+          if (parent === deepestExisting) break
+          deepestExisting = parent
+        }
+      }
+      if (disposed || !writes() || isStaleWrite()) return undefined
+      if (deepestExisting !== resultsDir) {
+        for (let dir = homeDir; ;) {
+          syncedDirs.delete(dir)
+          pendingSyncDirs.add(dir)
+          if (dir === deepestExisting) break
+          const parent = dirname(dir)
+          if (parent === dir) break
+          dir = parent
+        }
+      }
+      let createdDir
+      try {
+        createdDir = await mkdir(resultsDir, { recursive: true })
+      } catch (error) {
+        rt.warn?.('ds-bot: result of work %s not kept whole: %s', id, error)
+        if (!stage) setUnbackedWhole(id, body)
+        return undefined
+      }
+      if (createdDir !== undefined) {
+        const stop = dirname(resolve(createdDir))
+        for (let dir = homeDir; ;) {
+          syncedDirs.delete(dir)
+          pendingSyncDirs.add(dir)
+          if (dir === stop) break
+          const parent = dirname(dir)
+          if (parent === dir) break
+          dir = parent
+        }
+      }
+      if (!ancestorChainSeeded) {
+        ancestorChainSeeded = true
+        for (let dir = homeDir; ;) {
+          if (!syncedDirs.has(dir)) pendingSyncDirs.add(dir)
+          const parent = dirname(dir)
+          if (parent === dir) break
+          dir = parent
+        }
+      } else if (!syncedDirs.has(homeDir)) {
+        pendingSyncDirs.add(homeDir)
+      }
+      for (const dir of [...pendingSyncDirs]) {
+        if (!pendingSyncDirs.has(dir)) continue
+        try {
+          const proven = await syncDir(dir)
+          if (proven === true || process.platform === 'win32') {
+            pendingSyncDirs.delete(dir)
+            syncedDirs.add(dir)
+          } else {
+            rt.warn?.('ds-bot: the handoff-results directory chain could not be flushed at %s (directory fsync unsupported), so a power loss may lose it', dir)
+          }
+        } catch (error) {
+          rt.warn?.('ds-bot: the handoff-results directory chain could not be flushed at %s, so a power loss may lose it: %s', dir, error)
+        }
+      }
+      if (disposed || !writes() || isStaleWrite()) return undefined
+      // Protect the target filename before publishing so concurrent orphan pruning
+      // cannot delete it between replaceFile and the subsequent SQLite commit.
+      retainStagedResult(name)
+      let publishedGen
+      try {
+        await writeFileFlushed(temp, body, { encoding: 'utf8', mode: 0o600 })
+        await replaceFile(temp, path, () => {
+          if (disposed || !writes() || isStaleWrite()) throw RESULT_WRITE_ABORT
+        }, {
+          sync: true,
+          onReplaced: () => {
+            publishedGen = bumpPublishedFileGen(name)
+            setBoundedResultMeta(publishedFileDigest, name, digestText(body))
+          },
+        })
+      } catch (error) {
+        releaseStagedResult(name)
+        try { await rm(temp, { force: true }) } catch {}
+        if (error === RESULT_WRITE_ABORT) return undefined
+        rt.warn?.('ds-bot: result of work %s not kept whole: %s', id, error)
+        if (!stage) setUnbackedWhole(id, body)
+        return undefined
+      }
+      try {
+        const resultsProven = await syncDir(resultsDir)
+        if (resultsProven !== true && process.platform !== 'win32') {
+          rt.warn?.('ds-bot: result of work %s is kept but its directory could not be flushed (directory fsync unsupported), so a power loss before the next write may lose the file', id)
+        }
+      } catch (error) {
+        rt.warn?.('ds-bot: result of work %s is kept but its directory could not be flushed, so a power loss before the next write may lose the file: %s', id, error)
+      }
+      if (disposed || !writes() || isStaleWrite() || (publishedFileGen.get(name) ?? 0) !== publishedGen) {
+        releaseStagedResult(name)
+        return undefined
+      }
+      if (!startupSweepDone) uncommittedStartupResults.add(name)
+      if (!stage) {
+        setWhole(id, body)
+        releaseStagedResult(name)
+      }
+      return { ref: name, gen: publishedGen }
+    })
+    return run
+  }
+
+  function keepResultAsync(id, text, opts) {
+    return keepResultAsyncInternal(id, text, opts).then((res) => {
+      if (res !== undefined && typeof opts?.onStaged === 'function') opts.onStaged(res.gen)
+      return res?.ref
+    })
+  }
+
   function keepResult(id, text) {
     const body = String(text ?? '')
-    if (body.length <= TEXT_KEPT || !writes()) return undefined
+    if (body.length <= TEXT_KEPT || disposed || !writes()) return undefined
     const name = resultName(id)
     const path = resultPath(name)
     // Unique random suffix: a leftover temp from a dead process can never be
@@ -454,7 +764,11 @@ export function install(rt) {
       // result instead of the whole text (#2238). The temp file carries mode
       // 0o600 — result bodies are user content and never world-readable.
       writeFileFlushedSync(temp, body, { encoding: 'utf8', mode: 0o600 })
+      bumpResultFileGen(name)
+      bumpSyncResultFileGen(name)
+      bumpPublishedFileGen(name)
       replaceFileSync(temp, path)
+      setBoundedResultMeta(publishedFileDigest, name, digestText(body))
     } catch (error) {
       rt.warn?.('ds-bot: result of work %s not kept whole: %s', id, error)
       try { rmSync(temp, { force: true }) } catch {}
@@ -554,7 +868,7 @@ export function install(rt) {
       for (const file of entries) {
         if (disposed || !writes()) return
         const name = keptName(file)
-        if (name === undefined || used.has(name) || uncommittedStartupResults.has(name)) continue
+        if (name === undefined || used.has(name) || uncommittedStartupResults.has(name) || stagedResultFiles.has(name)) continue
         try { unlinkSync(resultPath(name)) } catch {}
       }
     })()
@@ -567,7 +881,10 @@ export function install(rt) {
   }
 
   async function waitForResultPrunes() {
-    if (activePrunes.size > 0) await Promise.allSettled(activePrunes)
+    while (activeResultWrites.size > 0 || activePrunes.size > 0) {
+      if (activeResultWrites.size > 0) await Promise.allSettled([...activeResultWrites])
+      if (activePrunes.size > 0) await Promise.allSettled([...activePrunes])
+    }
   }
 
   // --- Coordination DB helpers ---
@@ -732,6 +1049,13 @@ export function install(rt) {
       if (fg !== undefined) return fg
       if (ensureForeground) return ensureForegroundWorkForBot(ownChatBotId)
       return undefined
+    }
+    // A user-invited room turn can share its session and logical address
+    // with several unfinished callers. Only the current exchange owns it.
+    if (groupOwner && liveInfo?.role === 'room' && liveInfo.askedBy === undefined && liveInfo.exchangeId) {
+      const workId = rt.activeRoomBatchKey?.(sessionId, liveInfo)
+      const work = workId ? db.getWork(workId) : undefined
+      return work && !TERMINAL_STATUSES.has(work.status) ? work : undefined
     }
     const bySession = db.getWorkBySessionId(sessionId)
     if (bySession !== undefined && !TERMINAL_STATUSES.has(bySession.status)) return bySession
@@ -1122,6 +1446,9 @@ export function install(rt) {
     const callerBot = rt.botOf(callerBotId)
     const calleeBot = rt.botOf(calleeBotId)
     const cleanOrigin = normalizeImOrigin(imOrigin)
+    const incomingMergeOrigin = (imOrigin?.mixed === true || meta?.proactiveOrigin === true)
+      ? { mixed: true }
+      : cleanOrigin
     const privacyScoped = Boolean(callerBot?.private === true || calleeBot?.private === true)
     const effectiveScope = visibleScope ?? (privacyScoped ? 'private' : (roomId ? 'room' : 'direct'))
     const roster = Object.values(state.bots ?? {})
@@ -1164,6 +1491,7 @@ export function install(rt) {
               senderName: callerBot?.name ?? 'a teammate',
               extraPayload: {
                 source: initPayload.source ?? {},
+                imOrigin: incomingMergeOrigin ?? null,
                 ...(Array.isArray(initPayload.files) && initPayload.files.length > 0 ? { files: initPayload.files } : {}),
                 ...(initPayload.length !== undefined ? { length: initPayload.length } : {}),
                 ...(collisionWork !== undefined && callerBotId !== calleeBotId ? {
@@ -1296,6 +1624,9 @@ export function install(rt) {
       }
     })
     if (outcome?.duplicate !== undefined) {
+      if (outcome.duplicate.merged === true && outcome.duplicate.mergedWorkId !== undefined) {
+        mergeWorkImOrigin(outcome.duplicate.mergedWorkId, incomingMergeOrigin)
+      }
       if (outcome.duplicate.pairRecord !== undefined) {
         recordPairExchangeBestEffort({
           ...outcome.duplicate.pairRecord,
@@ -1611,12 +1942,28 @@ export function install(rt) {
     })
   }
 
+  // Strictly preserves the #2238 write-before-commit invariant: long bodies are persisted to
+  // disk before SQLite records `resultRef` (unless the caller already pre-staged `extra.resultRef`).
+  // When `closeWorkAsync` already attempted `keepResultAsync` and it failed, it passes
+  // `extra.skipResultWrite: true` so `closeWork` records `unbackedWhole` without re-blocking on
+  // a second synchronous `keepResult()`.
   function closeWork(id, name, text, extra = {}) {
-    if (!writableCoordDb()) return undefined
+    if (disposed || !writableCoordDb()) return undefined
     const work = findDbWork(id)
     if (work === undefined || TERMINAL_STATUSES.has(work.status) || work.kind === 'foreground') return undefined
     const body = String(text ?? '')
-    const file = keepResult(work.workId, body)
+    const hasPreStaged = typeof extra?.resultRef === 'string' && extra.resultRef !== ''
+    const skipResultWrite = !hasPreStaged && extra?.skipResultWrite === true
+    let file
+    if (hasPreStaged) {
+      file = extra.resultRef
+    } else if (skipResultWrite) {
+      file = undefined
+      if (body.length > TEXT_KEPT) setUnbackedWhole(work.workId, body)
+    } else {
+      file = keepResult(work.workId, body)
+    }
+    if (disposed || !writableCoordDb()) return undefined
     if (body.length > TEXT_KEPT) {
       try { rt.coordDb.updateApiMeta?.(work.workId, { resultLength: body.length }) } catch {}
     }
@@ -1654,6 +2001,7 @@ export function install(rt) {
         },
       }
     }
+    if (disposed || !writableCoordDb()) return undefined
     const res = rt.coordDb.settleWork({
       workId: work.workId,
       outcome,
@@ -1664,11 +2012,76 @@ export function install(rt) {
       ...(resultMeta !== undefined ? { resultMeta } : {}),
       ...(extra?.deliverDirect === true ? { notifyParents: false } : {}),
     })
-    if (res.settled && file !== undefined) uncommittedStartupResults.delete(file)
+    if (res.settled && file !== undefined) {
+      uncommittedStartupResults.delete(file)
+    }
     if (res.wokenAskers?.length > 0 || (extra?.deliverDirect !== true && res.wokenParents?.length > 0)) {
       void rt.kickScheduler?.().catch(() => {})
     }
     return work.parentWorkId ?? undefined
+  }
+
+  async function closeWorkAsync(id, name, text, extra = {}) {
+    if (disposed || !writableCoordDb()) return undefined
+    const work = findDbWork(id)
+    if (work === undefined || TERMINAL_STATUSES.has(work.status) || work.kind === 'foreground') return undefined
+    const body = String(text ?? '')
+    const attemptedAsyncWrite = body.length > TEXT_KEPT && (typeof extra?.resultRef !== 'string' || extra.resultRef === '')
+    let stagedRef
+    let stagedGen
+    if (attemptedAsyncWrite) {
+      const staged = await keepResultAsyncInternal(work.workId, body, { stage: true })
+      stagedRef = staged?.ref
+      stagedGen = staged?.gen
+    }
+    let effectiveRef = stagedRef
+    let effectiveGen = stagedGen
+    const releaseOrDiscardStaged = () => {
+      if (effectiveRef === undefined) return
+      if (effectiveGen !== undefined && (publishedFileGen.get(effectiveRef) ?? 0) !== effectiveGen) {
+        releaseStagedResult(effectiveRef)
+      } else {
+        void discardStagedResultFile(work.workId, effectiveRef)
+      }
+    }
+    if (disposed || !writableCoordDb()) {
+      releaseOrDiscardStaged()
+      return undefined
+    }
+    const latestBeforeClose = findDbWork(work.workId)
+    if (latestBeforeClose === undefined || TERMINAL_STATUSES.has(latestBeforeClose.status)) {
+      releaseOrDiscardStaged()
+      return undefined
+    }
+    if (stagedRef !== undefined) {
+      const ensured = ensureStagedResultFile(work.workId, stagedRef, body, { expectedGen: stagedGen })
+      effectiveRef = ensured?.ref
+      effectiveGen = ensured?.gen
+      if (effectiveRef === undefined) {
+        stagedRef = undefined
+        stagedGen = undefined
+      }
+    }
+    try {
+      const parentWorkId = closeWork(work.workId, name, body, {
+        ...extra,
+        ...(effectiveRef !== undefined
+          ? { resultRef: effectiveRef }
+          : (attemptedAsyncWrite ? { skipResultWrite: true } : {})),
+      })
+      if (stagedRef !== undefined) {
+        const latest = hasCoordDb() ? rt.coordDb.getWork(work.workId) : undefined
+        if (latest !== undefined && TERMINAL_STATUSES.has(latest.status) && keptName(latest.resultRef) === effectiveRef) {
+          commitStagedResultFile(work.workId, effectiveRef, body, { expectedGen: effectiveGen })
+        } else {
+          releaseOrDiscardStaged()
+        }
+      }
+      return parentWorkId
+    } catch (error) {
+      releaseOrDiscardStaged()
+      throw error
+    }
   }
 
   function dropWork(id) {
@@ -1886,9 +2299,28 @@ export function install(rt) {
   }
 
   const workImOrigin = (id) => {
+    if (typeof id === 'string' && id.startsWith('fg:')) return undefined
+    if (typeof id === 'string' && id !== '' && transientImOrigins.get(id)?.mixed === true) {
+      return { mixed: true }
+    }
     const work = findDbWork(id)
-    if (work === undefined) return undefined
-    if (work.meta?.imOriginMixed === true) return { mixed: true }
+    if (work === undefined || work.kind === 'foreground') return undefined
+    if (transientImOrigins.get(work.workId)?.mixed === true) return { mixed: true }
+    const apiMeta = work.apiMeta && typeof work.apiMeta === 'object' ? work.apiMeta : undefined
+    const meta = work.meta && typeof work.meta === 'object' ? work.meta : undefined
+    if (
+      apiMeta?.imOriginMixed === true
+      || apiMeta?.imOrigin?.mixed === true
+      || meta?.imOriginMixed === true
+      || meta?.imOrigin?.mixed === true
+      || work.imOrigin?.mixed === true
+    ) return { mixed: true }
+    if (apiMeta !== undefined && Object.hasOwn(apiMeta, 'imOrigin')) {
+      return apiMeta.imOrigin === null ? undefined : (apiMeta.imOrigin ?? undefined)
+    }
+    if (meta !== undefined && Object.hasOwn(meta, 'imOrigin')) {
+      return meta.imOrigin === null ? undefined : (meta.imOrigin ?? undefined)
+    }
     return work.imOrigin ?? undefined
   }
 
@@ -1896,6 +2328,9 @@ export function install(rt) {
     const isMixed = imOrigin?.mixed === true
     const cleanOrigin = isMixed ? undefined : normalizeImOrigin(imOrigin)
     if (typeof id !== 'string' || id === '' || (!isMixed && cleanOrigin === undefined)) return
+    // Never downgrade an already-tainted mixed origin back to a concrete IM chat.
+    if (!isMixed && (transientImOrigins.get(id)?.mixed === true || workImOrigin(id)?.mixed === true)) return
+    transientImOrigins.delete(id)
     transientImOrigins.set(id, isMixed ? { mixed: true, at: Date.now() } : { ...cleanOrigin, at: Date.now() })
     if (transientImOrigins.size > TRANSIENT_IM_MAX) {
       transientImOrigins.delete(transientImOrigins.keys().next().value)
@@ -1904,44 +2339,82 @@ export function install(rt) {
 
   function imReplyOrigin(id) {
     if (typeof id !== 'string' || id === '') return undefined
+    const transient = transientImOrigins.get(id)
+    if (transient?.mixed === true) return { mixed: true }
     const fromDb = workImOrigin(id)
     if (fromDb !== undefined) return fromDb
-    return transientImOrigins.get(id)
+    return transient
   }
 
   // Compatibility no-ops for removed heuristic pair-loop counters (replaced by hard-signal `recordWorkProgress`).
   const checkPairLoop = () => ({ ok: true })
   const noteWorkCompleted = () => {}
   const resetPairLoop = () => {}
-  // Release a held foreground work (`paused` / `needs_verification`) when the user writes
-  // directly in that Bot's chat so future delegated results still wake it after WorkPauseCard
-  // removal, without lazily creating `coordination.sqlite`, clearing `session_log_corrupt`,
-  // replaying unverified pre-crash deliveries under a fresh delivery key, or re-running
-  // interrupted child works (`resumeChain: false`).
+  // Release a held foreground work (`paused` / `needs_verification`, or stranded `running` /
+  // `stopping` without an active claim, in-flight stop, or unverified delivery key) when the
+  // user writes directly in that Bot's chat so future delegated results still wake it after
+  // WorkPauseCard removal, without lazily creating `coordination.sqlite`, clearing
+  // `session_log_corrupt`, replaying unverified pre-crash deliveries under a fresh delivery
+  // key, or re-running interrupted child works (`resumeChain: false`).
   const resetBotLoops = (botId) => {
     if (typeof botId !== 'string' || botId === '' || !writes()) return
     try {
       const db = existingCoordDb()
       if (db === null || db.isClosed?.() || db.readonly === true) return
-      let releasedSession
-      const res = db.transaction(() => {
-        const fg = db.getForegroundWork(botId)
-        if (fg === undefined || (fg.status !== 'paused' && fg.status !== 'needs_verification')) return null
-        if (fg.pauseReason === 'session_log_corrupt') return null
-        releasedSession = fg.sessionId
-        if (fg.status === 'needs_verification') {
-          const attemptedBound = Math.max(
-            Number.isInteger(fg.lastConsumedSeq) ? fg.lastConsumedSeq : 0,
-            Number.isInteger(fg.lastDeliveredSeq) ? fg.lastDeliveredSeq : 0,
-            Number.isInteger(fg.claimedInboxSeq) ? fg.claimedInboxSeq : 0,
-          )
-          if (attemptedBound > 0) db.ackInbox(fg.workId, attemptedBound)
-        }
-        return db.resumeWork(fg.workId, { resumeChain: false, resetProgress: true, reason: 'user_message' })
-      })
-      if (!res?.resumed || res.queuedWorkIds.length === 0) return
       const currentSession = rt.chatOf?.(botId)
       const hasLiveTurn = (sid) => typeof sid === 'string' && sid !== '' && rt.live?.get?.(sid)?.turn !== undefined
+      let releasedSession
+      let strandedForeground
+      let verifyAsyncForeground
+      const res = db.transaction(() => {
+        const fg = db.getForegroundWork(botId)
+        if (fg === undefined) return null
+        releasedSession = fg.sessionId
+        if (fg.status === 'paused' || fg.status === 'needs_verification') {
+          if (fg.pauseReason === 'session_log_corrupt') return null
+          if (fg.status === 'needs_verification') {
+            const attemptedBound = Math.max(
+              Number.isInteger(fg.lastConsumedSeq) ? fg.lastConsumedSeq : 0,
+              Number.isInteger(fg.lastDeliveredSeq) ? fg.lastDeliveredSeq : 0,
+              Number.isInteger(fg.claimedInboxSeq) ? fg.claimedInboxSeq : 0,
+            )
+            if (attemptedBound > 0) db.ackInbox(fg.workId, attemptedBound)
+          }
+          return db.resumeWork(fg.workId, { resumeChain: false, resetProgress: true, reason: 'user_message' })
+        }
+        if (fg.status === 'running' || fg.status === 'stopping') {
+          const hasActiveKey = typeof fg.activeDeliveryKey === 'string' && fg.activeDeliveryKey !== ''
+          const hasActiveTurn = Number.isInteger(fg.activeTurn)
+          if (hasActiveKey || hasActiveTurn) {
+            verifyAsyncForeground = { workId: fg.workId, allowStopping: fg.status === 'stopping' }
+            return null
+          }
+          strandedForeground = { workId: fg.workId, allowStopping: fg.status === 'stopping' }
+          return null
+        }
+        return null
+      })
+      if (strandedForeground !== undefined) {
+        if (hasLiveTurn(currentSession) || hasLiveTurn(releasedSession)) return
+        if (typeof rt.recoverStrandedForegroundWork !== 'function') return
+        const recovered = rt.recoverStrandedForegroundWork(strandedForeground.workId, {
+          reason: 'user_message',
+          allowStopping: strandedForeground.allowStopping,
+        })
+        if (recovered?.action === 'requeue') {
+          void rt.kickScheduler?.({ workId: strandedForeground.workId }).catch(() => {})
+        }
+        return
+      }
+      if (verifyAsyncForeground !== undefined && !hasLiveTurn(currentSession) && !hasLiveTurn(releasedSession)) {
+        void rt.recoverStrandedRunningWorkAsync?.(verifyAsyncForeground.workId, {
+          reason: 'user_message',
+          kick: true,
+          allowStopping: verifyAsyncForeground.allowStopping,
+        })?.catch?.(() => {})
+        return
+      }
+      if (!res?.resumed || res.queuedWorkIds.length === 0) return
       if (!hasLiveTurn(currentSession) && !hasLiveTurn(releasedSession)) {
         void rt.kickScheduler?.({ workId: res.work?.workId }).catch(() => {})
       }
@@ -1954,10 +2427,28 @@ export function install(rt) {
   const lateWork = () => {}
   const answerMissed = () => {}
   const mergeWorkImOrigin = (id, nextImOrigin) => {
+    if (typeof id === 'string' && id.startsWith('fg:')) return
+    const work = findDbWork(id)
+    if (work?.kind === 'foreground') return
     const existing = imReplyOrigin(id)
-    const cleanNext = normalizeImOrigin(nextImOrigin)
-    if (existing !== undefined && existing.mixed !== true && !sameImOrigin(existing, cleanNext)) {
+    const nextMixed = nextImOrigin?.mixed === true
+    const cleanNext = nextMixed ? undefined : normalizeImOrigin(nextImOrigin)
+    const proactiveMerge = work?.meta?.proactiveOrigin === true
+    const originConflict = existing !== undefined
+      && existing.mixed !== true
+      && (nextMixed || !sameImOrigin(existing, cleanNext))
+    const webReceivesImOrMixed = existing === undefined && (nextMixed || cleanNext !== undefined)
+    if (proactiveMerge || originConflict || webReceivesImOrMixed) {
       rememberImReplyOrigin(id, { mixed: true })
+      if (work !== undefined) {
+        if (work.workId !== id) rememberImReplyOrigin(work.workId, { mixed: true })
+        const db = existingCoordDb()
+        if (db !== null && !db.isClosed?.() && db.readonly !== true && writes() && typeof db.updateApiMeta === 'function') {
+          try {
+            db.updateApiMeta(work.workId, current => ({ ...current, imOrigin: null, imOriginMixed: true }))
+          } catch { /* fail-closed: transientImOrigins already retains { mixed: true } */ }
+        }
+      }
     }
   }
 
@@ -2147,6 +2638,18 @@ export function install(rt) {
           }
           continue
         }
+        if (work.kind === 'foreground') {
+          if (work.status === 'stopping') {
+            lines.push('stopping its chat')
+            continue
+          }
+          if (work.status === 'running' && running.length === 0) {
+            lines.push(rt.hasActiveWorkClaim?.(work.workId, work.claimToken) === true
+              ? 'starting a turn in its own chat'
+              : 'foreground work held in running without an active turn')
+            continue
+          }
+        }
         const openWaits = db.listWaits({ workId: work.workId, status: 'open', limit: 20 })
         const askWaits = openWaits.filter(w => w.kind === 'ask')
         const callWaits = openWaits.filter((w) => {
@@ -2173,9 +2676,11 @@ export function install(rt) {
               && child.activeDeliveryKey === null
               && (child.lastConsumedSeq ?? 0) > 0
               && db.listWaits({ workId: child.workId, status: 'open', limit: 1 }).length === 0
+              && !(Array.isArray(child.meta?.dispatchedSessions) && child.meta.dispatchedSessions.length > 0)
               && (child.sessionId === null || (
                 (rt.runningJobs?.(child.sessionId)?.length ?? 0) === 0
                 && rt.hasSubagents?.(child.sessionId) !== true
+                && rt.hasDispatchedSessions?.(child.sessionId, child.workId) !== true
                 && rt.waitsForApproval?.(child.sessionId) !== true
               ))
             const stalledStatus = !child || TERMINAL_STATUSES.has(child.status)
@@ -2251,43 +2756,51 @@ export function install(rt) {
     work,
     delivered = true,
   }) {
-    if (!writes() || typeof rt.ledger?.append !== 'function') return undefined
+    if (disposed || rt.ledger?.isDisposed?.() === true || !writes() || typeof rt.ledger?.append !== 'function') return undefined
     if (rt.hasLoaded?.() && typeof rt.teamWriteAccess === 'function' && rt.teamWriteAccess() === undefined) return undefined
     if (typeof from !== 'string' || typeof to !== 'string' || from === '' || to === '' || from === to) return undefined
     if (rt.botOf(from) === undefined || rt.botOf(to) === undefined) return undefined
     const entryId = typeof id === 'string' && id !== '' ? id : randomUUID()
     const book = pairBook(from, to)
     const now = Date.now()
-    rt.ledger.append(book, {
-      id: entryId,
-      from,
-      to,
-      role,
-      text: String(text ?? ''),
-      time: now,
-      ...(workRef ? { workRef } : {}),
-      ...(follows ? { follows } : {}),
-      ...(length !== undefined
-        ? {
-            length,
-            ...(Number.isFinite(displayLength) ? { displayLength } : {}),
-            ...(Array.isArray(files) ? { files } : {}),
-          }
-        : {}),
-      ...(replyTo ? { replyTo } : {}),
-      ...(audience === 'user' ? { audience } : {}),
-      ...(roomId ? { roomId } : {}),
-    })
-    if (delivered) {
-      deliveredPairMarks.add(`${book}\u0000${entryId}`)
-      if (deliveredPairMarks.size > 4000) deliveredPairMarks.delete(deliveredPairMarks.values().next().value)
+    try {
       rt.ledger.append(book, {
-        event: 'delivered',
         id: entryId,
-        sessionId: sessionId ?? rt.chatOf?.(to),
+        from,
+        to,
+        role,
+        text: String(text ?? ''),
         time: now,
-        ...(typeof work === 'string' && work !== '' ? { work } : {}),
+        ...(workRef ? { workRef } : {}),
+        ...(follows ? { follows } : {}),
+        ...(length !== undefined
+          ? {
+              length,
+              ...(Number.isFinite(displayLength) ? { displayLength } : {}),
+              ...(Array.isArray(files) ? { files } : {}),
+            }
+          : {}),
+        ...(replyTo ? { replyTo } : {}),
+        ...(audience === 'user' ? { audience } : {}),
+        ...(roomId ? { roomId } : {}),
       })
+      if (delivered) {
+        deliveredPairMarks.add(`${book}\u0000${entryId}`)
+        if (deliveredPairMarks.size > 4000) deliveredPairMarks.delete(deliveredPairMarks.values().next().value)
+        rt.ledger.append(book, {
+          event: 'delivered',
+          id: entryId,
+          sessionId: sessionId ?? rt.chatOf?.(to),
+          time: now,
+          ...(typeof work === 'string' && work !== '' ? { work } : {}),
+        })
+      }
+    } catch (err) {
+      if (err?.code === 'ledger/disposed') {
+        deliveredPairMarks.delete(`${book}\u0000${entryId}`)
+        return undefined
+      }
+      throw err
     }
     const written = rt.ledger.written?.(book)
     if (written && typeof written.then === 'function') {
@@ -2316,35 +2829,49 @@ export function install(rt) {
     sessionId,
     work,
   }) {
-    if (!writes() || typeof rt.ledger?.append !== 'function') return undefined
+    if (disposed || rt.ledger?.isDisposed?.() === true || !writes() || typeof rt.ledger?.append !== 'function') return undefined
     if (typeof id !== 'string' || id === '') return undefined
     if (typeof from !== 'string' || typeof to !== 'string' || from === '' || to === '' || from === to) return undefined
     if (rt.botOf(from) === undefined || rt.botOf(to) === undefined) return undefined
     const book = pairBook(from, to)
     const markKey = `${book}\u0000${id}`
     if (deliveredPairMarks.has(markKey)) return id
-    // Durable dedup across process restarts / `onAdopted` clears: if `pair-*.jsonl` already
-    // holds `{ event: 'delivered', id }`, warm the in-memory set and skip appending again (#2694).
-    const existing = typeof rt.ledger.records === 'function' ? rt.ledger.records(book) : undefined
-    if (Array.isArray(existing) && existing.some(rec => rec?.event === 'delivered' && rec?.id === id)) {
+    const applyMark = () => {
+      if (disposed || rt.ledger?.isDisposed?.() === true || !writes() || rt.botOf(from) === undefined || rt.botOf(to) === undefined) return undefined
+      if (deliveredPairMarks.has(markKey)) return id
+      // Durable dedup across process restarts / `onAdopted` clears: if `pair-*.jsonl` already
+      // holds `{ event: 'delivered', id }`, warm the in-memory set and skip appending again (#2694).
+      const existing = typeof rt.ledger.records === 'function' ? rt.ledger.records(book) : undefined
+      if (Array.isArray(existing) && existing.some(rec => rec?.event === 'delivered' && rec?.id === id)) {
+        deliveredPairMarks.add(markKey)
+        if (deliveredPairMarks.size > 4000) deliveredPairMarks.delete(deliveredPairMarks.values().next().value)
+        return id
+      }
       deliveredPairMarks.add(markKey)
       if (deliveredPairMarks.size > 4000) deliveredPairMarks.delete(deliveredPairMarks.values().next().value)
+      try {
+        rt.ledger.append(book, {
+          event: 'delivered',
+          id,
+          sessionId: sessionId ?? rt.chatOf?.(to),
+          time: Date.now(),
+          ...(typeof work === 'string' && work !== '' ? { work } : {}),
+        })
+      } catch (err) {
+        deliveredPairMarks.delete(markKey)
+        if (err?.code === 'ledger/disposed') return undefined
+        throw err
+      }
+      const written = rt.ledger.written?.(book)
+      if (written && typeof written.then === 'function') {
+        return written.then(() => id)
+      }
       return id
     }
-    deliveredPairMarks.add(markKey)
-    if (deliveredPairMarks.size > 4000) deliveredPairMarks.delete(deliveredPairMarks.values().next().value)
-    rt.ledger.append(book, {
-      event: 'delivered',
-      id,
-      sessionId: sessionId ?? rt.chatOf?.(to),
-      time: Date.now(),
-      ...(typeof work === 'string' && work !== '' ? { work } : {}),
-    })
-    const written = rt.ledger.written?.(book)
-    if (written && typeof written.then === 'function') {
-      return written.then(() => id)
+    if (typeof rt.ledger.openAsync === 'function' && rt.ledger.isCached?.(book) !== true) {
+      return Promise.resolve(rt.ledger.openAsync(book)).then(() => applyMark())
     }
-    return id
+    return applyMark()
   }
 
   // Subagent sub-work lifecycle helpers backed by `coordDb` (`meta.child`).
@@ -2460,6 +2987,12 @@ export function install(rt) {
       offWorkSettled?.()
       offAdopted?.()
       await waitForResultPrunes()
+      stagedResultFiles.clear()
+      resultFileGen.clear()
+      syncResultFileGen.clear()
+      publishedFileGen.clear()
+      publishedFileDigest.clear()
+      resultFileOps.clear()
       whole.clear()
     unbackedWhole.clear()
     wholeChars = 0
@@ -2478,6 +3011,7 @@ export function install(rt) {
     openWork,
     setWorkTargetSession,
     closeWork,
+    closeWorkAsync,
     dropWork,
     takenWork: taken,
     lateWork,
@@ -2524,6 +3058,10 @@ export function install(rt) {
     resetPairLoop,
     resetBotLoops,
     keepResultFile: keepResult,
+    keepResultAsync,
+    ensureStagedResultFile,
+    commitStagedResultFile,
+    discardStagedResultFile,
     waitForResultPrunes,
     readResultFile,
     // Atomically check admission dedup for `deliver_to: 'user'` delegations before
@@ -2581,6 +3119,7 @@ export function install(rt) {
             senderName,
             extraPayload: {
               source: payload?.source ?? {},
+              imOrigin: payload?.imOrigin ?? null,
               ...(Array.isArray(payload?.files) && payload.files.length > 0 ? { files: payload.files } : {}),
               ...(payload?.length !== undefined ? { length: payload.length } : {}),
               ...(callerBotId !== calleeBotId ? {
@@ -2639,6 +3178,9 @@ export function install(rt) {
         }
       })
       if (outcome?.duplicate !== undefined) {
+        if (outcome.duplicate.merged === true && outcome.duplicate.mergedWorkId !== undefined) {
+          mergeWorkImOrigin(outcome.duplicate.mergedWorkId, payload?.imOrigin)
+        }
         if (outcome.duplicate.pairRecord !== undefined) {
           recordPairExchangeBestEffort({
             ...outcome.duplicate.pairRecord,

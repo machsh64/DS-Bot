@@ -219,8 +219,11 @@ test('the photo actions drop stale status across photo switches, prioritize prob
 function mountOriginal() {
   const code = source('./items.tsx')
   const component = code.slice(code.indexOf('function useOriginal('), code.indexOf('\n// The bottom sheet'))
-  const pending = new Map<string, (value: CachedImage) => void>()
+  const pending = new Map<string, { resolve: (value: CachedImage) => void; reject: (error: Error) => void }>()
   const originalImageCache = new Map<string, CachedImage>()
+  let cacheGen = 0
+  const listeners = new Set<(gen: number) => void>()
+  let fetchCount = 0
   const { useState, useRef, useMemo, useEffect, draw } = runtime()
   const useOriginal = runInNewContext(`${compile(component)}\nuseOriginal`, {
     useState,
@@ -230,19 +233,37 @@ function mountOriginal() {
     useTeam: () => ({ call: () => {}, callBinary: undefined }),
     originalImageCache,
     retainImageEntry: () => () => {},
+    getImageCacheGeneration: () => cacheGen,
+    subscribeImageCacheGeneration: (fn: (gen: number) => void) => {
+      listeners.add(fn)
+      return () => { listeners.delete(fn) }
+    },
     fetchChatImageEntry: (_call: unknown, _callBinary: unknown, sessionId: string, attachmentId: string) =>
-      new Promise<CachedImage>(resolve => {
-        pending.set(attachmentId, (entry) => {
-          originalImageCache.set(`${sessionId}:${attachmentId}`, entry)
-          resolve(entry)
+      new Promise<CachedImage>((resolve, reject) => {
+        fetchCount += 1
+        pending.set(attachmentId, {
+          resolve: (entry) => {
+            originalImageCache.set(`${sessionId}:${attachmentId}`, entry)
+            resolve(entry)
+          },
+          reject,
         })
       }),
   })
   return {
     originals: originalImageCache,
+    fetches: () => fetchCount,
+    clearCaches: async () => {
+      cacheGen += 1
+      originalImageCache.clear()
+      for (const [, p] of pending) p.reject(Object.assign(new Error('Image cache cleared'), { code: 'CACHE_INVALIDATED' }))
+      pending.clear()
+      for (const fn of listeners) fn(cacheGen)
+      await new Promise(resolve => setImmediate(resolve))
+    },
     // Resolves the fetch the hook started, and lets its `.then` run.
     arrive: async (attachmentId: string, entry: CachedImage) => {
-      pending.get(attachmentId)!(entry)
+      pending.get(attachmentId)!.resolve(entry)
       await new Promise(resolve => setImmediate(resolve))
     },
     // The frame the viewer renders after a swipe, before this render's effects have run.
@@ -267,6 +288,74 @@ test('the viewer never pairs the previous photo with the ref now on screen', asy
   assert.deepEqual(photoFromCachedImage(viewer.frame('b')), { mime: 'image/jpeg', data: 'BBB' })
   // Going back needs no fetch: A is still cached, and the frame before the effect has it.
   assert.deepEqual(photoFromCachedImage(viewer.firstFrame('a')), { mime: 'image/png', data: 'AAA' })
+
+  // Clearing image caches while an original fetch is in flight triggers a clean re-fetch on next render.
+  viewer.frame('c')
+  assert.equal(viewer.fetches(), 3)
+  await viewer.clearCaches()
+  viewer.frame('c')
+  assert.equal(viewer.fetches(), 4, 'useOriginal must re-fetch after clearAllImageCaches bumps cacheGen')
+  const entryC: CachedImage = { uri: 'data:image/png;base64,CCC', mime: 'image/png', bytes: 3, objectUrl: false, at: 3 }
+  await viewer.arrive('c', entryC)
+  assert.deepEqual(photoFromCachedImage(viewer.frame('c')), { mime: 'image/png', data: 'CCC' })
+})
+
+test('useImages automatically re-fetches tiles without error badge when caches clear mid-flight', async () => {
+  const code = source('./items.tsx')
+  const component = code.slice(code.indexOf('function useImages('), code.indexOf('\n// The original of the photo'))
+  const pending = new Map<string, { resolve: (value: CachedImage) => void; reject: (error: Error) => void }>()
+  const previewImageCache = new Map<string, CachedImage>()
+  let cacheGen = 0
+  const listeners = new Set<(gen: number) => void>()
+  let fetchCount = 0
+  const { useState, useRef, useMemo, useEffect, draw } = runtime()
+  const useImages = runInNewContext(`${compile(component)}\nuseImages`, {
+    useState,
+    useRef,
+    useMemo,
+    useEffect,
+    useTeam: () => ({ call: () => {}, callBinary: undefined }),
+    previewImageCache,
+    retainImageEntry: () => () => {},
+    getImageCacheGeneration: () => cacheGen,
+    subscribeImageCacheGeneration: (fn: (gen: number) => void) => {
+      listeners.add(fn)
+      return () => { listeners.delete(fn) }
+    },
+    isImageCacheInvalidatedError: (error: unknown) => (error as { code?: unknown })?.code === 'CACHE_INVALIDATED',
+    fetchChatImageEntry: (_call: unknown, _callBinary: unknown, sessionId: string, attachmentId: string) =>
+      new Promise<CachedImage>((resolve, reject) => {
+        fetchCount += 1
+        pending.set(attachmentId, {
+          resolve: (entry) => {
+            previewImageCache.set(`${sessionId}:${attachmentId}`, entry)
+            resolve(entry)
+          },
+          reject,
+        })
+      }),
+  })
+
+  const refs = [{ attachmentId: 'img-1' }]
+  draw(() => useImages('s1', refs))
+  assert.equal(fetchCount, 1)
+
+  // Simulate clearAllImageCaches() mid-flight (e.g. token refresh / host reconnect).
+  cacheGen += 1
+  previewImageCache.clear()
+  pending.get('img-1')!.reject(Object.assign(new Error('Image cache cleared'), { code: 'CACHE_INVALIDATED' }))
+  pending.clear()
+  for (const fn of listeners) fn(cacheGen)
+  await new Promise(resolve => setImmediate(resolve))
+
+  const afterClear = draw(() => useImages('s1', refs)) as Array<{ uri?: string; error?: string }>
+  assert.equal(afterClear[0].error, undefined, 'CACHE_INVALIDATED must not stick an error badge on the tile')
+  assert.equal(fetchCount, 2, 'useImages must automatically re-fetch after cacheGen bump')
+
+  pending.get('img-1')!.resolve({ uri: 'data:image/png;base64,OK', mime: 'image/png', bytes: 2, objectUrl: false, at: 1 })
+  await new Promise(resolve => setImmediate(resolve))
+  const loaded = draw(() => useImages('s1', refs)) as Array<{ uri?: string; error?: string }>
+  assert.equal(loaded[0].uri, 'data:image/png;base64,OK')
 })
 
 test('the photo actions offer nothing for a format the phone cannot hand on', async () => {
@@ -384,6 +473,9 @@ function mountViewer() {
     originalImageCache,
     previewImageCache,
     retainImageEntry: () => () => {},
+    getImageCacheGeneration: () => 0,
+    subscribeImageCacheGeneration: () => () => {},
+    isImageCacheInvalidatedError: (error: unknown) => (error as { code?: unknown })?.code === 'CACHE_INVALIDATED',
     fetchChatImageEntry: () => new Promise(() => {}),
     photoFromCachedImage,
     canSaveToGallery: () => true,

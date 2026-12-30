@@ -4,62 +4,40 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { Context } from '@deepseek-ai/cordis'
+import { MemorySessionDataService, createUnpublishedSession } from '@deepseek-ai/dsh-agent-loop-testkit'
 import MessageFeedbackService from '@deepseek-ai/dsh-message-feedback'
+import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import { install as installFeedback } from '../src/host/message-feedback.js'
 import { install as installStore } from '../src/host/store.js'
 import { remoteAccessError } from '../src/host/phone.js'
 
 /**
  * Runs the real `@deepseek-ai/dsh-message-feedback` MessageFeedbackService against a
- * lightweight in-memory session log implementing DSH's `sessionPersistence` + `sessions` contract.
+ * live in-memory sessions and DSH's projection registry.
  */
 async function createRealMessageFeedbackHost({ maxNoteBytes = 32 } = {}) {
-  const logs = new Map()
-  const seedSession = (sessionId, assistantMessageIds = ['msg-1']) => {
-    const events = assistantMessageIds.map((id, idx) => ({
-      type: 'assistant/message',
-      surfaceOp: 'append',
-      seq: idx,
-      time: 1_700_000_000_000 + idx,
-      data: {
+  const sessions = new Map()
+  const ctx = new Context()
+  await ctx.plugin(MemorySessionDataService)
+  await ctx.plugin(SessionProjectionRegistry)
+  ctx.provide('sessions', { get: id => sessions.get(id), flush: async () => true })
+  const seedSession = async (sessionId, assistantMessageIds = ['msg-1']) => {
+    const session = await createUnpublishedSession(ctx, { id: sessionId })
+    assistantMessageIds.forEach((id, idx) => {
+      session.append('assistant/message', {
+        turn: 1,
+        step: idx + 1,
+        stream: [],
         message: {
           id,
           role: 'assistant',
+          source: { kind: 'model', provider: 'mock', model: 'mock' },
           content: [{ type: 'text', text: `Reply ${idx + 1}` }],
         },
-      },
-    }))
-    logs.set(sessionId, {
-      header: { id: sessionId, createdAt: 1_700_000_000_000, cwd: '/workspace' },
-      inheritedEventCount: 0,
-      events,
+      }, { surfaceOp: 'append' })
     })
+    sessions.set(sessionId, session)
   }
-
-  const ctx = new Context()
-  ctx.provide('sessions', { get: () => undefined, flush: async () => false })
-  ctx.provide('sessionPersistence', {
-    async stat(sessionId) {
-      const entry = logs.get(sessionId)
-      return entry ? { ...entry.header } : undefined
-    },
-    async open(sessionId) {
-      const entry = logs.get(sessionId)
-      if (!entry) throw new Error(`Missing session ${sessionId}`)
-      return {
-        header: entry.header,
-        inheritedEventCount: entry.inheritedEventCount,
-        async read(offset = 0, limit = entry.events.length) {
-          return { events: entry.events.slice(offset, offset + limit) }
-        },
-        async append(more) {
-          entry.events.push(...more)
-        },
-        async flush() {},
-        async close() {},
-      }
-    },
-  })
   const fiber = ctx.plugin(MessageFeedbackService, { maxNoteBytes })
   await fiber
   await new Promise(resolve => setImmediate(resolve))
@@ -69,7 +47,7 @@ async function createRealMessageFeedbackHost({ maxNoteBytes = 32 } = {}) {
 test('message-feedback bridge matches the real @deepseek-ai/dsh-message-feedback service contract', async () => {
   const { ctx, fiber, seedSession } = await createRealMessageFeedbackHost({ maxNoteBytes: 32 })
   try {
-    seedSession('classic-1', ['msg-1'])
+    await seedSession('classic-1', ['msg-1'])
     let readOnlyReason = null
     const rt = {
       ctx,
@@ -333,7 +311,7 @@ test('message-feedback refuses every current and archived team Session indexed b
   const classicSessionIds = ['classic-owned', 'classic-unowned']
 
   // Seed every session into the real DSH feedback service so acceptance/refusal comes solely from the host guard.
-  for (const sid of [...teamSessionIds, ...classicSessionIds]) seedSession(sid, ['msg-1'])
+  for (const sid of [...teamSessionIds, ...classicSessionIds]) await seedSession(sid, ['msg-1'])
 
   // Trigger cold-start load automatically via the first feedback call (no pre-call to rt.load()).
   for (const sid of teamSessionIds) {

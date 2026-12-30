@@ -3,6 +3,7 @@
 // folder is fixed when it is made, so a change moves the conversation on to a fresh
 // part (parts.js).
 import { ownChatSessions } from './threads.js'
+import { workspacePathOf } from './services.js'
 import { mkdir, readdir, realpath, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { basename, dirname, isAbsolute, join, parse, resolve, sep } from 'node:path'
@@ -52,7 +53,7 @@ export const dshHomeOf = value => resolve(expandHome(value?.trim() ? value : joi
 export function install(rt) {
   const { ctx, state } = rt
 
-  const teamFolder = () => ctx.workspaceRegistry?.get?.(state.workspaceId)?.path
+  const teamFolder = () => workspacePathOf(ctx.workspaceRegistry, ctx.workspaceRegistry?.get?.(state.workspaceId))
   // The desktop app names the folder the user chose for the Bots' files.
   const defaultTeamFolder = () => rt.config.workspace ?? (process.env.DS_BOT_WORKSPACE?.trim() || join(rt.home, 'workspace'))
   // A member's own pick inside one group, made with working_directory there: a path,
@@ -102,6 +103,8 @@ export function install(rt) {
     }
     if (reported !== undefined) return reported
     const id = session?.id
+    const worker = rt.workerOwners?.get(id)
+    if (worker) return worker.workDir ?? workDirOf(worker) ?? teamFolder()
     const room = rt.roomOf(id)
     if (room !== undefined) return workDirOf({ roomId: room.id }) ?? teamFolder()
     const taskEntry = rt.taskBySession?.(id)?.task
@@ -400,7 +403,8 @@ export function install(rt) {
         const team = teamFolder() ?? resolve(defaultTeamFolder())
         const known = new Map()
         for (const workspace of ctx.workspaceRegistry.list?.() ?? []) {
-          if (workspace.path !== team) known.set(workspace.path, workspace.title)
+          const wsPath = workspacePathOf(ctx.workspaceRegistry, workspace)
+          if (wsPath && wsPath !== team) known.set(wsPath, workspace.title)
         }
         for (const entry of [...Object.values(state.bots), ...Object.values(state.rooms)]) {
           for (const dir of [entry.workDir, ...(entry.extraDirs ?? [])]) {

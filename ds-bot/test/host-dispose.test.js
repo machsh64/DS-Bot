@@ -215,3 +215,31 @@ test('a pending cold state warmup cannot publish after the host is disposed', as
   await pendingCatalog
   assert.equal(rt.cachedCatalog().find(entry => entry.ref === LOCAL_REF)?.reasoning, undefined)
 })
+
+test('full runtime shutdown drains registered async subsystems before closing coordination.sqlite and releasing state.lock', async (t) => {
+  const { existsSync } = await import('node:fs')
+  const { root, rt, home } = await startHost(t, { listDelayMs: 1 })
+  await rt.channelCall('state', {})
+  const db = rt.coordDb
+  const lockPath = join(home, 'state.lock')
+  assert.ok(db && !db.isClosed())
+  assert.equal(existsSync(lockPath), true)
+
+  const gate = Promise.withResolvers()
+  let observedDuringDrain
+  rt.registerShutdownDrain(async () => {
+    await gate.promise
+    observedDuringDrain = { dbOpen: !db.isClosed(), lockHeld: existsSync(lockPath) }
+  })
+
+  const disposing = root.fiber.dispose()
+  await tick(30)
+  assert.equal(db.isClosed(), false, 'coordination.sqlite stays open while subsystem drain is pending')
+  assert.equal(existsSync(lockPath), true, 'state.lock stays held while subsystem drain is pending')
+
+  gate.resolve()
+  await disposing
+  assert.deepEqual(observedDuringDrain, { dbOpen: true, lockHeld: true })
+  assert.equal(db.isClosed(), true, 'coordination.sqlite closes before dispose completes')
+  assert.equal(existsSync(lockPath), false, 'state.lock releases after coordination.sqlite closes')
+})

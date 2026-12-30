@@ -1977,3 +1977,473 @@ test('a restored Session heals immediately on forced model change and on same-ca
     assert.equal(listCalls, 1)
   }
 })
+
+test('a group Session follows a shared member provider on creation, member switches, fresh parts, and cold start (#4542)', async () => {
+  const { rt, selected } = bench({
+    providers: {
+      workbuddy: ['hy4flash-free'],
+      'workbuddy-global': ['deepseek-v4.1-flash-sg', 'deepseek-v4.1-pro-sg'],
+      openai: ['gpt-5'],
+    },
+  })
+  rt.state.prefs = { defaultBotModel: 'workbuddy/hy4flash-free' }
+  rt.state.bots = {
+    b1: { id: 'b1', name: 'A', model: 'workbuddy/hy4flash-free', appliedModel: 'workbuddy/hy4flash-free' },
+    b2: { id: 'b2', name: 'B', model: 'workbuddy/hy4flash-free', appliedModel: 'workbuddy/hy4flash-free' },
+    b3: { id: 'b3', name: 'C', model: 'workbuddy/hy4flash-free', appliedModel: 'workbuddy/hy4flash-free' },
+  }
+  rt.state.rooms = {
+    r1: { id: 'r1', members: ['b1', 'b2', 'b3'] },
+  }
+  rt.sessionOfRoom = room => room.sessionId ?? room.id
+  rt.roomOf = id => Object.values(rt.state.rooms).find(room => room.id === id || room.sessionId === id)
+
+  await rt.catalog()
+  await rt.selectRoomSession('r1', rt.state.rooms.r1)
+  assert.deepEqual(selected, ['r1:workbuddy/hy4flash-free'])
+
+  // Switching members one by one keeps the mixed group stable on team default with zero jitter,
+  // then immediately updates the group Session once every member shares workbuddy-global.
+  selected.length = 0
+  rt.state.bots.b1.model = 'workbuddy-global/deepseek-v4.1-flash-sg'
+  await rt.applyModel(rt.state.bots.b1, { force: true })
+  assert.deepEqual(selected, ['b1:workbuddy-global/deepseek-v4.1-flash-sg'])
+
+  selected.length = 0
+  rt.state.bots.b2.model = 'workbuddy-global/deepseek-v4.1-flash-sg'
+  await rt.applyModel(rt.state.bots.b2, { force: true })
+  assert.deepEqual(selected, ['b2:workbuddy-global/deepseek-v4.1-flash-sg'])
+
+  selected.length = 0
+  rt.state.bots.b3.model = 'workbuddy-global/deepseek-v4.1-flash-sg'
+  await rt.applyModel(rt.state.bots.b3, { force: true })
+  assert.deepEqual(selected, [
+    'b3:workbuddy-global/deepseek-v4.1-flash-sg',
+    'r1:workbuddy-global/deepseek-v4.1-flash-sg',
+  ])
+
+  // Repeated syncs produce no redundant writes once aligned.
+  selected.length = 0
+  await rt.syncRoomSessions()
+  assert.deepEqual(selected, [])
+
+  // Fresh part inherits the shared member provider before room.sessionId switches.
+  assert.equal(rt.roomOf('r1-part-2'), undefined)
+  await rt.selectRoomSession('r1-part-2', rt.state.rooms.r1)
+  assert.deepEqual(selected, ['r1-part-2:workbuddy-global/deepseek-v4.1-flash-sg'])
+
+  // Same provider with different models picks the majority model deterministically.
+  selected.length = 0
+  rt.state.bots.b1.model = 'workbuddy-global/deepseek-v4.1-pro-sg'
+  await rt.applyModel(rt.state.bots.b1, { force: true })
+  // b2 and b3 still use flash-sg (2 vs 1), so r1 stays on flash-sg without churning.
+  assert.deepEqual(selected, ['b1:workbuddy-global/deepseek-v4.1-pro-sg'])
+
+  selected.length = 0
+  rt.state.bots.b2.model = 'workbuddy-global/deepseek-v4.1-pro-sg'
+  await rt.applyModel(rt.state.bots.b2, { force: true })
+  // Now pro-sg is the majority (2 vs 1) within workbuddy-global.
+  assert.deepEqual(selected, [
+    'b2:workbuddy-global/deepseek-v4.1-pro-sg',
+    'r1:workbuddy-global/deepseek-v4.1-pro-sg',
+  ])
+
+  // New group whose members already share a non-default model starts directly on it.
+  selected.length = 0
+  rt.state.rooms.r2 = { id: 'r2', members: ['b1', 'b2'] }
+  await rt.selectRoomSession('r2', rt.state.rooms.r2)
+  assert.deepEqual(selected, ['r2:workbuddy-global/deepseek-v4.1-pro-sg'])
+})
+
+test('group Session preserves region isolation for text-only shared providers and falls back cleanly for mixed or unconfigured members (#4542)', async () => {
+  const selected = []
+  const providers = {
+    workbuddy: [{ id: 'hy4flash-free', inputModalities: ['text', 'image'] }],
+    'workbuddy-global': [
+      { id: 'r1-text-sg', inputModalities: ['text'] },
+      { id: 'v4-vision-sg', inputModalities: ['text', 'image'] },
+    ],
+    'text-only-cn': [{ id: 'r1-text', inputModalities: ['text'] }],
+    openai: [{ id: 'gpt-5', inputModalities: ['text', 'image'] }],
+  }
+  const ctx = {
+    llm: {
+      listProviders: () => Object.keys(providers).map(id => ({ id })),
+      listModels: async id => providers[id],
+    },
+    get: () => undefined,
+    sessionController: {
+      selectModel: async ({ sessionId, provider, model }) => {
+        selected.push(`${sessionId}:${provider}/${model}`)
+        return { selected: { provider, model } }
+      },
+    },
+  }
+  const rt = {
+    ctx,
+    state: {
+      prefs: { defaultBotModel: 'workbuddy/hy4flash-free' },
+      bots: {
+        sg1: { id: 'sg1', name: 'SG1', model: 'workbuddy-global/r1-text-sg' },
+        sg2: { id: 'sg2', name: 'SG2', model: 'workbuddy-global/r1-text-sg' },
+        txt1: { id: 'txt1', name: 'T1', model: 'text-only-cn/r1-text' },
+        txt2: { id: 'txt2', name: 'T2', model: 'text-only-cn/r1-text' },
+        mixA: { id: 'mixA', name: 'MixA', model: 'workbuddy-global/v4-vision-sg' },
+        mixB: { id: 'mixB', name: 'MixB', model: 'openai/gpt-5' },
+        unconfigured: { id: 'unconfigured', name: 'DefaultBot' },
+      },
+      rooms: {
+        // Shared provider where members use text-only models, but the same provider serves a vision model.
+        rTextSameProvider: { id: 'rTextSameProvider', members: ['sg1', 'sg2'] },
+        // Shared provider with zero image-capable models falls back to image-capable team default.
+        rTextNoVisionProvider: { id: 'rTextNoVisionProvider', members: ['txt1', 'txt2'] },
+        // Mixed-provider group falls back to team default without disturbing member routing.
+        rMixed: { id: 'rMixed', members: ['mixA', 'mixB'] },
+        // Unconfigured member inherits team default (workbuddy), so it is mixed with workbuddy-global.
+        rInherited: { id: 'rInherited', members: ['mixA', 'unconfigured'] },
+      },
+    },
+    save: async () => {},
+    warn() {},
+    groupSessionsOf: () => [],
+    sessionOfRoom: room => room.sessionId ?? room.id,
+    roomOf: id => Object.values(rt.state.rooms).find(room => room.id === id || room.sessionId === id),
+    isLocalAgentRef: ref => typeof ref === 'string' && ref.startsWith('local-'),
+  }
+  install(rt)
+
+  await rt.syncRoomSessions()
+  assert.deepEqual(selected, [
+    'rTextSameProvider:workbuddy-global/v4-vision-sg',
+    'rTextNoVisionProvider:workbuddy/hy4flash-free',
+    'rMixed:workbuddy/hy4flash-free',
+    'rInherited:workbuddy/hy4flash-free',
+  ])
+
+  // Updating team default to workbuddy-global aligns the unconfigured member with mixA.
+  selected.length = 0
+  rt.state.prefs.defaultBotModel = 'workbuddy-global/v4-vision-sg'
+  await rt.syncRoomSessions()
+  assert.deepEqual(selected, [
+    'rTextNoVisionProvider:workbuddy-global/v4-vision-sg',
+    'rMixed:workbuddy-global/v4-vision-sg',
+    'rInherited:workbuddy-global/v4-vision-sg',
+  ])
+
+  // When the entire catalog is text-only, a shared-provider group keeps its member model instead of team default.
+  selected.length = 0
+  providers.workbuddy = [{ id: 'hy4flash-free', inputModalities: ['text'] }]
+  providers['workbuddy-global'] = [{ id: 'r1-text-sg', inputModalities: ['text'] }]
+  providers.openai = [{ id: 'gpt-5', inputModalities: ['text'] }]
+  rt.state.prefs.defaultBotModel = 'workbuddy/hy4flash-free'
+  rt.dropCatalog()
+  await rt.selectRoomSession('rTextSameProvider', rt.state.rooms.rTextSameProvider)
+  assert.deepEqual(selected, ['rTextSameProvider:workbuddy-global/r1-text-sg'])
+})
+
+test('group Session handles local-agent members, workspace model scoping, cold-start realignment, and transient provider listing failures (#4542)', async () => {
+  const selected = []
+  let failGlobal = false
+  const providers = {
+    workbuddy: [{ id: 'hy4flash-free', inputModalities: ['text', 'image'] }],
+    'workbuddy-global': [{ id: 'deepseek-v4.1-flash-sg', inputModalities: ['text', 'image'] }],
+    'local-claude-code': [{ id: 'sonnet', inputModalities: ['text', 'image'] }],
+    'local-opencode': [
+      { id: 'private-only', inputModalities: ['text', 'image'] },
+      { id: 'room-vision', inputModalities: ['text', 'image'] },
+    ],
+  }
+  const actual = new Map([
+    ['rCold', { provider: 'workbuddy', model: 'hy4flash-free' }],
+  ])
+  const ctx = {
+    llm: {
+      listProviders: () => Object.keys(providers).map(id => ({ id })),
+      listModels: async (id) => {
+        if (id === 'workbuddy-global' && failGlobal) throw new Error('workbuddy-global timeout')
+        return providers[id]
+      },
+    },
+    get: name => name === 'sessionQuery'
+      ? { listSessions: async () => [...actual.keys()].map(id => ({ header: { id }, persisted: true, live: false })) }
+      : name === 'sessionProjections'
+        ? {
+            getProjectionsFromCache: ({ id }) => {
+              const route = actual.get(id)
+              return route === undefined ? undefined : { values: { modelSelection: { next: route, lastUsed: route } } }
+            },
+          }
+        : undefined,
+    sessionController: {
+      selectModel: async ({ sessionId, provider, model }) => {
+        selected.push(`${sessionId}:${provider}/${model}`)
+        actual.set(sessionId, { provider, model })
+        return { selected: { provider, model } }
+      },
+    },
+  }
+  let workspaceModelProbes = 0
+  const rt = {
+    ctx,
+    state: {
+      prefs: { defaultBotModel: 'workbuddy/hy4flash-free' },
+      sessionModelSelections: {
+        rCold: {
+          requested: { provider: 'workbuddy', model: 'hy4flash-free' },
+          resolved: { provider: 'workbuddy', model: 'hy4flash-free' },
+        },
+      },
+      bots: {
+        sg1: { id: 'sg1', name: 'SG1', model: 'workbuddy-global/deepseek-v4.1-flash-sg', appliedModel: 'workbuddy-global/deepseek-v4.1-flash-sg' },
+        sg2: { id: 'sg2', name: 'SG2', model: 'workbuddy-global/deepseek-v4.1-flash-sg', appliedModel: 'workbuddy-global/deepseek-v4.1-flash-sg' },
+        lc1: { id: 'lc1', name: 'LC1', model: 'local-claude-code/sonnet', appliedModel: 'local-claude-code/sonnet' },
+        lc2: { id: 'lc2', name: 'LC2', model: 'local-claude-code/sonnet', appliedModel: 'local-claude-code/sonnet' },
+        oc1: { id: 'oc1', name: 'OC1', model: 'local-opencode/private-only', appliedModel: 'local-opencode/private-only' },
+        oc2: { id: 'oc2', name: 'OC2', model: 'local-opencode/private-only', appliedModel: 'local-opencode/private-only' },
+      },
+      rooms: {
+        rCold: { id: 'rCold', members: ['sg1', 'sg2'] },
+        rLocal: { id: 'rLocal', members: ['lc1', 'lc2'] },
+        rMixedLocal: { id: 'rMixedLocal', members: ['sg1', 'lc1'] },
+        rScopedLocal: { id: 'rScopedLocal', workDir: '/team/room', members: ['oc1', 'oc2'] },
+      },
+    },
+    save: async () => {},
+    warn() {},
+    groupSessionsOf: () => [],
+    sessionOfRoom: room => room.sessionId ?? room.id,
+    roomOf: id => Object.values(rt.state.rooms).find(room => room.id === id || room.sessionId === id),
+    isLocalAgentRef: ref => typeof ref === 'string' && ref.startsWith('local-'),
+    localAgentWorkspaceModels: (provider, _model, cwd) => {
+      if (provider !== 'local-opencode') return undefined
+      workspaceModelProbes += 1
+      return Promise.resolve(cwd === '/team/room' ? [{ id: 'room-vision' }] : [{ id: 'private-only' }])
+    },
+    withLocalAgentWorkspaceModels: (_provider, _scoped, fn) => fn(),
+  }
+  install(rt)
+
+  // Startup sync realigns the stale cold room projection onto workbuddy-global,
+  // keeps pure local-agent groups on their local route, falls back for mixed local+cloud,
+  // and avoids local models absent from the room's workspace.
+  await rt.catalog()
+  await rt.syncModels()
+  assert.deepEqual(selected.filter(entry => entry.startsWith('r')), [
+    'rCold:workbuddy-global/deepseek-v4.1-flash-sg',
+    'rLocal:local-claude-code/sonnet',
+    'rMixedLocal:workbuddy/hy4flash-free',
+    'rScopedLocal:local-opencode/room-vision',
+  ])
+  // Shared scope per provider reuses workspaceModels entries between roomModel probes and selectSessionModel
+  // (private-only probed once + room-vision probed once for rScopedLocal; oc1/oc2 own chats probe once each).
+  const probesBeforeReselect = workspaceModelProbes
+  await rt.selectRoomSession('rScopedLocal', rt.state.rooms.rScopedLocal, { force: true })
+  assert.equal(workspaceModelProbes - probesBeforeReselect, 2)
+
+  // A transient workbuddy-global catalog failure must not overwrite rCold back onto domestic workbuddy,
+  // while a fresh room Session with no existing workbuddy-global selection still falls back to a healthy
+  // image-capable route instead of staying on an unusable DSH default.
+  selected.length = 0
+  failGlobal = true
+  rt.dropCatalog()
+  await rt.catalog()
+  await rt.syncModels()
+  assert.deepEqual(selected.filter(entry => entry.startsWith('rCold:')), [])
+  assert.deepEqual(actual.get('rCold'), { provider: 'workbuddy-global', model: 'deepseek-v4.1-flash-sg' })
+
+  rt.state.rooms.rFresh = { id: 'rFresh', members: ['sg1', 'sg2'] }
+  await rt.selectRoomSession('rFresh', rt.state.rooms.rFresh)
+  assert.deepEqual(selected.filter(entry => entry.startsWith('rFresh:')), ['rFresh:workbuddy/hy4flash-free'])
+
+  // Once workbuddy-global recovers, syncModels realigns rFresh to workbuddy-global and leaves rCold untouched.
+  selected.length = 0
+  failGlobal = false
+  rt.dropCatalog()
+  await rt.catalog()
+  await rt.syncModels()
+  assert.deepEqual(selected.filter(entry => entry.startsWith('rCold:')), [])
+  assert.deepEqual(selected.filter(entry => entry.startsWith('rFresh:')), ['rFresh:workbuddy-global/deepseek-v4.1-flash-sg'])
+})
+
+test('concurrent selectRoomSession calls for the same room serialize without duplicate writes (#4542)', async () => {
+  const { rt, selected } = bench({
+    providers: {
+      workbuddy: ['hy4flash-free'],
+      'workbuddy-global': ['deepseek-v4.1-flash-sg'],
+    },
+  })
+  rt.state.prefs = { defaultBotModel: 'workbuddy/hy4flash-free' }
+  rt.state.bots = {
+    b1: { id: 'b1', name: 'A', model: 'workbuddy-global/deepseek-v4.1-flash-sg' },
+    b2: { id: 'b2', name: 'B', model: 'workbuddy-global/deepseek-v4.1-flash-sg' },
+  }
+  rt.state.rooms = {
+    r1: { id: 'r1', members: ['b1', 'b2'] },
+  }
+  rt.sessionOfRoom = room => room.id
+  rt.roomOf = id => rt.state.rooms[id]
+
+  await rt.catalog()
+  await Promise.all([
+    rt.selectRoomSession('r1', rt.state.rooms.r1),
+    rt.selectRoomSession('r1', rt.state.rooms.r1),
+    rt.selectRoomSession('r1', rt.state.rooms.r1),
+  ])
+  assert.deepEqual(selected, ['r1:workbuddy-global/deepseek-v4.1-flash-sg'])
+})
+
+test('transient cloud or local listing failures preserve retry/force state and avoid cross-provider drift, and queued calls bail on deleted rooms (#4542)', async () => {
+  const selected = []
+  let failGlobal = false
+  let failLocalProbe = false
+  const providers = {
+    workbuddy: [{ id: 'hy4flash-free', inputModalities: ['text', 'image'] }],
+    'workbuddy-global': [{ id: 'deepseek-v4.1-flash-sg', inputModalities: ['text', 'image'] }],
+    'local-opencode': [{ id: 'room-vision', inputModalities: ['text', 'image'] }],
+  }
+  let releaseFirstSelect
+  let blockFirstSelect = false
+  const ctx = {
+    llm: {
+      listProviders: () => Object.keys(providers).map(id => ({ id })),
+      listModels: async (id) => {
+        if (id === 'workbuddy-global' && failGlobal) throw new Error('transient workbuddy-global failure')
+        return providers[id]
+      },
+    },
+    get: () => undefined,
+    sessionController: {
+      selectModel: async ({ sessionId, provider, model }) => {
+        if (blockFirstSelect) {
+          blockFirstSelect = false
+          await new Promise(resolve => { releaseFirstSelect = resolve })
+        }
+        selected.push(`${sessionId}:${provider}/${model}`)
+        return { selected: { provider, model } }
+      },
+    },
+  }
+  const rt = {
+    ctx,
+    state: {
+      prefs: { defaultBotModel: 'workbuddy/hy4flash-free' },
+      bots: {
+        sg1: { id: 'sg1', name: 'SG1', model: 'workbuddy-global/deepseek-v4.1-flash-sg', appliedModel: 'workbuddy-global/deepseek-v4.1-flash-sg' },
+        sg2: { id: 'sg2', name: 'SG2', model: 'workbuddy-global/deepseek-v4.1-flash-sg', appliedModel: 'workbuddy-global/deepseek-v4.1-flash-sg' },
+        oc1: { id: 'oc1', name: 'OC1', model: 'local-opencode/room-vision', appliedModel: 'local-opencode/room-vision' },
+        oc2: { id: 'oc2', name: 'OC2', model: 'local-opencode/room-vision', appliedModel: 'local-opencode/room-vision' },
+      },
+      rooms: {
+        rCloud: { id: 'rCloud', members: ['sg1', 'sg2'] },
+        rLocal: { id: 'rLocal', workDir: '/team/room', members: ['oc1', 'oc2'] },
+      },
+    },
+    save: async () => {},
+    warn() {},
+    groupSessionsOf: () => [],
+    sessionOfRoom: room => room.sessionId ?? room.id,
+    roomOf: id => Object.values(rt.state.rooms).find(room => room.id === id || room.sessionId === id),
+    isLocalAgentRef: ref => typeof ref === 'string' && ref.startsWith('local-'),
+    localAgentWorkspaceModels: (provider) => {
+      if (provider !== 'local-opencode') return undefined
+      if (failLocalProbe) return Promise.reject(new Error('transient CLI probe failure'))
+      return Promise.resolve([{ id: 'room-vision' }])
+    },
+    withLocalAgentWorkspaceModels: (_provider, _scoped, fn) => fn(),
+  }
+  install(rt)
+
+  // 1. Healthy startup records syncedKey with failed=[].
+  await rt.catalog()
+  await rt.syncModels()
+  assert.deepEqual(selected.filter(entry => entry.startsWith('r')), [
+    'rCloud:workbuddy-global/deepseek-v4.1-flash-sg',
+    'rLocal:local-opencode/room-vision',
+  ])
+
+  // 2. Without calling syncModels during the outage, both a forced repair on rCloud and
+  // a newly created rFresh hit a transient workbuddy-global listing failure.
+  selected.length = 0
+  failGlobal = true
+  rt.dropCatalog()
+  await rt.selectRoomSession('rCloud', rt.state.rooms.rCloud, { force: true })
+  assert.deepEqual(selected, [])
+
+  rt.state.rooms.rFresh = { id: 'rFresh', members: ['sg1', 'sg2'] }
+  await rt.selectRoomSession('rFresh', rt.state.rooms.rFresh)
+  assert.deepEqual(selected, ['rFresh:workbuddy/hy4flash-free'])
+
+  // 3. Provider heals back to the exact same healthy catalog key (key === syncedKey):
+  // retained roomRetry still replays rCloud with force: true and realigns rFresh to workbuddy-global.
+  selected.length = 0
+  failGlobal = false
+  rt.dropCatalog()
+  await rt.catalog()
+  await rt.syncModels()
+  assert.deepEqual(selected, [
+    'rCloud:workbuddy-global/deepseek-v4.1-flash-sg',
+    'rFresh:workbuddy-global/deepseek-v4.1-flash-sg',
+  ])
+
+  // 4. Transient localAgentWorkspaceModels rejection preserves rLocal on local-opencode
+  // instead of overwriting it onto cloud fallback, while a fresh local room falls back and retries.
+  selected.length = 0
+  failLocalProbe = true
+  await rt.selectRoomSession('rLocal', rt.state.rooms.rLocal, { force: true })
+  assert.deepEqual(selected, [])
+
+  rt.state.rooms.rLocalFresh = { id: 'rLocalFresh', workDir: '/team/room', members: ['oc1', 'oc2'] }
+  await rt.selectRoomSession('rLocalFresh', rt.state.rooms.rLocalFresh)
+  assert.deepEqual(selected, ['rLocalFresh:workbuddy/hy4flash-free'])
+
+  selected.length = 0
+  failLocalProbe = false
+  await rt.syncModels()
+  assert.deepEqual(selected, [
+    'rLocal:local-opencode/room-vision',
+    'rLocalFresh:local-opencode/room-vision',
+  ])
+
+  // 5. A queued selectRoomSession bails cleanly when its room is deleted mid-flight.
+  selected.length = 0
+  const doomed = { id: 'rDoomed', members: ['sg1', 'sg2'] }
+  rt.state.rooms.rDoomed = doomed
+  blockFirstSelect = true
+  const first = rt.selectRoomSession('rDoomed', doomed)
+  const second = rt.selectRoomSession('rDoomed', doomed, { force: true })
+  await new Promise(resolve => setTimeout(resolve, 10))
+  delete rt.state.rooms.rDoomed
+  releaseFirstSelect()
+  await Promise.all([first, second])
+  // Only the already in-flight first call ran; the queued forced second call bailed out.
+  assert.deepEqual(selected, ['rDoomed:workbuddy-global/deepseek-v4.1-flash-sg'])
+})
+
+test('defaultBotModel falls back to an answerable keyed model when the saved defaultBotModel loses its API key or is refused', async () => {
+  const missing = new Set()
+  const { rt } = bench({
+    providers: { openai: ['gpt-4o'], deepseek: ['v4-flash'] },
+    fallback: { provider: 'deepseek', model: 'v4-flash' },
+  })
+  rt.missingKeys = async () => new Set(missing)
+  rt.state.prefs = { defaultBotModel: 'openai/gpt-4o' }
+
+  assert.equal(await rt.defaultBotModel(), 'openai/gpt-4o')
+
+  // Deleting OpenAI's API key marks openai/gpt-4o as needsKey: true; defaultBotModel falls back cleanly.
+  missing.add('openai')
+  rt.dropCatalog()
+  assert.equal(await rt.defaultBotModel(), 'deepseek/v4-flash')
+
+  // When every provider lacks an API key, defaultBotModel returns undefined instead of an unkeyed route.
+  missing.add('deepseek')
+  rt.dropCatalog()
+  assert.equal(await rt.defaultBotModel(), undefined)
+
+  // Restoring keys restores preferred; refusing preferred falls back to another answerable model.
+  missing.clear()
+  rt.dropCatalog()
+  assert.equal(await rt.defaultBotModel(), 'openai/gpt-4o')
+  await rt.routeRefused('openai/gpt-4o')
+  assert.equal(await rt.defaultBotModel(), 'deepseek/v4-flash')
+})

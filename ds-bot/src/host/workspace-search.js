@@ -292,15 +292,12 @@ export function parseGitignore(text, baseRel = '') {
   return rules
 }
 
-function matchRule(rule, scoped) {
+function matchRule(rule, scoped, baseName) {
   if (rule.fastKind === 1) {
-    const slash = scoped.lastIndexOf('/')
-    return slash === -1 ? scoped === rule.fastText : scoped.slice(slash + 1) === rule.fastText
+    return baseName === rule.fastText
   }
   if (rule.fastKind === 2) {
-    const slash = scoped.lastIndexOf('/')
-    const baseLen = scoped.length - (slash + 1)
-    return baseLen >= rule.fastText.length && scoped.endsWith(rule.fastText)
+    return baseName.length >= rule.fastText.length && baseName.endsWith(rule.fastText)
   }
   if (rule.fastKind === 3) {
     return scoped === rule.fastText
@@ -308,9 +305,14 @@ function matchRule(rule, scoped) {
   return matchGlobNfa(rule.nfa, scoped, rule.anchored)
 }
 
-function isDirectlyGitignored(rules, relPath, isDir) {
-  let ignored = false
-  for (let i = 0; i < rules.length; i += 1) {
+function isDirectlyGitignored(rules, relPath, isDir, baseName) {
+  let base = baseName
+  if (base === undefined) {
+    const slash = relPath.lastIndexOf('/')
+    base = slash === -1 ? relPath : relPath.slice(slash + 1)
+  }
+  // Last matching rule wins, so scanning backwards lets us return on the first hit.
+  for (let i = rules.length - 1; i >= 0; i -= 1) {
     const rule = rules[i]
     if (rule.dirOnly && !isDir) continue
     let scoped = relPath
@@ -319,11 +321,11 @@ function isDirectlyGitignored(rules, relPath, isDir) {
       scoped = relPath.slice(rule.prefix.length)
       if (scoped === '') continue
     }
-    if (matchRule(rule, scoped)) {
-      ignored = !rule.negated
+    if (matchRule(rule, scoped, base)) {
+      return !rule.negated
     }
   }
-  return ignored
+  return false
 }
 
 /**
@@ -355,12 +357,18 @@ async function readIgnoreFile(filePath, realRoot, withinRoot, isProtectedData) {
   }
 }
 
-function matchesQuery(name, relPath, tokens) {
-  if (tokens.length === 0) return false
+// Callers must guarantee `session.tokens.length > 0`; empty `pendingPlainTokens` +
+// empty `slashTokens` then means every query token already matched `lowerRelDir`.
+function matchesEntryQuery(name, lowerRelDir, pendingPlainTokens, slashTokens) {
+  if (pendingPlainTokens.length === 0 && slashTokens.length === 0) return true
   const lowerName = name.toLowerCase()
-  const lowerPath = relPath.toLowerCase()
-  for (const token of tokens) {
-    if (!lowerName.includes(token) && !lowerPath.includes(token)) return false
+  for (let i = 0; i < pendingPlainTokens.length; i += 1) {
+    if (!lowerName.includes(pendingPlainTokens[i])) return false
+  }
+  if (slashTokens.length === 0) return true
+  const lowerPath = lowerRelDir === '' ? lowerName : `${lowerRelDir}/${lowerName}`
+  for (let i = 0; i < slashTokens.length; i += 1) {
+    if (!lowerPath.includes(slashTokens[i])) return false
   }
   return true
 }
@@ -447,16 +455,25 @@ export function createWorkspaceSearcher({ withinRoot, isProtectedData }) {
         const excludeText = await readIgnoreFile(join(realRoot, '.git', 'info', 'exclude'), realRoot, withinRoot, isProtectedData)
         if (excludeText) rootRules.push(...parseGitignore(excludeText, ''))
       }
+      const plainTokens = []
+      const slashTokens = []
+      for (const token of tokens) {
+        if (token.includes('/')) slashTokens.push(token)
+        else plainTokens.push(token)
+      }
       const id = `search-${randomUUID().slice(0, 8)}`
       session = {
         id,
         root: realRoot,
         tokens,
+        plainTokens,
+        slashTokens,
         includeHidden: includeHidden === true,
         respectGitignore: respectGitignore !== false,
         maxDepth: depthCap,
         // Queue items: { dirAbs, relDir, depth, rules }
         queue: [{ dirAbs: realRoot, relDir: '', depth: 0, rules: rootRules }],
+        queueHead: 0,
         // In-progress directory cursor so wide directories obey `batchMs` slicing without duplicates.
         activeDir: null,
         scannedDirs: 0,
@@ -474,7 +491,7 @@ export function createWorkspaceSearcher({ withinRoot, isProtectedData }) {
     const deadline = Date.now() + sliceMs
     let processed = 0
 
-    while (session.activeDir !== null || session.queue.length > 0) {
+    while (session.activeDir !== null || session.queueHead < session.queue.length) {
       if (disposed || session.cancelled || signal?.aborted) {
         session.cancelled = true
         session.incompleteReasons.add('cancelled')
@@ -495,18 +512,15 @@ export function createWorkspaceSearcher({ withinRoot, isProtectedData }) {
       if (processed > 0 && Date.now() >= deadline) break
 
       if (session.activeDir === null) {
-        const current = session.queue.shift()
+        const current = session.queue[session.queueHead]
+        session.queue[session.queueHead] = undefined
+        session.queueHead += 1
+        if (session.queueHead >= 256 && session.queueHead * 2 >= session.queue.length) {
+          session.queue = session.queue.slice(session.queueHead)
+          session.queueHead = 0
+        }
         session.scannedDirs += 1
         processed += 1
-
-        let rules = current.rules
-        if (session.respectGitignore) {
-          const localIgnore = await readIgnoreFile(join(current.dirAbs, '.gitignore'), realRoot, withinRoot, isProtectedData)
-          if (localIgnore) {
-            const parsed = parseGitignore(localIgnore, current.relDir)
-            if (parsed.length > 0) rules = [...rules, ...parsed]
-          }
-        }
 
         let rawEntries
         try {
@@ -529,10 +543,33 @@ export function createWorkspaceSearcher({ withinRoot, isProtectedData }) {
           }
         }
 
+        // Only probe `.gitignore` when `readdir` shows a case-insensitive non-directory candidate
+        // so case-insensitive filesystems with `.GitIgnore` still resolve literal `.gitignore`,
+        // while directories with no ignore file avoid a wasted `realpath` syscall.
+        let rules = current.rules
+        if (session.respectGitignore) {
+          const hasIgnoreCandidate = rawEntries.some(
+            entry => entry.name.toLowerCase() === '.gitignore' && (entry.unknownType === true || !entry.isDirectory()),
+          )
+          if (hasIgnoreCandidate) {
+            const localIgnore = await readIgnoreFile(join(current.dirAbs, '.gitignore'), realRoot, withinRoot, isProtectedData)
+            if (localIgnore) {
+              const parsed = parseGitignore(localIgnore, current.relDir)
+              if (parsed.length > 0) rules = [...rules, ...parsed]
+            }
+          }
+        }
+
         rawEntries.sort((a, b) => nameCollator.compare(a.name, b.name))
+        const lowerRelDir = current.relDir.toLowerCase()
+        const pendingPlainTokens = lowerRelDir === ''
+          ? session.plainTokens
+          : session.plainTokens.filter(token => !lowerRelDir.includes(token))
         session.activeDir = {
           dirAbs: current.dirAbs,
           relDir: current.relDir,
+          lowerRelDir,
+          pendingPlainTokens,
           depth: current.depth,
           rules,
           entries: rawEntries,
@@ -581,10 +618,10 @@ export function createWorkspaceSearcher({ withinRoot, isProtectedData }) {
         // already known not to be ignored; evaluating `isDirectlyGitignored` avoids
         // re-testing every ancestor prefix on every child entry.
         if (!isSymlink && session.respectGitignore && (direntIsDir || direntIsFile)) {
-          if (active.rules.length > 0 && isDirectlyGitignored(active.rules, relPath, direntIsDir)) continue
+          if (active.rules.length > 0 && isDirectlyGitignored(active.rules, relPath, direntIsDir, name)) continue
         }
 
-        const matched = matchesQuery(name, relPath, session.tokens)
+        const matched = matchesEntryQuery(name, active.lowerRelDir, active.pendingPlainTokens, session.slashTokens)
         // Non-symlink regular files that do not match the query never enter the result set
         // or the BFS queue. `isProtectedData` is directory-prefix based (every entered
         // directory is verified via `realpath` + `withinRoot` + `isProtectedData`), so
@@ -615,7 +652,7 @@ export function createWorkspaceSearcher({ withinRoot, isProtectedData }) {
         if (isSymlink && kind === 'dir') continue
 
         const isDir = kind === 'dir'
-        if (isSymlink && session.respectGitignore && active.rules.length > 0 && isDirectlyGitignored(active.rules, relPath, isDir)) continue
+        if (isSymlink && session.respectGitignore && active.rules.length > 0 && isDirectlyGitignored(active.rules, relPath, isDir, name)) continue
 
         if (!isDir) session.scannedFiles += 1
 
@@ -669,7 +706,7 @@ export function createWorkspaceSearcher({ withinRoot, isProtectedData }) {
       }
     }
 
-    const done = session.activeDir === null && session.queue.length === 0
+    const done = session.activeDir === null && session.queueHead >= session.queue.length
     if (done) {
       session.done = true
       sessions.delete(session.id)

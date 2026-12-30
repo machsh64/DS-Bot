@@ -39,7 +39,7 @@ export function install(rt) {
     const text = oneLine(goal, GOAL_MAX)
     if (text === '') return { error: 'A task needs a one-line goal.' }
     const at = Date.now()
-    const task = { id: newId(), botId, goal: text, status: 'active', startedAt: at, updatedAt: at, progress: '' }
+    const task = { id: newId(), botId, goal: text, status: 'active', startedAt: at, updatedAt: at, updatedBy: botId, progress: '' }
     tasksOf(room)[task.id] = task
     return { task }
   }
@@ -59,6 +59,7 @@ export function install(rt) {
     if (status !== undefined) task.status = status
     if (progress !== undefined) task.progress = oneLine(progress, PROGRESS_MAX)
     task.updatedAt = Date.now()
+    task.updatedBy = botId
     return { task }
   }
   const complete = (room, botId, id, result) => {
@@ -72,6 +73,7 @@ export function install(rt) {
     delete task.blocked
     task.result = text
     task.updatedAt = Date.now()
+    task.updatedBy = botId
     return { task }
   }
   const cancel = (room, botId, id, reason, isAdmin) => {
@@ -84,6 +86,7 @@ export function install(rt) {
     const why = oneLine(reason, REASON_MAX)
     if (why !== '') task.reason = why
     task.updatedAt = Date.now()
+    task.updatedBy = botId
     return { task }
   }
   const note = (room, id, text, by) => {
@@ -94,6 +97,7 @@ export function install(rt) {
     ;(task.notes ??= []).push({ at: Date.now(), by, text: line })
     if (task.notes.length > NOTES_MAX) task.notes.splice(0, task.notes.length - NOTES_MAX)
     task.updatedAt = Date.now()
+    task.updatedBy = by
     return task
   }
   const owner = task => rt.botOf(task.botId)
@@ -170,6 +174,7 @@ export function install(rt) {
       task.blocked = { by: 'system', ...cause, from: task.blocked?.from ?? task.status, at }
       task.status = 'blocked'
       task.updatedAt = at
+      task.updatedBy = 'system'
     }
     void rt.save().catch(() => {})
   }
@@ -183,6 +188,7 @@ export function install(rt) {
       task.status = task.blocked.from
       delete task.blocked
       task.updatedAt = at
+      task.updatedBy = 'system'
     }
     void rt.save().catch(() => {})
   }
@@ -198,6 +204,7 @@ export function install(rt) {
       delete task.blocked
       if (why !== '') task.reason = why
       task.updatedAt = at
+      task.updatedBy = 'system'
     }
     return open.length
   }
@@ -226,6 +233,7 @@ export function install(rt) {
       task.status = 'cancelled'
       delete task.blocked
       task.updatedAt = Date.now()
+      task.updatedBy = 'user'
       return { task }
     },
   })

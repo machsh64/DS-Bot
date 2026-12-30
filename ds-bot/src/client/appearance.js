@@ -8,7 +8,7 @@
 // one in the layer while it is open.
 import { FONT_SIZE, fontStack, readAppearance, SURFACE } from '../shared/appearance.js'
 import { surfaceVars, veilColors, washColor } from './themes.js'
-import { lruGet, lruSet } from './lru.js'
+import { lruGet, lruSet } from '../shared/lru.js'
 import { mountUserStylesheet } from './theme-css.js'
 import { SESSION_STORAGE } from './storage.js'
 

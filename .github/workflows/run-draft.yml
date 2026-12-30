@@ -1,0 +1,37 @@
+name: Draft full test (on label)
+
+on:
+  pull_request:
+    types: [labeled, synchronize, reopened]
+
+permissions:
+  contents: read
+
+# Separate workflow so adding unrelated labels (agent/*, review/*) never cancels an active
+# test.yml run and never overwrites Test result with a skipped check run.
+# Keeping `contains(..., 'ci/run-draft')` ensures subsequent pushes (synchronize) and reopens
+# keep running the full matrix while the label remains on a draft PR.
+concurrency:
+  group: >-
+    ${{ contains(github.event.pull_request.labels.*.name, 'ci/run-draft')
+        && github.event.pull_request.draft == true
+        && (github.event.action != 'labeled' || github.event.label.name == 'ci/run-draft')
+        && format('run-draft-{0}', github.ref)
+        || format('run-draft-noop-{0}', github.run_id) }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    if: >-
+      contains(github.event.pull_request.labels.*.name, 'ci/run-draft')
+      && github.event.pull_request.draft == true
+      && (github.event.action != 'labeled' || github.event.label.name == 'ci/run-draft')
+    uses: ./.github/workflows/test.yml
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+    with:
+      force_full: true
+    secrets:
+      SCAN_EXTRA_PATTERNS: ${{ secrets.SCAN_EXTRA_PATTERNS }}

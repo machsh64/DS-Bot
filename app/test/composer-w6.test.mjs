@@ -1086,3 +1086,114 @@ test('attachment upload auto-retries transient transport/unsolicited-abort error
     clearFailedSends()
   }
 })
+
+test('composer-upload lazy wrapper handles pre-staged short-circuit, AbortSignal, NOT_DELIVERED tagging, and retry attempt++', async () => {
+  const attempts = []
+  const bundled = await build({
+    stdin: {
+      contents: `
+        export { stageSingleAttachment, stageAttachmentItems } from './app/ui/src/composer-area.js'
+        export { DELIVERY_PHASE } from './ds-bot/src/client/rpc-error.js'
+      `,
+      resolveDir: fileURLToPath(new URL('../..', import.meta.url)),
+      loader: 'js',
+    },
+    bundle: true,
+    format: 'cjs',
+    platform: 'browser',
+    nodePaths: [fileURLToPath(new URL('../node_modules', import.meta.url))],
+    write: false,
+    logLevel: 'silent',
+    external: ['react', 'react-dom'],
+    plugins: [{
+      name: 'composer-upload-lazy-stub',
+      setup(bundler) {
+        bundler.onResolve({ filter: /^@deepseek-ai\/dsh-llm\/assistant-stream$/ }, () => ({ path: 'assistant-stream.js', namespace: 'cu-stream' }))
+        bundler.onLoad({ filter: /.*/, namespace: 'cu-stream' }, () => ({
+          contents: 'export const assembleAssistantStream = () => null; export const createAssistantStreamAccumulator = () => ({ apply() {}, snapshot: () => null })',
+          loader: 'js',
+        }))
+        bundler.onResolve({ filter: /dsh-primitives\.js$/ }, () => ({ path: 'dsh-primitives.js', namespace: 'cu-prim' }))
+        bundler.onLoad({ filter: /.*/, namespace: 'cu-prim' }, () => ({
+          contents: `
+            export const MenuPopover = () => null
+            export const Dialog = () => null
+            export const HoverTip = ({ children }) => children
+            export const IconButton = () => null
+            export const MarkdownText = () => null
+            export const FileTypeIcon = () => null
+            export const JsonBlock = () => null
+            export const fileExtension = () => ''
+            export const projectUserText = t => t
+            export const fileSizeText = n => String(n)
+          `,
+          loader: 'js',
+        }))
+        bundler.onResolve({ filter: /retryable-lazy\.js$/ }, () => ({ path: 'retryable-lazy.js', namespace: 'cu-rl' }))
+        bundler.onLoad({ filter: /.*/, namespace: 'cu-rl' }, () => ({
+          contents: `
+            export function createChunkLoader(fn, pattern) {
+              if (pattern && String(pattern).includes('composer-upload')) {
+                return async (attempt = 0) => globalThis.__cuLoadUpload(attempt)
+              }
+              return async () => fn()
+            }
+            export function createRetryableLazy(loader, pick) { return () => null }
+            export function reloadWindowSafely() {}
+          `,
+          loader: 'js',
+        }))
+        bundler.onResolve({ filter: /composer-upload\.js$/ }, () => ({ path: 'composer-upload.js', namespace: 'cu-mod' }))
+        bundler.onLoad({ filter: /.*/, namespace: 'cu-mod' }, () => ({ contents: 'export const stageSingleAttachment = () => null; export const stageAttachmentItems = () => null', loader: 'js' }))
+      },
+    }],
+  })
+  const mod = { exports: {} }
+  const cuSandbox = {
+    module: mod,
+    exports: mod.exports,
+    require: id => (id === 'react' ? { createElement: () => null, Fragment: Symbol('F'), Component: class {}, memo: fn => fn, forwardRef: fn => fn, createContext: d => ({ _defaultValue: d, Provider: () => null, Consumer: () => null }), useContext: () => null, useState: v => [v, () => {}], useEffect() {}, useLayoutEffect() {}, useMemo: fn => fn(), useCallback: fn => fn, useRef: v => ({ current: v }) } : id === 'react-dom' ? { createPortal: n => n } : {}),
+    console,
+    setTimeout,
+    clearTimeout,
+    URL,
+    AbortController,
+    window: { addEventListener() {}, removeEventListener() {}, matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }) },
+    document: { createElement: () => ({ style: {} }), body: {} },
+    __cuLoadUpload: async (attempt) => {
+      attempts.push(attempt)
+      if (attempt === 0) throw new Error('chunk 404')
+      return {
+        stageSingleAttachment: async () => 'staged-after-retry',
+        stageAttachmentItems: async () => ({ images: ['staged-after-retry'], files: [], hadPreStaged: false, stagedById: new Map([['i1', 'staged-after-retry']]) }),
+      }
+    },
+  }
+  runInNewContext(bundled.outputFiles[0].text, cuSandbox)
+  const { stageSingleAttachment, stageAttachmentItems, DELIVERY_PHASE } = mod.exports
+
+  // 1) Pre-staged items within limits skip lazy chunk load completely.
+  const preStaged = await stageAttachmentItems([{ id: 'p1', isImage: true, size: 100, stagedId: 'srv-1' }], {})
+  assert.equal(attempts.length, 0, 'pre-staged items within limits must not fetch composer-upload chunk')
+  assert.deepEqual([...preStaged.images], ['srv-1'])
+  assert.equal(preStaged.hadPreStaged, true)
+  assert.equal(preStaged.stagedById.get('p1'), 'srv-1')
+
+  // 2) Pre-aborted stageSingleAttachment throws AbortError without fetching chunk.
+  const ac = new AbortController()
+  ac.abort()
+  await assert.rejects(() => stageSingleAttachment({ id: 'a1' }, {}, { signal: ac.signal }), err => err?.name === 'AbortError')
+  assert.equal(attempts.length, 0, 'aborted call must not fetch composer-upload chunk')
+
+  // 3) First chunk failure is tagged DELIVERY_PHASE.NOT_DELIVERED.
+  await assert.rejects(
+    () => stageSingleAttachment({ id: 'f1' }, {}),
+    err => err?.phase === DELIVERY_PHASE.NOT_DELIVERED && /chunk 404/.test(err.message),
+  )
+  assert.deepEqual(attempts, [0])
+
+  // 4) Retry after failure uses cache-busting attempt=1 and recovers cleanly.
+  const recovered = await stageSingleAttachment({ id: 'f1' }, {})
+  assert.equal(recovered, 'staged-after-retry')
+  assert.deepEqual(attempts, [0, 1])
+})

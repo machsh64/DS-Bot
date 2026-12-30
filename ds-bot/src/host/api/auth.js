@@ -1,7 +1,7 @@
 // External API configuration, token store, scope/target authorization, rate limits,
 // DNS-rebinding guards, and metadata-only audit log.
 import { createHash, randomBytes, scrypt, scryptSync, timingSafeEqual } from 'node:crypto'
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, watch } from 'node:fs'
+import fs, { chmodSync, existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs'
 import { appendFile, chmod, mkdir, readFile, rename, rm, stat } from 'node:fs/promises'
 import { isIP } from 'node:net'
 import { join } from 'node:path'
@@ -31,6 +31,10 @@ const DEFAULT_CONCURRENT_RUNS = 4
 const AUTH_WINDOW_MS = 60_000
 const AUTH_FAILURE_LIMIT = 10
 const VERIFICATION_TTL_MS = 30_000
+const WATCHER_FALLBACK_SYNC_MS = 5_000
+const WATCHER_RETRY_MS = 5_000
+const EXTERNAL_RELOAD_RETRY_BASE_MS = 100
+const EXTERNAL_RELOAD_RETRY_MAX_ATTEMPTS = 5
 const AUTH_CACHE_LIMIT = 1024
 const positiveLimit = (value, fallback) => Number.isInteger(value) && value > 0 ? value : fallback
 
@@ -47,7 +51,7 @@ function renameSyncWithRetry(temp, target, { attempts = 8 } = {}) {
   let lastError
   for (let i = 0; i < attempts; i += 1) {
     try {
-      renameSync(temp, target)
+      fs.renameSync(temp, target)
       return
     } catch (error) {
       lastError = error
@@ -209,11 +213,16 @@ export function createApiAuth(rt) {
   let tokenReloadGen = 0
   let appliedReloadGen = 0
   let lastTokensStat = null
+  let lastTokenSyncAt = 0
+  let lastWatcherAttemptAt = 0
   let syncingTokens = false
+  const tokensByKeyId = new Map()
   const tokenChangeListeners = new Set()
   let tokenWatcher = null
   let externalReloadInFlight = false
   let externalReloadPending = false
+  let externalReloadRetryTimer = null
+  let externalReloadRetryAttempts = 0
   let disposed = false
   // Sliding 60-second request timestamps per token keyId for optional per-minute limits.
   const rateWindows = new Map()
@@ -243,7 +252,7 @@ export function createApiAuth(rt) {
 
   function statTokensSync() {
     try {
-      return statFromFs(statSync(tokensPath, { bigint: true }))
+      return statFromFs(fs.statSync(tokensPath, { bigint: true }))
     } catch (error) {
       return error?.code === 'ENOENT' ? { missing: true } : null
     }
@@ -267,6 +276,14 @@ export function createApiAuth(rt) {
       && a.ctimeNs === b.ctimeNs
   }
 
+  function clearExternalReloadRetry() {
+    if (externalReloadRetryTimer !== null) {
+      clearTimeout(externalReloadRetryTimer)
+      externalReloadRetryTimer = null
+    }
+    externalReloadRetryAttempts = 0
+  }
+
   function stopTokenWatcher() {
     if (tokenWatcher === null) return
     const watcher = tokenWatcher
@@ -274,36 +291,70 @@ export function createApiAuth(rt) {
     try { watcher.close() } catch { /* already closed */ }
   }
 
-  function triggerExternalReload() {
+  function triggerExternalReload({ fromRetry = false } = {}) {
     if (disposed) return
+    if (!fromRetry) clearExternalReloadRetry()
     if (externalReloadInFlight) {
       externalReloadPending = true
       return
     }
     externalReloadInFlight = true
-    void reloadTokensAsync().finally(() => {
-      externalReloadInFlight = false
-      if (externalReloadPending) {
-        externalReloadPending = false
-        if (!disposed && tokenChangeListeners.size > 0) triggerExternalReload()
-      }
-    })
+    let readOk = true
+    void reloadTokensAsyncInternal()
+      .then(result => { readOk = result.ok })
+      .finally(() => {
+        externalReloadInFlight = false
+        if (externalReloadPending) {
+          externalReloadPending = false
+          if (!disposed && tokenChangeListeners.size > 0) triggerExternalReload()
+          return
+        }
+        if (readOk || disposed || tokenChangeListeners.size === 0) {
+          clearExternalReloadRetry()
+          return
+        }
+        if (externalReloadRetryAttempts < EXTERNAL_RELOAD_RETRY_MAX_ATTEMPTS && externalReloadRetryTimer === null) {
+          const delayMs = EXTERNAL_RELOAD_RETRY_BASE_MS * (2 ** externalReloadRetryAttempts)
+          externalReloadRetryAttempts += 1
+          externalReloadRetryTimer = setTimeout(() => {
+            externalReloadRetryTimer = null
+            if (disposed || tokenChangeListeners.size === 0) {
+              clearExternalReloadRetry()
+              return
+            }
+            triggerExternalReload({ fromRetry: true })
+          }, delayMs)
+          externalReloadRetryTimer.unref?.()
+        }
+      })
   }
 
   function syncTokenWatcher() {
     if (disposed || tokenChangeListeners.size === 0) {
+      clearExternalReloadRetry()
       stopTokenWatcher()
       return
     }
     if (tokenWatcher !== null) return
+    lastWatcherAttemptAt = Date.now()
     try {
-      tokenWatcher = watch(rt.home, { persistent: false }, (_eventType, filename) => {
+      const watcher = fs.watch(rt.home, { persistent: false }, (_eventType, filename) => {
         if (filename && String(filename) !== TOKENS_FILE) return
         triggerExternalReload()
       })
-      tokenWatcher.unref?.()
-      tokenWatcher.on('error', () => {
-        stopTokenWatcher()
+      tokenWatcher = watcher
+      watcher.unref?.()
+      watcher.on('error', () => {
+        if (tokenWatcher === watcher) {
+          lastWatcherAttemptAt = Date.now()
+          stopTokenWatcher()
+        }
+      })
+      watcher.on('close', () => {
+        if (tokenWatcher === watcher) {
+          lastWatcherAttemptAt = Date.now()
+          tokenWatcher = null
+        }
       })
     } catch {
       tokenWatcher = null
@@ -314,12 +365,12 @@ export function createApiAuth(rt) {
     if (typeof listener !== 'function') return () => {}
     const wasEmpty = tokenChangeListeners.size === 0
     // Catch up synchronously before registering so a cross-process edit made
-    // while no watcher was active (including coarse-timestamp same-size in-place
-    // edits when starting from idle) is immediately visible without invoking
+    // while no watcher was active (or right before a new stream/waiter joined
+    // an already-watched home) is immediately visible without invoking
     // `listener` before the returned unsubscribe handle is assigned, and without
     // leaving an overlapping async read handle open against an immediate sync write.
     if (wasEmpty) reloadTokens()
-    else syncTokensIfChangedSync()
+    else syncTokensIfChangedSync({ force: true })
     tokenChangeListeners.add(listener)
     syncTokenWatcher()
     let active = true
@@ -396,6 +447,7 @@ export function createApiAuth(rt) {
         })
       }
       tokens = list
+      rebuildTokenIndex()
       writeJsonAtomic(tokensPath, tokens)
     }
   }
@@ -419,7 +471,7 @@ export function createApiAuth(rt) {
   // token and kill active SSE streams.
   const readTokensSyncResult = () => {
     try {
-      return { ok: true, raw: JSON.parse(readFileSync(tokensPath, 'utf8')) }
+      return { ok: true, raw: JSON.parse(fs.readFileSync(tokensPath, 'utf8')) }
     } catch (error) {
       return error?.code === 'ENOENT' ? { ok: true, raw: [] } : { ok: false, raw: tokens }
     }
@@ -427,7 +479,7 @@ export function createApiAuth(rt) {
 
   const readTokensAsyncResult = async () => {
     try {
-      return { ok: true, raw: JSON.parse(await readFile(tokensPath, 'utf8')) }
+      return { ok: true, raw: JSON.parse(await fs.promises.readFile(tokensPath, 'utf8')) }
     } catch (error) {
       return error?.code === 'ENOENT' ? { ok: true, raw: [] } : { ok: false, raw: tokens }
     }
@@ -467,9 +519,30 @@ export function createApiAuth(rt) {
     return Math.max(sidecar, embedded)
   }
 
+  const indexTokenEntry = (entry) => {
+    // Preserve rebuildTokenIndex() / tokens.find() first-match semantics if
+    // duplicate keyIds exist in api-tokens.json.
+    if (tokens.find(item => item.keyId === entry.keyId) !== entry) return
+    const fingerprint = tokenFingerprint(entry)
+    tokensByKeyId.set(entry.keyId, { entry, fingerprint })
+  }
+
+  const rebuildTokenIndex = () => {
+    tokensByKeyId.clear()
+    const fingerprints = []
+    for (const item of tokens) {
+      const fingerprint = tokenFingerprint(item)
+      fingerprints.push(fingerprint)
+      if (!tokensByKeyId.has(item.keyId)) {
+        tokensByKeyId.set(item.keyId, { entry: item, fingerprint })
+      }
+    }
+    return fingerprints
+  }
+
   const applyLoadedTokens = (raw) => {
     tokens = Array.isArray(raw) ? raw.filter(item => item && typeof item === 'object' && typeof item.keyId === 'string') : []
-    const version = computeTokenVersion(tokens)
+    const version = JSON.stringify(rebuildTokenIndex())
     if (version !== tokenVersion) {
       const hadVersion = tokenVersion !== ''
       verified.clear()
@@ -479,16 +552,40 @@ export function createApiAuth(rt) {
     return tokens
   }
 
-  function syncTokensIfChangedSync() {
+  function syncTokensIfChangedSync({ force = false } = {}) {
     if (syncingTokens) return
+    const now = Date.now()
+    // While fs.watch is active on rt.home, avoid per-chunk statSync calls on
+    // the SSE hot path. Once the 5s TTL elapses with no recent sync, perform a
+    // single synchronous statTokensSync() check so a missed watcher event is
+    // caught before flushing the post-TTL chunk. Callers at one-time pre-flush
+    // boundaries (pipelined socket attach, one-shot auth) pass { force: true }
+    // to re-check immediately.
+    if (!force && tokenWatcher !== null
+      && now >= lastTokenSyncAt && now - lastTokenSyncAt < WATCHER_FALLBACK_SYNC_MS) {
+      return
+    }
+    if (tokenWatcher === null && !disposed && tokenChangeListeners.size > 0
+      && (now - lastWatcherAttemptAt >= WATCHER_RETRY_MS || now < lastWatcherAttemptAt)) {
+      syncTokenWatcher()
+    }
     const currentStat = statTokensSync()
-    if (currentStat === null || sameTokensStat(currentStat, lastTokensStat)) return
+    lastTokenSyncAt = now
+    if (currentStat === null) {
+      if (!disposed && tokenChangeListeners.size > 0) triggerExternalReload()
+      return
+    }
+    if (sameTokensStat(currentStat, lastTokensStat)) return
     syncingTokens = true
     try {
       const { ok, raw } = readTokensSyncResult()
-      if (!ok) return
+      if (!ok) {
+        if (!disposed && tokenChangeListeners.size > 0) triggerExternalReload()
+        return
+      }
       appliedReloadGen = ++tokenReloadGen
       lastTokensStat = currentStat
+      clearExternalReloadRetry()
       applyLoadedTokens(raw)
     } finally {
       syncingTokens = false
@@ -502,21 +599,30 @@ export function createApiAuth(rt) {
     if (!ok) return tokens
     appliedReloadGen = ++tokenReloadGen
     if (statBefore !== null) lastTokensStat = statBefore
+    lastTokenSyncAt = Date.now()
+    clearExternalReloadRetry()
     return applyLoadedTokens(raw)
   }
 
   // Hot-path auth reload reads api-tokens.json only; api-token-usage.json is
   // merged on startup/admin reads and inside the background usage writer.
-  const reloadTokensAsync = async () => {
+  const reloadTokensAsyncInternal = async () => {
     const seqBefore = tokenMutationSeq
     const gen = ++tokenReloadGen
     const statBefore = await statTokensAsync()
     const { ok, raw } = await readTokensAsyncResult()
-    if (!ok || seqBefore !== tokenMutationSeq || gen < appliedReloadGen) return tokens
+    if (disposed || seqBefore !== tokenMutationSeq || gen < appliedReloadGen) {
+      return { ok: true, tokens }
+    }
+    if (!ok) return { ok: false, tokens }
     appliedReloadGen = gen
     if (statBefore !== null) lastTokensStat = statBefore
-    return applyLoadedTokens(raw)
+    lastTokenSyncAt = Date.now()
+    clearExternalReloadRetry()
+    return { ok: true, tokens: applyLoadedTokens(raw) }
   }
+
+  const reloadTokensAsync = async () => (await reloadTokensAsyncInternal()).tokens
 
   const saveTokens = () => {
     if (!writes()) throw Object.assign(new Error(rt.readOnly() ?? 'Host is read-only'), { code: 'bot/read-only' })
@@ -527,6 +633,8 @@ export function createApiAuth(rt) {
     writeJsonAtomic(tokensPath, tokens)
     const after = statTokensSync()
     if (after !== null) lastTokensStat = after
+    lastTokenSyncAt = Date.now()
+    clearExternalReloadRetry()
   }
 
   async function ensureHomeDirAsync() {
@@ -687,7 +795,11 @@ export function createApiAuth(rt) {
     const maxConcurrentRuns = sanitizeLimit(input.maxConcurrentRuns, { name: 'Max concurrent runs', min: 1, max: 500 }) ?? config.maxConcurrentRuns
     const rateLimitPerMin = sanitizeLimit(input.rateLimitPerMin, { name: 'Rate limit per minute', min: 1, max: 10_000 }) ?? config.rateLimitPerMin
 
-    const keyId = randomBytes(4).toString('hex')
+    reloadTokens()
+    let keyId = randomBytes(4).toString('hex')
+    while (tokensByKeyId.has(keyId)) {
+      keyId = randomBytes(4).toString('hex')
+    }
     // 256-bit random secret encoded as URL-safe base64.
     const secret = randomBytes(32).toString('base64url')
     const salt = randomBytes(16).toString('hex')
@@ -712,9 +824,16 @@ export function createApiAuth(rt) {
       maxConcurrentRuns,
       rateLimitPerMin,
     }
-    reloadTokens()
     tokens.push(entry)
-    saveTokens()
+    try {
+      saveTokens()
+    } catch (error) {
+      const idx = tokens.indexOf(entry)
+      if (idx !== -1) tokens.splice(idx, 1)
+      reloadTokens()
+      throw error
+    }
+    indexTokenEntry(entry)
     tokenVersion = computeTokenVersion(tokens)
     return {
       token: `${TOKEN_PREFIX}${keyId}_${secret}`,
@@ -725,14 +844,16 @@ export function createApiAuth(rt) {
   function updateToken(keyId, patch = {}) {
     if (!writes()) throw Object.assign(new Error(rt.readOnly() ?? 'Host is read-only'), { code: 'bot/read-only' })
     reloadTokens()
-    const entry = tokens.find(item => item.keyId === String(keyId ?? '') && item.revoked !== true)
-    if (entry === undefined) throw Object.assign(new Error('Unknown token'), { code: 'bot/not-found' })
+    const idx = tokens.findIndex(item => item.keyId === String(keyId ?? '') && item.revoked !== true)
+    if (idx === -1) throw Object.assign(new Error('Unknown token'), { code: 'bot/not-found' })
+    const entry = tokens[idx]
+    const updates = {}
     if (patch.name !== undefined) {
       const name = String(patch.name ?? '').trim().slice(0, TOKEN_NAME_MAX)
       if (name === '') throw invalid('Give the token a name')
-      entry.name = name
+      updates.name = name
     }
-    if (patch.paused !== undefined) entry.paused = patch.paused === true
+    if (patch.paused !== undefined) updates.paused = patch.paused === true
     if (patch.scopes !== undefined) {
       const scopes = normalizeTokenScopes(patch.scopes)
       if (scopes.length === 0) throw invalid('Select at least one scope')
@@ -740,7 +861,7 @@ export function createApiAuth(rt) {
       if (addedHighRisk && patch.confirmHighRisk !== true) {
         throw invalid('High-risk scopes (approval, team:manage) require explicit confirmation')
       }
-      entry.scopes = scopes
+      updates.scopes = scopes
     }
     if (patch.targetScope !== undefined || patch.botIds !== undefined || patch.roomIds !== undefined || patch.privateBotIds !== undefined) {
       const existingPrivate = new Set(entry.privateBotIds ?? [])
@@ -753,42 +874,59 @@ export function createApiAuth(rt) {
         privateBotIds: requestedPrivate,
         confirmPrivate: patch.confirmPrivate === true || !addedPrivate,
       })
-      entry.targetScope = targets.targetScope
-      entry.botIds = targets.botIds
-      entry.roomIds = targets.roomIds
-      entry.privateBotIds = targets.privateBotIds
+      updates.targetScope = targets.targetScope
+      updates.botIds = targets.botIds
+      updates.roomIds = targets.roomIds
+      updates.privateBotIds = targets.privateBotIds
     }
     if (patch.maxConcurrentRuns !== undefined) {
-      entry.maxConcurrentRuns = sanitizeLimit(patch.maxConcurrentRuns, { name: 'Max concurrent runs', min: 1, max: 500 })
+      updates.maxConcurrentRuns = sanitizeLimit(patch.maxConcurrentRuns, { name: 'Max concurrent runs', min: 1, max: 500 })
     }
     if (patch.rateLimitPerMin !== undefined) {
-      entry.rateLimitPerMin = sanitizeLimit(patch.rateLimitPerMin, { name: 'Rate limit per minute', min: 1, max: 10_000 })
+      updates.rateLimitPerMin = sanitizeLimit(patch.rateLimitPerMin, { name: 'Rate limit per minute', min: 1, max: 10_000 })
     }
-    saveTokens()
+    const nextEntry = { ...entry, ...updates }
+    tokens[idx] = nextEntry
+    try {
+      saveTokens()
+    } catch (error) {
+      tokens[idx] = entry
+      reloadTokens()
+      throw error
+    }
+    indexTokenEntry(nextEntry)
     const nextVersion = computeTokenVersion(tokens)
     if (nextVersion !== tokenVersion) {
       verified.clear()
       tokenVersion = nextVersion
-      notifyTokenChange({ keyId: entry.keyId, reason: 'updated' })
+      notifyTokenChange({ keyId: nextEntry.keyId, reason: 'updated' })
     }
-    return publicTokenMeta(entry)
+    return publicTokenMeta(nextEntry)
   }
 
   function revokeToken(keyId) {
     if (!writes()) throw Object.assign(new Error(rt.readOnly() ?? 'Host is read-only'), { code: 'bot/read-only' })
     reloadTokens()
-    const entry = tokens.find(item => item.keyId === String(keyId ?? ''))
-    if (entry === undefined) throw Object.assign(new Error('Unknown token'), { code: 'bot/not-found' })
-    entry.revoked = true
-    entry.revokedAt = Date.now()
-    saveTokens()
-    rateWindows.delete(entry.keyId)
+    const idx = tokens.findIndex(item => item.keyId === String(keyId ?? ''))
+    if (idx === -1) throw Object.assign(new Error('Unknown token'), { code: 'bot/not-found' })
+    const entry = tokens[idx]
+    const revokedEntry = { ...entry, revoked: true, revokedAt: Date.now() }
+    tokens[idx] = revokedEntry
+    try {
+      saveTokens()
+    } catch (error) {
+      tokens[idx] = entry
+      reloadTokens()
+      throw error
+    }
+    indexTokenEntry(revokedEntry)
+    rateWindows.delete(revokedEntry.keyId)
     const nextVersion = computeTokenVersion(tokens)
     if (nextVersion !== tokenVersion) {
       verified.clear()
       tokenVersion = nextVersion
     }
-    notifyTokenChange({ keyId: entry.keyId, reason: 'revoked' })
+    notifyTokenChange({ keyId: revokedEntry.keyId, reason: 'revoked' })
     return true
   }
 
@@ -823,6 +961,19 @@ export function createApiAuth(rt) {
     reloadTokens()
     const entry = tokens.find(item => item.keyId === keyId && item.revoked !== true)
     return entry ? publicTokenMeta(entry) : undefined
+  }
+
+  // Live principal lookup by keyId for cold-restart recovery and deferred
+  // retries of persisted principal-scoped events: re-checks token existence,
+  // revocation, pause, expiry, scopes, and current target authorization.
+  function principalByKeyId(keyId) {
+    const id = String(keyId ?? '').trim()
+    if (id === '') return null
+    syncTokensIfChangedSync({ force: true })
+    const current = tokensByKeyId.get(id)?.entry
+    if (current === undefined || current.revoked === true || current.paused === true) return null
+    if (typeof current.expiresAt === 'number' && Date.now() >= current.expiresAt) return null
+    return buildPrincipal(current)
   }
 
   // DNS rebinding & cross-site browser protection: refuse requests carrying a web Origin
@@ -1093,10 +1244,12 @@ export function createApiAuth(rt) {
 
   // Builds a live authorization principal that always re-checks current Bot privacy on rt.state.
   function buildPrincipal(entry) {
-    const fingerprint = tokenFingerprint(entry)
-    const currentError = () => {
-      syncTokensIfChangedSync()
-      const current = tokens.find(item => item.keyId === entry.keyId)
+    const indexed = tokensByKeyId.get(entry.keyId)
+    const fingerprint = indexed?.entry === entry ? indexed.fingerprint : tokenFingerprint(entry)
+    const currentError = (opts) => {
+      syncTokensIfChangedSync(opts)
+      const record = tokensByKeyId.get(entry.keyId)
+      const current = record?.entry
       if (current === undefined || current.revoked === true) {
         return { status: 401, code: 'api/unauthorized', message: 'API token was revoked' }
       }
@@ -1106,12 +1259,12 @@ export function createApiAuth(rt) {
       if (typeof current.expiresAt === 'number' && Date.now() >= current.expiresAt) {
         return { status: 401, code: 'api/token-expired', message: 'This API token has expired' }
       }
-      if (tokenFingerprint(current) !== fingerprint) {
+      if (record.fingerprint !== fingerprint) {
         return { status: 403, code: 'api/token-changed', message: 'Token authorization changed' }
       }
       return null
     }
-    const isCurrent = () => currentError() === null
+    const isCurrent = (opts) => currentError(opts) === null
     const scopes = new Set(normalizeTokenScopes(entry.scopes))
     // Compatibility with event-driven branch's `allowedTargets` array.
     const legacyTargets = Array.isArray(entry.allowedTargets) ? entry.allowedTargets.filter(id => typeof id === 'string') : []
@@ -1391,6 +1544,7 @@ export function createApiAuth(rt) {
   function dispose() {
     disposed = true
     tokenChangeListeners.clear()
+    clearExternalReloadRetry()
     stopTokenWatcher()
     return Promise.all([auditQueue, usageQueue]).then(() => {})
   }
@@ -1404,6 +1558,7 @@ export function createApiAuth(rt) {
     revokeToken,
     listTokens,
     tokenById,
+    principalByKeyId,
     reloadTokens,
     reloadTokensAsync,
     onTokenChange,

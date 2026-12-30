@@ -20,6 +20,10 @@ DS Bot 聊天右侧始终只保留**唯一一个统一侧边栏容器（`BotPane
   - `registerSideApp(spec)` 支持动态注册与卸载插件 Side App（声明 `id`、`order`、`width`、`files`、`extensions`、`icon`、`label`、`render`、`pluginId`），保护内建项不被覆写；
   - `attachSideAppView(id, bindings)` 允许内建重视图（Canvas / Reader）在懒加载面板分包时再绑定渲染器与图标，不拖慢冷启动首屏；
   - 桌面端 `RIGHT_PANE_TAB_SLOT` 注入的插件标签自动桥接至统一注册表，为 `ds-bot-plugins` 生态提供一致的右侧栏扩展入口。
+- **一份标签列表（`ds-bot/src/client/panel-tabs.js`）**：浏览器页、侧聊、工作区、文件与插件标签都由 `KINDS` 里的一项转成同一形状，标签条不认识具体类型。新增一种页面只需加一项，排序、拖动、右键菜单与关闭回退随之可用。
+  - **顺序**：按打开先后排列，可拖动（或 `Alt+←/→`）调整，每个主体各自记住。
+  - **关闭**：回到上一个用过的标签；从收起状态点开的文件，关闭后面板重新收起，原有标签不动。「关闭其他 / 关闭右侧」不含侧聊，因为关闭侧聊即删除。
+  - **收起**：收起不清空标签，任何入口再打开都恢复原样（`team-core/store.js` 的 `closedPanel`）。聊天右上角的按钮与面板自己的收起按钮在同一位置。
 - **文件标签管理**：文件标签键为 `(app, workspaceTag, displayPath)`，重复打开聚焦既有标签，同名文件自动补父目录消歧；每主体最多 8 个文件标签，满时提示关闭；持久化仅存标签标识与模式，正文、Diff 与预览票据仅留内存。
 
 ## 3. Canvas 与 Reader 交互

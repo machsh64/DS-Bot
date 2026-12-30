@@ -11,6 +11,7 @@ import { createElement as h, Fragment, useCallback, useEffect, useLayoutEffect, 
 import { isImeComposing } from '../enter-key.js'
 import { hostText, t } from '../i18n.js'
 import { CheckIcon } from '../icons.js'
+import { stepMenuFocus } from '../motion.js'
 import { Segmented } from './controls.js'
 export { DeepViewActions, DeepViewCode, DeepViewFileRows, clipLongText } from './deep-view.js'
 
@@ -73,6 +74,19 @@ export function useOptionKeys(count, onPick, ownRef) {
     }
   }, [count, ownRef])
   return count > 0 && listening <= 1
+}
+
+// Arrow keys walk the options. In the own-answer row they stay with the text until the
+// caret is at its edge.
+const stepOption = (event) => {
+  const { target } = event
+  if (isImeComposing(event) || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return
+  if (isTypingTarget(target)) {
+    if (typeof target.value !== 'string') return
+    const atEdge = event.key === 'ArrowUp' ? target.selectionEnd === 0 : event.key === 'ArrowDown' && target.selectionStart === target.value.length
+    if (!atEdge) return
+  }
+  stepMenuFocus(event.currentTarget, event, null, 'button.bt-q-opt:not(:disabled), .bt-q-ownrow .bt-q-input:not(:disabled)')
 }
 
 // -------------------------------------------------------------------------
@@ -226,6 +240,7 @@ export function DeepViewOptions({
         className: ['bt-q-list', 'bt-q-list-block', listClassName].filter(Boolean).join(' '),
         role,
         'aria-label': ariaLabel,
+        onKeyDown: stepOption,
       },
       listContent,
       ownRowInsideList,
@@ -529,7 +544,7 @@ export const DEEP_VIEW_BLOCKS_CSS = `
 .bt-q.bt-q-settled>.bt-q-head:not(.bt-q-fold):has(+.bt-q-list){padding-bottom:0;border-bottom:0}
 .bt-q-group{display:flex;flex-direction:column;gap:2px;min-width:0}
 .bt-q-group+.bt-q-group{margin-top:6px}
-.bt-q-group-label{padding:4px 8px 2px;font-size:11.5px;line-height:16px;font-weight:600;color:var(--bt-ink-3);overflow-wrap:anywhere}
+.bt-q-group-label{padding:4px 8px 2px;font-size:12px;line-height:16px;font-weight:600;color:var(--bt-ink-3);overflow-wrap:anywhere}
 .bt-q-opt{position:relative;display:flex;align-items:flex-start;gap:12px;width:100%;min-width:0;box-sizing:border-box;margin:0;border:0;border-radius:12px;background:transparent;padding:9px 8px;font:inherit;color:var(--bt-ink);text-align:start;cursor:pointer;transition:background-color .12s ease}
 .bt-q-opt+.bt-q-opt::before{content:"";position:absolute;left:8px;right:8px;top:-1px;height:1px;background:var(--bt-q-rule-2);transition:opacity .12s ease;pointer-events:none}
 .bt-q-opt:has(.bt-key)+.bt-q-opt::before{left:calc(var(--bt-key,24px) + 20px)}
@@ -537,7 +552,7 @@ button.bt-q-opt:hover::before,button.bt-q-opt:hover+.bt-q-opt::before,.bt-q-opt[
 button.bt-q-opt:hover:not(:disabled){background:var(--bt-hover)}
 button.bt-q-opt:active:not(:disabled){background:var(--bt-active)}
 button.bt-q-opt:disabled{cursor:default}
-button.bt-q-opt:disabled:not([aria-busy]){opacity:.5}
+button.bt-q-opt:disabled:not([aria-busy]){opacity:.5;transition:opacity .15s ease .3s}
 .bt-q-opt:focus-visible{outline:2px solid var(--bt-accent);outline-offset:-2px}
 .bt-q-opt[aria-pressed=true]{background:var(--bt-active)}
 .bt-q :is(button.bt-q-opt:hover,.bt-q-opt[aria-pressed=true]) .bt-key{background:var(--bt-card);color:var(--bt-ink)}
@@ -576,12 +591,13 @@ button.bt-q-opt:disabled:not([aria-busy]){opacity:.5}
 .bt-q-fields{display:flex;flex-direction:column;gap:8px;min-width:0}
 .bt-q-fields-dense{gap:6px}
 .bt-q-field-row{display:flex;flex-direction:column;gap:4px;min-width:0}
+.bt-q-field-row>.bt-q-field{flex:none}
 .bt-q-field-bar{display:flex;align-items:center;justify-content:space-between;gap:8px;min-width:0}
 .bt-q-field-label{font-size:12px;line-height:16px;font-weight:500;color:var(--bt-ink-2)}
 .bt-q-field-inline{display:flex;align-items:center;gap:8px;min-width:0}
-.bt-q-field-inline-label{flex:none;min-width:44px;font-size:12.5px;line-height:18px;color:var(--bt-ink-2)}
+.bt-q-field-inline-label{flex:none;min-width:44px;font-size:13px;line-height:18px;color:var(--bt-ink-2)}
 .bt-q-field-inline>*:last-child{flex:1 1 auto;min-width:0}
-.bt-q-field-textarea{width:100%;min-height:66px;max-height:240px;padding:8px 10px;border:.5px solid var(--bt-line-2);border-radius:8px;background:var(--bt-main);color:var(--bt-ink);font:inherit;font-size:13.5px;line-height:20px;resize:vertical;box-sizing:border-box;outline:none}
+.bt-q-field-textarea{width:100%;min-height:66px;max-height:240px;padding:8px 10px;border:.5px solid var(--bt-line-2);border-radius:8px;background:var(--bt-main);color:var(--bt-ink);font:inherit;font-size:14px;line-height:20px;resize:vertical;box-sizing:border-box;outline:none}
 .bt-q-field-textarea:focus{border-color:var(--bt-accent)}
 .bt-q-field-err{font-size:12px;line-height:16px;color:var(--bt-danger)}
 .bt-q-foot-split{justify-content:space-between}

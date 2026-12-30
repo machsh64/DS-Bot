@@ -1,7 +1,7 @@
 import { Context } from '@deepseek-ai/cordis'
 import { LlmAdapter } from '@deepseek-ai/dsh-llm'
 import { SessionId } from '@deepseek-ai/dsh-session'
-import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { createTestAgent, mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
 import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -267,27 +267,27 @@ test('#3000 real DSH ToolsService 50-bot startup & 50-tool burst eliminate O(N_b
   root.llm.registerAdapter(['perf-test'], new NoopAdapter())
   await mountAgentLoopTestHarness(root)
 
-  // Point host.ctx.tools directly at the real DSH 0.2.2 ToolsService (no own `schemas` override!)
-  // and forward real synchronous `tools/change` events to host.ctx.
+  // Use the real ToolsService and synchronous `tools/change` events.
   host.ctx.tools = root.tools
   let realSchemasCalls = 0
   let realDefinitionsCalls = 0
   let globalDefinitionsCalls = 0
   const toolsProto = Object.getPrototypeOf(root.tools)
   const origProtoSchemas = toolsProto.schemas
-  const origProtoDefinitions = toolsProto.definitions
+  const originalGetAll = toolsProto.getAll
   toolsProto.schemas = function (...args) {
     realSchemasCalls += 1
-    return origProtoSchemas.apply(this, args)
+    return origProtoSchemas?.apply(this, args)
   }
-  toolsProto.definitions = function (...args) {
+  toolsProto.getAll = function (...args) {
     if (args[0] === undefined) globalDefinitionsCalls += 1
     else realDefinitionsCalls += 1
-    return origProtoDefinitions.apply(this, args)
+    return originalGetAll.apply(this, args)
   }
   t.after(() => {
-    toolsProto.schemas = origProtoSchemas
-    toolsProto.definitions = origProtoDefinitions
+    if (origProtoSchemas === undefined) delete toolsProto.schemas
+    else toolsProto.schemas = origProtoSchemas
+    toolsProto.getAll = originalGetAll
   })
 
   let shellRefreshCalls = 0
@@ -302,7 +302,7 @@ test('#3000 real DSH ToolsService 50-bot startup & 50-tool burst eliminate O(N_b
   // Phase 1: Create and scope 50 real DSH ReactLoopAgents with 0 connectors off (exact #3000 scenario).
   const agents = []
   for (let i = 0; i < BOT_COUNT; i++) {
-    agents.push(await root.agentLoop.create(SessionId(`b${i}`), { provider: 'perf-test', model: 'test' }))
+    agents.push(await createTestAgent(root, SessionId(`b${i}`), { provider: 'perf-test', model: 'test' }))
   }
 
   realSchemasCalls = 0
@@ -324,8 +324,8 @@ test('#3000 real DSH ToolsService 50-bot startup & 50-tool burst eliminate O(N_b
   assert.ok(startupMs < 3000, `50-bot startup scoping should complete quickly (took ${startupMs.toFixed(1)}ms)`)
 
   // Spot-check security invariants on bot 0 and bot 49.
-  const b0Names = new Set(origProtoDefinitions.call(root.tools, agents[0]).map(d => d.name))
-  const b49Names = new Set(origProtoDefinitions.call(root.tools, agents[49]).map(d => d.name))
+  const b0Names = new Set(originalGetAll.call(root.tools, agents[0]).map(d => d.name))
+  const b49Names = new Set(originalGetAll.call(root.tools, agents[49]).map(d => d.name))
   assert.equal(b0Names.has('list_bots'), true)
   assert.equal(b0Names.has('ask_user_question'), false)
   assert.equal(b0Names.has('subagent'), false)
@@ -363,8 +363,8 @@ test('#3000 real DSH ToolsService 50-bot startup & 50-tool burst eliminate O(N_b
   assert.equal(shellRefreshCalls, 0, '50 synchronous tools/change events must coalesce instead of running synchronously 50 times')
   assert.equal(notifyCalls, 0, 'notifications must coalesce until microtask flush')
   assert.equal(realDefinitionsCalls, 0, 'no per-bot definition enumeration runs inside the synchronous burst')
-  assert.equal(origProtoDefinitions.call(root.tools, agents[0]).some(d => d.name.startsWith('mcp__notion__t')), false, 'connector-off bot masks newly registered notion tools synchronously before microtask')
-  assert.equal(origProtoDefinitions.call(root.tools, agents[5]).some(d => d.name.startsWith('acme_t') || d.name === 'danger_op'), false, 'plugin-denied bot masks newly registered plugin tools synchronously before microtask')
+  assert.equal(originalGetAll.call(root.tools, agents[0]).some(d => d.name.startsWith('mcp__notion__t')), false, 'connector-off bot masks newly registered notion tools synchronously before microtask')
+  assert.equal(originalGetAll.call(root.tools, agents[5]).some(d => d.name.startsWith('acme_t') || d.name === 'danger_op'), false, 'plugin-denied bot masks newly registered plugin tools synchronously before microtask')
 
   await Promise.resolve()
 
@@ -375,10 +375,10 @@ test('#3000 real DSH ToolsService 50-bot startup & 50-tool burst eliminate O(N_b
   assert.equal(notifyCalls, 1, `all 50 external registrations + resulting restrict() calls coalesce into 1 notification (got ${notifyCalls})`)
 
   // Verify masking correctness across all four bot classes.
-  const b0After = new Set(origProtoDefinitions.call(root.tools, agents[0]).map(d => d.name))
-  const b5After = new Set(origProtoDefinitions.call(root.tools, agents[5]).map(d => d.name))
-  const b10After = new Set(origProtoDefinitions.call(root.tools, agents[10]).map(d => d.name))
-  const b49After = new Set(origProtoDefinitions.call(root.tools, agents[49]).map(d => d.name))
+  const b0After = new Set(originalGetAll.call(root.tools, agents[0]).map(d => d.name))
+  const b5After = new Set(originalGetAll.call(root.tools, agents[5]).map(d => d.name))
+  const b10After = new Set(originalGetAll.call(root.tools, agents[10]).map(d => d.name))
+  const b49After = new Set(originalGetAll.call(root.tools, agents[49]).map(d => d.name))
 
   assert.equal(b0After.has('mcp__notion__t0'), false, 'connector-off bot masks newly registered notion tools')
   assert.equal(b0After.has('mcp__notion__t19'), false)
@@ -585,8 +585,8 @@ test('#3000 overlapping mask lift keeps tools masked by earlier masks in one pas
     for (const fn of host.ctx.listeners.get('tools/change') ?? []) fn()
   })
 
-  const a0 = await root.agentLoop.create(SessionId('b0'), { provider: 'overlap-test', model: 'test' })
-  const visible = () => new Set(root.tools.definitions(a0).map(d => d.name))
+  const a0 = await createTestAgent(root, SessionId('b0'), { provider: 'overlap-test', model: 'test' })
+  const visible = () => new Set(root.tools.getAll(a0).map(d => d.name))
 
   // Case 1: plugin hides mcp__notion__search -> connector turns off mcp__notion__ -> plugin lifts (full clear).
   host.rt.connectorOffFor = () => []
@@ -673,8 +673,8 @@ test('#3000 re-entrant external global tools/change during withToolMutation mask
     rt.notifyLocalAgentToolsChanged = (sessionId) => { notifiedTargets.push(sessionId) }
     rt.connectorOffFor = botId => (botId === 'b1' ? ['mcp__notion__'] : [])
 
-    const agentA = await root.agentLoop.create(SessionId('b0'), { provider: 'reentrant-test', model: 'test' })
-    const agentB = await root.agentLoop.create(SessionId('b1'), { provider: 'reentrant-test', model: 'test' })
+    const agentA = await createTestAgent(root, SessionId('b0'), { provider: 'reentrant-test', model: 'test' })
+    const agentB = await createTestAgent(root, SessionId('b1'), { provider: 'reentrant-test', model: 'test' })
 
     // Scope Bot B first with mcp__notion__ connector off.
     rt.hideBotUnusedTools(agentB)
@@ -687,8 +687,8 @@ test('#3000 re-entrant external global tools/change during withToolMutation mask
     assert.equal(armed, false, `[${listenerOrder}] external listener must fire synchronously inside Bot A mutation`)
     await Promise.resolve()
 
-    const b1Visible = new Set(root.tools.definitions(agentB).map(d => d.name))
-    const b0Visible = new Set(root.tools.definitions(agentA).map(d => d.name))
+    const b1Visible = new Set(root.tools.getAll(agentB).map(d => d.name))
+    const b0Visible = new Set(root.tools.getAll(agentA).map(d => d.name))
     assert.equal(b0Visible.has(externalToolName), true, `[${listenerOrder}] Bot A sees newly registered global tool`)
     assert.equal(b1Visible.has(externalToolName), false, `[${listenerOrder}] Bot B with connector off must mask re-entrant global tool`)
     assert.equal(notifiedTargets.includes(undefined), true, `[${listenerOrder}] re-entrant global tool must trigger broadcast notifyLocalAgentToolsChanged()`)
@@ -795,7 +795,7 @@ test('#3000 real Cordis plugin fork.dispose() and root.fiber.dispose() suppress 
     await fork.await()
     await rt.load()
 
-    const agent = await root.agentLoop.create(SessionId('b0'), { provider: 'cordis-dispose-test', model: 'test' })
+    const agent = await createTestAgent(root, SessionId('b0'), { provider: 'cordis-dispose-test', model: 'test' })
     rt.hideBotUnusedTools(agent)
 
     let shellRefreshCalls = 0
@@ -875,8 +875,8 @@ test('#3000 unscope prompt context cleanup does not consume self-tool budget for
     }]
   }
 
-  const a0 = await root.agentLoop.create(SessionId('b0'), { provider: 'unscope-ctx-test', model: 'test' })
-  const a1 = await root.agentLoop.create(SessionId('b1'), { provider: 'unscope-ctx-test', model: 'test' })
+  const a0 = await createTestAgent(root, SessionId('b0'), { provider: 'unscope-ctx-test', model: 'test' })
+  const a1 = await createTestAgent(root, SessionId('b1'), { provider: 'unscope-ctx-test', model: 'test' })
   rt.hideBotUnusedTools(a0)
   rt.hideBotUnusedTools(a1)
 
@@ -897,10 +897,10 @@ test('#3000 unscope prompt context cleanup does not consume self-tool budget for
 
   assert.equal(injected, true, 'system-prompt/change must fire during unscope')
   assert.equal(shellDisposerInjected, true, 'shadowShells cleanup must fire during unscope')
-  const globalNames = new Set(root.tools.definitions().map(d => d.name))
+  const globalNames = new Set(root.tools.getAll().map(d => d.name))
   assert.equal(globalNames.has('notion_search'), true, 're-entrant global tool from prompt cleanup must exist on root')
   assert.equal(globalNames.has('notion_pages'), true, 're-entrant global tool from shadowShells cleanup must exist on root')
-  const b1Names = new Set(root.tools.definitions(a1).map(d => d.name))
+  const b1Names = new Set(root.tools.getAll(a1).map(d => d.name))
   assert.equal(b1Names.has('notion_search'), false, 'Bot B with notion_ off must mask global tool registered during Bot A prompt cleanup')
   assert.equal(b1Names.has('notion_pages'), false, 'Bot B with notion_ off must mask global tool registered during Bot A shadowShells cleanup')
   assert.ok(notifications.includes(undefined), 're-entrant global tool must trigger broadcast notifyLocalAgentToolsChanged()')

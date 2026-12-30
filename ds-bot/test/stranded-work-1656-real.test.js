@@ -7,13 +7,14 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import LlmRuntime, { LlmAdapter, createUserMessage } from '@deepseek-ai/dsh-llm'
-import SessionStore from '@deepseek-ai/dsh-session'
+import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted'
+import SessionStore from '@deepseek-ai/dsh-session-store'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import * as jsonlPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
 import SessionQueryEngine from '@deepseek-ai/dsh-session-query'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolsService from '@deepseek-ai/dsh-tools'
-import * as nativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native'
+import * as nativeToolExecutor from '@deepseek-ai/dsh-tool-registry-native'
 import AgentRegistry from '@deepseek-ai/dsh-agent'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
 import { install as installCoordDb } from '../src/host/coordination-db.js'
@@ -134,6 +135,7 @@ async function bootRealRuntime(tag, { bots, llmHandler, warn } = {}) {
   const ctx = new Context()
   await ctx.plugin(LlmRuntime)
   await ctx.plugin(SessionStore)
+  await ctx.plugin(PersistedSessionDataService)
   await ctx.plugin(SessionProjectionRegistry)
   await ctx.plugin(jsonlPersistence, { root: join(home, 'sessions'), compression: 'none' })
   await ctx.plugin(RealSessionQuery)
@@ -280,13 +282,13 @@ describe('#1656 real-runtime: interrupted delegated bot must not strand sibling 
       llmHandler(options, entry) {
         if (options.sessionId === 'sess-main') {
           if (entry.callIndex === 1) {
-            return toolCallStream('tc-a', 'delegate_work', { to: 'Writer', goal: 'Slow task A' })
+            return toolCallStream('tc-a', 'delegate_work', { to: 'Writer', goal: 'Slow task A', deliver_to: 'me' })
           }
           if (entry.callIndex === 2) {
             return textStream('Delegated A.')
           }
           if (entry.callIndex === 3) {
-            return toolCallStream('tc-b', 'delegate_work', { to: 'Writer', goal: 'Follow-up task B', when: 'queue' })
+            return toolCallStream('tc-b', 'delegate_work', { to: 'Writer', goal: 'Follow-up task B', when: 'queue', deliver_to: 'me' })
           }
           return textStream('ok')
         }

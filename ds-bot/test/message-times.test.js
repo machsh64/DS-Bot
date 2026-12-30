@@ -61,18 +61,29 @@ const userProps = (data = {}, sessionId = 'b') => ({
   actions: {},
 })
 
-test('a user message shows when it was sent, in its own chat as in a group', () => {
+test('a user message hides its clock and carries the exact time as a title, in its own chat as in a group', () => {
   for (const [sessionId, where] of [['b', 'own chat'], ['room-1', 'group']]) {
-    const [when] = times(UserMessageCell(userProps({}, sessionId)))
-    assert.equal(when.props.className, 'bt-utime', where)
-    assert.equal(typeof when.props.title, 'string', where)
-    assert.equal(typeof when.children[0], 'string', where)
+    const out = UserMessageCell(userProps({}, sessionId))
+    // No visible per-message clock, and no empty time strip: the exact time
+    // rides the message stack as a plain title tooltip, away from the hover tools.
+    assert.equal(times(out).length, 0, where)
+    assert.equal(out.props.className, 'bt-umsg', where)
+    assert.equal(out.props.title, undefined, where)
+    const [stack] = find(out, node => node.props?.className === 'bt-ustack')
+    assert.equal(typeof stack.props.title, 'string', where)
+    assert.match(stack.props.title, /\d{4}.*\d{1,2}:\d{2}/, where)
+    assert.equal(find(out, node => node.props?.className === 'bt-ubody' && node.props?.title !== undefined).length, 0, where)
   }
 })
 
-test('a user message without a real time draws no time node', () => {
-  assert.equal(times(UserMessageCell(userProps({ time: undefined }))).length, 0)
-  assert.equal(times(UserMessageCell(userProps({ time: 'later' }))).length, 0)
+test('a user message without a real time draws no time node and no title', () => {
+  for (const time of [undefined, 'later']) {
+    const out = UserMessageCell(userProps({ time }))
+    assert.equal(times(out).length, 0)
+    assert.equal(out.props.title, undefined)
+    const [stack] = find(out, node => node.props?.className === 'bt-ustack')
+    assert.equal(stack.props.title, undefined)
+  }
 })
 
 const assistantProps = (data = {}, rosterPrefs) => ({
@@ -90,17 +101,24 @@ const assistantProps = (data = {}, rosterPrefs) => ({
 })
 const bubbles = node => expand(node, ['Bubbles', 'Bubble', 'SpeakerHead'])
 
-test('a Bot reply in its own chat shows when it went out under the bubbles', () => {
-  const [when] = times(bubbles(AssistantCell(assistantProps())))
+test('a Bot reply in its own chat hides its clock and keeps the exact time as a title on the visible bubble and hover strip', () => {
+  const tree = bubbles(AssistantCell(assistantProps()))
+  const [when] = times(tree)
   assert.equal(when.props.className, 'bt-utime')
   assert.equal(typeof when.props.title, 'string')
-  assert.equal(typeof when.children[0], 'string')
+  // The strip keeps hovering the toolbar corridor alive but shows no clock text.
+  assert.deepEqual(when.children, [])
+  const [bubble] = find(tree, node => node.props?.className === 'bt-bubble')
+  assert.equal(typeof bubble.props.title, 'string', 'the visible bubble carries the exact time tooltip')
+  assert.equal(bubble.props.title, when.props.title)
 })
 
-test('a reply without a real time, and the flat layout whose head already shows one, draw no extra time', () => {
+test('a reply without a real time draws no time node; the flat layout shows no speaker clock either, only a title', () => {
   assert.equal(times(bubbles(AssistantCell(assistantProps({ time: undefined })))).length, 0)
   const flat = bubbles(AssistantCell(assistantProps({}, { layout: 'flat' })))
-  // The speaker head keeps the turn's one time; nothing repeats it under the bubbles.
-  assert.equal(find(flat, node => node.props?.className === 'bt-group-time').length, 1)
+  // No inline clock in the speaker head: the exact time is its title only.
+  assert.equal(find(flat, node => node.props?.className === 'bt-group-time').length, 0)
+  const [head] = find(flat, node => node.props?.className === 'bt-group-name')
+  assert.equal(typeof head.props.title, 'string')
   assert.equal(times(flat).length, 0)
 })

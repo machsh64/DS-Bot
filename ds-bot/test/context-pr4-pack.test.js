@@ -8,7 +8,7 @@ import { EventEmitter } from 'node:events'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { buildCheckpointPack, buildCompactDigest, buildFallbackContext, buildHandoffPack, extractToolTrail, formatOwnChatBrief } from '../src/host/context-pack.js'
+import { buildCheckpointPack, buildCompactDigest, extractToolTrail, formatOwnChatBrief } from '../src/host/context-pack.js'
 import { install as installStore } from '../src/host/store.js'
 import { install as installContextRuntime } from '../src/host/context-runtime.js'
 import { install as installChatIndex } from '../src/host/chat-index.js'
@@ -17,7 +17,7 @@ import { install as installGroups } from '../src/host/groups.js'
 import { install as installLocalAgents, parseCliSemver, versionSupportsFork } from '../src/host/local-agents/index.js'
 import { CodexEngine } from '../src/host/local-agents/codex.js'
 import { LocalAgentAdapter } from '../src/host/local-agents/adapter.js'
-import { REPLY_KIND, SOURCE_KIND } from '../src/host/constants.js'
+import { SOURCE_KIND } from '../src/host/constants.js'
 
 const clock = ts => `T${ts}`
 
@@ -66,24 +66,13 @@ test('context-pack: extractToolTrail redacts secrets, tags call_id, and respects
   assert.doesNotMatch(trail.join('\n'), /SECRET_TOKEN_123/)
 })
 
-test('context-pack: buildHandoffPack, buildCheckpointPack, buildCompactDigest, buildFallbackContext, formatOwnChatBrief', async () => {
+test('context-pack: buildCheckpointPack, buildCompactDigest, formatOwnChatBrief', async () => {
   const newestFirst = [
     { text: 'You: Latest answer', time: 4, seq: 4, who: 'you' },
     { text: 'User: Latest ask', time: 3, seq: 3, who: 'user' },
     { text: 'You: Earlier answer', time: 2, seq: 2, who: 'you' },
     { text: 'User: Earlier ask', time: 1, seq: 1, who: 'user' },
   ]
-  const handoff = await buildHandoffPack({
-    lines: newestFirst,
-    budget: 20,
-    listBudget: 200,
-    group: false,
-    number: 2,
-    clock,
-  })
-  assert.ok(handoff.recent.length >= 1)
-  assert.equal(handoff.full, true)
-  assert.ok(handoff.earlier.some(line => line.includes('User: Earlier ask')))
 
   const ckpt = await buildCheckpointPack({
     lines: newestFirst,
@@ -107,70 +96,6 @@ test('context-pack: buildHandoffPack, buildCheckpointPack, buildCompactDigest, b
   assert.match(digest, /user: First question/)
   assert.match(digest, /assistant: First reply/)
   assert.doesNotMatch(digest, /sys/)
-
-  const fallback = buildFallbackContext({
-    events: [
-      { seq: 0, type: 'turn/start', data: { turn: 1 } },
-      { seq: 1, type: 'user/message', data: { source: { kind: 'ds-bot-own-memory' }, content: [{ type: 'text', text: '## Your memory (MEMORY.md)\nNOISE_MEM' }] } },
-      { seq: 2, type: 'user/message', data: { source: { kind: 'agent-instructions' }, content: [{ type: 'text', text: '<system-reminder>NOISE_AGENTS_MD</system-reminder>' }] } },
-      { seq: 3, type: 'user/message', data: { source: { kind: 'time-context' }, content: [{ type: 'text', text: 'Time sampled while preparing turn 1' }] } },
-      { seq: 4, type: 'user/message', data: { source: { kind: SOURCE_KIND, role: 'kickoff' }, content: [{ type: 'text', text: '[Bot team setup] NOISE_KICKOFF' }] } },
-      { seq: 5, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'Build feature X' }] } },
-      { seq: 6, type: 'user/message', data: { source: { kind: REPLY_KIND, callId: 'ask-1', outcome: 'answered' }, content: [{ type: 'text', text: 'Picked option Alpha' }] } },
-      { seq: 7, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'Working on X now.' }] } } },
-      { seq: 8, type: 'turn/end', data: { turn: 1 } },
-      { seq: 9, type: 'turn/start', data: { turn: 2 } },
-      { seq: 10, type: 'user/message', data: { source: { kind: SOURCE_KIND, role: 'request' }, content: [{ type: 'text', text: 'SECRET_PEER_DELEGATION' }] } },
-      { seq: 11, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'SECRET_PEER_REPLY' }] } } },
-      { seq: 12, type: 'turn/end', data: { turn: 2 } },
-    ],
-    label: 'your own chat',
-    sourceKind: SOURCE_KIND,
-    excludeTurns: new Set([2]),
-  })
-  assert.match(fallback, /\[Recent context from your own chat\]/)
-  assert.match(fallback, /User: Build feature X/)
-  assert.match(fallback, /User: Picked option Alpha/, 'user-question-reply card answers must survive in fallback context')
-  assert.match(fallback, /Assistant: Working on X now\./)
-  assert.doesNotMatch(fallback, /NOISE_MEM|NOISE_AGENTS_MD|Time sampled|NOISE_KICKOFF/, 'must filter out DSH/plugin context injections and kickoff boilerplate')
-  assert.doesNotMatch(fallback, /SECRET_PEER/, 'excludeTurns must strip hidden peer-Bot turns completely')
-
-  // A second consecutive non-forked bot-handoff or fg-handoff preserves prior carriedContext
-  // (stripping any stale [Background task notice] prefix) and clips plain lines recency-first.
-  const fgNoticeWithContext = `[Background task notice] Your earlier turn ("Build X", t1) moved to the background.${fallback}`
-  const secondFallback = buildFallbackContext({
-    events: [
-      { seq: 0, type: 'user/message', data: { source: { kind: SOURCE_KIND, role: 'task-handoff', carriedContext: true }, content: [{ type: 'text', text: fgNoticeWithContext }] } },
-      { seq: 1, type: 'turn/start', data: { turn: 1 } },
-      { seq: 2, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'Second user follow-up' }] } },
-      { seq: 3, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'Second reply.' }] } } },
-      { seq: 4, type: 'turn/end', data: { turn: 1 } },
-    ],
-    label: 'your own chat',
-    sourceKind: SOURCE_KIND,
-  })
-  assert.match(secondFallback, /Build feature X/, 'second non-forked handoff must retain carriedContext from first handoff')
-  assert.doesNotMatch(secondFallback, /\[Background task notice\]/, 'must strip stale background notice wrapper when carrying forward context')
-  assert.match(secondFallback, /Second user follow-up/)
-
-  const clippedRecent = buildFallbackContext({
-    events: [
-      {
-        seq: 0,
-        type: 'user/message',
-        data: {
-          source: { kind: SOURCE_KIND, role: 'task-handoff', carriedContext: true },
-          content: [{ type: 'text', text: '[Recent context from your own chat]\nUser: OLDEST_LINE_SHOULD_DROP\nUser: MIDDLE_LINE\nUser: NEWEST_LINE_MUST_STAY' }],
-        },
-      },
-    ],
-    label: 'your own chat',
-    sourceKind: SOURCE_KIND,
-    maxChars: 45,
-    noteMinChars: 45,
-  })
-  assert.match(clippedRecent, /NEWEST_LINE_MUST_STAY/, 'plain carriedContext must clip recency-first (keep tail)')
-  assert.doesNotMatch(clippedRecent, /OLDEST_LINE_SHOULD_DROP/)
 
   assert.match(formatOwnChatBrief(['[#1 · T1] User: Hi']), /User: Hi/)
   assert.match(formatOwnChatBrief([]), /Nothing yet\./)

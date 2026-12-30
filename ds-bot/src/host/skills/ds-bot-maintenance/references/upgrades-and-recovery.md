@@ -62,6 +62,7 @@ npx ds-bot doctor [--fix] [--home <DSH_HOME>] [--dsh-version <version>]
 
 | Symptom / Error | Root Cause | Verified Remediation |
 |---|---|---|
+| Missing `createSystemMessage`, `ToolBatchExecutionError` or `RemoteError` during host activation, then `state` returns 404 | An incompatible peer can override the host in the plugin, pnpm store or profile | Run doctor, check the reported path and required version, update DSH if needed and reinstall through the DSH plugin manager. Do not delete a shared dependency directory. |
 | `disabling profile plugin row "bot"` | Profile `cordis.patch.yml` or dependency mismatch prevented `ds-bot` from loading or finding matching `@deepseek-ai/*` peers | Inspect `pnpm why @deepseek-ai/`, verify DSH vs `verifiedDsh`/`minBot`, run `npx ds-bot doctor --fix --home <DSH_HOME>` offline |
 | `WEB_PROVIDER_CONFIGURED_MISSING` | `auto` is selected but not registered, typically after `web-search-auto` was disabled | Re-enable `web-search-auto` or have the user configure another registered search provider while preserving the fetch provider; see `docs/known-issues.md` for the profile patch procedure |
 | Pending services / plugin won't finish applying | Unresolved Cordis `inject` dependency or duplicate `@deepseek-ai/*` package instance in profile `node_modules` | Check `diagnostics.jsonl` + `pnpm why @deepseek-ai/`, deduplicate peer installs with `ds-bot doctor --fix` |

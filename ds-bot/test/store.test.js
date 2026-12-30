@@ -533,7 +533,7 @@ test('a read error keeps the existing state read-only', async (t) => {
 test('refresh adopts a fixed state file and clears read-only mode', async (t) => {
   const { rt, statePath } = runtime(t, { version: 999, revision: 77 })
   const notices = []
-  rt.publishLocalFeed = event => notices.push(event)
+  rt.onLockTakeover(({ locked }) => { if (locked) notices.push('team-lock-takeover') })
   await rt.load()
   assert.match(rt.readOnly(), /could not be read/)
   const fixed = { version: 1, revision: 78, recoveryMarker: 'fixed file' }
@@ -803,7 +803,7 @@ test('a changed file is adopted when another host left its lock behind', async (
 test('a reading host takes over the team once the dsh that held it is gone', async (t) => {
   const { rt, home, statePath, warnings } = runtime(t, { version: 1, revision: 4, prefs: { marker: 'first write' } })
   const notices = []
-  rt.publishLocalFeed = event => notices.push(event)
+  rt.onLockTakeover(({ locked }) => { if (locked) notices.push('team-lock-takeover') })
   fs.writeFileSync(join(home, 'state.lock'), JSON.stringify({ pid: process.ppid, host: hostname(), token: 'other-host', since: Date.now() }))
   await rt.load()
   assert.match(rt.readOnly(), /another dsh/)
@@ -829,7 +829,7 @@ test('a failed lock claim does not announce a takeover', async t => {
   const lockPath = join(home, 'state.lock')
   fs.writeFileSync(lockPath, JSON.stringify({ pid: process.ppid, host: hostname(), token: 'holder' }))
   const notices = []
-  rt.publishLocalFeed = event => notices.push(event)
+  rt.onLockTakeover(({ locked }) => { if (locked) notices.push('team-lock-takeover') })
   await rt.load()
   assert.match(rt.readOnly(), /another dsh/)
   fs.rmSync(lockPath)
@@ -1089,4 +1089,411 @@ test('a required save rejects with ELOCKLOST when reclaiming a lock adopts a cha
   const disk = JSON.parse(fs.readFileSync(statePath, 'utf8'))
   assert.equal(disk.revision, 2)
   assert.equal(disk.views.s1?.id, 'v1')
+})
+
+test('shutdown drains await async subsystems, then close coordination.sqlite, then release state.lock in both LIFO and FIFO orders', async (t) => {
+  const { install: installCoordDb } = await import('../src/host/coordination-db.js')
+
+  for (const order of ['lifo', 'fifo']) {
+    const home = fs.mkdtempSync(join(tmpdir(), `ds-bot-store-drain-${order}-`))
+    const statePath = join(home, 'state.json')
+    const lockPath = join(home, 'state.lock')
+    const disposers = []
+    const ctx = {
+      logger: { warn: () => {} },
+      provide: () => {},
+      effect(execute) {
+        const dispose = execute()
+        if (typeof dispose === 'function') disposers.push(dispose)
+      },
+    }
+    const rt = {
+      ctx,
+      home,
+      statePath,
+      autoRoomName: () => 'Room',
+      retitleRoom: async () => {},
+      warn: () => {},
+    }
+    install(rt)
+    installCoordDb(rt)
+    t.after(() => fs.rmSync(home, { recursive: true, force: true, maxRetries: 5 }))
+
+    await rt.load()
+    const db = rt.coordDb
+    assert.ok(db && !db.isClosed(), `${order}: coordination.sqlite opened before shutdown`)
+    assert.equal(fs.existsSync(lockPath), true, `${order}: state.lock held before shutdown`)
+
+    const gate = Promise.withResolvers()
+    const timeline = []
+    let skippedCalled = false
+    const offSkipped = rt.registerShutdownDrain(() => { skippedCalled = true })
+    offSkipped()
+
+    rt.registerShutdownDrain(async () => {
+      timeline.push('drain:start')
+      await gate.promise
+      timeline.push(`drain:end:dbOpen=${!db.isClosed()}:lockHeld=${fs.existsSync(lockPath)}`)
+    })
+    rt.registerShutdownDrain(() => {
+      timeline.push(`storage:check:lockHeld=${fs.existsSync(lockPath)}`)
+    }, { phase: 'storage' })
+
+    const ordered = order === 'lifo' ? disposers.splice(0).reverse() : disposers.splice(0)
+    const shuttingDown = Promise.all(ordered.map(fn => fn()))
+
+    await new Promise(resolve => setTimeout(resolve, 25))
+    assert.equal(db.isClosed(), false, `${order}: coordination.sqlite must stay open while async drain is running`)
+    assert.equal(fs.existsSync(lockPath), true, `${order}: state.lock must stay held while async drain is running`)
+
+    gate.resolve()
+    await shuttingDown
+
+    assert.equal(skippedCalled, false, `${order}: unregistered drain is not invoked`)
+    assert.equal(db.isClosed(), true, `${order}: coordination.sqlite closes before shutdown finishes`)
+    assert.equal(fs.existsSync(lockPath), false, `${order}: state.lock releases after storage close`)
+    assert.deepEqual(timeline, [
+      'drain:start',
+      'drain:end:dbOpen=true:lockHeld=true',
+      'storage:check:lockHeld=true',
+    ])
+  }
+})
+
+test('shutdown drains enforce bounded safety timeout and tolerate rejecting drains without leaking rejections', async (t) => {
+  const { install: installCoordDb } = await import('../src/host/coordination-db.js')
+  const leaks = []
+  const onRejection = (error) => { leaks.push(error) }
+  process.on('unhandledRejection', onRejection)
+  t.after(() => process.off('unhandledRejection', onRejection))
+
+  const home = fs.mkdtempSync(join(tmpdir(), 'ds-bot-store-drain-timeout-'))
+  const statePath = join(home, 'state.json')
+  const lockPath = join(home, 'state.lock')
+  const warnings = []
+  const disposers = []
+  const ctx = {
+    logger: { warn: (...args) => warnings.push(args) },
+    provide: () => {},
+    effect(execute) {
+      const dispose = execute()
+      if (typeof dispose === 'function') disposers.push(dispose)
+    },
+  }
+  const rt = {
+    ctx,
+    home,
+    statePath,
+    autoRoomName: () => 'Room',
+    retitleRoom: async () => {},
+    warn: (...args) => warnings.push(args),
+  }
+  install(rt, { shutdownDrainTimeoutMs: 60 })
+  installCoordDb(rt)
+  t.after(() => fs.rmSync(home, { recursive: true, force: true, maxRetries: 5 }))
+
+  await rt.load()
+  const db = rt.coordDb
+  assert.equal(fs.existsSync(lockPath), true)
+
+  rt.registerShutdownDrain(() => new Promise(() => {}))
+  rt.registerShutdownDrain(() => Promise.reject(new Error('drain boom')))
+  rt.registerShutdownDrain(() => { throw new Error('sync drain boom') })
+
+  const startedAt = Date.now()
+  await Promise.all(disposers.splice(0).reverse().map(fn => fn()))
+  const elapsedMs = Date.now() - startedAt
+
+  assert.ok(elapsedMs < 2_000, `hung drain must time out quickly, took ${elapsedMs}ms`)
+  assert.equal(db.isClosed(), true, 'coordination.sqlite still closes after drain timeout')
+  assert.equal(fs.existsSync(lockPath), false, 'state.lock still releases after drain timeout')
+  assert.ok(warnings.some(args => String(args[0]).includes('timed out')), 'drain timeout logs a warning')
+  await new Promise(resolve => setTimeout(resolve, 25))
+  assert.deepEqual(leaks, [], 'no unhandledRejection from failing drains')
+})
+
+test('store subscription registries preserve order, isolate sync/async errors, support idempotent unsubscribe, and clear on dispose', async (t) => {
+  const { rt, warnings, dispose } = runtime(t, {
+    version: 1,
+    revision: 1,
+    whaleStored: true,
+    localRoutesMoved: true,
+    capabilities: { items: {} },
+    bots: { b1: { id: 'b1', name: 'Chief', sessionId: 'b1', capabilities: [], packs: [] } },
+    rooms: {
+      r1: {
+        id: 'r1',
+        name: 'Ops',
+        named: true,
+        mode: 'everyone',
+        admin: null,
+        notice: '',
+        members: ['b1'],
+        sessions: { b1: 'g-live' },
+        segments: { b1: [{ sessionId: 'g-seg-1' }] },
+      },
+    },
+  })
+  rt.ctx.workspaceRegistry = { archiveSession: async () => {} }
+
+  // 1. onStoreSync: ordered, sync + async error isolated, idempotent unsubscribe.
+  const syncOrder = []
+  const offSync1 = rt.onStoreSync((info) => { syncOrder.push(`a:${info.reason}`) })
+  const offSyncThrow = rt.onStoreSync(() => { throw new Error('sync boom') })
+  const offSyncAsync = rt.onStoreSync(() => Promise.reject(new Error('async boom')))
+  const offSync2 = rt.onStoreSync((info) => { syncOrder.push(`b:${info.reason}`) })
+  // Non-function registrations return harmless no-op disposers.
+  assert.doesNotThrow(() => rt.onStoreSync(null)())
+
+  // 2. onSessionsIndexed: ordered, error isolated.
+  const indexedOrder = []
+  const offIdx1 = rt.onSessionsIndexed(() => { indexedOrder.push('idx-1') })
+  const offIdxThrow = rt.onSessionsIndexed(() => { throw new Error('index boom') })
+  const offIdx2 = rt.onSessionsIndexed(() => { indexedOrder.push('idx-2') })
+
+  await rt.load()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(syncOrder, ['a:load', 'b:load'])
+  assert.deepEqual(indexedOrder, ['idx-1', 'idx-2'])
+  assert.ok(warnings.some(args => args[1] === 'store sync' && String(args[2]).includes('sync boom')))
+  assert.ok(warnings.some(args => args[1] === 'store sync' && String(args[2]).includes('async boom')))
+  assert.ok(warnings.some(args => args[1] === 'sessions indexed' && String(args[2]).includes('index boom')))
+
+  // Unsubscribe is idempotent and stops further delivery.
+  offSync1()
+  offSync1()
+  offSyncThrow()
+  offSyncAsync()
+  offSync2()
+  offIdx1()
+  offIdxThrow()
+  offIdx2()
+  indexedOrder.length = 0
+  await rt.save()
+  assert.deepEqual(indexedOrder, [])
+
+  // 3. onCardClosed: ordered, error isolated, unsubscribable, and still records closedCards.
+  const closedEvents = []
+  const offCard1 = rt.onCardClosed(({ sessionId, card, outcome }) => { closedEvents.push(['c1', sessionId, card.id, outcome]) })
+  const offCardThrow = rt.onCardClosed(() => { throw new Error('card boom') })
+  const offCard2 = rt.onCardClosed(({ sessionId, card, outcome }) => { closedEvents.push(['c2', sessionId, card.id, outcome]) })
+  rt.closeCard('b1', { id: 'card-1', callId: 'call-1', callSeq: 7 }, 'dismissed', { source: 'ui' })
+  assert.deepEqual(closedEvents, [
+    ['c1', 'b1', 'card-1', 'dismissed'],
+    ['c2', 'b1', 'card-1', 'dismissed'],
+  ])
+  assert.equal(rt.state.closedCards.b1['call-1'], 'dismissed')
+  assert.equal(rt.state.closedCardSeqs.b1['call-1@7'], 'dismissed')
+  offCard1()
+  offCardThrow()
+  offCard2()
+  closedEvents.length = 0
+  rt.closeCard('b1', { id: 'card-2' }, 'replied')
+  assert.deepEqual(closedEvents, [])
+
+  // 4. onRoomMemberDropped (before & after phases) + onSessionForgotten ordering & ownership invariants.
+  const dropTrace = []
+  const offBefore = rt.onRoomMemberDropped(({ roomId, botId, sessionId, sessionIds, reason }) => {
+    dropTrace.push(['before', reason, roomId, botId, sessionId, sessionIds, rt.groupOwners.has(sessionId)])
+  })
+  const offAfter = rt.onRoomMemberDropped(({ roomId, botId, sessionId, reason }) => {
+    dropTrace.push(['after', reason, roomId, botId, sessionId, rt.groupOwners.has(sessionId), rt.state.rooms[roomId].sessions[botId]])
+  }, { after: true })
+  const offForgotten = rt.onSessionForgotten((sid, meta) => {
+    dropTrace.push(['forgotten', sid, meta.roomId, meta.botId, meta.segment])
+  })
+
+  await rt.dropGroupSession(rt.state.rooms.r1, 'b1')
+  assert.deepEqual(dropTrace, [
+    ['before', 'drop', 'r1', 'b1', 'g-live', ['g-seg-1', 'g-live'], true],
+    ['forgotten', 'g-seg-1', 'r1', 'b1', true],
+    ['after', 'drop', 'r1', 'b1', 'g-live', false, undefined],
+    ['forgotten', 'g-live', 'r1', 'b1', false],
+  ])
+
+  // retireGroupSession fires before + after with reason 'retire', and does NOT fire onSessionForgotten.
+  dropTrace.length = 0
+  rt.state.rooms.r1.sessions.b1 = 'g-live-2'
+  rt.state.rooms.r1.segments = { b1: [{ sessionId: 'g-seg-2' }] }
+  await rt.save()
+  rt.retireGroupSession(rt.state.rooms.r1, 'b1')
+  assert.deepEqual(dropTrace, [
+    ['before', 'retire', 'r1', 'b1', 'g-live-2', ['g-live-2', 'g-seg-2'], true],
+    ['after', 'retire', 'r1', 'b1', 'g-live-2', false, undefined],
+  ])
+
+  // 5. Dispose clears all registries so subsequent emits do not invoke stale subscribers.
+  let afterDisposeCalls = 0
+  rt.onCardClosed(() => { afterDisposeCalls += 1 })
+  await dispose()
+  rt.closeCard('b1', { id: 'card-3' }, 'dismissed')
+  assert.equal(afterDisposeCalls, 0)
+  offBefore()
+  offAfter()
+  offForgotten()
+})
+
+test('store migration hooks, part retirement hooks, and onBeforeLockRelease run in contract order', async (t) => {
+  const longText = 'x'.repeat(2000)
+  const { rt, home, dispose } = runtime(t, {
+    version: 1,
+    revision: 1,
+    whaleStored: true,
+    localRoutesMoved: true,
+    bots: {
+      b1: { id: 'b1', name: 'Chief', sessionId: 'b1-now', openParts: [{ sessionId: 'b1-old', startedAt: 10 }] },
+      b2: { id: 'b2', name: 'Writer', sessionId: 'b2' },
+    },
+    rooms: {
+      r1: { id: 'r1', name: 'Old Auto', members: ['b1', 'b2'], log: [{ seq: 1, text: 'hello' }] },
+    },
+    exchanges: [{ id: 'ex1', from: 'b1', to: 'b2', text: longText }],
+  })
+  const archived = []
+  rt.ctx.workspaceRegistry = {
+    archiveSession: async (sid) => { archived.push(sid) },
+  }
+
+  const events = []
+  const offAdoptMig = rt.registerAdoptMigration(({ state, writer }) => {
+    events.push(`adopt-mig:writer=${writer}:exLen=${state.exchanges[0]?.text?.length}`)
+    state.rooms.r1.migratedMarker = true
+    return true
+  })
+  const offStorageMig = rt.registerStorageMigration('legacy-exchanges', async () => {
+    events.push(`storage-mig:exLen=${rt.state.exchanges[0]?.text?.length}`)
+    rt.state.exchanges = []
+    return true
+  }, { preservesLegacyExchanges: true })
+  const offStoreLoaded = rt.onStoreLoaded(({ readOnly, staleRooms }) => {
+    events.push(`onStoreLoaded:ro=${readOnly}:stale=${staleRooms.map(r => `${r.id}:${r.name}`).join(',')}`)
+  })
+  const offRetire = rt.registerPartRetirementHook({
+    isPending: () => false,
+    prepare: async (fromId, toId) => {
+      events.push(`retire-prepare:${fromId}->${toId}`)
+      return async () => { events.push(`retire-finish:${fromId}`) }
+    },
+  })
+
+  // Early rt.load() caller (e.g. connectors.js) resolves on baseLoad() even if an async
+  // hydration hook registers via rt.onLoad() afterwards; onStoreLoaded must NOT populate
+  // loadHooks and force early callers to wait for later async hydration hooks.
+  const earlyLoad = rt.load()
+  let releaseLateHydration
+  const lateHydrationGate = new Promise((resolve) => { releaseLateHydration = resolve })
+  const offLateHydration = rt.onLoad(async () => {
+    await lateHydrationGate
+    events.push('late-hydration-done')
+  })
+  await earlyLoad
+  assert.ok(!events.includes('late-hydration-done'), 'early rt.load() must not block on late onLoad hydration hooks when only onStoreLoaded was registered')
+  releaseLateHydration()
+  await rt.load()
+  assert.ok(events.includes('late-hydration-done'))
+  await rt.retireParts()
+
+  // Legacy exchange text was preserved intact through adopt for storage migration.
+  assert.equal(events[0], `adopt-mig:writer=true:exLen=${longText.length}`)
+  assert.equal(events[1], `storage-mig:exLen=${longText.length}`)
+  assert.equal(rt.state.rooms.r1.migratedMarker, true)
+  assert.equal(rt.state.rooms.r1.name, 'You, Chief, Writer')
+  assert.ok(events.includes('onStoreLoaded:ro=false:stale=r1:You, Chief, Writer'))
+  assert.deepEqual(archived, ['b1-old'])
+  const prepIdx = events.indexOf('retire-prepare:b1-old->b1-now')
+  const finIdx = events.indexOf('retire-finish:b1-old')
+  assert.ok(prepIdx >= 0 && finIdx > prepIdx, `expected prepare before finish: ${JSON.stringify(events)}`)
+
+  // onBeforeLockRelease hooks are awaited BEFORE state.lock is released on dispose.
+  let releaseHook
+  const hookGate = new Promise((resolve) => { releaseHook = resolve })
+  let lockExistedDuringHook = false
+  rt.onBeforeLockRelease(async () => {
+    lockExistedDuringHook = fs.existsSync(join(home, 'state.lock'))
+    await hookGate
+    events.push('before-lock-release-done')
+  })
+  // A throwing hook must not prevent lock release.
+  rt.onBeforeLockRelease(() => { throw new Error('lock hook boom') })
+  const disposing = dispose()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(lockExistedDuringHook, true, 'state.lock must still be held while beforeLockRelease hooks run')
+  assert.equal(fs.existsSync(join(home, 'state.lock')), true, 'state.lock must wait for pending beforeLockRelease hook')
+  releaseHook()
+  await disposing
+  assert.equal(fs.existsSync(join(home, 'state.lock')), false, 'state.lock must be released once hooks settle')
+  assert.ok(events.includes('before-lock-release-done'))
+
+  offAdoptMig()
+  offStorageMig()
+  offStoreLoaded()
+  offLateHydration()
+  offRetire()
+})
+
+test('shutdown keeps state.lock held until an in-flight state publish settles even when business drain times out', async (t) => {
+  const home = fs.mkdtempSync(join(tmpdir(), 'ds-bot-store-publish-barrier-'))
+  const statePath = join(home, 'state.json')
+  const lockPath = join(home, 'state.lock')
+  const warnings = []
+  const disposers = []
+  const ctx = {
+    logger: { warn: (...args) => warnings.push(args) },
+    provide: () => {},
+    workspaceRegistry: { archiveSession: async () => {} },
+    effect(execute) {
+      const dispose = execute()
+      if (typeof dispose === 'function') disposers.push(dispose)
+    },
+  }
+  const rt = {
+    ctx,
+    home,
+    statePath,
+    autoRoomName: () => 'Room',
+    retitleRoom: async () => {},
+    warn: (...args) => warnings.push(args),
+  }
+  install(rt, { shutdownDrainTimeoutMs: 40 })
+  t.after(() => fs.rmSync(home, { recursive: true, force: true, maxRetries: 5 }))
+
+  await rt.load()
+  assert.equal(fs.existsSync(lockPath), true)
+
+  const slowWrite = rt.save({
+    stage: () => {
+      rt.state.publishBarrierMarker = 'v1'
+      return () => { delete rt.state.publishBarrierMarker }
+    },
+    commit: () => { rt.state.publishBarrierMarker = 'v1' },
+  })
+  await slowWrite
+  rt.state.bots.b1 = { id: 'b1', name: 'Chief', sessionId: 'b1-now' }
+  rt.state.retiredParts = [{ sessionId: 'b1-old', botId: 'b1' }]
+  let releaseRetire
+  const retireGate = new Promise((resolve) => { releaseRetire = resolve })
+  let retireEntered
+  const retireEnteredPromise = new Promise((resolve) => { retireEntered = resolve })
+  rt.registerPartRetirementHook({
+    isPending: () => false,
+    prepare: async () => {
+      retireEntered()
+      await retireGate
+      return async () => {}
+    },
+  })
+  const retiringRun = rt.retireParts()
+  await retireEnteredPromise
+  rt.registerShutdownDrain(() => new Promise(() => {}))
+
+  const shuttingDown = Promise.all(disposers.splice(0).reverse().map(fn => fn()))
+  // Wait well past the 40ms business drain timeout: state.lock MUST STILL BE HELD because
+  // `settleSubmittedWrites` (writing / retiring / sweeping / noteOps) is outside the timeout race!
+  await new Promise(resolve => setTimeout(resolve, 110))
+  assert.ok(warnings.some(args => String(args[0]).includes('timed out')), 'business drain timed out after 40ms')
+  assert.equal(fs.existsSync(lockPath), true, 'state.lock must remain held while submitted store writes/retirements are still in flight')
+
+  releaseRetire()
+  await Promise.all([retiringRun, shuttingDown])
+  assert.equal(fs.existsSync(lockPath), false, 'state.lock releases only after submitted writes settle')
 })

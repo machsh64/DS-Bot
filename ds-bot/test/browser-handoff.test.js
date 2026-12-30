@@ -149,7 +149,13 @@ test('only a handoff raised in the Bot\'s own chat keeps its call and drops the 
 
   const raised = { by: 'bot', reason: 'login', note: 'Sign in', callId: 'call-1' }
   // The part that raised it rides along, so its answer can come back to that part.
-  assert.deepEqual(handoffHold(rt, 'b2', { ...raised, sessionId: 'b2' }), { ...raised, sessionId: 'b2' })
+  // It has an id of its own, as its call id may be on a later call too, and tells its call.
+  rt.callSeq = (sessionId, callId) => (sessionId === 'b2' && callId === 'call-1' ? 9 : undefined)
+  rt.callTime = (sessionId, callId) => (sessionId === 'b2' && callId === 'call-1' ? 2000 : undefined)
+  const { id, ...own } = handoffHold(rt, 'b2', { ...raised, sessionId: 'b2' })
+  assert.match(id, /^[0-9a-f-]{36}$/)
+  assert.deepEqual(own, { ...raised, callSeq: 9, callTime: 2000, sessionId: 'b2' })
+  assert.notEqual(handoffHold(rt, 'b2', { ...raised, sessionId: 'b2' }).id, id)
   // A group turn runs in another Session: no card there, so no call to answer.
   assert.deepEqual(handoffHold(rt, 'b2', { ...raised, sessionId: 'room-session' }), { by: 'bot', reason: 'login', note: 'Sign in' })
   // Another Bot's chat is no more its own.
@@ -221,11 +227,12 @@ test('browser-takeover keeps the handoff it takes over, and starts a plain takeo
   t.after(stop)
   await rt.load()
 
-  rt.browserChannel.setHold('b2', { ...BOT_HOLD, sessionId: 'b2' })
+  const place = { id: 'hold-1', callSeq: 9, callTime: 2000 }
+  rt.browserChannel.setHold('b2', { ...BOT_HOLD, ...place, sessionId: 'b2' })
   const originalAt = rt.browserChannel.holdOf('b2').at
   assert.equal(typeof originalAt, 'number')
   assert.equal((await call('browser-takeover', { botId: 'b2' })).value, true)
-  assert.deepEqual(rt.browserChannel.holdOf('b2'), { by: 'user', reason: 'login', note: 'Sign in to the shop.', callId: 'call-1', at: originalAt, sessionId: 'b2' })
+  assert.deepEqual(rt.browserChannel.holdOf('b2'), { by: 'user', reason: 'login', note: 'Sign in to the shop.', callId: 'call-1', ...place, at: originalAt, sessionId: 'b2' })
 
   rt.browserChannel.setHold('b2', { by: 'bot', reason: 'other', note: '' })
   await call('browser-takeover', { botId: 'b2' })
@@ -303,14 +310,20 @@ test('browser-give-back refuses a stale call, an unknown outcome, and an unknown
   await rt.load()
 
   rt.browserChannel.setHold('b2', { ...BOT_HOLD, callId: 'call-2' })
-  const heldAt = rt.browserChannel.holdOf('b2').at
   const stale = await call('browser-give-back', { botId: 'b2', callId: 'call-1', outcome: 'done' })
   assert.equal(stale.ok, false)
   assert.equal(stale.error.code, 'bot/stale')
+  // Another handoff with the same call id came in the meantime.
+  rt.browserChannel.setHold('b2', { ...BOT_HOLD, callId: 'call-2', id: 'hold-2' })
+  const other = await call('browser-give-back', { botId: 'b2', callId: 'call-2', holdId: 'hold-1', outcome: 'done' })
+  assert.equal(other.error.code, 'bot/stale')
+  assert.equal(rt.browserChannel.holdOf('b2').id, 'hold-2')
+  rt.browserChannel.setHold('b2', { ...BOT_HOLD, callId: 'call-2' })
   const invalid = await call('browser-give-back', { botId: 'b2', callId: 'call-2', outcome: 'maybe' })
   assert.equal(invalid.ok, false)
   assert.equal(invalid.error.code, 'bot/invalid')
   assert.equal((await call('browser-give-back', { botId: 'nobody' })).error.code, 'bot/not-found')
+  const heldAt = rt.browserChannel.holdOf('b2').at
   assert.deepEqual(rt.browserChannel.holdOf('b2'), { ...BOT_HOLD, callId: 'call-2', at: heldAt })
   assert.equal(sent.length, 0)
 })
@@ -404,7 +417,7 @@ test('browser handoff preserves PTC rootCallId only on card-allowed holds and ca
 
   // Own chat allows a handoff card: handoffHold keeps callId, rootCallId, and sessionId.
   const ownHold = handoffHold(rt, 'b2', ptcHold)
-  assert.deepEqual(ownHold, ptcHold)
+  assert.deepEqual(ownHold, { ...ptcHold, id: ownHold.id })
 
   // Group chat and background task turns have no handoff card: handoffHold strips
   // callId, sessionId, AND rootCallId.

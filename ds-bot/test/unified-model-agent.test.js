@@ -82,7 +82,7 @@ const sandbox = {
     const payload = fetchResponses[key] ?? { detected: [], profiles: [], custom: [] }
     return { ok: true, status: 200, text: async () => JSON.stringify(payload), json: async () => payload }
   },
-  setTimeout, clearTimeout, btoa, unescape, encodeURIComponent,
+  setTimeout, clearTimeout, btoa, TextEncoder, encodeURIComponent,
 }
 
 const bundle = await build({

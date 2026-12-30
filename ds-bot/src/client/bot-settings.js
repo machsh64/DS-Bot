@@ -1,6 +1,6 @@
 import { createElement as h, Fragment, useCallback, useEffect, useRef, useState } from 'react'
-import { paintCss } from './inks.js'
-import { CHARACTERS, PICKER_SHAPES, CHARACTER_COLORS, SHAPES, hasShape, shapeOf, bodyOf, maskBox, holes, nextMarkSerial } from './characters.js'
+import { paintCss } from '../shared/inks.js'
+import { CHARACTERS, PICKER_SHAPES, CHARACTER_COLORS, SHAPES, hasShape, shapeOf, bodyOf, maskBox, holes, nextMarkSerial } from '../shared/characters.js'
 import { isMainOf } from './sources.js'
 import { PencilIcon, ChevronRightIcon } from './icons.js'
 import { lookOf, BotMark } from './mark.js'
@@ -9,7 +9,7 @@ import { AgentPresetMenu, useAgentPresets } from './agent-preset-menu.js'
 import { presetHint, presetState, presetUpdate } from './agent-preset.js'
 import { CodeModeMenu, codeModeHint } from './code-mode-menu.js'
 import { EngineSwitchConfirm } from './agent-cards.js'
-import { botEngineOf } from './agent-routes.js'
+import { botEngineOf } from '../shared/agent-routes.js'
 import { engineSwitchPatch } from './bot-draft.js'
 import { Collapse } from './ui/popover.js'
 import { WorkingFolders } from './folder-menu.js'
@@ -21,6 +21,7 @@ import { useMemoryCount } from './memory-panel.js'
 import { SPRING_SHAPE, SPRING_TAP, spring, useGlide, useLinger } from './motion.js'
 import { ChatBackgroundSection } from './appearance-page.js'
 import { t } from './i18n.js'
+import { WorkMode } from './work-mode.js'
 import { ESCAPE_PRIORITY, useEscape } from './overlay-hooks.js'
 import { Dialog } from './ui/dialog.js'
 import { ApprovalSettings } from './approval-settings.js'
@@ -72,7 +73,7 @@ export function RunModeCard({ bot, roster, actions, run, Card: CardBox = Card, d
   }
   const open = staged !== null
   const modelMenu = h(ModelMenu, {
-    bot, roster, actions, run, disabled: disabled || confirming, allowEngineSwitch: true,
+    bot, roster, actions, run, disabled: disabled || confirming, allowEngineSwitch: bot.workMode !== 'router',
     onStageEngineSwitch: next => { if (!confirming) setStaged(next ?? null) },
   })
   return h(CardBox, { title: t('Model') },
@@ -266,6 +267,8 @@ export function BotSettingsForm({ bot, roster, actions, run, drawer = false }) {
       h(Row, { label: t('Name') }, h(InlineText, { label: t('Name'), value: bot.name, placeholder: 'Bob', required: true, maxLength: 40, disabled: readOnly, onSave: name => save({ name }) })),
       h(Row, { label: t('Label') }, h(InlineText, { label: t('Label'), value: bot.role, placeholder: t('Research, admin…'), maxLength: 24, disabled: readOnly, onSave: role => save({ role }) }))),
     h(RunModeCard, { bot, roster, actions, run, Card, disabled: readOnly, hint: modelNote, drawer }),
+    !botEngineOf(bot) ? h(Card, { title: t('Work mode') },
+      h(WorkMode, { key: `${bot.id}:${bot.workMode}`, existing: true, mode: bot.workMode, model: bot.workerModel, actions, roster, disabled: readOnly, change: save })) : null,
     !botEngineOf(bot) ? h(Card, { title: t('Agent preset') },
       h('div', { className: 'bt-set-row bt-bs-row' },
         h('span', { className: 'bt-set-copy' },
@@ -279,7 +282,7 @@ export function BotSettingsForm({ bot, roster, actions, run, drawer = false }) {
           value: bot.agentPreset, presets, dsBotDefault, error: presetError, onRefresh: refreshPresets,
           disabled: readOnly || savingPreset, onPick: savePreset,
         }))) : null,
-    !botEngineOf(bot) ? h(Card, { title: t('Code mode') },
+    !botEngineOf(bot) && roster?.codeModeAvailable !== false ? h(Card, { title: t('Code mode') },
       h('div', { className: 'bt-set-row bt-bs-row' },
         h('span', { className: 'bt-set-copy' },
           h('span', { className: 'bt-bs-label' }, t('Code mode')),
@@ -311,11 +314,20 @@ export function BotSettingsForm({ bot, roster, actions, run, drawer = false }) {
       })),
     h(Card, { title: t('Instructions') },
       h(Row, { label: t('What this Bot does'), stack: true },
-        h(InlineText, { label: t('Instructions'), value: bot.instructions, multiline: true, disabled: readOnly, placeholder: t('What this Bot is responsible for…'), onSave: instructions => save({ instructions }) }))),
+        h(InlineText, { label: t('Instructions'), value: bot.instructions, multiline: true, disabled: readOnly, placeholder: t('What this Bot is for…'), onSave: instructions => save({ instructions }) }))),
     h(BotCapabilitiesCard, { bot, roster, actions, run, Card, disabled: readOnly }),
     h(BotComputerCard, { bot, roster, actions, run, Card, Row, disabled: readOnly }),
     roster.memory === false ? null : h(MemoryCard, { bot, actions }),
     h(BotSchedules, { bot, roster, actions }),
+    h(Card, null,
+      h(SwitchRow, {
+        label: t('Finds its own work'),
+        on: bot.duty?.on === true,
+        disabled: readOnly,
+        onChange: on => save({ duty: { on } }),
+      }),
+      bot.duty?.on === true ? h(Row, { label: t('What it takes care of'), stack: true },
+        h(InlineText, { label: t('What it takes care of'), value: bot.duty.text, multiline: true, disabled: readOnly, placeholder: t('What should it take care of? Leave this empty and it asks you.'), onSave: text => save({ duty: { text } }) })) : null),
     h(Card, null,
       onlyMain
         ? h('div', { className: 'bt-set-row bt-bs-row' },

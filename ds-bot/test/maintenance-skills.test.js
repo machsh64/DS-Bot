@@ -229,7 +229,7 @@ test('bundled skills follow progressive disclosure, line budgets, valid referenc
     '$DSH_SECRET_',
     'approved: false',
     'Settings → Tools → Capabilities',
-    'Settings → Connect → Connectors',
+    'Settings → Extensions → Connectors',
     'Settings → Models → Local agents',
     'Always',
     'Catalog',

@@ -1,3 +1,4 @@
+import { MAP_SCHEME, createMapLoader } from "./map-source.js";
 import { mapWorkerSource } from "./map-worker.generated.js";
 let workerUrl;
 async function loadMapLibre() {
@@ -7,6 +8,7 @@ async function loadMapLibre() {
     workerUrl ??= URL.createObjectURL(new Blob([mapWorkerSource], { type: "text/javascript" }));
     lib.setWorkerUrl(workerUrl);
   }
+  lib.addProtocol?.(MAP_SCHEME, createMapLoader(lib.AJAXError));
   return lib;
 }
 export {

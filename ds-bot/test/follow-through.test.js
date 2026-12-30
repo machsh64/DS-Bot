@@ -8,7 +8,7 @@ import { setTimeout as realDelay } from 'node:timers/promises'
 import { createRuntime } from '../index.js'
 import { openCoordinationDb } from '../src/host/coordination-db.js'
 import { fakeContext } from './fake-ctx.js'
-import { stripWrittenCalls, writesToolCall } from '../src/host/turns.js'
+import { cutOffText, cutOffTextFor, stripWrittenCalls, writesToolCall } from '../src/host/turns.js'
 
 // Chief in its own chat 'a'; Writer, the admin of group 'r1', speaks there from 'gb'.
 const seed = () => ({
@@ -170,7 +170,7 @@ async function openRoomTurn(t, host) {
 
 // Chief asks Writer for the plan; Writer's turn takes it up and the work waits in coordDb.
 const askWriter = async (host) => {
-  await host.tool('delegate_work', { to: 'Writer', goal: 'Draft the plan' }, 'a')
+  await host.tool('delegate_work', { to: 'Writer', goal: 'Draft the plan', deliver_to: 'me' }, 'a')
   await settle(() => host.agentOf('b').calls.length >= 1)
   const request = host.agentOf('b').calls[0]
   run(host, 'b', 1, request)
@@ -213,7 +213,7 @@ test('a group room_work cut off mid-tool by a restart pauses as needs_verificati
 test('a request cut off before execution resumes under the same work on restart with zero inflight.json', async (t) => {
   const home = freshHome(t)
   const first = await start(home)
-  await first.tool('delegate_work', { to: 'Writer', goal: 'Draft the plan' }, 'a')
+  await first.tool('delegate_work', { to: 'Writer', goal: 'Draft the plan', deliver_to: 'me' }, 'a')
   await settle(() => first.agentOf('b').calls.length === 1)
   const workId = first.agentOf('b').calls[0].source.coordWorkId
   assert.equal(existsSync(join(home, 'inflight.json')), false, 'v2 writes zero inflight.json')
@@ -396,6 +396,25 @@ test('a watched turn cut off without text tells the asker instead of finishing s
   assert.match(cutOff[0].text, /before it wrote anything \(gateway\/step-5\)/)
 })
 
+// #3685 review: the whole chain decides the numbers, not only the formatter. A stream that never
+// reports its final usage leaves `outputTokens: 0`, and `null` becomes 0 through Number(); both
+// must keep the plain sentence rather than claim "0 of <cap>".
+test('a cut-off turn whose usage reads 0 or null keeps the plain sentence (#3685)', async (t) => {
+  for (const usage of [{ outputTokens: 0 }, { outputTokens: null }]) {
+    const home = freshHome(t)
+    const host = await start(home)
+    await askWriter(host)
+    host.agentOf('b').session.requestHeader = () => ({ config: { provider: 'gateway', model: 'step-5', maxTokens: 6553 } })
+    host.emit('b', 'assistant/message', { message: { content: [{ type: 'text', text: 'Half.' }] }, usage })
+    host.emit('b', 'turn/end', { turn: 1, reason: { kind: 'max-tokens' } })
+    await settle(() => host.agentOf('a').calls.length === 1)
+    const reply = text(host.agentOf('a').calls[0])
+    assert.match(reply, /Half\./)
+    assert.match(reply, /\[cut off at the model's output limit; the answer is not complete\]$/, JSON.stringify(usage))
+    assert.doesNotMatch(reply, /0 of/)
+  }
+})
+
 test('a watched turn cut off after writing text is passed on marked unfinished', async (t) => {
   const home = freshHome(t)
   const host = await start(home)
@@ -406,6 +425,106 @@ test('a watched turn cut off after writing text is passed on marked unfinished',
   const reply = text(host.agentOf('a').calls[0])
   assert.match(reply, /The first half\./)
   assert.match(reply, /\[cut off at the model's output limit; the answer is not complete\]$/)
+})
+
+// #3682/#3685: the numbers tell a cap set too low from an answer that is simply long. They are
+// optional and must be positive: a stream that never reports its final usage leaves 0 (or null
+// through Number()), and "0 of 6553" would mislead more than no number at all.
+// #3685 review: a cut-off step that reports no usage must not inherit the previous step's
+// count. Only the step that hit the limit can name its own output tokens; otherwise the
+// plain sentence stands (and a later step's real usage replaces an earlier step's).
+test('a multi-step cut-off does not report an earlier step usage (#3685 review)', async (t) => {
+  const home = freshHome(t)
+  const host = await start(home)
+  await askWriter(host)
+  host.agentOf('b').session.requestHeader = () => ({ config: { provider: 'gateway', model: 'step-5', maxTokens: 6553 } })
+  host.emit('b', 'assistant/message', {
+    message: { content: [{ type: 'text', text: 'Checking the file.' }, { type: 'tool-call', id: 'call-1', name: 'read', arguments: '{}' }] },
+    usage: { inputTokens: 2000, outputTokens: 85 },
+  })
+  host.emit('b', 'assistant/message', { message: { content: [{ type: 'text', text: 'Half.' }] } })
+  host.emit('b', 'turn/end', { turn: 1, reason: { kind: 'max-tokens' } })
+  await settle(() => host.agentOf('a').calls.length === 1)
+  const reply = text(host.agentOf('a').calls[0])
+  assert.match(reply, /Half\./)
+  assert.match(reply, /\[cut off at the model's output limit; the answer is not complete\]$/)
+  assert.doesNotMatch(reply, /85 of/)
+})
+
+test('a multi-step cut-off names the final step usage when it reports one (#3685 review)', async (t) => {
+  const home = freshHome(t)
+  const host = await start(home)
+  await askWriter(host)
+  host.agentOf('b').session.requestHeader = () => ({ config: { provider: 'gateway', model: 'step-5', maxTokens: 6553 } })
+  host.emit('b', 'assistant/message', {
+    message: { content: [{ type: 'text', text: 'Checking the file.' }, { type: 'tool-call', id: 'call-1', name: 'read', arguments: '{}' }] },
+    usage: { inputTokens: 2000, outputTokens: 85 },
+  })
+  host.emit('b', 'assistant/message', {
+    message: { content: [{ type: 'text', text: 'Half.' }] },
+    usage: { inputTokens: 3000, outputTokens: 6012 },
+  })
+  host.emit('b', 'turn/end', { turn: 1, reason: { kind: 'max-tokens' } })
+  await settle(() => host.agentOf('a').calls.length === 1)
+  const reply = text(host.agentOf('a').calls[0])
+  assert.match(reply, /6012 of 6553 output tokens/)
+  assert.doesNotMatch(reply, /85 of/)
+})
+
+test('a new step clears the previous step usage before the turn ends (#3685 review)', async (t) => {
+  const home = freshHome(t)
+  const host = await start(home)
+  await askWriter(host)
+  host.agentOf('b').session.requestHeader = () => ({ config: { provider: 'gateway', model: 'step-5', maxTokens: 6553 } })
+  host.emit('b', 'assistant/message', {
+    message: { content: [{ type: 'text', text: 'Checking the file.' }, { type: 'tool-call', id: 'call-1', name: 'read', arguments: '{}' }] },
+    usage: { inputTokens: 2000, outputTokens: 85 },
+  })
+  host.emit('b', 'step/start', { turn: 1, step: 2 })
+  host.emit('b', 'turn/end', { turn: 1, reason: { kind: 'max-tokens' } })
+  await settle(() => host.agentOf('a').calls.length === 1)
+  const reply = text(host.agentOf('a').calls[0])
+  assert.match(reply, /\[cut off at the model's output limit; the answer is not complete\]$/)
+  assert.doesNotMatch(reply, /85 of/)
+})
+
+test('a cut-off note carries the output tokens only when they are real (#3685)', () => {
+  const withNumbers = cutOffText('Half an answer.', { used: 6012, cap: 6553 })
+  assert.match(withNumbers, /Half an answer\./)
+  assert.match(withNumbers, /6012 of 6553 output tokens/)
+  assert.match(withNumbers, /the answer is not complete/)
+
+  for (const args of [
+    { used: 6012 },
+    { cap: 6553 },
+    { used: 0, cap: 6553 },
+    { used: null, cap: 6553 },
+    { used: Number.NaN, cap: 6553 },
+    { used: 6012, cap: 0 },
+    {},
+  ]) {
+    const plain = cutOffText('Half an answer.', args)
+    assert.equal(plain, "Half an answer.\n\n[cut off at the model's output limit; the answer is not complete]")
+    assert.doesNotMatch(plain, /undefined|NaN|0 of/)
+  }
+
+  // A turn cut off while still reasoning keeps its numbers too: that is what separates "the
+  // budget went to thinking" from "an empty response".
+  const emptyWithNumbers = cutOffText('', { used: 6012, cap: 6553 })
+  assert.match(emptyWithNumbers, /6012 of 6553 output tokens before it wrote anything/)
+  assert.equal(cutOffText('', { used: 0, cap: 6553 }), "[cut off at the model's output limit before it wrote anything]")
+  assert.equal(cutOffText(''), "[cut off at the model's output limit before it wrote anything]")
+
+  // The branch where earlier steps showed their text and this one wrote none keeps the numbers:
+  // it marks the cut-off without claiming the turn wrote nothing at all.
+  assert.match(
+    cutOffTextFor('', true, { used: 6012, cap: 6553 }),
+    /6012 of 6553 output tokens; the answer is not complete/,
+  )
+  assert.equal(cutOffTextFor('', true, { used: 0, cap: 6553 }), "[cut off at the model's output limit; the answer is not complete]")
+  assert.equal(cutOffTextFor('', true), "[cut off at the model's output limit; the answer is not complete]")
+  // A turn that wrote nothing at all still gets the "before it wrote anything" line.
+  assert.equal(cutOffTextFor('', false, { used: 6012, cap: 6553 }), cutOffText('', { used: 6012, cap: 6553 }))
 })
 
 test('the answer that goes up keeps what came back for the work in answerText', async (t) => {
@@ -486,8 +605,8 @@ test('a turn DSH stops as it shuts down (disposed) stays running for recovery; o
   const home = freshHome(t, state)
   const host = await start(home)
 
-  await host.tool('delegate_work', { to: 'Writer', goal: 'Work disposed' }, 'a')
-  await host.tool('delegate_work', { to: 'Reviewer', goal: 'Work user-stopped' }, 'a')
+  await host.tool('delegate_work', { to: 'Writer', goal: 'Work disposed', deliver_to: 'me' }, 'a')
+  await host.tool('delegate_work', { to: 'Reviewer', goal: 'Work user-stopped', deliver_to: 'me' }, 'a')
   await settle(() => host.agentOf('b').calls.length === 1 && host.agentOf('c').calls.length === 1)
   const reqB = host.agentOf('b').calls[0]
   const reqC = host.agentOf('c').calls[0]
@@ -573,7 +692,7 @@ test('a delivery whose dispatch fails transiently stays queued in SQLite via D2 
       return { agent: fallback(sid) }
     },
   })
-  await first.tool('delegate_work', { to: 'Writer', goal: 'Draft the plan' }, 'a')
+  await first.tool('delegate_work', { to: 'Writer', goal: 'Draft the plan', deliver_to: 'me' }, 'a')
   // Dispatch failed before DSH accepted it -> D2 sees not_found in b's log -> coordDb requeues work instead of dropping it!
   const works = first.rt.coordDb.listWorks({ botId: 'b', kind: 'task', activeOnly: true })
   assert.equal(works.length, 1)
@@ -673,7 +792,7 @@ test('a child request kept for retry keeps its parent work waiting, and the resu
   })
   first.rt.openWork('x1', { from: 'a', to: 'b', toSession: 'b' })
   run(first, 'b', 1, { content: [{ type: 'text', text: '[Message from Chief]\nDraft the plan' }], source: { kind: 'bot', form: 'relay', role: 'request', exchangeId: 'x1', senderName: 'Chief', senderSessionId: 'a' } })
-  await first.tool('delegate_work', { to: 'Reviewer', goal: 'Check the numbers' }, 'b')
+  await first.tool('delegate_work', { to: 'Reviewer', goal: 'Check the numbers', deliver_to: 'me' }, 'b')
   first.emit('b', 'assistant/message', { message: { content: [{ type: 'text', text: 'Reviewer is on the numbers.' }] } })
   first.emit('b', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
 

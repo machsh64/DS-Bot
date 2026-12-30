@@ -10,7 +10,7 @@ import { Agent, createServer, request as httpRequest } from 'node:http'
 import { connect as netConnect, isIP } from 'node:net'
 import { connect as tlsConnect } from 'node:tls'
 import { promisify } from 'node:util'
-import { isMetadataBrowserHost } from '../browser.js'
+import { isMetadataBrowserHost } from './url-safety.js'
 
 const execFileAsync = promisify(execFile)
 
@@ -198,8 +198,14 @@ function parseUpstreamProxyUrl(raw) {
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
     return { kind: 'error', reason: 'Invalid upstream proxy port' }
   }
-  const username = parsed.username ? decodeURIComponent(parsed.username) : ''
-  const password = parsed.password ? decodeURIComponent(parsed.password) : ''
+  let username = ''
+  let password = ''
+  try {
+    username = parsed.username ? decodeURIComponent(parsed.username) : ''
+    password = parsed.password ? decodeURIComponent(parsed.password) : ''
+  } catch {
+    return { kind: 'error', reason: 'Invalid upstream proxy credentials' }
+  }
   const kind = parsed.protocol.slice(0, -1)
   return {
     kind,
@@ -458,7 +464,6 @@ function connectVerifiedTarget({
     const cancelledNow = () => Boolean(
       isCancelled?.()
       || cancelSource?.destroyed
-      || cancelSource?.aborted
       || cancelSource?.socket?.destroyed,
     )
     if (cancelledNow()) {
@@ -500,7 +505,6 @@ function connectVerifiedTarget({
       clearStagger()
       clearDeadline()
       untrack()
-      cancelSource?.off?.('aborted', onCancel)
       cancelSource?.off?.('close', onCancel)
     }
     const onCancel = () => {
@@ -511,7 +515,6 @@ function connectVerifiedTarget({
       reject(Object.assign(new Error('Connection cancelled.'), { status: 502 }))
     }
     untrack = trackInflight(onCancel)
-    cancelSource?.once?.('aborted', onCancel)
     cancelSource?.once?.('close', onCancel)
 
     if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
@@ -750,7 +753,6 @@ function openUpstreamConnectTunnel({
     const cancelledNow = () => Boolean(
       isCancelled?.()
       || cancelSource?.destroyed
-      || cancelSource?.aborted
       || cancelSource?.socket?.destroyed,
     )
     if (cancelledNow()) {
@@ -792,12 +794,10 @@ function openUpstreamConnectTunnel({
     const untrack = trackInflight(cancel)
     const onCancel = () => cancel()
     cancelSource?.once?.('close', onCancel)
-    cancelSource?.once?.('aborted', onCancel)
     const finish = () => {
       clearDeadline()
       untrack()
       cancelSource?.off?.('close', onCancel)
-      cancelSource?.off?.('aborted', onCancel)
     }
     if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
       timeoutTimer = setTimeout(() => {
@@ -868,7 +868,6 @@ async function openUpstreamTlsConnectTunnel({
   const cancelledNow = () => Boolean(
     isCancelled?.()
     || cancelSource?.destroyed
-    || cancelSource?.aborted
     || cancelSource?.socket?.destroyed,
   )
   if (cancelledNow()) {
@@ -902,7 +901,6 @@ async function openUpstreamTlsConnectTunnel({
     rawSocket.destroy()
   }
   const untrack = trackInflight(onCancel)
-  cancelSource?.once?.('aborted', onCancel)
   cancelSource?.once?.('close', onCancel)
   if (deadline !== null) {
     const left = deadline - Date.now()
@@ -981,7 +979,6 @@ async function openUpstreamTlsConnectTunnel({
   } finally {
     if (timeoutTimer !== null) clearTimeout(timeoutTimer)
     untrack()
-    cancelSource?.off?.('aborted', onCancel)
     cancelSource?.off?.('close', onCancel)
   }
 }
@@ -1003,7 +1000,6 @@ async function openUpstreamSocksTunnel({
   const cancelledNow = () => Boolean(
     isCancelled?.()
     || cancelSource?.destroyed
-    || cancelSource?.aborted
     || cancelSource?.socket?.destroyed,
   )
   if (cancelledNow()) {
@@ -1035,7 +1031,6 @@ async function openUpstreamSocksTunnel({
     socket.destroy()
   }
   const untrack = trackInflight(onCancel)
-  cancelSource?.once?.('aborted', onCancel)
   cancelSource?.once?.('close', onCancel)
   if (deadline !== null) {
     const left = deadline - Date.now()
@@ -1165,7 +1160,6 @@ async function openUpstreamSocksTunnel({
   } finally {
     if (timeoutTimer !== null) clearTimeout(timeoutTimer)
     untrack()
-    cancelSource?.off?.('aborted', onCancel)
     cancelSource?.off?.('close', onCancel)
   }
 }
@@ -1313,6 +1307,11 @@ export async function createBrowserGuardProxy({
   }
 
   const server = createServer(async (req, res) => {
+    let tunnel = null
+    let directSocket = null
+    let fallbackProxySocket = null
+    let requestAgent = null
+    try {
     const isRequestGone = () => closed
       || res.destroyed
       || req.socket?.destroyed === true
@@ -1358,7 +1357,6 @@ export async function createBrowserGuardProxy({
 
     const upstreamProxy = upstreamRoute.kind !== 'direct' ? upstreamRoute : null
     let pinnedUpstream = null
-    let tunnel = null
     let useAbsoluteUpstreamFallback = false
     if (upstreamProxy) {
       pinnedUpstream = await resolvePinnedBrowserTarget(upstreamProxy.host, dnsLookup)
@@ -1415,8 +1413,6 @@ export async function createBrowserGuardProxy({
     // Always use an isolated non-pooled Agent per request so every request opens a
     // dedicated socket to the verified IP without reusing globalAgent pools or
     // inheriting Node 24's `NODE_USE_ENV_PROXY` globalAgent proxy configuration.
-    let directSocket = null
-    let fallbackProxySocket = null
     if (!upstreamProxy) {
       if (isRequestGone()) return
       try {
@@ -1492,7 +1488,7 @@ export async function createBrowserGuardProxy({
       res.end()
       return
     }
-    const requestAgent = new Agent({ keepAlive: false })
+    requestAgent = new Agent({ keepAlive: false })
     if (tunnel) {
       requestAgent.createConnection = () => {
         if (tunnel.head?.length) tunnel.socket.unshift(tunnel.head)
@@ -1564,7 +1560,6 @@ export async function createBrowserGuardProxy({
       }
       res.writeHead(upstreamRes.statusCode ?? 502, upstreamRes.headers)
       upstreamRes.on('error', abortDownstream)
-      upstreamRes.on('aborted', abortDownstream)
       upstreamRes.on('close', () => {
         if (!upstreamRes.complete) abortDownstream()
       })
@@ -1590,7 +1585,8 @@ export async function createBrowserGuardProxy({
       }
       cleanup()
     })
-    req.on('aborted', () => {
+    req.once('close', () => {
+      if (req.complete) return
       activeUpstreamRes?.destroy()
       upstream.destroy()
       tunnel?.socket?.destroy()
@@ -1599,6 +1595,24 @@ export async function createBrowserGuardProxy({
       cleanup()
     })
     req.pipe(upstream)
+    } catch {
+      tunnel?.socket?.destroy()
+      directSocket?.destroy()
+      fallbackProxySocket?.destroy()
+      requestAgent?.destroy()
+      if (!closed && !res.destroyed) {
+        try {
+          if (!res.headersSent) {
+            res.writeHead(502, { connection: 'close' })
+            res.end()
+          } else if (!res.writableEnded) {
+            res.destroy()
+          }
+        } catch {
+          if (!res.destroyed) res.destroy()
+        }
+      }
+    }
   })
 
   server.on('connection', trackSocket)
@@ -1610,6 +1624,9 @@ export async function createBrowserGuardProxy({
   )
 
   server.on('connect', async (req, clientSocket, head) => {
+    let cleanupEarly = null
+    let tunnelEstablished = false
+    try {
     trackSocket(clientSocket)
     if (closed || clientSocket.destroyed || clientSocket.readableEnded) {
       clientSocket.destroy()
@@ -1650,6 +1667,7 @@ export async function createBrowserGuardProxy({
       clientSocket.off('close', cleanupEarlyConnect)
       earlyChunks.length = 0
     }
+    cleanupEarly = cleanupEarlyConnect
     function failConnect(payload) {
       cleanupEarlyConnect()
       endConnectWithError(clientSocket, payload)
@@ -1731,6 +1749,7 @@ export async function createBrowserGuardProxy({
         upstreamSocket.off('close', onUpstreamClose)
         if (!upstreamSocket.destroyed) upstreamSocket.destroy()
       })
+      tunnelEstablished = true
       clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n')
       if (upstreamHead?.length) clientSocket.write(upstreamHead)
       upstreamSocket.pipe(clientSocket)
@@ -1796,8 +1815,9 @@ export async function createBrowserGuardProxy({
           failConnect(`HTTP/1.1 ${line}\r\nConnection: close\r\n\r\n`)
           return
         }
+        let tunnel
         try {
-          const tunnel = await openTunnelForRoute({
+          tunnel = await openTunnelForRoute({
             route: upstreamProxy,
             pinnedUpstream,
             pinnedTarget: pinned,
@@ -1806,19 +1826,31 @@ export async function createBrowserGuardProxy({
             cancelSource: clientSocket,
             isCancelled: isClientGone,
           })
-          await bridgeConnectTunnel(tunnel.socket, tunnel.head)
         } catch (error) {
           if (!isClientGone()) {
             failConnect(`HTTP/1.1 ${connectErrorLine(error)}\r\nConnection: close\r\n\r\n`)
           } else {
             cleanupEarlyConnect()
           }
+          return
+        }
+        try {
+          await bridgeConnectTunnel(tunnel.socket, tunnel.head)
+        } catch (error) {
+          if (!tunnel.socket.destroyed) tunnel.socket.destroy()
+          if (!tunnelEstablished && !isClientGone()) {
+            failConnect(`HTTP/1.1 ${connectErrorLine(error)}\r\nConnection: close\r\n\r\n`)
+          } else {
+            cleanupEarlyConnect()
+            if (!clientSocket.destroyed) clientSocket.destroy()
+          }
         }
         return
       }
 
+      let upstreamSocket
       try {
-        const upstreamSocket = await connectVerifiedTarget({
+        upstreamSocket = await connectVerifiedTarget({
           addresses: pinned.addresses,
           port: target.port,
           fallbackDelayMs: connectFallbackDelayMs,
@@ -1829,16 +1861,41 @@ export async function createBrowserGuardProxy({
           cancelSource: clientSocket,
           isCancelled: isClientGone,
         })
-        await bridgeConnectTunnel(upstreamSocket, null)
       } catch (error) {
         if (!isClientGone()) {
           failConnect(`HTTP/1.1 ${connectErrorLine(error)}\r\nConnection: close\r\n\r\n`)
         } else {
           cleanupEarlyConnect()
         }
+        return
+      }
+      try {
+        await bridgeConnectTunnel(upstreamSocket, null)
+      } catch (error) {
+        if (!upstreamSocket.destroyed) upstreamSocket.destroy()
+        if (!tunnelEstablished && !isClientGone()) {
+          failConnect(`HTTP/1.1 ${connectErrorLine(error)}\r\nConnection: close\r\n\r\n`)
+        } else {
+          cleanupEarlyConnect()
+          if (!clientSocket.destroyed) clientSocket.destroy()
+        }
       }
     } finally {
       cleanupEarlyConnect()
+    }
+    } catch {
+      cleanupEarly?.()
+      if (!clientSocket.destroyed) {
+        if (!closed && !tunnelEstablished && clientSocket.writable && !clientSocket.writableEnded) {
+          try {
+            endConnectWithError(clientSocket, 'HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n')
+          } catch {
+            if (!clientSocket.destroyed) clientSocket.destroy()
+          }
+        } else {
+          clientSocket.destroy()
+        }
+      }
     }
   })
 

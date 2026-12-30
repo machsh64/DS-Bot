@@ -14,4 +14,4 @@ export const writeProfileBundles = () => {}
 // The real composeEntries applies each patch list by row id onto an empty entry
 // list; the doubles must keep that semantics so patches that restate rows
 // (search selector, goal presets) compose exactly like a launch.
-export const composeEntries = (entries) => applyEntryPatches([], structuredClone(entries.flat()), () => {})
+export const composeEntries = (entries) => applyEntryPatches([], structuredClone(entries.flat()), () => {}).data

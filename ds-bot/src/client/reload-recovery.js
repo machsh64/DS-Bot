@@ -3,6 +3,7 @@
 // never pull `react` across the `ds-bot/` package boundary when `ds-bot/node_modules` is absent.
 import { createElement as h, useEffect, useId, useRef, useState } from 'react'
 import { Dialog } from './ui/dialog.js'
+import { ESCAPE_PRIORITY } from './overlay-hooks.js'
 import { t } from './i18n.js'
 import { useLinger } from './motion.js'
 import { registerReloadConfirmHost, requestWindowReload } from './reload-action.js'
@@ -65,10 +66,11 @@ export function ReloadConfirmHost() {
     initialFocusRef: cancelRef,
     dialogRef,
     ariaLabelledBy: titleId,
-    escapePriority: 40,
+    ariaDescribedBy: descId,
+    escapePriority: ESCAPE_PRIORITY.ALERT,
     onClose: close,
     className: 'dsb-risk-dialog',
-    dataAttrs: { 'aria-describedby': descId, 'data-danger': '' },
+    dataAttrs: { 'data-danger': '' },
   },
   h('div', { className: 'dsb-risk-head' },
     h('span', { className: 'dsb-risk-ico', 'aria-hidden': true }, h(WarningIcon)),

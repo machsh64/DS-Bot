@@ -1,20 +1,19 @@
 import assert from 'node:assert/strict'
-import { execFileSync } from 'node:child_process'
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { createRequire } from 'node:module'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, join, resolve } from 'node:path'
+import { join, resolve } from 'node:path'
 import { test } from 'node:test'
+import * as acorn from 'acorn'
 import { apply } from '../index.js'
 import { INLINE_CHANNEL_ROUTES, PREFIX_CHANNEL_ROUTES } from '../src/host/channel.js'
 import { createChannelRegistry } from '../src/host/channel-registry.js'
+import { REMOTE_CORRUPT_SESSION_MESSAGE } from '../src/shared/session-corruption.js'
 import { fakeContext } from './fake-ctx.js'
 
 const PLUGIN_ROOT = resolve(import.meta.dirname, '..')
-// Ratchet baseline for remaining inline `switch (endpoint)` cases in `src/host/channel.js`
-// (#3140 Step 2: 212 original cases minus 3 `diagnostics` and 5 `telemetry` pilot routes).
-// This number may only move down as domains migrate onto `registerChannelRoutes`.
-const MAX_INLINE_CHANNEL_CASES = 204
+// Ratchet baseline for remaining inline `switch (endpoint)` cases in `src/host/channel.js`.
+// All non-prefix endpoints have migrated onto `registerChannelRoutes`.
+const MAX_INLINE_CHANNEL_CASES = 0
 
 const TEAM = {
   version: 1,
@@ -27,23 +26,22 @@ const TEAM = {
   questions: {},
 }
 
-function loadParsers() {
-  const candidates = [
-    process.env.DSH_HARNESS,
-    join(PLUGIN_ROOT, 'dev', 'harness'),
-    join(PLUGIN_ROOT, '..', 'deepseek-harness'),
-  ]
-  try {
-    const common = execFileSync('git', ['-C', PLUGIN_ROOT, 'rev-parse', '--path-format=absolute', '--git-common-dir'], { encoding: 'utf8' }).trim()
-    candidates.push(join(dirname(common), 'deepseek-harness'))
-  } catch {}
-  const harness = candidates.find(dir => dir && existsSync(join(dir, 'node_modules', 'acorn', 'package.json')))
-  if (!harness) throw new Error('Could not locate acorn in DSH_HARNESS or dev/harness; run `npm run harness` first')
-  const req = createRequire(join(harness, 'package.json'))
-  return { acorn: req('acorn'), walk: req('acorn-walk') }
+function walkSimple(node, visitors) {
+  if (!node || typeof node !== 'object') return
+  if (Array.isArray(node)) {
+    for (const item of node) walkSimple(item, visitors)
+    return
+  }
+  if (typeof node.type === 'string') {
+    for (const [key, value] of Object.entries(node)) {
+      if (key === 'loc' || key === 'start' || key === 'end') continue
+      if (value && typeof value === 'object') walkSimple(value, visitors)
+    }
+    visitors[node.type]?.(node)
+  }
 }
 
-const { acorn, walk } = loadParsers()
+const walk = { simple: walkSimple }
 
 function parseFile(relPath) {
   const source = readFileSync(join(PLUGIN_ROOT, relPath), 'utf8')
@@ -466,9 +464,9 @@ test('runtime rt.registerChannelRoutes enforces collisions, read-only policy, an
   const { ctx, rt, call } = openRuntime(home)
   t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) })
 
-  // Collisions against migrated, inline, and prefix routes all throw synchronously.
+  // Collisions against migrated and prefix routes all throw synchronously.
   assert.throws(() => rt.registerChannelRoutes('dup', { diagnostics: { handler: () => true } }), /already registered/)
-  assert.throws(() => rt.registerChannelRoutes('dup', { state: { handler: () => true } }), /inline channel\.js switch case/)
+  assert.throws(() => rt.registerChannelRoutes('dup', { state: { handler: () => true } }), /already registered/)
   assert.throws(() => rt.registerChannelRoutes('dup', { 'computer-stop': { handler: () => true } }), /prefix domain "computer"/)
 
   rt.registerChannelRoutes('sample-domain', {
@@ -491,5 +489,162 @@ test('runtime rt.registerChannelRoutes enforces collisions, read-only policy, an
   assert.deepEqual(await call('sample-write', { v: 4 }), {
     ok: false,
     error: { code: 'bot/read-only', message: 'Locked elsewhere', details: {} },
+  })
+})
+
+test('migrated channel routes enforce read-only policy, remote refusals, and channelFail error codes at runtime', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'dsb-registry-migrated-parity-'))
+  writeFileSync(join(home, 'state.json'), JSON.stringify(TEAM))
+  const { ctx, rt, call } = openRuntime(home)
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) })
+
+  // Non-bot/* error codes raised through channelFail propagate intact through registered routes.
+  assert.deepEqual(await call('room-todo', { roomId: 'missing-room', action: 'clear' }), {
+    ok: false,
+    error: { code: 'room/not-found', message: 'Unknown group chat', details: {} },
+  })
+
+  // Sensitive remote refusals keep exact legacy error codes and messages.
+  assert.deepEqual(await rt.channelCall('release-notes-claim', { version: '1.0.0' }, undefined, true), {
+    ok: false,
+    error: { code: 'bot/refused', message: 'Release notes can only be claimed on this computer', details: {} },
+  })
+  assert.deepEqual(await rt.channelCall('approval-answer', { id: 'req-1', choice: 'always' }, undefined, true), {
+    ok: false,
+    error: { code: 'bot/refused', message: 'Always allow is available on the computer', details: {} },
+  })
+  assert.deepEqual(await rt.channelCall('image', { parent: 'parent-session', id: 'img-1' }, undefined, true), {
+    ok: false,
+    error: { code: 'bot/refused', message: 'Session logs are read on the computer', details: {} },
+  })
+  const remotePrefs = await rt.channelCall('set-prefs', { appearance: { fontSize: 16 } }, undefined, true)
+  assert.equal(remotePrefs.ok, false)
+  assert.equal(remotePrefs.error.code, 'bot/refused')
+  assert.match(remotePrefs.error.message, /can only be changed on this computer/)
+
+  // Read-only window: migrated readOnly:true routes pass the read-only gate;
+  // mutating routes and `approval-answer` with choice === 'always' fail with bot/read-only.
+  rt.readOnly = () => 'The team is open elsewhere'
+
+  for (const ep of ['state', 'presets', 'efforts', 'thinking', 'providers', 'session-subagents', 'local-agents']) {
+    const res = await call(ep, {})
+    assert.notEqual(res.error?.code, 'bot/read-only', `${ep} should bypass the read-only gate`)
+  }
+
+  for (const ep of ['set-prefs', 'provider-save', 'provider-remove', 'room-todo', 'delete-room', 'release-notes-claim', 'im-add', 'local-agent-add']) {
+    assert.deepEqual(await call(ep, {}), {
+      ok: false,
+      error: { code: 'bot/read-only', message: 'The team is open elsewhere', details: {} },
+    }, `${ep} should be blocked in read-only mode`)
+  }
+
+  assert.deepEqual(await call('approval-answer', { id: 'req-1', choice: 'always' }), {
+    ok: false,
+    error: { code: 'bot/read-only', message: 'The team is open elsewhere', details: {} },
+  })
+})
+
+test('migrated set-prefs preserves pre-refresh modelRequests accounting across concurrent saves', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'dsb-registry-set-prefs-'))
+  writeFileSync(join(home, 'state.json'), JSON.stringify(TEAM))
+  const { ctx, rt, call } = openRuntime(home)
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) })
+
+  let releaseSlow
+  const slowStarted = new Promise((resolve) => {
+    const slowGate = new Promise(r => { releaseSlow = r })
+    rt.resolveModel = async (ref) => {
+      if (ref === 'p/slow') {
+        resolve()
+        await slowGate
+        return 'p/slow'
+      }
+      return ref
+    }
+  })
+
+  const first = call('set-prefs', { defaultBotModel: 'p/slow' })
+  await slowStarted
+
+  const second = await call('set-prefs', { defaultBotModel: 'p/fast' })
+  assert.equal(second.ok, true)
+  assert.equal(second.value.defaultBotModel, 'p/fast')
+
+  releaseSlow()
+  const firstRes = await first
+  assert.equal(firstRes.ok, true)
+  assert.equal(firstRes.value.defaultBotModel, 'p/fast')
+  assert.equal(rt.state.prefs.defaultBotModel, 'p/fast')
+})
+
+test('remote channelFailure errors short-circuit before corrupt-session remapping while uncaught corrupt errors still remap', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'dsb-registry-remote-channel-failure-'))
+  writeFileSync(join(home, 'state.json'), JSON.stringify({
+    ...TEAM,
+    rooms: {
+      r1: {
+        id: 'r1',
+        name: 'Bot session is corrupt',
+        named: true,
+        members: ['m1'],
+        admins: ['m1'],
+        createdAt: 1,
+        goal: { id: 'g1', status: 'drafting', brief: 'Investigate', createdAt: 1 },
+      },
+    },
+  }))
+  const { ctx, rt } = openRuntime(home)
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) })
+
+  // Real goal-control route whose room name contains "is corrupt": remote caller must
+  // receive the original bot/refused message rather than a bogus bot/session-corrupt remap.
+  const goalRes = await rt.channelCall('goal-control', { roomId: 'r1', goalId: 'g1', action: 'pause' }, undefined, true)
+  assert.deepEqual(goalRes, {
+    ok: false,
+    error: {
+      code: 'bot/refused',
+      message: 'The goal of "Bot session is corrupt" is drafting; pause needs it to be active.',
+      details: {},
+    },
+  })
+
+  // Structured channelFailure carrying details (e.g. unconfirmedSendFailure turnErrorCode)
+  // must preserve its code, message, and details even when the message matches corrupt regexes,
+  // while non-channelFailure corrupt-session exceptions still remap to REMOTE_CORRUPT_SESSION_MESSAGE.
+  rt.registerChannelRoutes('remote-corrupt-order-test', {
+    'test-channel-fail-corrupt-text': {
+      readOnly: true,
+      handler: () => {
+        throw Object.assign(new Error('Session log is corrupt before turn could save'), {
+          code: 'bot/error',
+          details: { turnErrorCode: 'SESSION_DATA_CORRUPT' },
+          channelFailure: true,
+        })
+      },
+    },
+    'test-uncaught-corrupt-error': {
+      readOnly: true,
+      handler: () => {
+        throw new Error('Session log is corrupt')
+      },
+    },
+  })
+
+  assert.deepEqual(await rt.channelCall('test-channel-fail-corrupt-text', {}, undefined, true), {
+    ok: false,
+    error: {
+      code: 'bot/error',
+      message: 'Session log is corrupt before turn could save',
+      details: { turnErrorCode: 'SESSION_DATA_CORRUPT' },
+    },
+  })
+
+  assert.deepEqual(await rt.channelCall('test-uncaught-corrupt-error', {}, undefined, true), {
+    ok: false,
+    error: {
+      code: 'bot/session-corrupt',
+      message: REMOTE_CORRUPT_SESSION_MESSAGE,
+      details: {},
+    },
   })
 })

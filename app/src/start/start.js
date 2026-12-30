@@ -350,11 +350,25 @@ function cardWords(el, name) {
   return [title?.textContent, lead?.textContent].filter(Boolean).join(' ')
 }
 
+const VIEW_FAILED_KEYS = {
+  timeout: { lead: 'card.viewFailed.lead', do: 'card.viewFailed.do' },
+  crashed: { lead: 'card.viewFailed.crashed.lead', do: 'card.viewFailed.crashed.do' },
+  oom: { lead: 'card.viewFailed.oom.lead', do: 'card.viewFailed.oom.do' },
+  load: { lead: 'card.viewFailed.load.lead', do: 'card.viewFailed.load.do' },
+}
+
 // ---- card contents ----
 function fillBlock(name) {
   const el = blockEl(name)
   if (!el || !s) return
   const vars = varsOf(s)
+  if (name === 'viewFailed') {
+    const keys = VIEW_FAILED_KEYS[s.failure?.cause] ?? VIEW_FAILED_KEYS.timeout
+    const leadEl = el.querySelector('.lead')
+    const doEl = el.querySelector('.do')
+    if (leadEl) leadEl.dataset.t = keys.lead
+    if (doEl) doEl.dataset.t = keys.do
+  }
   // A card with variants shows the parts of its own (data-why) only; the others stay empty, so
   // that a screen reader does not read them.
   for (const node of el.querySelectorAll('[data-why]')) {

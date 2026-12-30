@@ -85,12 +85,13 @@ function textOf(node) {
 const bot = { id: 'coder', name: 'Coder', role: 'Engineer', instructions: '' }
 const roster = { bots: [bot], byId: { coder: bot }, mainBotIds: [], mainBotId: null, rooms: [], roomsById: {}, exchangeTurns: {}, models: [], memory: false }
 
-test('CODE_MODE_OPTIONS lists Default, Off, Hybrid, Script, and Code only with descriptions', () => {
-  assert.deepEqual(Array.from(CODE_MODE_OPTIONS, option => option.id), [null, 'off', 'hybrid', 'script', 'code-only'])
-  assert.deepEqual(Array.from(CODE_MODE_OPTIONS, option => option.label), ['Default', 'Off', 'Hybrid', 'Script', 'Code only'])
-  assert.equal(codeModeHint(undefined), 'Follow the profile setting (off unless enabled).')
-  assert.equal(codeModeHint(null), 'Follow the profile setting (off unless enabled).')
-  assert.equal(codeModeHint('unknown'), 'Follow the profile setting (off unless enabled).')
+test('CODE_MODE_OPTIONS lists Default, Layered, Hybrid, Script, Code only, and Off with descriptions', () => {
+  assert.deepEqual(Array.from(CODE_MODE_OPTIONS, option => option.id), [null, 'layered', 'hybrid', 'script', 'code-only', 'off'])
+  assert.deepEqual(Array.from(CODE_MODE_OPTIONS, option => option.label), ['Default', 'Layered', 'Hybrid', 'Script', 'Code only', 'Off'])
+  assert.equal(codeModeHint(undefined), 'Follow the profile setting (Layered by default).')
+  assert.equal(codeModeHint(null), 'Follow the profile setting (Layered by default).')
+  assert.equal(codeModeHint('unknown'), 'Follow the profile setting (Layered by default).')
+  assert.equal(codeModeHint('layered'), 'Batch core tools in run_code; discover MCP on demand.')
   assert.equal(codeModeHint('off'), 'Call each tool directly.')
   assert.equal(codeModeHint('hybrid'), 'Direct tools plus run_code; MCP tools run inside scripts.')
   assert.equal(codeModeHint('script'), 'Orchestrate tools via run_code; interactive tools stay direct.')
@@ -113,14 +114,15 @@ test('CodeModeMenu renders the active option, opens into document.body, and call
     assert.match(String(portals[0].node.props.className), /bt-preset-menu/)
 
     const items = walk(portals[0].node).filter(node => node.props?.role === 'menuitemradio')
-    assert.equal(items.length, 5)
-    assert.deepEqual(items.map(item => item.props['aria-checked']), [false, false, true, false, false])
+    assert.equal(items.length, 6)
+    assert.deepEqual(items.map(item => item.props['aria-checked']), [false, false, true, false, false, false])
 
     // Re-picking the active option is a no-op; picking another option or Default emits the normalized value.
     items[2].props.onClick()
     items[3].props.onClick()
+    items[1].props.onClick()
     items[0].props.onClick()
-    assert.deepEqual(picked, ['script', null])
+    assert.deepEqual(picked, ['script', 'layered', null])
 
     // Unknown or missing values normalize to Default.
     portals.length = 0
@@ -156,14 +158,15 @@ test('BotSettingsForm renders Code mode for model Bots and omits it for local-ag
   assert.equal(localTree.some(node => node.type === CodeModeMenu), false)
 })
 
-test('cells.js marks wait_for_script as a Bot tool, leaves run_code native, and renders wait/status/kill states', () => {
+test('cells.js marks wait_for_script and tool_search as Bot tools, leaves run_code native, and renders their states', () => {
   assert.equal(isBotTool('wait_for_script'), true)
+  assert.equal(isBotTool('tool_search'), true)
   assert.equal(isBotTool('run_code'), false)
 
-  const renderWait = (args, { running = false, isError = false } = {}) => {
+  const render = (name, args, { running = false, isError = false } = {}) => {
     const root = running
-      ? { phase: 'start', name: 'wait_for_script', callId: 'c1', argsRaw: JSON.stringify(args), subCalls: [], turn: 0 }
-      : { kind: 'tool-result', name: 'wait_for_script', callId: 'c1', call: { name: 'wait_for_script', argsRaw: JSON.stringify(args) }, content: [{ type: 'text', text: '' }], isError, subCalls: [] }
+      ? { phase: 'start', name, callId: 'c1', argsRaw: JSON.stringify(args), subCalls: [], turn: 0 }
+      : { kind: 'tool-result', name, callId: 'c1', call: { name, argsRaw: JSON.stringify(args) }, content: [{ type: 'text', text: '' }], isError, subCalls: [] }
     const out = expand(ToolCell({
       node: { key: 'n1', data: { root }, location: { turn: { turn: 0 } } },
       sessionId: 'coder',
@@ -172,6 +175,7 @@ test('cells.js marks wait_for_script as a Bot tool, leaves run_code native, and 
     }))
     return textOf(out)
   }
+  const renderWait = (args, state) => render('wait_for_script', args, state)
 
   // Default / wait
   assert.equal(renderWait({}, { running: true }), 'Waiting for script…')
@@ -188,4 +192,9 @@ test('cells.js marks wait_for_script as a Bot tool, leaves run_code native, and 
   assert.equal(renderWait({ action: 'kill' }, { running: true }), 'Stopping script…')
   assert.equal(renderWait({ action: 'kill' }), 'Stopped script')
   assert.equal(renderWait({ action: 'kill' }, { isError: true }), "Couldn't stop script")
+
+  assert.equal(render('tool_search', { query: 'issues' }, { running: true }), 'Preparing tools')
+  assert.equal(render('tool_search', { query: 'issues' }), 'Searched tools: issues')
+  assert.equal(render('tool_search', { query: '', namespace: 'browser' }), 'Searched tools')
+  assert.equal(render('tool_search', { query: 'issues' }, { isError: true }), "Couldn't search tools")
 })

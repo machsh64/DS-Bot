@@ -6,6 +6,7 @@ import { clearClientErrors, clientErrors, clientFacts, extractProviderReason, fa
 import { dateLocale, t } from './i18n.js'
 import { SPRING_SHAPE } from './motion.js'
 import { reserveWindow } from './open-window.js'
+import { InfoLabel } from './info-label.js'
 
 export { ErrorToast } from './error-toast.js'
 
@@ -100,56 +101,55 @@ export function FeedbackPage({ actions, run, Section, Row }) {
   return [
     h(Section, { key: 'report', title: t('Report a problem') },
       h('div', { className: 'bt-set-row bt-set-paste bt-fb-what' },
-        h('label', { className: 'bt-set-copy', htmlFor: 'bt-fb-what' },
-          h('span', null, t('What happened?')),
-          h('span', { className: 'bt-set-hint' }, t('What you did, what you expected, and what happened instead. It goes into the issue.'))),
-        h('textarea', { id: 'bt-fb-what', className: 'bt-input bt-input-area', value: what, maxLength: WHAT_MAX, placeholder: t('For example: I asked Writer in the group chat and it showed an error.'), onChange: event => setWhat(event.target.value) })),
-      h(Row, { label: t('Diagnostics'), settingId: 'feedback-diagnostics', hint: t('Versions, system, models, and the latest errors. Saved keys, tokens, and your home folder are hidden.') },
+        h('textarea', { id: 'bt-fb-what', className: 'bt-input bt-input-area', value: what, maxLength: WHAT_MAX, 'aria-label': t('What happened?'), placeholder: t('What happened?'), onChange: event => setWhat(event.target.value) })),
+      h(Row, { label: h(InfoLabel, { label: t('Diagnostics'), info: t('Versions, system, models, and the latest errors. Saved keys, tokens, and your home folder are hidden.') }), settingId: 'feedback-diagnostics' },
         h('button', { type: 'button', className: 'bt-soft bt-soft-sm', onClick: () => setPreview(!preview), 'aria-expanded': preview }, preview ? t('Hide') : t('Show')),
-        h('button', { type: 'button', className: 'bt-soft bt-soft-sm', onClick: copyReport }, t('Copy'))),
-      preview ? h('div', { className: 'bt-set-row bt-fb-preview' }, h('pre', { tabIndex: 0, 'aria-label': t('Diagnostics') }, report?.markdown || t('Loading…'))) : null,
-      h(Row, { label: t('GitHub issue'), hint: t('Opens a new issue in the DS Bot repository with all of this filled in. Nothing is sent until you submit it there.') },
-        h('button', { type: 'button', className: 'bt-fb-primary', onClick: openIssue }, t('Report on GitHub')))),
+        h('button', { type: 'button', className: 'bt-soft bt-soft-sm', onClick: copyReport }, t('Copy')),
+        h('button', { type: 'button', className: 'bt-fb-primary', title: t('Nothing is sent until you submit it on GitHub.'), onClick: openIssue }, t('Report on GitHub'))),
+      preview ? h('div', { className: 'bt-set-row bt-fb-preview' }, h('pre', { tabIndex: 0, 'aria-label': t('Diagnostics') }, report?.markdown || t('Loading…'))) : null),
     note ? h('div', { key: 'note', className: 'bt-note bt-fb-note', role: 'status' },
       note,
       issueLink ? [' ', h('a', { key: 'link', href: issueLink, target: '_blank', rel: 'noopener noreferrer' }, t('Open the issue'))] : null) : null,
-    h(Section, { key: 'errors', title: report ? t('Recent errors · {count}', { count: total }) : t('Recent errors') },
-      shown.length === 0
-        ? h(Row, { label: t('No errors recorded.'), hint: t('Failed model calls and DS Bot problems show here, newest first.') })
-        : shown.map((entry, index) => h('div', { key: `${entry.time}-${index}`, className: 'bt-set-row bt-fb-entry', title: isAuthLikeFailure(entry.code, entry.status) ? (entry.code || undefined) : entry.text },
+    h(Section, {
+      key: 'errors',
+      title: report ? t('Recent errors · {count}', { count: total }) : t('Recent errors'),
+      settingId: 'feedback-error-log',
+      action: h('div', { className: 'bt-fb-actions' },
+        h('button', { type: 'button', className: 'bt-soft bt-soft-sm', onClick: downloadLog }, t('Download')),
+        h('button', { type: 'button', className: 'bt-soft bt-soft-sm', onClick: clearLog, disabled: !report || total === 0 }, t('Clear'))),
+    },
+      shown.map((entry, index) => h('div', { key: `${entry.time}-${index}`, className: 'bt-set-row bt-fb-entry', title: isAuthLikeFailure(entry.code, entry.status) ? (entry.code || undefined) : entry.text },
             h('span', { className: 'bt-fb-dot', 'data-level': entry.level, 'aria-hidden': true }),
             h('div', { className: 'bt-set-copy' },
               h('span', { className: 'bt-fb-text' }, entrySummary(entry)),
               h('span', { className: 'bt-set-hint' }, [whenText(entry.time), entry.bot, entry.where, t(SOURCES[entry.source] ?? 'DS Bot')].filter(Boolean).join(' · '))),
-            entry.code ? h('span', { className: 'bt-tag bt-fb-code' }, entry.status ? `${entry.code} ${entry.status}` : entry.code) : null)),
-      h(Row, { label: t('Error log'), settingId: 'feedback-error-log', hint: t('Kept on this computer across restarts, up to about 1 MB.') },
-        h('button', { type: 'button', className: 'bt-soft bt-soft-sm', onClick: downloadLog }, t('Download')),
-        h('button', { type: 'button', className: 'bt-soft bt-soft-sm', onClick: clearLog, disabled: !report || total === 0 }, t('Clear')))),
+            entry.code ? h('span', { className: 'bt-tag bt-fb-code' }, entry.status ? `${entry.code} ${entry.status}` : entry.code) : null))),
   ]
 }
 
 export const FEEDBACK_CSS = `
+.bt-fb-actions{display:inline-flex;align-items:center;gap:6px}
 .bt-fb-what{cursor:default}
 .bt-fb-what:hover,.bt-fb-entry:hover,.bt-fb-preview:hover{background:none}
 .bt-fb-what .bt-input-area{min-height:80px}
 .bt-fb-preview{cursor:default;padding:0}
 .bt-fb-preview pre{margin:0;width:100%;max-height:240px;overflow:auto;padding:10px 12px;box-sizing:border-box;font:11px/16px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;color:var(--bt-ink-2);white-space:pre-wrap;word-break:break-word;outline:none}
-.bt-fb-primary{height:28px;border-radius:999px;border:0;background:var(--bt-accent);color:var(--bt-accent-ink,#fff);padding:0 14px;font-size:12px;cursor:pointer;transition:filter .12s ease;flex:none;white-space:nowrap}
+.bt-fb-primary{height:28px;border-radius:999px;border:0;background:var(--bt-accent);color:var(--bt-accent-ink);padding:0 14px;font-size:12px;cursor:pointer;transition:filter .12s ease;flex:none;white-space:nowrap}
 .bt-fb-primary:hover{filter:brightness(1.08)}
 .bt-fb-primary:active{filter:brightness(.94)}
 .bt-fb-primary:disabled{opacity:.6;cursor:default;filter:none}
 .bt-fb-note{margin:-8px 4px 0}
 .bt-fb-entry{cursor:default;align-items:flex-start}
-.bt-fb-dot{flex:none;width:6px;height:6px;border-radius:50%;corner-shape:round;margin-top:6px;background:var(--bt-danger,#e02135)}
+.bt-fb-dot{flex:none;width:6px;height:6px;border-radius:50%;corner-shape:round;margin-top:6px;background:var(--bt-danger)}
 .bt-fb-dot[data-level=warn]{background:var(--bt-warn)}
 .bt-fb-text{overflow:hidden;text-overflow:ellipsis;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;word-break:break-word}
 .bt-fb-code{flex:none;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11px}
-.bt-event-error{color:var(--bt-danger,#e02135)}
-.bt-toast{position:fixed;left:50%;bottom:74px;z-index:var(--bt-z-toast);display:flex;align-items:center;gap:8px;max-width:min(560px,calc(100vw - 32px));padding:8px 8px 8px 14px;border-radius:12px;background:var(--bt-card,#fff);color:var(--bt-ink,#141414);border:1px solid var(--bt-line-2,rgba(0,0,0,.15));box-shadow:0 8px 28px rgba(0,0,0,.14);font-size:13px;line-height:18px;transform:translateX(-50%);animation:bt-toast-in ${SPRING_SHAPE.duration}ms ${SPRING_SHAPE.easing},bt-veil-in .2s ease-out}
+.bt-event-error{color:var(--bt-danger)}
+.bt-toast{position:fixed;left:50%;bottom:74px;z-index:var(--bt-z-toast);box-sizing:border-box;display:flex;align-items:center;gap:8px;max-width:min(560px,calc(100vw - 32px));padding:8px 8px 8px 14px;border-radius:12px;background:var(--bt-card);color:var(--bt-ink);border:1px solid var(--bt-line-2);box-shadow:0 8px 28px rgba(0,0,0,.14);font-size:13px;line-height:18px;transform:translateX(-50%);animation:bt-toast-in ${SPRING_SHAPE.duration}ms ${SPRING_SHAPE.easing},bt-veil-in .2s ease-out}
 .bt-toast{bottom:calc(74px + env(safe-area-inset-bottom,0px))}
 .bt-toast[data-leaving]{opacity:0;transform:translate(-50%,6px) scale(.98);filter:blur(3px);transition:opacity .18s ease-in,transform .18s ease-in,filter .18s ease-in}
-.bt-toast-text{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical}
-.bt-toast-text::before{content:'';display:inline-block;width:6px;height:6px;border-radius:50%;corner-shape:round;background:var(--bt-danger,#e02135);margin:0 8px 1px 0}
+.bt-toast-text{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;overflow-wrap:anywhere;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical}
+.bt-toast-text::before{content:'';display:inline-block;width:6px;height:6px;border-radius:50%;corner-shape:round;background:var(--bt-danger);margin:0 8px 1px 0}
 .bt-toast[data-tone=success] .bt-toast-text::before{background:var(--bt-green)}
 .bt-toast[data-tone=info] .bt-toast-text::before{background:var(--bt-accent)}
 .bt-toast[data-tone=warn] .bt-toast-text::before{background:var(--bt-warn)}

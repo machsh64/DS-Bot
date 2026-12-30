@@ -53,7 +53,7 @@ test('PR #3128 R34 P1-1: completed handoff takeover on superseded room part does
       }
     }
     return next()
-  }, true)
+  }, { prepend: true })
   t.after(() => { maintGo.resolve(); oldGo.resolve(); newGo.resolve(); offPre() })
 
   const maintenance = oldAgent.runMaintenance(() => { maintAt.resolve(); return maintGo.promise })

@@ -435,30 +435,20 @@ export function install(rt) {
 
   // Only each Bot's current part is read up front. An earlier part's file is
   // read when that part's history is asked for (parts.js's earlier page).
-  const originalLoad = rt.load?.bind(rt)
-  if (typeof originalLoad === 'function') {
-    let ready
-    rt.load = () => (ready ??= (async () => {
-      await originalLoad()
-      for (const botId of Object.keys(state.bots)) await readPart(botId, rt.chatOf(botId))
-    })())
-  }
+  const offLoad = rt.onLoad?.(async () => {
+    for (const botId of Object.keys(state.bots)) await readPart(botId, rt.chatOf(botId))
+  })
 
-  const originalRefresh = rt.refresh?.bind(rt)
-  if (typeof originalRefresh === 'function') {
-    rt.refresh = async () => {
-      const wasWriting = writes()
-      await originalRefresh()
-      // Taking over a team the other host closed makes this one the writer:
-      // re-read the loaded parts so a leftover 'answering' is recorded now.
-      if (wasWriting || !writes()) return
-      for (const [botId, byBot] of cards) {
-        const parts = Array.from(byBot.keys())
-        byBot.clear()
-        for (const partId of parts) await readPart(botId, partId)
-      }
+  const offRefresh = rt.onRefresh?.(async ({ tookOver } = {}) => {
+    // Taking over a team the other host closed makes this one the writer:
+    // re-read the loaded parts so a leftover 'answering' is recorded now.
+    if (!tookOver) return
+    for (const [botId, byBot] of cards) {
+      const parts = Array.from(byBot.keys())
+      byBot.clear()
+      for (const partId of parts) await readPart(botId, partId)
     }
-  }
+  })
 
   // The team view carries each Bot's current part only; earlier parts come with
   // their history pages.
@@ -506,6 +496,9 @@ export function install(rt) {
 
   // Plugin unload; queued deletes and their file writes have to finish.
   async function btwDispose() {
+    offLoad?.()
+    offRefresh?.()
+    offBotDelete?.()
     await deleting
     await writing
     cards.clear()
@@ -525,7 +518,7 @@ export function install(rt) {
   }
 
   // Channel can be installed without the roster (the thinking route test).
-  rt.onBotDelete?.(dropBot)
+  const offBotDelete = rt.onBotDelete?.(dropBot)
 
   Object.assign(rt, { btwDelete, btwDispose, btwView, btwPartCards: readPart, btwCachedParts: () => [...cards.values()].reduce((sum, map) => sum + map.size, 0) })
 }

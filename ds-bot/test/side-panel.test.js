@@ -3,7 +3,7 @@ import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { runInNewContext } from 'node:vm'
 import { build } from 'esbuild'
-import { drawerMenuKeys, panelHasStrip, stripMenuKeys } from '../src/client/side-model.js'
+import { drawerMenuKeys, stripMenuKeys } from '../src/client/side-model.js'
 
 // The `···` popover, bundled once and rendered with a minimal React stand-in;
 // the useState for `open` starts true so the items are on the tree.
@@ -76,30 +76,22 @@ const sideExports = (states) => {
 
 const chat = { id: 'c1', entries: [{ id: 'e1', status: 'done', question: 'q?', answer: 'a.', createdAt: 1, finishedAt: 2 }] }
 
-// The strip shows whenever the Bot has a browser tab or a side chat; side chats
-// need no browser bridge, so DSH Web gets them too.
-test('the strip shows with only side chats and no browser', () => {
-  assert.equal(panelHasStrip(false, 0, 1), true)
-  assert.equal(panelHasStrip(false, 0, 0), false)
-  assert.equal(panelHasStrip(true, 0, 0), false)
-  assert.equal(panelHasStrip(true, 1, 0), true)
-  assert.equal(panelHasStrip(true, 0, 2), true)
-  assert.equal(panelHasStrip(false, 0, 0, false, 1), true)
-  assert.equal(panelHasStrip(false, 0, 0, false, 0), false)
-})
-
-test('the strip `···` offers a browser tab only where the browser works', () => {
+test('the strip `+` offers a browser tab only where the browser works', () => {
   assert.deepEqual(stripMenuKeys({ canBrowse: true, canTerminal: true, canFiles: true }),
     ['new-tab', 'side', 'sep', 'terminal', 'files'])
   assert.deepEqual(stripMenuKeys({ canBrowse: false, canTerminal: false, canFiles: false }), ['side'])
   assert.deepEqual(stripMenuKeys({ canBrowse: false, canTerminal: true, canFiles: false }),
     ['side', 'sep', 'terminal'])
+  assert.deepEqual(stripMenuKeys({ canBrowse: false, canTerminal: true, canFiles: false, canStart: true }),
+    ['side', 'sep', 'terminal', 'start'])
+  assert.deepEqual(stripMenuKeys({ canBrowse: false, canWorker: true, canTerminal: false, canFiles: false }), ['side', 'worker'])
 })
 
 test('the details `···` hides when it would be empty', () => {
   assert.deepEqual(drawerMenuKeys({ bot: true, canBrowse: true, canTerminal: true, canFiles: true }),
     ['browser', 'side', 'sep', 'terminal', 'files'])
   assert.deepEqual(drawerMenuKeys({ bot: true, canBrowse: false, canTerminal: false, canFiles: false }), ['side'])
+  assert.deepEqual(drawerMenuKeys({ bot: true, canBrowse: false, canWorker: true, canTerminal: false, canFiles: false }), ['side', 'worker'])
   assert.deepEqual(drawerMenuKeys({ bot: false, room: true, canBrowse: false, canTerminal: true, canFiles: true }),
     ['terminal', 'files'])
   assert.deepEqual(drawerMenuKeys({ bot: false, room: true, canBrowse: false, canTerminal: false, canFiles: false }), [])

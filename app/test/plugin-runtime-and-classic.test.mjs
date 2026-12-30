@@ -50,7 +50,7 @@ const entryCode = `
   export { AppearancePage } from '../ds-bot/src/client/appearance-page.js'
   export { Switch } from '../ds-bot/src/client/bot-settings.js'
   export { allThemes } from '../ds-bot/src/client/themes.js'
-  export { SHAPES } from '../ds-bot/src/client/characters.js'
+  export { SHAPES } from '../ds-bot/src/shared/characters.js'
   export { CommandPalette } from '../ds-bot/src/client/palette.js'
   export { ContextMenu } from '../ds-bot/src/client/context-menu.js'
   export { FolderMenu } from '../ds-bot/src/client/folder-menu.js'

@@ -37,7 +37,7 @@ const TEAM = {
   questions: {},
 }
 
-async function createRealPtcRuntime(t, executionMode = 'per-call') {
+async function createRealPtcRuntime(t, executionMode = 'persistent-in-memory') {
   const [
     { PtcRuntime },
     { mountAgentLoopTestDependencies },
@@ -60,7 +60,11 @@ async function createRealPtcRuntime(t, executionMode = 'per-call') {
   await host.plugin(FsLocal)
   await host.plugin(SubprocessLocal)
   await host.plugin(SandboxLocal)
-  await host.plugin(SandboxPolicy, { defaultMode: 'workspace-write' })
+  // Use danger-full-access for the test NodePtcRuntime host so Linux CI/Colab
+  // containers without unprivileged bwrap userns or Landlock can still spawn the
+  // real worker; production script-schedules.js still forces read-only when
+  // ctx.sandboxPolicy is present.
+  await host.plugin(SandboxPolicy, { mode: 'danger-full-access' })
   await host.plugin(NodePtcRuntime, { executionMode, timeoutMs: 30000 })
   const runtime = host.get('ptcRuntime')
   assert.ok(runtime instanceof PtcRuntime, 'expected real @deepseek-ai/dsh-ptc-runtime-node instance')
@@ -197,14 +201,34 @@ test('interpretCheckResult maps empty/false to 0-token noop and strings/objects 
 
 for (const programFormat of ['repl', 'scoped-repl', undefined]) {
   test(`check scripts preserve results and errors with ${programFormat ?? 'no explicit format'} (#3807)`, async (t) => {
-    // The pinned runtime calls its REPL format "repl". Exercise both labels
-    // with the same real evaluator, and the legacy default with a function body.
-    const runtime = await createRealPtcRuntime(t, programFormat ? 'persistent-in-memory' : 'per-call')
-    const ptcRuntime = {
-      programFormat,
-      resolve: spec => runtime.resolve(spec),
-      run: spec => runtime.run(spec),
-    }
+    // DSH 0.4.0's NodePtcRuntime runs persistent-in-memory (scoped-repl). Exercise both
+    // REPL labels against the real runtime, and the legacy default (function-body) in an isolated VM context.
+    const { createContext, runInNewContext } = await import('node:vm')
+    const ptcRuntime = programFormat
+      ? (() => {
+        let runtimePromise
+        return {
+          programFormat,
+          resolve: spec => spec,
+          async run(spec) {
+            runtimePromise ??= createRealPtcRuntime(t, 'persistent-in-memory')
+            const runtime = await runtimePromise
+            return runtime.run(runtime.resolve(spec))
+          },
+        }
+      })()
+      : {
+        programFormat: undefined,
+        resolve: spec => spec,
+        async run(spec) {
+          try {
+            const value = await runInNewContext(`(async () => {\n${spec.program}\n})()`, createContext({}))
+            return { output: [], ...(value === undefined ? {} : { value }) }
+          } catch (error) {
+            return { output: [], error: { kind: 'exception', message: error?.message ?? String(error) } }
+          }
+        },
+      }
     const { call, sentMessages } = setupHost(t, { ptcRuntime })
     const check = async script => {
       const reply = await call('schedule-test', { target: 'm1', title: 'Check', script })
@@ -359,6 +383,8 @@ test('security: direct host module imports, privacy.js tools/execute fences, and
     { name: 'bash', description: 'run shell', parameters: {}, async execute() { return 'shell' } },
     { name: 'save_capability', description: 'save cap', parameters: {}, async execute() { return 'cap' } },
     { name: 'delete_section', description: 'delete a section', parameters: {}, async execute() { return 'gone' } },
+    { name: 'browser_exec', description: 'run browser script', parameters: {}, async execute() { return 'scripted' } },
+    { name: 'browser_resume', description: 'resume browser handoff', parameters: {}, async execute() { return 'resumed' } },
     { name: 'read', description: 'read file', parameters: {}, async execute() { return 'ok' } },
   ]
   const { home, call } = setupHost(t, { ptcRuntime, tools: fakeTools })
@@ -393,7 +419,7 @@ test('security: direct host module imports, privacy.js tools/execute fences, and
     assert.equal(secretProbe.value.result.outcome, 'error', `expected privacy.js to block: ${probe}`)
   }
 
-  // Runtime lockdown: aliased process, fetch, and Function constructor see undefined (no host read/network escape).
+  // Runtime lockdown: aliased process, fetch, and Function constructor see undefined or EvalError (no host read/network escape).
   const runtimeEscape = await call('schedule-test', {
     target: 'm1',
     title: 'Runtime lockdown probe',
@@ -401,18 +427,22 @@ test('security: direct host module imports, privacy.js tools/execute fences, and
       const p = process;
       const f = fetch;
       const g = globalThis;
-      const fromCtor = (() => {}).constructor("return typeof globalThis.process")();
+      let fromCtor;
+      try {
+        fromCtor = (() => {}).constructor("return typeof globalThis.process")();
+      } catch (e) {
+        fromCtor = e?.name ?? 'error';
+      }
       return JSON.stringify({ p: typeof p, f: typeof f, g: typeof g, fromCtor });
     `,
   })
   assert.equal(runtimeEscape.ok, true)
   assert.equal(runtimeEscape.value.result.outcome, 'triggered')
-  assert.deepEqual(JSON.parse(runtimeEscape.value.result.prompt), {
-    p: 'undefined',
-    f: 'undefined',
-    g: 'undefined',
-    fromCtor: 'undefined',
-  })
+  const escapeResult = JSON.parse(runtimeEscape.value.result.prompt)
+  assert.equal(escapeResult.p, 'undefined')
+  assert.equal(escapeResult.f, 'undefined')
+  assert.equal(escapeResult.g, 'undefined')
+  assert.ok(['undefined', 'EvalError'].includes(escapeResult.fromCtor), `unexpected fromCtor: ${escapeResult.fromCtor}`)
 
   // Comment- and string-aware scanner does not false-positive on ordinary strings/comments.
   const benign = await call('schedule-test', {
@@ -427,7 +457,7 @@ test('security: direct host module imports, privacy.js tools/execute fences, and
   const checkTools = await call('schedule-test', {
     target: 'm1',
     title: 'Tool surface check',
-    script: 'return JSON.stringify({ hasRead: typeof tools.read, hasWrite: typeof tools.write, hasBash: typeof tools.bash, hasSaveCap: typeof tools.save_capability, hasDeleteSection: typeof tools.delete_section });',
+    script: 'return JSON.stringify({ hasRead: typeof tools.read, hasWrite: typeof tools.write, hasBash: typeof tools.bash, hasSaveCap: typeof tools.save_capability, hasDeleteSection: typeof tools.delete_section, hasBrowserExec: typeof tools.browser_exec, hasBrowserResume: typeof tools.browser_resume });',
   })
   assert.equal(checkTools.ok, true)
   assert.equal(checkTools.value.result.outcome, 'triggered')
@@ -437,6 +467,8 @@ test('security: direct host module imports, privacy.js tools/execute fences, and
     hasBash: 'undefined',
     hasSaveCap: 'undefined',
     hasDeleteSection: 'undefined',
+    hasBrowserExec: 'undefined',
+    hasBrowserResume: 'undefined',
   })
 })
 
@@ -1122,13 +1154,18 @@ test('script-schedules mutateStore aborts Windows busy retry cleanly and removes
 
   // 1. Simulate Windows EBUSY during renameSync (teamWriteLease sync path) and abort signal mid-retry.
   const syncAbort = new AbortController()
-  const syncAttempts = busyRename(t, home, Infinity, Object.assign(new Error('EBUSY simulated sync'), { code: 'EBUSY' }))
+  const syncAttempts = busyRename(
+    t,
+    home,
+    Infinity,
+    Object.assign(new Error('EBUSY simulated sync'), { code: 'EBUSY' }),
+    () => queueMicrotask(() => syncAbort.abort()),
+  )
   const syncEdit = tool.execute({
     action: 'edit',
     id: seeded.id,
     prompt: 'Must not commit on Windows sync retry abort',
   }, { agent, signal: syncAbort.signal })
-  setTimeout(() => syncAbort.abort(), 15)
   await assert.rejects(
     syncEdit,
     err => err?.code === 'bot/refused' && /cancelled/i.test(err.message),
@@ -1147,7 +1184,7 @@ test('script-schedules mutateStore aborts Windows busy retry cleanly and removes
   let renameAttempts = 0
   fsp.rename = async () => {
     renameAttempts += 1
-    setTimeout(() => retryAbort.abort(), 10)
+    queueMicrotask(() => retryAbort.abort())
     throw Object.assign(new Error('EBUSY simulated async'), { code: 'EBUSY' })
   }
   syncBuiltinESMExports()
@@ -1190,4 +1227,55 @@ test('script-schedules mutateStore aborts Windows busy retry cleanly and removes
     fsp.writeFile = origWriteFile
     syncBuiltinESMExports()
   }
+})
+
+test('scheduled check script retries danger-full-access only when read-only hits sandbox-unavailable on a danger-full-access host, and stays fail-closed on workspace-write', async (t) => {
+  const seenModes = []
+  const fakeRuntime = {
+    programFormat: 'scoped-repl',
+    async run(spec) {
+      seenModes.push(spec.sandboxPolicy?.mode)
+      if (spec.sandboxPolicy?.mode === 'read-only') {
+        return { failure: { kind: 'sandbox-unavailable', message: 'sandbox mode "read-only" is requested but no sandbox backend is usable' } }
+      }
+      return { value: 'triggered-fallback', output: [] }
+    },
+  }
+
+  // 1. danger-full-access basePolicy: tries read-only first, then falls back once to danger-full-access.
+  const fullEnv = setupHost(t, { ptcRuntime: fakeRuntime })
+  const origGetFull = fullEnv.ctx.get
+  fullEnv.ctx.get = name => (name === 'sandboxPolicy' ? { resolve: () => ({ mode: 'danger-full-access', workspaceRoot: fullEnv.home }) } : origGetFull(name))
+  await fullEnv.rt.load()
+  const fullTool = fullEnv.rt.teamTools.find(d => d.name === 'schedule_script')
+  const fullAgent = fullEnv.agentsMap.get('m1')
+  const fullTask = await fullTool.execute({
+    action: 'create',
+    title: 'Full fallback check',
+    script: 'return "ok";',
+    when: { kind: 'every', minutes: 10 },
+  }, { agent: fullAgent })
+  const fullRun = await fullTool.execute({ action: 'run', id: fullTask.id, dry_run: true }, { agent: fullAgent })
+  assert.equal(fullRun.outcome, 'triggered')
+  assert.equal(fullRun.prompt, 'triggered-fallback')
+  assert.deepEqual(seenModes, ['read-only', 'danger-full-access'])
+
+  // 2. workspace-write basePolicy: tries read-only and stays strictly fail-closed (never retries danger-full-access).
+  seenModes.length = 0
+  const wsEnv = setupHost(t, { ptcRuntime: fakeRuntime })
+  const origGetWs = wsEnv.ctx.get
+  wsEnv.ctx.get = name => (name === 'sandboxPolicy' ? { resolve: () => ({ mode: 'workspace-write', workspaceRoot: wsEnv.home }) } : origGetWs(name))
+  await wsEnv.rt.load()
+  const wsTool = wsEnv.rt.teamTools.find(d => d.name === 'schedule_script')
+  const wsAgent = wsEnv.agentsMap.get('m1')
+  const wsTask = await wsTool.execute({
+    action: 'create',
+    title: 'Workspace-write fail closed',
+    script: 'return "ok";',
+    when: { kind: 'every', minutes: 10 },
+  }, { agent: wsAgent })
+  const wsRun = await wsTool.execute({ action: 'run', id: wsTask.id, dry_run: true }, { agent: wsAgent })
+  assert.equal(wsRun.outcome, 'error')
+  assert.match(wsRun.error, /no sandbox backend is usable/i)
+  assert.deepEqual(seenModes, ['read-only'])
 })

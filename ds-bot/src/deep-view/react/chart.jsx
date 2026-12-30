@@ -6,8 +6,8 @@ import { english, useViewUi } from "./ui.jsx";
 const PALETTE_FALLBACKS = ["#3b82f6", "#10b981", "#8b5cf6", "#f59e0b", "#06b6d4", "#ec4899", "#84cc16", "#d946ef"];
 const PALETTE = PALETTE_FALLBACKS.map((hex, index) => `var(--dvui-chart-${index + 1}, ${hex})`);
 const colorAt = (index) => PALETTE[index % PALETTE.length];
-const TICK = 11;
-const LABEL = 12;
+const TICK = 10;
+const LABEL = 11;
 const SCATTER_TABLE_ROWS = 50;
 const isScalar = (value) => typeof value === "string" || typeof value === "number" || typeof value === "boolean";
 const textWidth = (text, size) => [...String(text)].reduce((sum, char) => sum + (char.charCodeAt(0) > 11904 ? size : size * 0.58), 0);
@@ -302,7 +302,7 @@ function columns(data, width, active, shown, gradientId = "dvui-area") {
       const line = values.map((value, at) => `${at === 0 ? "M" : "L"}${xs[at]},${y(value)}`).join("");
       if (kind === "area") {
         const id = `${gradientId}-area-${row}`;
-        parts.push(<linearGradient key={`area-grad-${row}`} id={id} x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stopColor={item.color} stopOpacity={0.32} /><stop offset="100%" stopColor={item.color} stopOpacity={0} /></linearGradient>);
+        parts.push(<linearGradient key={`area-grad-${row}`} id={id} x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stopColor={item.color} stopOpacity={0.2} /><stop offset="100%" stopColor={item.color} stopOpacity={0} /></linearGradient>);
         const floor = stacksUp ? `L${running.map((value, at) => `${xs[at]},${y(value)}`).reverse().join("L")}z` : `L${xs.at(-1)},${base}L${xs[0]},${base}z`;
         parts.push(<path key={`a${row}`} className="dvui-chart-area" d={`${line}${floor}`} style={{ fill: `url(#${id})` }} />);
       }
@@ -751,7 +751,7 @@ function WidgetChart({ node, lookup, selected: selectedProp, setInput, editable 
     </div> : null}
   </div>;
   const scatterStatus = isScatter ? selectedList.length > 0 ? t("{n} selected: {values}", { n: selectedList.length, values: selectedList.map(asText).join(", ") }) : editable ? t("Click points to select; double-click to clear") : null : null;
-  return <figure ref={box} className="dvui-chart" data-kind={kind}>
+  return <figure ref={box} className="dvui-chart" data-kind={kind} data-dvui-table={asTable ? "" : void 0}>
     <span id={labelId} hidden>{label}</span>
     {asTable ? <ChartTable data={data} t={t} ask={ask} /> : isDonut ? <div className={legendBeside ? "dvui-chart-donut dvui-chart-donut-beside" : "dvui-chart-donut"} onPointerLeave={() => setActive(null)}>{plot}{legend}</div> : <Fragment>{legend}{plot}</Fragment>}
     {asTable ? <div hidden>{plot}</div> : null}

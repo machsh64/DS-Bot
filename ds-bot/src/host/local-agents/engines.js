@@ -7,6 +7,7 @@ import { chmodSync, lstatSync, mkdirSync, realpathSync, statSync } from 'node:fs
 import { homedir, tmpdir } from 'node:os'
 import { basename, dirname, isAbsolute, join, parse, posix, resolve, win32 } from 'node:path'
 import { bareToolName, metaToolName, metaToolTextName } from '../../shared/meta-tools.js'
+import { compareSemver, parseSemver } from '../../shared/semver.js'
 import { probeAntigravityQuota, probeClaudeQuota, probeCodexQuota, probeGrokQuota } from './quota.js'
 import { isInjectedGitConfigEnvKey } from '../git-config-env.js'
 import { isBundledExecutable } from './discover.js'
@@ -44,7 +45,9 @@ const CLIS = {
     profileEnv: { win32: 'APPDATA', default: 'XDG_DATA_HOME' },
     defaultConfigDir: { win32: ['AppData', 'Roaming', 'devin'], default: ['.local', 'share', 'devin'] },
     // A warm Devin runtime keeps the original MCP bridge even after session/load.
+    // `acp.js` forces `--process-model=in-process` when supported (older releases only run in-process).
     sessionPerProcess: true,
+    supportsSecretEnv: true,
     // `devin auth status` fetches remote team settings and can time out offline;
     // `devin auth logout` deletes credentials.toml, which requires top-level `windsurf_api_key`.
     signedIn: {
@@ -58,10 +61,11 @@ const CLIS = {
       },
     },
   },
-  'claude-code': { name: 'Claude Code', kind: 'claude', command: 'claude', args: [], version: ['--version'], signIn: 'claude', profileEnv: 'CLAUDE_CONFIG_DIR', defaultConfigDir: ['.claude'], quota: { probe: probeClaudeQuota }, signedIn: { args: ['auth', 'status'], fallback: { file: ['.claude', '.credentials.json'], envDir: 'CLAUDE_CONFIG_DIR' } } },
-  'codex-cli': { name: 'Codex CLI', kind: 'codex', command: 'codex', args: ['app-server', '--listen', 'stdio://'], version: ['--version'], signIn: 'codex login', profileEnv: 'CODEX_HOME', defaultConfigDir: ['.codex'], quota: { probe: probeCodexQuota }, signedIn: { args: ['login', 'status'], codexCustomProvider: true } },
+  'claude-code': { name: 'Claude Code', kind: 'claude', command: 'claude', args: [], version: ['--version'], signIn: 'claude', profileEnv: 'CLAUDE_CONFIG_DIR', defaultConfigDir: ['.claude'], supportsSecretEnv: true, quota: { probe: probeClaudeQuota }, signedIn: { args: ['auth', 'status'], fallback: { file: ['.claude', '.credentials.json'], envDir: 'CLAUDE_CONFIG_DIR' } } },
+  'codex-cli': { name: 'Codex CLI', kind: 'codex', command: 'codex', args: ['app-server', '--listen', 'stdio://'], version: ['--version'], signIn: 'codex login', profileEnv: 'CODEX_HOME', defaultConfigDir: ['.codex'], supportsSecretEnv: true, quota: { probe: probeCodexQuota }, signedIn: { args: ['login', 'status'], codexCustomProvider: true } },
   'cursor-cli': {
     name: 'Cursor CLI', kind: 'acp', command: 'cursor-agent', args: ['acp'], version: ['--version'], signIn: 'cursor-agent login',
+    supportsSecretEnv: true,
     // Verified against cursor-agent 2026.11.11's getAuthFilePath(): with
     // AGENT_CLI_CREDENTIAL_STORE=file, Windows reads %APPDATA%\Cursor\auth.json and
     // Linux reads $XDG_CONFIG_HOME/cursor/auth.json, whereas macOS hardcodes
@@ -90,10 +94,10 @@ const CLIS = {
       },
     },
   },
-  'copilot-cli': { name: 'GitHub Copilot', kind: 'acp', command: 'copilot', args: ['--acp'], version: ['--version'], signIn: 'copilot' },
-  'gemini-cli': { name: 'Gemini CLI', kind: 'acp', command: 'gemini', args: ['--acp'], version: ['--version'], signIn: 'gemini', signedIn: { file: ['.gemini', 'oauth_creds.json'] } },
+  'copilot-cli': { name: 'GitHub Copilot', kind: 'acp', command: 'copilot', args: ['--acp'], version: ['--version'], signIn: 'copilot', supportsSecretEnv: true },
+  'gemini-cli': { name: 'Gemini CLI', kind: 'acp', command: 'gemini', args: ['--acp'], version: ['--version'], signIn: 'gemini', supportsSecretEnv: true, signedIn: { file: ['.gemini', 'oauth_creds.json'] } },
   'antigravity': {
-    name: 'Antigravity', kind: 'acp', command: 'agy', args: ['acp'], version: ['--version'], signIn: 'agy acp --login',
+    name: 'Antigravity', kind: 'acp', command: 'agy', args: ['acp'], version: ['--version'], signIn: 'agy login',
     profileIsolation: true,
     defaultConfigDir: ['.gemini'],
     // agy retries a silent model stream after its own ten-minute timeout without
@@ -101,23 +105,30 @@ const CLIS = {
     // past the idle deadline so the backoff and the retried reply can still land.
     turnIdleGraceMs: 2 * 60_000,
     quota: { minVersion: '1.5.20', probe: probeAntigravityQuota },
-    // Antigravity stores OAuth credentials via go-keyring: macOS Keychain
-    // (`gemini` / `antigravity`) on macOS and Windows Credential Manager
-    // (`gemini:antigravity`) on Windows. When the OS keyring is unavailable or
+    // Antigravity stores OAuth credentials via go-keyring. agy 1.5.30+'s unified
+    // Google session writes macOS Keychain (`gemini` / `antigravity-unified`) and
+    // Windows Credential Manager (`gemini:antigravity-unified`); older builds use
+    // `antigravity` / `gemini:antigravity`. When the OS keyring is unavailable or
     // locked, it falls back to file-backed token storage.
     signedIn: {
-      macKeychain: { service: 'gemini', account: 'antigravity' },
+      macKeychain: { service: 'gemini', account: 'antigravity-unified' },
       fallback: {
-        winCred: { target: 'gemini:antigravity' },
+        macKeychain: { service: 'gemini', account: 'antigravity' },
         fallback: {
-          platformFile: {
-            default: { path: ['.gemini', 'antigravity-cli', 'antigravity-oauth-token'] },
-            stringGroups: [[['refresh_token']], [['token', 'refresh_token']]],
-          },
+          winCred: { target: 'gemini:antigravity-unified' },
           fallback: {
-            platformFile: {
-              default: { path: ['.gemini', 'antigravity-acp', 'acp_token.json'] },
-              stringGroups: [[['refresh_token']], [['token', 'refresh_token']]],
+            winCred: { target: 'gemini:antigravity' },
+            fallback: {
+              platformFile: {
+                default: { path: ['.gemini', 'antigravity-cli', 'antigravity-oauth-token'] },
+                stringGroups: [[['refresh_token']], [['token', 'refresh_token']]],
+              },
+              fallback: {
+                platformFile: {
+                  default: { path: ['.gemini', 'antigravity-acp', 'acp_token.json'] },
+                  stringGroups: [[['refresh_token']], [['token', 'refresh_token']]],
+                },
+              },
             },
           },
         },
@@ -134,6 +145,14 @@ const CLIS = {
     cwdPerProcess: true,
     // A shared agy process can route a session's team tool through another bridge.
     sessionPerProcess: true,
+    // Antigravity reserves user/project MCP servers before session MCP servers
+    // and renames colliding servers to `<name>_<8hex>` (#2786). Register each
+    // session's loopback MCP server under a fresh per-session cryptographic
+    // alias (`dsbot_<12hex>`), bind only that alias + live exposed tools, and
+    // reject literal `dsbot` so an external `dsbot` server can neither collide
+    // nor hijack auto-approval.
+    fingerprintedMcpAlias: true,
+    supportsSecretEnv: true,
     modes: {
       'read-only': ['default'],
       'workspace-write': ['accept-edits'],
@@ -144,31 +163,44 @@ const CLIS = {
   // 2.x keeps its login in its own SQLite database; `auth.json` is a v1 leftover it neither
   // writes nor deletes, so the probe reads the database first and only falls back to the file
   // when no 2.x database exists. See probeOpenCodeAuth.
+  // OpenCode 1.x's ACP startup can expose an unauthenticated local HTTP server,
+  // so a separate PID does not isolate per-Bot secrets; fail closed on secret env.
   'opencode': {
     name: 'OpenCode', kind: 'acp', command: 'opencode', args: ['acp'], version: ['--version'], signIn: 'opencode auth login', modelScopedThoughtLevels: true,
+    supportsSecretEnv: false,
     signedIn: { openCodeAuth: true },
   },
-  'cline': { name: 'Cline', kind: 'acp', command: 'cline', args: ['--acp'], version: ['--version'], signIn: 'cline auth', env: { CLINE_SESSION_BACKEND_MODE: 'local' } },
-  'kilo': { name: 'Kilo CLI', kind: 'acp', command: 'kilo', commands: ['kilo', 'kilocode'], args: ['acp'], version: ['--version'], signIn: 'kilo auth' },
-  'goose': { name: 'Goose', kind: 'acp', command: 'goose', args: ['acp'], version: ['--version'], signIn: 'goose configure' },
+  'cline': { name: 'Cline', kind: 'acp', command: 'cline', args: ['--acp'], version: ['--version'], signIn: 'cline auth', env: { CLINE_SESSION_BACKEND_MODE: 'local' }, supportsSecretEnv: true },
+  // Kilo's ACP startup can expose an unauthenticated local HTTP server, so a
+  // separate PID does not isolate per-Bot secrets; fail closed on secret env.
+  'kilo': { name: 'Kilo CLI', kind: 'acp', command: 'kilo', commands: ['kilo', 'kilocode'], args: ['acp'], version: ['--version'], signIn: 'kilo auth', supportsSecretEnv: false },
+  'goose': { name: 'Goose', kind: 'acp', command: 'goose', args: ['acp'], version: ['--version'], signIn: 'goose configure', supportsSecretEnv: true },
   // GROK_HOME isolates an account's whole Grok home (auth.json, sessions, leader
   // state); GROK_AUTH_PATH is a single-file escape hatch, so profiles must not
   // override it (BLOCKED_PROFILE_ENV) and isolated probes ignore it.
   // Grok delegates sessions to a shared external leader daemon (~/.grok/leader.sock
   // or a per-profile leader.sock) that is not isolated per Bot session, so shell
   // secret env injection is disabled.
-  'grok-cli': { name: 'Grok CLI', kind: 'acp', command: 'grok', args: ['agent', 'stdio'], version: ['--version'], signIn: 'grok', profileEnv: 'GROK_HOME', defaultConfigDir: ['.grok'], supportsSecretEnv: false, quota: { probe: probeGrokQuota }, signedIn: { grokAuth: true } },
+  'grok-cli': { name: 'Grok Build', kind: 'acp', command: 'grok', args: ['agent', 'stdio'], version: ['--version'], signIn: 'grok', profileEnv: 'GROK_HOME', defaultConfigDir: ['.grok'], supportsSecretEnv: false, quota: { probe: probeGrokQuota }, signedIn: { grokAuth: true } },
   // One route over two installs: Kimi Code 2.x reads KIMI_CODE_HOME then ~/.kimi-code, and
   // Kimi CLI 1.x keeps its login in KIMI_SHARE_DIR (~/.kimi). See probeKimiAuth.
   'kimi-cli': {
     name: 'Kimi CLI', kind: 'acp', command: 'kimi', args: ['acp'], version: ['--version'], signIn: 'kimi login',
     // A warm Kimi process keeps the old MCP endpoint on session/load (#3119).
     sessionPerProcess: true,
+    supportsSecretEnv: true,
     signedIn: { kimiAuth: true },
   },
-  'qwen-code': { name: 'Qwen Code', kind: 'acp', command: 'qwen', args: ['--acp'], version: ['--version'], signIn: 'qwen', signedIn: { file: ['.qwen', 'oauth_creds.json'] } },
+  'qwen-code': { name: 'Qwen Code', kind: 'acp', command: 'qwen', args: ['--acp'], version: ['--version'], signIn: 'qwen', supportsSecretEnv: true, signedIn: { file: ['.qwen', 'oauth_creds.json'] } },
   'codebuddy': {
     name: 'CodeBuddy Code', kind: 'acp', command: 'codebuddy', commands: ['codebuddy', 'codebuddy-code'], args: ['--acp'], version: ['--version'], signIn: 'codebuddy',
+    // CodeBuddy starts each command in a fresh shell rooted at the ACP session cwd (#4431).
+    fixedCommandCwd: true,
+    // CodeBuddy ACP binds a single project directory per process and drops responses
+    // on prior sessions once the same process handles a second session/new (#4447).
+    cwdPerProcess: true,
+    sessionPerProcess: true,
+    supportsSecretEnv: true,
     // CodeBuddy has no status command. Its OAuth session file stays in place
     // until logout renames it and leaves a `.logged-out` marker beside it; it
     // only accepts a file with a token and an account (the values may be encrypted).
@@ -176,6 +208,7 @@ const CLIS = {
   },
   'qoder': {
     name: 'Qoder CLI', kind: 'acp', command: 'qodercli', commands: ['qodercli', 'qoder', ...QODER_CN_COMMANDS], args: ['--acp'], version: ['--version'], signIn: 'qodercli',
+    supportsSecretEnv: true,
     signInBy: Object.fromEntries(QODER_CN_COMMANDS.map(command => [command, 'qoderclicn'])),
     signedInBy: Object.fromEntries(QODER_CN_COMMANDS.map(command => [command, QODER_CN_SIGN_IN])),
     // The international install keeps its login in ~/.qoder/.auth/user. The CN
@@ -183,16 +216,16 @@ const CLIS = {
     // signedInBy, so neither edition ever reads the other's credential.
     signedIn: { file: ['.qoder', '.auth', 'user'] },
   },
-  'minimax-code': { name: 'MiniMax Code', kind: 'acp', command: 'mcode', args: ['acp'], version: ['--version'], signIn: 'mcode' },
-  'glm-cli': { name: 'GLM Agent', kind: 'acp', command: 'glm-acp-agent', args: [], version: ['--version'], signIn: 'glm-acp-agent --setup' },
-  'kiro-cli': { name: 'Kiro CLI', kind: 'acp', command: 'kiro-cli', args: ['acp'], version: ['--version'], signIn: 'kiro-cli login' },
+  'minimax-code': { name: 'MiniMax Code', kind: 'acp', command: 'mcode', args: ['acp'], version: ['--version'], signIn: 'mcode', supportsSecretEnv: true },
+  'glm-cli': { name: 'GLM Agent', kind: 'acp', command: 'glm-acp-agent', args: [], version: ['--version'], signIn: 'glm-acp-agent --setup', supportsSecretEnv: true },
+  'kiro-cli': { name: 'Kiro CLI', kind: 'acp', command: 'kiro-cli', args: ['acp'], version: ['--version'], signIn: 'kiro-cli login', supportsSecretEnv: true },
   // Factory Droid runs via `acp-daemon`, which delegates execution to an external
   // daemon not isolated per Bot session; fail closed on shell secret env injection.
   'factory-droid': { name: 'Factory Droid', kind: 'acp', command: 'droid', args: ['exec', '--output-format', 'acp-daemon'], version: ['--version'], signIn: 'droid', supportsSecretEnv: false },
-  'auggie': { name: 'Auggie CLI', kind: 'acp', command: 'auggie', args: ['--acp'], version: ['--version'], signIn: 'auggie login' },
-  'mistral-vibe': { name: 'Mistral Vibe', kind: 'acp', command: 'vibe-acp', args: [], version: ['--version'], signIn: 'vibe' },
-  'junie': { name: 'Junie', kind: 'acp', command: 'junie', args: ['--acp=true'], version: ['--version'], signIn: 'junie' },
-  'iflow': { name: 'iFlow CLI', kind: 'acp', command: 'iflow', args: ['--experimental-acp'], version: ['--version'], signIn: 'iflow' },
+  'auggie': { name: 'Auggie CLI', kind: 'acp', command: 'auggie', args: ['--acp'], version: ['--version'], signIn: 'auggie login', supportsSecretEnv: true },
+  'mistral-vibe': { name: 'Mistral Vibe', kind: 'acp', command: 'vibe-acp', args: [], version: ['--version'], signIn: 'vibe', supportsSecretEnv: true },
+  'junie': { name: 'Junie', kind: 'acp', command: 'junie', args: ['--acp=true'], version: ['--version'], signIn: 'junie', supportsSecretEnv: true },
+  'iflow': { name: 'iFlow CLI', kind: 'acp', command: 'iflow', args: ['--experimental-acp'], version: ['--version'], signIn: 'iflow', supportsSecretEnv: true },
 }
 
 // route -> engine, e.g. 'local-codex-cli'. `id` is the CLI's name without the prefix.
@@ -200,12 +233,15 @@ export const ENGINES = Object.fromEntries(Object.entries(CLIS).map(([id, spec]) 
 
 // Whether an engine can isolate per-session DS Bot Secrets ($DSH_SECRET_*) in a
 // dedicated child process environment without leaking them to sibling sessions.
-// An engine spec may opt out with `supportsSecretEnv: false` when its shell runs
-// inside an externally shared daemon process.
+// Built-in engines declare `supportsSecretEnv` explicitly; external/custom ACP
+// agents fail closed (`false`) unless explicitly opted in with
+// `supportsSecretEnv: true`, because an unknown ACP CLI may delegate execution
+// to an externally shared daemon process.
 export function supportsSecretEnv(spec) {
   if (spec === undefined || spec === null) return false
-  if (spec.supportsSecretEnv === false) return false
-  return spec.kind === 'codex' || spec.kind === 'claude' || spec.kind === 'acp'
+  if (spec.kind !== 'codex' && spec.kind !== 'claude' && spec.kind !== 'acp') return false
+  if (spec.kind === 'acp') return spec.supportsSecretEnv === true
+  return spec.supportsSecretEnv !== false
 }
 
 // Lookup keys (`signedInBy`, `signInBy`) are lowercase command names. Only a
@@ -241,11 +277,44 @@ function quotePowerShellSingle(value) {
   return `'${String(value).replace(/['\u2018\u2019\u201A\u201B]/g, '$&$&')}'`
 }
 
+// agy 1.5.30's Unified Google Session replaced `acp --login` with `agy login`;
+// older builds reject `login` as unknown. The version line is display text
+// (`agy 1.6.1`), so extract a full semver core before comparing it, including
+// prerelease order: 1.5.30-rc.1 is still before the stable unified release.
+export const MIN_ANTIGRAVITY_UNIFIED_VERSION = '1.5.30'
+const CLI_SEMVER_RE = /(?:^|[^\dA-Za-z.])(v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)(?=$|[^\dA-Za-z+.-])/u
+
+function parseAgySemver(version) {
+  if (typeof version !== 'string' || version.trim() === '') return null
+  const match = CLI_SEMVER_RE.exec(version)
+  return match === null ? null : parseSemver(match[1])
+}
+
+function legacyAntigravityVersion(version) {
+  const parsed = parseAgySemver(version)
+  return parsed !== null && compareSemver(parsed.clean, MIN_ANTIGRAVITY_UNIFIED_VERSION) < 0
+}
+
+function unifiedAntigravityCredentialCheck(check) {
+  return check?.macKeychain?.account === 'antigravity-unified' || check?.winCred?.target === 'gemini:antigravity-unified'
+}
+
+function withoutUnifiedAntigravityCredentials(check) {
+  if (check === undefined) return undefined
+  const fallback = withoutUnifiedAntigravityCredentials(check.fallback)
+  if (unifiedAntigravityCredentialCheck(check)) return fallback
+  const next = { ...check }
+  if (fallback === undefined) delete next.fallback
+  else next.fallback = fallback
+  return next
+}
+
 // An engine found under another product's command (Qoder CN) signs in through that command.
 // Isolated profile specs include their config directory environment variable so the user
 // signs into that profile instead of the default global account.
-export function signInFor(spec, path, { platform = process.platform } = {}) {
+export function signInFor(spec, path, { platform = process.platform, version } = {}) {
   let base = spec?.signInBy?.[executableCommand(path, platform)] ?? spec?.signIn
+  if (spec?.id === 'antigravity') base = antigravitySignInCommand(version, base)
   if (!base || (typeof path === 'string' && hasControlChars(path))) return undefined
   if (platform === 'win32' && isBundledExecutable(spec.command, path)) {
     base = `& ${quotePowerShellSingle(path)}${base.slice(spec.command.length)}`
@@ -266,7 +335,12 @@ export function signInFor(spec, path, { platform = process.platform } = {}) {
   return base
 }
 
-export const signedInFor = (spec, path, { platform = process.platform } = {}) => spec?.signedInBy?.[executableCommand(path, platform)] ?? spec?.signedIn
+export const signedInFor = (spec, path, { platform = process.platform, version } = {}) => {
+  const check = spec?.signedInBy?.[executableCommand(path, platform)] ?? spec?.signedIn
+  return spec?.id === 'antigravity' && legacyAntigravityVersion(version)
+    ? withoutUnifiedAntigravityCredentials(check)
+    : check
+}
 
 export const CUSTOM_PREFIX = `${ROUTE_PREFIX}acp-`
 
@@ -763,6 +837,21 @@ export function grokSocketIsolationAvailable(version) {
   return compareVersions(version, MIN_GROK_SOCKET_VERSION) >= 0
 }
 
+export function antigravityUnifiedLoginAvailable(version) {
+  const parsed = parseAgySemver(version)
+  return parsed !== null && compareSemver(parsed.clean, MIN_ANTIGRAVITY_UNIFIED_VERSION) >= 0
+}
+
+// An unreadable version cannot prove either Antigravity login era. Manual copy
+// hints keep the engine's current-era fallback (`agy login`); the automated flow
+// in accounts.js makes its own conservative choice because it must spawn exactly
+// one parseable command line.
+export function antigravitySignInCommand(version, fallback) {
+  const parsed = parseAgySemver(version)
+  if (parsed === null) return fallback
+  return compareSemver(parsed.clean, MIN_ANTIGRAVITY_UNIFIED_VERSION) >= 0 ? 'agy login' : 'agy acp --login'
+}
+
 export function engineOf(route, custom = [], profiles = [], { home, platform = process.platform } = {}) {
   if (ENGINES[route] !== undefined) return ENGINES[route]
   if (route.startsWith(CUSTOM_PREFIX)) {
@@ -774,7 +863,7 @@ export function engineOf(route, custom = [], profiles = [], { home, platform = p
         command: entry.command,
         args: entry.args ?? [],
         custom: true,
-        ...(entry.supportsSecretEnv === false ? { supportsSecretEnv: false } : {}),
+        supportsSecretEnv: entry.supportsSecretEnv === true,
       }
     }
   }
@@ -806,7 +895,7 @@ export function engineOf(route, custom = [], profiles = [], { home, platform = p
         spec.socketDir = socket.dir
         spec.args = ['agent', '--leader-socket', socket.path, 'stdio']
       } else if (base.id === 'devin-cli') {
-        if (profileDir === undefined) return undefined
+        if (typeof profileDir !== 'string' || profileDir.trim() === '') return undefined
         // Devin shares a background daemon by default; named profiles run in-process
         // against their isolated XDG/APPDATA folders so credentials never bleed.
         spec.args = ['acp', '--process-model', 'in-process']
@@ -815,7 +904,7 @@ export function engineOf(route, custom = [], profiles = [], { home, platform = p
           fallback: base.signedIn.fallback,
         }
       } else if (base.id === 'cursor-cli') {
-        if (profileDir === undefined) return undefined
+        if (typeof profileDir !== 'string' || profileDir.trim() === '') return undefined
         // Named Cursor profiles use file-backed auth via APPDATA (win32) or
         // XDG_CONFIG_HOME (linux) and never fall back to global OS credential stores.
         spec.signedIn = {
@@ -829,13 +918,15 @@ export function engineOf(route, custom = [], profiles = [], { home, platform = p
           },
         }
       } else if (base.id === 'antigravity') {
-        if (profileDir === undefined) return undefined
+        if (typeof profileDir !== 'string' || profileDir.trim() === '') return undefined
         // Antigravity isolates accounts via `--gemini-dir <profileDir> --app-data-dir antigravity-acp`
         // plus AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1. `agy models` does not accept --gemini-dir,
-        // so isolated profiles discover models through the ACP session itself.
+        // so isolated profiles discover models through the ACP session itself. The quota probe
+        // stays: unlike `agy models`, `agy usage` needs no flag — probeAntigravityQuota stages
+        // the account's token copy into a throwaway HOME, so dropping it here would only hide
+        // every named account from the settings page.
         spec.args = ['acp', '--gemini-dir', profileDir, '--app-data-dir', 'antigravity-acp']
         delete spec.modelsArgs
-        delete spec.quota
         spec.signedIn = { antigravityProfileDir: profileDir }
       }
       return spec
@@ -853,7 +944,7 @@ export function validateCustom({ name, command, args, supportsSecretEnv: secretE
     name: String(name ?? '').trim().slice(0, 40),
     command: String(command ?? '').trim(),
     args: (Array.isArray(args) ? args : String(args ?? '').split(' ')).map(arg => String(arg).trim()).filter(Boolean),
-    ...(secretEnvFlag === false ? { supportsSecretEnv: false } : {}),
+    ...(secretEnvFlag === true ? { supportsSecretEnv: true } : {}),
   }
   if (clean.name === '') throw new Error('Name is required')
   if (clean.command === '' || /[\s]/.test(clean.command) || !(clean.command.startsWith('/') || clean.command.startsWith('~/') || /^[A-Za-z]:[\\/]/.test(clean.command) || /^[\w.-]+$/.test(clean.command))) {

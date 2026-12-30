@@ -38,7 +38,17 @@ const LABELS = {
     copyLink: 'Copy Link Address',
     copyImage: 'Copy Image',
     saveImage: 'Save Image As…',
+    undo: 'Undo',
+    redo: 'Redo',
+    cut: 'Cut',
+    copy: 'Copy',
+    paste: 'Paste',
+    pasteAndMatchStyle: 'Paste and Match Style',
+    delete: 'Delete',
+    selectAll: 'Select All',
     speech: 'Speech',
+    startSpeaking: 'Start Speaking',
+    stopSpeaking: 'Stop Speaking',
     inspect: 'Inspect Element',
   },
   zh: {
@@ -48,7 +58,17 @@ const LABELS = {
     copyLink: '复制链接地址',
     copyImage: '复制图片',
     saveImage: '将图片存储为…',
+    undo: '撤销',
+    redo: '重做',
+    cut: '剪切',
+    copy: '复制',
+    paste: '粘贴',
+    pasteAndMatchStyle: '粘贴并匹配样式',
+    delete: '删除',
+    selectAll: '全选',
     speech: '语音',
+    startSpeaking: '开始朗读',
+    stopSpeaking: '停止朗读',
     inspect: '检查元素',
   },
   'zh-TW': {
@@ -58,7 +78,17 @@ const LABELS = {
     copyLink: '複製連結位址',
     copyImage: '複製圖片',
     saveImage: '另存圖片為…',
+    undo: '復原',
+    redo: '重做',
+    cut: '剪下',
+    copy: '複製',
+    paste: '貼上',
+    pasteAndMatchStyle: '貼上並符合樣式',
+    delete: '刪除',
+    selectAll: '全選',
     speech: '語音',
+    startSpeaking: '開始朗讀',
+    stopSpeaking: '停止朗讀',
     inspect: '檢查元素',
   },
   ja: {
@@ -68,7 +98,17 @@ const LABELS = {
     copyLink: 'リンクのアドレスをコピー',
     copyImage: '画像をコピー',
     saveImage: '名前を付けて画像を保存…',
+    undo: '取り消す',
+    redo: 'やり直す',
+    cut: 'カット',
+    copy: 'コピー',
+    paste: 'ペースト',
+    pasteAndMatchStyle: 'ペーストしてスタイルを合わせる',
+    delete: '削除',
+    selectAll: 'すべてを選択',
     speech: 'スピーチ',
+    startSpeaking: '読み上げを開始',
+    stopSpeaking: '読み上げを停止',
     inspect: '要素を検証',
   },
   ko: {
@@ -78,7 +118,17 @@ const LABELS = {
     copyLink: '링크 주소 복사',
     copyImage: '이미지 복사',
     saveImage: '이미지를 다른 이름으로 저장…',
+    undo: '실행 취소',
+    redo: '다시 실행',
+    cut: '잘라내기',
+    copy: '복사',
+    paste: '붙여넣기',
+    pasteAndMatchStyle: '붙여넣고 스타일 일치시키기',
+    delete: '삭제',
+    selectAll: '모두 선택',
     speech: '말하기',
+    startSpeaking: '말하기 시작',
+    stopSpeaking: '말하기 중단',
     inspect: '요소 검사',
   },
   es: {
@@ -88,7 +138,17 @@ const LABELS = {
     copyLink: 'Copiar dirección del enlace',
     copyImage: 'Copiar imagen',
     saveImage: 'Guardar imagen como…',
+    undo: 'Deshacer',
+    redo: 'Rehacer',
+    cut: 'Cortar',
+    copy: 'Copiar',
+    paste: 'Pegar',
+    pasteAndMatchStyle: 'Pegar con el mismo estilo',
+    delete: 'Eliminar',
+    selectAll: 'Seleccionar todo',
     speech: 'Habla',
+    startSpeaking: 'Iniciar locución',
+    stopSpeaking: 'Detener locución',
     inspect: 'Inspeccionar elemento',
   },
   fr: {
@@ -98,7 +158,17 @@ const LABELS = {
     copyLink: 'Copier l’adresse du lien',
     copyImage: 'Copier l’image',
     saveImage: 'Enregistrer l’image sous…',
+    undo: 'Annuler',
+    redo: 'Rétablir',
+    cut: 'Couper',
+    copy: 'Copier',
+    paste: 'Coller',
+    pasteAndMatchStyle: 'Coller et adapter le style',
+    delete: 'Supprimer',
+    selectAll: 'Tout sélectionner',
     speech: 'Parole',
+    startSpeaking: 'Commencer la lecture',
+    stopSpeaking: 'Arrêter la lecture',
     inspect: 'Inspecter l’élément',
   },
   de: {
@@ -108,7 +178,17 @@ const LABELS = {
     copyLink: 'Link-Adresse kopieren',
     copyImage: 'Bild kopieren',
     saveImage: 'Bild sichern unter…',
+    undo: 'Widerrufen',
+    redo: 'Wiederholen',
+    cut: 'Ausschneiden',
+    copy: 'Kopieren',
+    paste: 'Einsetzen',
+    pasteAndMatchStyle: 'Einsetzen und Stil anpassen',
+    delete: 'Löschen',
+    selectAll: 'Alles auswählen',
     speech: 'Sprachausgabe',
+    startSpeaking: 'Sprachausgabe starten',
+    stopSpeaking: 'Sprachausgabe stoppen',
     inspect: 'Element untersuchen',
   },
 }
@@ -212,29 +292,29 @@ export function buildContextMenuTemplate(params, {
     pushSection(template, imgItems)
   }
 
-  // 5. Standard OS text / editing roles.
+  // 5. Standard OS text / editing roles (keep native roles; add explicit labels because Electron fills bare roles in English).
   if (isEditable) {
     pushSection(template, [
-      { role: 'undo', enabled: editFlags.canUndo !== false },
-      { role: 'redo', enabled: editFlags.canRedo !== false },
+      { role: 'undo', label: L.undo, enabled: editFlags.canUndo !== false },
+      { role: 'redo', label: L.redo, enabled: editFlags.canRedo !== false },
     ])
     const editGroup = [
-      { role: 'cut', enabled: !isPassword && editFlags.canCut !== false },
-      { role: 'copy', enabled: !isPassword && editFlags.canCopy !== false },
-      { role: 'paste', enabled: editFlags.canPaste !== false },
+      { role: 'cut', label: L.cut, enabled: !isPassword && editFlags.canCut !== false },
+      { role: 'copy', label: L.copy, enabled: !isPassword && editFlags.canCopy !== false },
+      { role: 'paste', label: L.paste, enabled: editFlags.canPaste !== false },
     ]
     if (isMac) {
-      editGroup.push({ role: 'pasteAndMatchStyle', enabled: editFlags.canPaste !== false })
+      editGroup.push({ role: 'pasteAndMatchStyle', label: L.pasteAndMatchStyle, enabled: editFlags.canPaste !== false })
     }
-    editGroup.push({ role: 'delete', enabled: editFlags.canDelete !== false })
+    editGroup.push({ role: 'delete', label: L.delete, enabled: editFlags.canDelete !== false })
     pushSection(template, editGroup)
     pushSection(template, [
-      { role: 'selectAll', enabled: editFlags.canSelectAll !== false },
+      { role: 'selectAll', label: L.selectAll, enabled: editFlags.canSelectAll !== false },
     ])
   } else if (selection !== '') {
     pushSection(template, [
-      { role: 'copy' },
-      { role: 'selectAll' },
+      { role: 'copy', label: L.copy },
+      { role: 'selectAll', label: L.selectAll },
     ])
   }
 
@@ -243,8 +323,8 @@ export function buildContextMenuTemplate(params, {
     pushSection(template, [{
       label: L.speech,
       submenu: [
-        { role: 'startSpeaking' },
-        { role: 'stopSpeaking' },
+        { role: 'startSpeaking', label: L.startSpeaking },
+        { role: 'stopSpeaking', label: L.stopSpeaking },
       ],
     }])
   }

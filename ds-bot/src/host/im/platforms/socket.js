@@ -146,15 +146,93 @@ const splitRuleHostPort = (entry) => {
   return { host: entry.toLowerCase(), port: undefined }
 }
 
+const parseIpv4BigInt = (ip) => {
+  const parts = ip.split('.')
+  if (parts.length !== 4) return undefined
+  let value = 0n
+  for (const part of parts) {
+    if (!/^\d+$/u.test(part)) return undefined
+    const octet = Number(part)
+    if (octet < 0 || octet > 255) return undefined
+    value = (value << 8n) | BigInt(octet)
+  }
+  return value
+}
+
+const parseIpv6BigInt = (ip) => {
+  const halves = ip.split('::')
+  if (halves.length > 2) return undefined
+  const expandSide = (side) => {
+    if (side === '') return []
+    const tokens = side.split(':')
+    const groups = []
+    for (let i = 0; i < tokens.length; i += 1) {
+      const token = tokens[i]
+      if (i === tokens.length - 1 && token.includes('.')) {
+        const v4 = parseIpv4BigInt(token)
+        if (v4 === undefined) return undefined
+        groups.push(Number((v4 >> 16n) & 0xffffn), Number(v4 & 0xffffn))
+      } else {
+        if (!/^[0-9a-f]{1,4}$/iu.test(token)) return undefined
+        groups.push(parseInt(token, 16))
+      }
+    }
+    return groups
+  }
+  const left = expandSide(halves[0])
+  if (left === undefined) return undefined
+  let groups
+  if (halves.length === 2) {
+    const right = expandSide(halves[1])
+    if (right === undefined) return undefined
+    const missing = 8 - left.length - right.length
+    if (missing < 1) return undefined
+    groups = [...left, ...new Array(missing).fill(0), ...right]
+  } else {
+    if (left.length !== 8) return undefined
+    groups = left
+  }
+  let value = 0n
+  for (const group of groups) value = (value << 16n) | BigInt(group)
+  return value
+}
+
+const cidrMatches = (target, targetVer, ruleHostRaw) => {
+  const slash = ruleHostRaw.indexOf('/')
+  if (slash === -1 || ruleHostRaw.indexOf('/', slash + 1) !== -1) return false
+  const netRaw = ruleHostRaw.slice(0, slash)
+  const prefixRaw = ruleHostRaw.slice(slash + 1)
+  if (!/^\d+$/u.test(prefixRaw)) return false
+  const prefix = Number(prefixRaw)
+  const net = canonicalHost(netRaw)
+  const netVer = isIP(net)
+  if (netVer === 0 || netVer !== targetVer) return false
+  if (netVer === 4) {
+    if (prefix < 0 || prefix > 32) return false
+    const a = parseIpv4BigInt(target)
+    const b = parseIpv4BigInt(net)
+    if (a === undefined || b === undefined) return false
+    const shift = BigInt(32 - prefix)
+    return (a >> shift) === (b >> shift)
+  }
+  if (prefix < 0 || prefix > 128) return false
+  const a = parseIpv6BigInt(target)
+  const b = parseIpv6BigInt(net)
+  if (a === undefined || b === undefined) return false
+  const shift = BigInt(128 - prefix)
+  return (a >> shift) === (b >> shift)
+}
+
 // Whether no_proxy exempts one target. Entries are lowercase-normalized by
 // the host already (dsh publishes its own normalized list); every entry is
 // normalized again here because a hand-exported environment never went
-// through that normalization: trailing root dots, IPv6 forms, and case all
-// compare clean.
+// through that normalization: trailing root dots, IPv6 forms, CIDR ranges,
+// and case all compare clean.
 export const proxyBypassed = (noProxy, host, port) => {
   if (typeof noProxy !== 'string' || noProxy.trim() === '') return false
   const target = canonicalHost(host)
   if (!target) return false
+  const targetVer = isIP(target)
   for (const raw of noProxy.split(/[,\s]+/u)) {
     const entry = raw.trim()
     if (!entry) continue
@@ -162,14 +240,21 @@ export const proxyBypassed = (noProxy, host, port) => {
     if (parsedRule === null) continue
     const { host: ruleHostRaw, port: rulePort } = parsedRule
     if (rulePort !== undefined && Number(port) !== rulePort) continue
+    if (ruleHostRaw.includes('/')) {
+      if (targetVer !== 0 && cidrMatches(target, targetVer, ruleHostRaw)) return true
+      continue
+    }
     // A leading `.` or `*.` means the same suffix rule: it matches the apex
     // itself together with every subdomain — the reading Node 24's undici and
     // dsh-http-proxy share, which keeps ws on the same route as fetch
-    // wherever the environment reaches both.
+    // wherever the environment reaches both. Domain suffix matching is
+    // restricted to non-IP hostnames so an IP literal never matches a numeric
+    // suffix by accident.
     const rule = canonicalHost(ruleHostRaw.replace(/^\*?\./u, ''))
     if (!rule) continue
     if (rule === '*') return true
-    if (target === rule || target.endsWith(`.${rule}`)) return true
+    if (target === rule) return true
+    if (targetVer === 0 && isIP(rule) === 0 && target.endsWith(`.${rule}`)) return true
   }
   return false
 }
@@ -306,11 +391,12 @@ const dialTunnel = async (proxy, options, secureTarget, tlsOptions, state) => {
     : connectTcp({ host: proxy.host, port: proxy.port })
   state.socket = raw
   raw.setNoDelay(true)
-  const timeout = setTimeout(() => raw.destroy(new Error('the proxy CONNECT timed out')), CONNECT_TIMEOUT_MS)
+  const timeout = setTimeout(() => state.socket?.destroy(new Error('the proxy CONNECT timed out')), CONNECT_TIMEOUT_MS)
   timeout.unref?.()
   try {
     await waitSocketEvent(raw, proxy.protocol === 'https:' ? 'secureConnect' : 'connect', 'the proxy connection closed before connecting')
-    const authority = `${formatHost(options.host)}:${String(options.port)}`
+    const targetHost = stripHostBrackets(String(options.host ?? options.hostname ?? ''))
+    const authority = `${formatHost(targetHost)}:${String(options.port)}`
     const lines = [`CONNECT ${authority} HTTP/1.1`, `Host: ${authority}`]
     if (proxy.username !== '' || proxy.password !== '') {
       lines.push(`Proxy-Authorization: Basic ${Buffer.from(`${proxy.username}:${proxy.password}`).toString('base64')}`)
@@ -328,7 +414,6 @@ const dialTunnel = async (proxy, options, secureTarget, tlsOptions, state) => {
     // in ws, servername is suppressed entirely for an IP-literal target
     // rather than sent as forbidden IP SNI, and host rides along because
     // Node verifies against servername ?? host.
-    const targetHost = stripHostBrackets(String(options.host ?? ''))
     const targetServername = isIP(targetHost) === 0 && targetHost !== '' ? targetHost : undefined
     const secure = connectTls({
       ...tlsOptions,
@@ -342,6 +427,7 @@ const dialTunnel = async (proxy, options, secureTarget, tlsOptions, state) => {
     return secure
   } catch (error) {
     state.socket?.destroy()
+    if (state.socket !== raw) raw.destroy()
     throw error
   } finally {
     clearTimeout(timeout)
@@ -372,12 +458,13 @@ const connectAgentClass = (base) => class extends base {
   }
   createSocket(req, options, callback) {
     const { proxy, secureTarget } = this.proxyTarget
-    if (req.destroyed || req.aborted) {
+    if (req.destroyed) {
       callback(new Error('the proxy CONNECT request was aborted'))
       return
     }
     const state = { socket: undefined }
     let adopted = false
+    let detachFree
     const orphan = () => {
       if (!adopted) state.socket?.destroy()
     }
@@ -385,6 +472,8 @@ const connectAgentClass = (base) => class extends base {
       req.off('abort', orphan)
       req.off('close', orphan)
       req.off('socket', onAssigned)
+      detachFree?.()
+      detachFree = undefined
     }
     const onAssigned = () => {
       adopted = true
@@ -395,7 +484,7 @@ const connectAgentClass = (base) => class extends base {
     req.once('socket', onAssigned)
     dialTunnel(proxy, options, secureTarget, options, state).then(
       (socket) => {
-        if (req.destroyed || req.aborted) {
+        if (req.destroyed) {
           release()
           socket.destroy()
           callback(new Error('the proxy CONNECT request was aborted'))
@@ -411,12 +500,18 @@ const connectAgentClass = (base) => class extends base {
             socket.destroy()
           }
         }
-        socket.once('free', onFree)
-        req.once('socket', () => socket.off('free', onFree))
-        callback(null, socket)
-        if (!adopted && (req.destroyed || req.aborted)) {
-          release()
+        const clearFree = () => {
           socket.off('free', onFree)
+        }
+        detachFree = () => {
+          socket.off('free', onFree)
+          req.off('socket', clearFree)
+        }
+        socket.once('free', onFree)
+        req.once('socket', clearFree)
+        callback(null, socket)
+        if (!adopted && req.destroyed) {
+          release()
           socket.destroy()
         }
       },
@@ -577,7 +672,92 @@ export const boundPeerClose = (target) => {
   // on open. A close frame cannot arrive before that, and a socket that never
   // opens never needs the guard.
   target.addEventListener('open', () => {
-    if (typeof target._receiver?.on !== 'function') return
-    target._receiver.on('conclude', () => closeOrTerminate(target, 1000, 'peer closing'))
+    if (typeof target._receiver?.once === 'function') {
+      target._receiver.once('conclude', () => closeOrTerminate(target, 1000, 'peer closing'))
+    } else if (typeof target._receiver?.on === 'function') {
+      target._receiver.on('conclude', () => closeOrTerminate(target, 1000, 'peer closing'))
+    }
   }, { once: true })
+}
+
+// Active WebSocket-level ping/pong watchdog for `ws` sockets (such as Slack
+// Socket Mode, which has no application-level heartbeat). Sends a control ping
+// after `intervalMs` of silence and expects a pong, ping, or message within
+// `timeoutMs`, calling `onDead` when the peer stays silent or ping() fails.
+// No-ops cleanly on test fakes or standard WebSockets that lack `ping()`.
+export const startSocketPing = (target, { intervalMs = 30_000, timeoutMs = 10_000, onDead } = {}) => {
+  if (target === undefined || target === null || typeof target.ping !== 'function') return () => {}
+  const interval = Number.isFinite(intervalMs) && intervalMs > 0 ? intervalMs : 30_000
+  const timeout = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 10_000
+  let stopped = false
+  let intervalTimer
+  let timeoutTimer
+
+  const attach = (event, fn) => {
+    if (typeof target.on === 'function') target.on(event, fn)
+    else if (typeof target.addEventListener === 'function') target.addEventListener(event, fn)
+  }
+  const detach = (event, fn) => {
+    if (typeof target.off === 'function') target.off(event, fn)
+    else if (typeof target.removeListener === 'function') target.removeListener(event, fn)
+    else if (typeof target.removeEventListener === 'function') target.removeEventListener(event, fn)
+  }
+
+  const stop = () => {
+    if (stopped) return
+    stopped = true
+    clearTimeout(intervalTimer)
+    clearTimeout(timeoutTimer)
+    intervalTimer = undefined
+    timeoutTimer = undefined
+    detach('pong', onActivity)
+    detach('ping', onActivity)
+    detach('message', onActivity)
+    detach('close', stop)
+  }
+
+  const scheduleNext = () => {
+    if (stopped) return
+    clearTimeout(intervalTimer)
+    intervalTimer = setTimeout(sendPing, interval)
+    intervalTimer.unref?.()
+  }
+
+  const onActivity = () => {
+    if (stopped) return
+    clearTimeout(timeoutTimer)
+    timeoutTimer = undefined
+    scheduleNext()
+  }
+
+  const sendPing = () => {
+    intervalTimer = undefined
+    if (stopped) return
+    if (target.readyState !== 1) {
+      stop()
+      onDead?.(new Error('WebSocket is not open'))
+      return
+    }
+    clearTimeout(timeoutTimer)
+    timeoutTimer = setTimeout(() => {
+      timeoutTimer = undefined
+      if (stopped) return
+      stop()
+      onDead?.(new Error('WebSocket ping timed out'))
+    }, timeout)
+    timeoutTimer.unref?.()
+    try {
+      target.ping()
+    } catch (error) {
+      stop()
+      onDead?.(error)
+    }
+  }
+
+  attach('pong', onActivity)
+  attach('ping', onActivity)
+  attach('message', onActivity)
+  attach('close', stop)
+  scheduleNext()
+  return stop
 }

@@ -1489,3 +1489,37 @@ test('installSignalCleanup stops detached groups, drains, cleans up, ignores dup
   assert.ok(installIdx > 0 && firstSpawnIdx > installIdx)
   assert.ok(removeIdx > firstSpawnIdx && finalExitIdx > removeIdx)
 })
+
+test('check-packed verifies unpacked QuickJS sandbox files and runs --permission browser_exec + run_code smoke checks', () => {
+  for (const entry of [
+    "join(unpacked, 'node_modules', 'ds-bot', 'package.json')",
+    "join(unpacked, 'node_modules', 'ds-bot', 'src', 'host', 'sandbox-permission.js')",
+    "join(unpacked, 'node_modules', 'ds-bot', 'src', 'host', 'browser', 'script-child.js')",
+    "join(unpacked, 'node_modules', 'ds-bot', 'src', 'host', 'code-mode', 'sandbox-worker.mjs')",
+    "join(unpacked, 'node_modules', 'quickjs-emscripten-core', 'package.json')",
+    "join(unpacked, 'node_modules', '@jitl', 'quickjs-ng-wasmfile-release-sync', 'package.json')",
+    "join(unpacked, 'node_modules', '@jitl', 'quickjs-ffi-types', 'package.json')",
+  ]) {
+    assert.ok(source.includes(entry), `expected check-packed.mjs required list to include ${entry}`)
+  }
+
+  assert.match(source, /checkQuickJsSandboxes\(packedApp\)/u)
+
+  const fnSource = source.slice(
+    source.indexOf('function checkQuickJsSandboxes('),
+    source.indexOf('\nconst PRIMARY_RUNTIME_SEAL_IMPORTS'),
+  )
+  const captured = []
+  const checkQuickJsSandboxes = runInNewContext(`${fnSource}\ncheckQuickJsSandboxes`, {
+    runInHost: (app, what, script, timeout) => captured.push({ app, what, script, timeout }),
+  })
+  checkQuickJsSandboxes('/fake/DS Bot.app/Contents/MacOS/DS Bot')
+  assert.equal(captured.length, 1)
+  assert.equal(captured[0].what, 'QuickJS sandboxes')
+  assert.match(captured[0].script, /assert\.equal\(probePermissionFlag\(\), true/u)
+  assert.match(captured[0].script, /resolveChildScriptPath\(\)/u)
+  assert.match(captured[0].script, /resolveWorkerScriptPath\(\)/u)
+  assert.match(captured[0].script, /runIsolatedScript\(/u)
+  assert.match(captured[0].script, /new ScriptWorkerPool\(/u)
+  assert.match(captured[0].script, /app\\\.asar\\\.unpacked/u)
+})

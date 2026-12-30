@@ -2351,6 +2351,7 @@ test('R8 P1 (migrateOwnChatTail race): an in-flight cold fillTail started during
   t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 5 }))
 
   let freshRevision = 'r0'
+  let s1Missing = false
   let releaseColdPage
   const coldPageStarted = new Promise(resolve => {
     const releasePromise = new Promise(res => { releaseColdPage = res })
@@ -2368,7 +2369,9 @@ test('R8 P1 (migrateOwnChatTail race): an in-flight cold fillTail started during
       ],
       's-fresh': [],
     },
-    statImpl: async (id) => ({ revision: id === 's-fresh' ? freshRevision : 'r-old' }),
+    statImpl: async (id) => (id === 's-fresh'
+      ? { revision: freshRevision }
+      : (s1Missing ? undefined : { revision: 'r-old' })),
     pageImpl: async (args) => {
       const id = args.address.sessionId
       if (id === 's-fresh') {
@@ -2404,6 +2407,7 @@ test('R8 P1 (migrateOwnChatTail race): an in-flight cold fillTail started during
     return origSave(...args)
   }
 
+  s1Missing = true
   host.rt.resolveAgent = async () => { throw Object.assign(new Error('Session not found'), { code: 'session/not-found' }) }
   host.rt.desiredModel = async () => undefined
   host.rt.resolveModel = async () => undefined
@@ -2615,4 +2619,77 @@ test('dispose while writeTailTemp is awaiting close preserves the already-resolv
   assert.equal(host2.rt.chatTail('s1')?.preview, 'Reply before turn/end')
   await new Promise(resolve => setTimeout(resolve, 30))
   assert.equal(host2.pageCalls, 0)
+})
+
+test('deleteBot clears tailWriteSeq entry while keeping deletingBots guard against late events and in-flight writes', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'ds-bot-tail-seq-cleanup-'))
+  t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 5 }))
+
+  const botId = 'b-tail-seq-release'
+  const sessionId = 's-tail-seq-release'
+  const capturedMaps = new Set()
+  const origSet = Map.prototype.set
+  Map.prototype.set = function (key, value) {
+    if (key === botId && typeof value === 'number') capturedMaps.add(this)
+    return origSet.call(this, key, value)
+  }
+  t.after(() => { Map.prototype.set = origSet })
+
+  const bots = { [botId]: { id: botId, sessionId, name: 'TempBot', segments: [] } }
+  const host = makeHost({ home, bots, history: { [sessionId]: [botEvent(1, 'Initial preview', 1000, 1)] } })
+  t.after(() => host.dispose())
+
+  const tailPath = join(home, 'chat-tails', `${botId}.json`)
+  host.rt.chatTail(sessionId)
+  await waitFor(() => host.rt.chatTail(sessionId))
+  await waitFor(() => existsSync(tailPath))
+
+  assert.equal(capturedMaps.size, 1, 'expected tailWriteSeq Map to record numeric sequence for botId')
+  const [tailWriteSeqMap] = [...capturedMaps]
+  assert.equal(tailWriteSeqMap.has(botId), true)
+
+  // Pause an in-flight tail write before deleting the Bot so we verify deletion aborts it
+  // AND removes the tailWriteSeq entry without dropping the deletingBots guard.
+  let openPaused = false
+  let releaseOpen
+  const openGate = new Promise(resolve => { releaseOpen = resolve })
+  const realOpen = fsPromises.open
+  fsPromises.open = async (path, ...args) => {
+    if (String(path).endsWith('.tmp') && !openPaused) {
+      openPaused = true
+      await openGate
+    }
+    return realOpen(path, ...args)
+  }
+  syncBuiltinESMExports()
+  const restoreOpen = () => {
+    fsPromises.open = realOpen
+    syncBuiltinESMExports()
+  }
+
+  const botsCopy = host.rt.state.bots[botId]
+  try {
+    host.rt.emitSessionEvent(sessionId, botEvent(2, 'In-flight preview', 2000, 2))
+    assert.equal(await waitFor(() => openPaused), true, 'expected in-flight tail temp write to pause')
+
+    const deleting = host.rt.deleteBot(botId)
+    // `tailWriteSeq.delete(botId)` happens immediately on delete start and stays deleted after drain.
+    assert.equal(tailWriteSeqMap.has(botId), false, 'deleteBot must delete botId from tailWriteSeq')
+
+    releaseOpen()
+    await deleting
+  } finally {
+    releaseOpen?.()
+    restoreOpen()
+  }
+
+  assert.equal(tailWriteSeqMap.has(botId), false, 'tailWriteSeq must remain empty for deleted botId after draining in-flight write')
+  assert.equal(existsSync(tailPath), false, 'deleted Bot tail file must be removed and not recreated by aborted in-flight write')
+
+  // Verify `deletingBots` was intentionally preserved: late teardown events must not recreate tail file or tailWriteSeq.
+  host.rt.state.bots[botId] = botsCopy
+  host.rt.emitSessionEvent(sessionId, botEvent(3, 'Late teardown message', 3000, 3))
+  await new Promise(resolve => setTimeout(resolve, 40))
+  assert.equal(existsSync(tailPath), false, 'deletingBots must remain intact to block late events from recreating tail file')
+  assert.equal(tailWriteSeqMap.has(botId), false, 'late events for a deleted Bot must not repopulate tailWriteSeq')
 })

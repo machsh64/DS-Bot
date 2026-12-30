@@ -16,7 +16,7 @@ export function seqNum(value) {
   return typeof seq === 'number' && Number.isFinite(seq) ? seq : undefined
 }
 
-function turnClosed(turn) {
+export function turnClosed(turn) {
   return seqNum(turn?.end) !== undefined
 }
 

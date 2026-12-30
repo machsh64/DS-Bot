@@ -38,8 +38,26 @@ class DsBotUpdaterModule(reactContext: ReactApplicationContext) : ReactContextBa
     private const val BUFFER_BYTES = 64 * 1024
     private const val MIN_FREE_HEADROOM_BYTES = 64L * 1024 * 1024
     private const val MAX_APK_BYTES = 512L * 1024 * 1024
-    private val SHA256_HEX = Regex("^[0-9a-fA-F]{64}$")
-    private val SAFE_APK_NAME = Regex("^[A-Za-z0-9._-]+\\.apk$")
+    internal val SHA256_HEX = Regex("^[0-9a-fA-F]{64}$")
+    internal val SAFE_APK_NAME = Regex("^[A-Za-z0-9._-]+\\.apk$")
+
+    internal fun isAllowedDownloadUrl(rawUrl: String, isDebug: Boolean = BuildConfig.DEBUG): Boolean {
+      val parsed = try { URL(rawUrl) } catch (_: Exception) { return false }
+      if (parsed.userInfo != null || parsed.host.isNullOrBlank()) return false
+      val scheme = parsed.protocol.lowercase(Locale.US)
+      if (scheme == "https") return true
+      if (isDebug && scheme == "http") {
+        val host = parsed.host.lowercase(Locale.US)
+        return host == "10.0.2.2" || host == "127.0.0.1" || host == "localhost"
+      }
+      return false
+    }
+
+    internal fun safeCompareHex(actual: String, expected: String): Boolean {
+      val left = actual.lowercase(Locale.US).toByteArray(Charsets.UTF_8)
+      val right = expected.lowercase(Locale.US).toByteArray(Charsets.UTF_8)
+      return MessageDigest.isEqual(left, right)
+    }
   }
 
   private class ActiveDownload(
@@ -75,18 +93,6 @@ class DsBotUpdaterModule(reactContext: ReactApplicationContext) : ReactContextBa
     return dir
   }
 
-  private fun isAllowedDownloadUrl(rawUrl: String): Boolean {
-    val parsed = try { URL(rawUrl) } catch (_: Exception) { return false }
-    if (parsed.userInfo != null || parsed.host.isNullOrBlank()) return false
-    val scheme = parsed.protocol.lowercase(Locale.US)
-    if (scheme == "https") return true
-    if (BuildConfig.DEBUG && scheme == "http") {
-      val host = parsed.host.lowercase(Locale.US)
-      return host == "10.0.2.2" || host == "127.0.0.1" || host == "localhost"
-    }
-    return false
-  }
-
   private fun emitProgress(download: ActiveDownload, bytesWritten: Long, totalBytes: Long) {
     if (download.cancelled.get() || activeDownload.get() !== download) return
     if (!reactApplicationContext.hasActiveReactInstance()) return
@@ -114,12 +120,6 @@ class DsBotUpdaterModule(reactContext: ReactApplicationContext) : ReactContextBa
       }
     }
     return digest.digest().joinToString("") { "%02x".format(it) }
-  }
-
-  private fun safeCompareHex(actual: String, expected: String): Boolean {
-    val left = actual.lowercase(Locale.US).toByteArray(Charsets.UTF_8)
-    val right = expected.lowercase(Locale.US).toByteArray(Charsets.UTF_8)
-    return MessageDigest.isEqual(left, right)
   }
 
   private fun openFollowingRedirects(initialUrl: String, download: ActiveDownload): HttpURLConnection {

@@ -5,7 +5,13 @@ import { existsSync, readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { cleanSemver, compareSemver } from '../src/shared/semver.js'
-import { safeHttpsUrl, SPONSOR_PROVIDER_ID } from '../src/shared/release-notes.js'
+import {
+  FEATURE_ACTION_KEY_RE,
+  FEATURE_ID_RE,
+  FEATURE_PLATFORMS,
+  safeHttpsUrl,
+  SPONSOR_PROVIDER_ID,
+} from '../src/shared/release-notes.js'
 
 const PLUGIN = dirname(dirname(fileURLToPath(import.meta.url)))
 const REPO_ROOT = dirname(PLUGIN)
@@ -23,6 +29,11 @@ const MAX_INTRO_CHARS = { zh: 32, default: 110 }
 const MAX_ITEM_CHARS = { zh: 48, default: 130 }
 const MAX_SPONSOR_TITLE_CHARS = { zh: 24, default: 60 }
 const MAX_SPONSOR_LABEL_CHARS = { zh: 16, default: 32 }
+const MAX_CARD_TITLE_CHARS = { zh: 20, default: 48 }
+const MAX_CARD_SUMMARY_CHARS = { zh: 36, default: 96 }
+const MAX_CARD_LABEL_CHARS = { zh: 16, default: 32 }
+const FEATURE_PLATFORM_SET = new Set(FEATURE_PLATFORMS)
+const MOBILE_SUPPORTED_CHOICE_KEYS = new Set(['updateChannel'])
 // Internal implementation jargon, OS/syscall errors, and dev-only terms that must never
 // appear in user-facing in-app "What's new" notes (keep developer detail in CHANGELOG.md).
 const DISALLOWED_USER_JARGON = [
@@ -56,6 +67,9 @@ function validateUserFacingLocaleNote(note, locale, label) {
   const maxItem = zh ? MAX_ITEM_CHARS.zh : MAX_ITEM_CHARS.default
   const maxSponsorTitle = zh ? MAX_SPONSOR_TITLE_CHARS.zh : MAX_SPONSOR_TITLE_CHARS.default
   const maxSponsorLabel = zh ? MAX_SPONSOR_LABEL_CHARS.zh : MAX_SPONSOR_LABEL_CHARS.default
+  const maxCardTitle = zh ? MAX_CARD_TITLE_CHARS.zh : MAX_CARD_TITLE_CHARS.default
+  const maxCardSummary = zh ? MAX_CARD_SUMMARY_CHARS.zh : MAX_CARD_SUMMARY_CHARS.default
+  const maxCardLabel = zh ? MAX_CARD_LABEL_CHARS.zh : MAX_CARD_LABEL_CHARS.default
 
   const checkText = (text, fieldLabel, maxLen) => {
     if (text.length > maxLen) {
@@ -77,6 +91,34 @@ function validateUserFacingLocaleNote(note, locale, label) {
   }
   for (let i = 0; i < note.items.length; i += 1) {
     checkText(note.items[i], `${label}.items[${i}]`, maxItem)
+  }
+  if (note.cards !== undefined) {
+    for (let i = 0; i < note.cards.length; i += 1) {
+      const card = note.cards[i]
+      const cardLabel = `${label}.cards[${i}]`
+      checkText(card.title, `${cardLabel}.title`, maxCardTitle)
+      if (card.summary !== undefined) {
+        checkText(card.summary, `${cardLabel}.summary`, maxCardSummary)
+      }
+      if (card.action?.type === 'choice') {
+        for (let j = 0; j < card.action.options.length; j += 1) {
+          const opt = card.action.options[j]
+          checkText(opt.label, `${cardLabel}.action.options[${j}].label`, maxCardLabel)
+          if (opt.statusLabel !== undefined) {
+            checkText(opt.statusLabel, `${cardLabel}.action.options[${j}].statusLabel`, maxCardLabel)
+          }
+        }
+      } else if (card.action?.type === 'toggle') {
+        if (card.action.onLabel !== undefined) {
+          checkText(card.action.onLabel, `${cardLabel}.action.onLabel`, maxCardLabel)
+        }
+        if (card.action.offLabel !== undefined) {
+          checkText(card.action.offLabel, `${cardLabel}.action.offLabel`, maxCardLabel)
+        }
+      } else if (card.action?.type === 'navigate') {
+        checkText(card.action.label, `${cardLabel}.action.label`, maxCardLabel)
+      }
+    }
   }
   if (note.outro !== undefined) {
     checkText(note.outro, `${label}.outro`, maxIntro)
@@ -223,6 +265,174 @@ function normalizeSponsor(raw, label) {
   return out
 }
 
+function normalizeFeatureAction(raw, label) {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error(`${label} must be an object`)
+  }
+  if (raw.type === 'choice') {
+    const allowed = new Set(['type', 'key', 'options', 'defaultValue'])
+    for (const key of Object.keys(raw)) {
+      if (!allowed.has(key)) throw new Error(`${label} has unknown field "${key}"`)
+    }
+    if (typeof raw.key !== 'string' || !FEATURE_ACTION_KEY_RE.test(raw.key.trim())) {
+      throw new Error(`${label}.key "${raw.key}" must be a valid action key`)
+    }
+    if (!Array.isArray(raw.options) || raw.options.length < 2) {
+      throw new Error(`${label}.options must contain at least 2 options`)
+    }
+    const seen = new Set()
+    const options = []
+    for (let i = 0; i < raw.options.length; i += 1) {
+      const opt = raw.options[i]
+      const optLabel = `${label}.options[${i}]`
+      if (opt === null || typeof opt !== 'object' || Array.isArray(opt)) {
+        throw new Error(`${optLabel} must be an object`)
+      }
+      const optAllowed = new Set(['value', 'label', 'statusLabel'])
+      for (const key of Object.keys(opt)) {
+        if (!optAllowed.has(key)) throw new Error(`${optLabel} has unknown field "${key}"`)
+      }
+      if (typeof opt.value !== 'string' || !FEATURE_ACTION_KEY_RE.test(opt.value.trim())) {
+        throw new Error(`${optLabel}.value "${opt.value}" must be a valid option value`)
+      }
+      const value = opt.value.trim()
+      if (seen.has(value)) throw new Error(`${optLabel}.value "${value}" is duplicated`)
+      seen.add(value)
+      if (typeof opt.label !== 'string' || opt.label.trim() === '') {
+        throw new Error(`${optLabel}.label must be a non-empty string`)
+      }
+      const outOpt = { value, label: opt.label.trim() }
+      if (opt.statusLabel !== undefined) {
+        if (typeof opt.statusLabel !== 'string' || opt.statusLabel.trim() === '') {
+          throw new Error(`${optLabel}.statusLabel must be a non-empty string when present`)
+        }
+        outOpt.statusLabel = opt.statusLabel.trim()
+      }
+      options.push(outOpt)
+    }
+    const out = { type: 'choice', key: raw.key.trim(), options }
+    if (raw.defaultValue !== undefined) {
+      if (typeof raw.defaultValue !== 'string' || !seen.has(raw.defaultValue.trim())) {
+        throw new Error(`${label}.defaultValue "${raw.defaultValue}" must match one of options[].value`)
+      }
+      out.defaultValue = raw.defaultValue.trim()
+    }
+    return out
+  }
+  if (raw.type === 'toggle') {
+    const allowed = new Set(['type', 'key', 'onLabel', 'offLabel', 'defaultValue'])
+    for (const key of Object.keys(raw)) {
+      if (!allowed.has(key)) throw new Error(`${label} has unknown field "${key}"`)
+    }
+    if (typeof raw.key !== 'string' || !FEATURE_ACTION_KEY_RE.test(raw.key.trim())) {
+      throw new Error(`${label}.key "${raw.key}" must be a valid action key`)
+    }
+    const out = { type: 'toggle', key: raw.key.trim() }
+    if (raw.onLabel !== undefined) {
+      if (typeof raw.onLabel !== 'string' || raw.onLabel.trim() === '') {
+        throw new Error(`${label}.onLabel must be a non-empty string when present`)
+      }
+      out.onLabel = raw.onLabel.trim()
+    }
+    if (raw.offLabel !== undefined) {
+      if (typeof raw.offLabel !== 'string' || raw.offLabel.trim() === '') {
+        throw new Error(`${label}.offLabel must be a non-empty string when present`)
+      }
+      out.offLabel = raw.offLabel.trim()
+    }
+    if (raw.defaultValue !== undefined) {
+      if (typeof raw.defaultValue !== 'boolean') {
+        throw new Error(`${label}.defaultValue must be a boolean when present`)
+      }
+      out.defaultValue = raw.defaultValue
+    }
+    return out
+  }
+  if (raw.type === 'navigate') {
+    const allowed = new Set(['type', 'page', 'targetId', 'label'])
+    for (const key of Object.keys(raw)) {
+      if (!allowed.has(key)) throw new Error(`${label} has unknown field "${key}"`)
+    }
+    if (typeof raw.page !== 'string' || !FEATURE_ID_RE.test(raw.page.trim())) {
+      throw new Error(`${label}.page "${raw.page}" must be a valid settings page id`)
+    }
+    if (typeof raw.label !== 'string' || raw.label.trim() === '') {
+      throw new Error(`${label}.label must be a non-empty string`)
+    }
+    const out = { type: 'navigate', page: raw.page.trim(), label: raw.label.trim() }
+    if (raw.targetId !== undefined) {
+      if (typeof raw.targetId !== 'string' || raw.targetId.trim() === '') {
+        throw new Error(`${label}.targetId must be a non-empty string when present`)
+      }
+      out.targetId = raw.targetId.trim()
+    }
+    return out
+  }
+  throw new Error(`${label}.type "${raw.type}" must be "choice", "toggle", or "navigate"`)
+}
+
+function normalizeCards(raw, label) {
+  if (!Array.isArray(raw) || raw.length === 0) {
+    throw new Error(`${label} must be a non-empty array`)
+  }
+  const seen = new Set()
+  const out = []
+  for (let i = 0; i < raw.length; i += 1) {
+    const item = raw[i]
+    const itemLabel = `${label}[${i}]`
+    if (item === null || typeof item !== 'object' || Array.isArray(item)) {
+      throw new Error(`${itemLabel} must be an object`)
+    }
+    const allowed = new Set(['id', 'title', 'summary', 'preview', 'platforms', 'action'])
+    for (const key of Object.keys(item)) {
+      if (!allowed.has(key)) throw new Error(`${itemLabel} has unknown field "${key}"`)
+    }
+    if (typeof item.id !== 'string' || !FEATURE_ID_RE.test(item.id.trim())) {
+      throw new Error(`${itemLabel}.id "${item.id}" must be a valid kebab-case id`)
+    }
+    const id = item.id.trim()
+    if (seen.has(id)) throw new Error(`${itemLabel}.id "${id}" is duplicated`)
+    seen.add(id)
+    if (typeof item.title !== 'string' || item.title.trim() === '') {
+      throw new Error(`${itemLabel}.title must be a non-empty string`)
+    }
+    if (typeof item.preview !== 'string' || !FEATURE_ID_RE.test(item.preview.trim())) {
+      throw new Error(`${itemLabel}.preview "${item.preview}" must be a valid preview id`)
+    }
+    const card = { id, title: item.title.trim(), preview: item.preview.trim() }
+    if (item.summary !== undefined) {
+      if (typeof item.summary !== 'string' || item.summary.trim() === '') {
+        throw new Error(`${itemLabel}.summary must be a non-empty string when present`)
+      }
+      card.summary = item.summary.trim()
+    }
+    if (item.platforms !== undefined) {
+      if (!Array.isArray(item.platforms) || item.platforms.length === 0) {
+        throw new Error(`${itemLabel}.platforms must be a non-empty array when present`)
+      }
+      const platforms = []
+      for (const p of item.platforms) {
+        if (typeof p !== 'string' || !FEATURE_PLATFORM_SET.has(p.trim())) {
+          throw new Error(`${itemLabel}.platforms contains unknown platform "${p}"`)
+        }
+        const clean = p.trim()
+        if (!platforms.includes(clean)) platforms.push(clean)
+      }
+      card.platforms = platforms
+    }
+    if (item.action !== undefined) {
+      card.action = normalizeFeatureAction(item.action, `${itemLabel}.action`)
+      const supportsMobile = card.action.type === 'choice' && MOBILE_SUPPORTED_CHOICE_KEYS.has(card.action.key)
+      // Mobile release-notes modal only executes allowlisted cross-platform choice actions.
+      if (!supportsMobile && (!card.platforms || card.platforms.includes('mobile'))) {
+        throw new Error(`${itemLabel}.action is only supported on desktop/plugin cards; scope platforms to ["desktop", "plugin"]`)
+      }
+    }
+    out.push(card)
+  }
+  return out
+}
+
 function normalizeLocaleNote(raw, label) {
   if (Array.isArray(raw)) {
     const items = raw.map(item => (typeof item === 'string' ? item.trim() : '')).filter(Boolean)
@@ -232,7 +442,7 @@ function normalizeLocaleNote(raw, label) {
     return { items }
   }
   if (raw !== null && typeof raw === 'object') {
-    const allowed = new Set(['intro', 'items', 'outro', 'sponsor'])
+    const allowed = new Set(['intro', 'cards', 'items', 'outro', 'sponsor'])
     for (const key of Object.keys(raw)) {
       if (!allowed.has(key)) throw new Error(`${label} has unknown field "${key}"`)
     }
@@ -250,6 +460,9 @@ function normalizeLocaleNote(raw, label) {
       }
       out.intro = raw.intro.trim()
     }
+    if (raw.cards !== undefined) {
+      out.cards = normalizeCards(raw.cards, `${label}.cards`)
+    }
     if (raw.outro !== undefined) {
       if (typeof raw.outro !== 'string' || raw.outro.trim() === '') {
         throw new Error(`${label}.outro must be a non-empty string when present`)
@@ -261,7 +474,7 @@ function normalizeLocaleNote(raw, label) {
     }
     return out
   }
-  throw new Error(`${label} must be a string[] or { intro?, items, outro?, sponsor? }`)
+  throw new Error(`${label} must be a string[] or { intro?, cards?, items, outro?, sponsor? }`)
 }
 
 /** Validate and normalize hand-authored release-notes.json entries. */

@@ -395,6 +395,9 @@ test('createTeam wires Bot Browser actions, unified right sidebar coexistence, s
     team.actions.closePanel()
     team.actions.openFiles()
     team.actions.browserPick('b1', tab3)
+    // The closed panel kept its Terminal tab.
+    assert.deepEqual(plain(readHook(team.hooks.useUi).rightPanel.tabs), ['files', 'terminal'])
+    team.actions.closeWorkspaceTab('terminal')
     team.actions.setRightPanelTab('files')
     team.actions.closeWorkspaceTab('files')
     ui = readHook(team.hooks.useUi)
@@ -999,13 +1002,14 @@ test('App unmounts .dsb-mobile-menu while narrow drawer is open and restores foc
     'classic-goal-island.js': 'export const ClassicGoalIslandPod = () => null',
     'island.js': 'export const DynamicIsland = () => null',
     'i18n.js': 'export const t = s => s; export const language = () => "en"',
-    'icons.js': 'export const SidebarIcon = () => ({ type: "svg", props: { children: [] } })',
+    'icons.js': 'export const RightPanelIcon = () => null; export const SidebarIcon = () => ({ type: "svg", props: { children: [] } })',
     'inks.js': 'export const inkText = () => ""; export const paintCss = () => ""',
     'learning-card.js': 'export const PendingLearning = () => null',
     'mark.js': 'export const lookOf = () => ({ color: "blue", icon: "", image: "" })',
     'model-menu.js': 'export const DeepSeekSignIn = () => null',
     'motion.js': 'export const useLinger = (v) => [v, false]',
     'overlays.js': 'export const Overlays = () => null; export const coversConversation = () => false',
+    'overlays-shell.js': 'export const useOverlaysChunkFailed = () => false',
     'reload-recovery.js': 'export const ReloadConfirmHost = () => null',
     'overlay-hooks.js': 'export const ESCAPE_PRIORITY = { DRAWER: 10 }; export const useEscape = (fn, active) => { globalThis.__testEscape = active ? fn : null }; export const useCloseLayer = () => {}; export const closeTopCloseLayer = () => false; export const useInert = () => {}',
     'sidebar.js': 'export const BotReturn = () => null; export const YouAvatar = () => null; export const TeamSidebar = (props) => ({ type: "team-sidebar", props })',

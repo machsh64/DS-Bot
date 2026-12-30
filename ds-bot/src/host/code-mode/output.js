@@ -2,16 +2,31 @@ import { createHash } from 'node:crypto'
 import { appendFileSync, existsSync, mkdirSync, readdirSync, statSync, unlinkSync } from 'node:fs'
 import { join } from 'node:path'
 
+import { compactStructuredValue, safeJsonEncode } from './structured-truncate.js'
+
 export const DEFAULT_SHARED_TEXT_BUDGET = 65536
 export const DEFAULT_TOOL_ECHO_BUDGET = 32768
 export const ECHO_MIN_BYTES = 1024
 export const MAX_OUTPUT_ITEMS = 1024
 export const MAX_OUTPUT_BYTES = 5 * 1024 * 1024
 export const MAX_SESSION_LOG_BYTES = 64 * 1024 * 1024
+export const MAX_LOG_SEGMENT_BYTES = 80
+const HASHED_SEGMENT_PREFIX_CHARS = 32
 
-function sanitizeSegment(value, fallback = 'default') {
-  const clean = String(value ?? '').replace(/[^a-zA-Z0-9._-]/g, '_')
-  return clean || fallback
+// Keep path segments within POSIX NAME_MAX (255 bytes) with headroom for ".log"
+// and Windows MAX_PATH, hashing the raw value whenever it exceeds the byte bound
+// or contains non-ASCII characters so distinct long or non-ASCII IDs never collide
+// after character sanitization.
+export function sanitizeLogSegment(value, fallback = 'default') {
+  const raw = String(value ?? '')
+  const clean = raw.replace(/[^a-zA-Z0-9._-]/g, '_')
+  if (/^\.*$/.test(clean)) return fallback
+  if (Buffer.byteLength(raw, 'utf8') === raw.length && clean.length <= MAX_LOG_SEGMENT_BYTES) {
+    return clean
+  }
+  const prefix = clean.slice(0, HASHED_SEGMENT_PREFIX_CHARS).replace(/^\.+/, '')
+  const digest = sha1Hex(raw)
+  return prefix ? `${prefix}-${digest}` : `${fallback}-${digest}`
 }
 
 function sha1Hex(text) {
@@ -45,13 +60,19 @@ export function cutHeadTailUtf8(text, budgetBytes, pointer) {
   if (totalBytes <= budget) return str
   if (budget === 0) return ''
 
+  // A small budget goes to the text itself, not to the path of the log.
+  const noticeFor = cut => {
+    const full = `[... ${cut} bytes cut from the middle of ${totalBytes} bytes; full output: ${pointer}]`
+    return Buffer.byteLength(full, 'utf8') * 2 <= budget ? full : `[... ${cut} of ${totalBytes} bytes cut]`
+  }
+
   let cutBytes = totalBytes
   let headEnd = 0
   let tailStart = totalBytes
   let notice = ''
 
   for (let pass = 0; pass < 4; pass += 1) {
-    notice = `[... ${cutBytes} bytes cut from the middle of ${totalBytes} bytes; full output: ${pointer}]`
+    notice = noticeFor(cutBytes)
     const noticeBytes = Buffer.byteLength(notice, 'utf8')
     const sepBytes = 4 // '\n\n' before and after notice
     if (budget <= noticeBytes + sepBytes) {
@@ -70,7 +91,7 @@ export function cutHeadTailUtf8(text, budgetBytes, pointer) {
     cutBytes = nextCut
   }
 
-  notice = `[... ${cutBytes} bytes cut from the middle of ${totalBytes} bytes; full output: ${pointer}]`
+  notice = noticeFor(cutBytes)
   const head = headEnd > 0 ? buf.subarray(0, headEnd).toString('utf8') : ''
   const tail = tailStart < totalBytes ? buf.subarray(tailStart).toString('utf8') : ''
   if (head && tail) return `${head}\n\n${notice}\n\n${tail}`
@@ -109,26 +130,8 @@ function collectStrings(value, out, seen) {
   }
 }
 
-function safeJsonEncode(value, pretty = false) {
-  const seen = new WeakSet()
-  try {
-    const encoded = JSON.stringify(
-      value,
-      (_key, item) => {
-        if (typeof item === 'bigint') return item.toString()
-        if (item && typeof item === 'object') {
-          if (seen.has(item)) return '[Circular]'
-          seen.add(item)
-        }
-        return item
-      },
-      pretty ? 2 : undefined,
-    )
-    return encoded ?? String(value)
-  } catch {
-    return String(value)
-  }
-}
+// One line whatever the error of a call or its label holds: projection.js finds it by that.
+const closingLineOf = parts => `[${parts.join(' · ').replace(/\s*\n\s*/g, ' ')}]`
 
 export class ScriptOutputLedger {
   constructor({
@@ -139,23 +142,33 @@ export class ScriptOutputLedger {
     toolEchoBudget = DEFAULT_TOOL_ECHO_BUDGET,
     redact = text => text,
     maxSessionLogBytes = MAX_SESSION_LOG_BYTES,
+    storeImage,
   } = {}) {
     this.sharedTextBudget = Math.max(0, Math.floor(sharedTextBudget))
     this.toolEchoBudget = Math.max(0, Math.floor(toolEchoBudget))
     this.redact = typeof redact === 'function' ? redact : text => text
+    this.storeImage = storeImage
+    this.imageQueue = Promise.resolve()
+    this.storedImages = new Map()
     this.maxSessionLogBytes = Math.max(0, Math.floor(maxSessionLogBytes))
 
-    const safeSession = sanitizeSegment(sessionId, 'session')
-    const safeCall = sanitizeSegment(callId, 'call')
+    const safeSession = sanitizeLogSegment(sessionId, 'session')
+    const safeCall = sanitizeLogSegment(callId, 'call')
     this.sessionLogDir = logDir ? join(logDir, safeSession) : null
     this.logPath = this.sessionLogDir ? join(this.sessionLogDir, `${safeCall}.log`) : null
     this.hasLog = false
+    this.activeLogBytes = 0
+    this.activeLogCapped = false
     this.closed = false
 
     this.echoIndex = new Map()
     this.resultSeq = 0
     this.textCalls = 0
     this.textAfterCap = 0
+    this.compactedPointers = []
+    this.storeWarnings = []
+    this.storeUnsaved = ''
+    this.droppedTimers = 0
     this.modelTextBytes = 0
     this.modelOutputCut = false
     this.unfilteredEchoBytes = 0
@@ -165,17 +178,34 @@ export class ScriptOutputLedger {
   }
 
   writeLogSection(header, body) {
-    if (!this.logPath || !this.sessionLogDir) return
+    if (this.closed || !this.logPath || !this.sessionLogDir) return
+    if (this.activeLogCapped) return
     if (!existsSync(this.sessionLogDir)) mkdirSync(this.sessionLogDir, { recursive: true })
     const safeHeader = this.redact(header)
     const safeBody = this.redact(body)
     const chunk = `## ${safeHeader}\n${safeBody}\n\n`
+    const chunkBytes = Buffer.byteLength(chunk, 'utf8')
+    if (this.activeLogBytes + chunkBytes > this.maxSessionLogBytes) {
+      this.evictSessionLogs(chunkBytes)
+      if (this.activeLogBytes + chunkBytes > this.maxSessionLogBytes) {
+        const notice = `## ${safeHeader}\n[... active script log capped at ${formatByteSize(this.maxSessionLogBytes)}; additional raw entries omitted ...]\n\n`
+        const noticeBytes = Buffer.byteLength(notice, 'utf8')
+        if (this.activeLogBytes + noticeBytes <= this.maxSessionLogBytes) {
+          appendFileSync(this.logPath, notice, 'utf8')
+          this.activeLogBytes += noticeBytes
+          this.hasLog = true
+        }
+        this.activeLogCapped = true
+        return
+      }
+    }
     appendFileSync(this.logPath, chunk, 'utf8')
+    this.activeLogBytes += chunkBytes
     this.hasLog = true
-    this.evictSessionLogs()
+    this.evictSessionLogs(0)
   }
 
-  evictSessionLogs() {
+  evictSessionLogs(reserveBytes = 0) {
     if (!this.sessionLogDir || !existsSync(this.sessionLogDir)) return
     let names
     try {
@@ -193,15 +223,20 @@ export class ScriptOutputLedger {
         if (!info.isFile()) continue
         totalBytes += info.size
         const isActive = !this.closed && fullPath === this.logPath
-        if (!isActive) files.push({ fullPath, size: info.size, mtimeMs: info.mtimeMs })
+        if (isActive) {
+          this.activeLogBytes = info.size
+        } else {
+          files.push({ fullPath, size: info.size, mtimeMs: info.mtimeMs })
+        }
       } catch {
         // Ignore vanished files.
       }
     }
-    if (totalBytes <= this.maxSessionLogBytes) return
+    const targetLimit = Math.max(0, this.maxSessionLogBytes - Math.max(0, reserveBytes))
+    if (totalBytes <= targetLimit) return
     files.sort((a, b) => a.mtimeMs - b.mtimeMs)
     for (const file of files) {
-      if (totalBytes <= this.maxSessionLogBytes) break
+      if (totalBytes <= targetLimit) break
       try {
         unlinkSync(file.fullPath)
         totalBytes -= file.size
@@ -270,17 +305,26 @@ export class ScriptOutputLedger {
     return redacted
   }
 
-  applyEchoCheckDeep(value, seen = new WeakSet()) {
+  applyEchoCheckDeep(value, seen = new Set()) {
     if (typeof value === 'string') return this.applyEchoCheckToString(value)
     if (!value || typeof value !== 'object') return value
     if (seen.has(value)) return '[Circular]'
     seen.add(value)
-    if (Array.isArray(value)) return value.map(item => this.applyEchoCheckDeep(item, seen))
-    const cloned = {}
-    for (const [key, item] of Object.entries(value)) {
-      cloned[key] = this.applyEchoCheckDeep(item, seen)
+    try {
+      if (Array.isArray(value)) return value.map(item => this.applyEchoCheckDeep(item, seen))
+      const cloned = Object.create(null)
+      for (const [key, item] of Object.entries(value)) {
+        Object.defineProperty(cloned, this.redact(key), {
+          value: this.applyEchoCheckDeep(item, seen),
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        })
+      }
+      return cloned
+    } finally {
+      seen.delete(value)
     }
-    return cloned
   }
 
   formatTextValue(value, render, checkEcho) {
@@ -306,7 +350,11 @@ export class ScriptOutputLedger {
       return { delivered: false, textOrdinal, logPath: this.hasLog ? this.logPath : null }
     }
 
-    let rendered = this.formatTextValue(value, render, true)
+    const isStructuredObject = render !== 'execute' && value !== null && typeof value === 'object'
+    const echoCheckedValue = isStructuredObject ? this.applyEchoCheckDeep(value) : null
+    let rendered = isStructuredObject
+      ? this.redact(safeJsonEncode(echoCheckedValue, false))
+      : this.formatTextValue(value, render, true)
     let renderedBytes = Buffer.byteLength(rendered, 'utf8')
     const remaining = Math.max(0, this.sharedTextBudget - this.modelTextBytes)
 
@@ -314,9 +362,38 @@ export class ScriptOutputLedger {
       this.writeLogSection(`text ${textOrdinal}`, fullOriginal)
       this.modelOutputCut = true
       const pointer = `## text ${textOrdinal} in ${this.logPath ?? 'log'}`
-      rendered = remaining > 0
-        ? cutHeadTailUtf8(rendered, remaining, pointer)
-        : `[... ${renderedBytes} bytes cut from the middle of ${renderedBytes} bytes; full output: ${pointer}]`
+      if (isStructuredObject) {
+        this.compactedPointers.push(pointer)
+        const target = echoCheckedValue
+        if (remaining >= 128) {
+          const compacted = compactStructuredValue(target, remaining)
+          const compactedText = this.redact(compacted.text)
+          // Keep structured output strictly valid JSON; the log pointer is reported in closingLine.
+          let validJson = false
+          try {
+            JSON.parse(compactedText)
+            validJson = Buffer.byteLength(compactedText, 'utf8') <= remaining
+          } catch {
+            validJson = false
+          }
+          if (validJson) {
+            rendered = compactedText
+          } else {
+            const minimal = JSON.stringify({
+              __compacted: true,
+              __omittedBytes: renderedBytes,
+            })
+            rendered = Buffer.byteLength(minimal, 'utf8') <= remaining ? minimal : '{}'
+          }
+        } else {
+          const minimal = JSON.stringify({ __compacted: true })
+          rendered = Buffer.byteLength(minimal, 'utf8') <= remaining ? minimal : '{}'
+        }
+      } else {
+        rendered = remaining > 0
+          ? cutHeadTailUtf8(rendered, remaining, pointer)
+          : `[... ${renderedBytes} bytes cut from the middle of ${renderedBytes} bytes; full output: ${pointer}]`
+      }
       renderedBytes = Buffer.byteLength(rendered, 'utf8')
     }
 
@@ -336,20 +413,20 @@ export class ScriptOutputLedger {
   }
 
   admitImage(imageBlock) {
-    if (!imageBlock || typeof imageBlock !== 'object' || !imageBlock.source) {
+    if (!imageBlock || typeof imageBlock !== 'object' || !(imageBlock.source || imageBlock.attachment)) {
       return { delivered: false, reason: 'invalid-image' }
     }
     const estimatedBytes = typeof imageBlock.source?.data === 'string'
       ? Buffer.byteLength(imageBlock.source.data, 'utf8')
-      : (typeof imageBlock.source?.bytes === 'number' ? imageBlock.source.bytes : 1024)
+      : 1024 // A stored image is only a reference here.
     if (this.totalOutputItems >= MAX_OUTPUT_ITEMS || this.totalOutputBytes + estimatedBytes > MAX_OUTPUT_BYTES) {
       return { delivered: false, reason: 'output-cap' }
     }
     const entry = {
       type: 'image',
-      source: imageBlock.source,
-      ...(imageBlock.path ? { path: imageBlock.path } : {}),
+      block: { type: 'image', ...(imageBlock.attachment ? { attachment: imageBlock.attachment } : { source: imageBlock.source }) },
     }
+    if (this.storeImage !== undefined) this.#storeInTurn(entry)
     this.totalOutputItems += 1
     this.totalOutputBytes += estimatedBytes
     this.buffered.push(entry)
@@ -369,11 +446,31 @@ export class ScriptOutputLedger {
     return { delivered: true, entry }
   }
 
+  recordStoreWarning(warningText) {
+    const clean = this.redact(String(warningText ?? '').replace(/\s+/g, ' ').trim())
+    if (!clean) return
+    this.storeWarnings.push(clean.length > 240 ? `${clean.slice(0, 239)}…` : clean)
+  }
+
+  recordStoreUnsaved(reason) {
+    this.storeUnsaved = this.redact(String(reason).replace(/\s+/g, ' ').trim()).slice(0, 240)
+  }
+
   recordOverflowError(errorText) {
     const redacted = this.redact(String(errorText ?? ''))
     if (Buffer.byteLength(redacted, 'utf8') <= this.toolEchoBudget) return redacted
     this.writeLogSection('error', redacted)
     return cutHeadTailUtf8(redacted, this.toolEchoBudget, `## error in ${this.logPath ?? 'log'}`)
+  }
+
+  /** Calls the script did not await and that failed once it had returned. */
+  recordLateErrors(text) {
+    this.lateErrors = this.recordOverflowError(text)
+  }
+
+  // Timers end with the script: one left over by Promise.race() must not hold up its result.
+  recordDroppedTimers(count) {
+    this.droppedTimers = count
   }
 
   formatClosingLine({
@@ -396,11 +493,25 @@ export class ScriptOutputLedger {
       if (this.unfilteredEchoBytes > 0) {
         parts.push(`${(this.unfilteredEchoBytes / 1024).toFixed(1)} KiB passed through unfiltered`)
       }
+      if (this.compactedPointers.length > 0) {
+        parts.push(`structured output compacted (${this.compactedPointers.join(', ')})`)
+      }
+      if (inFlightCalls > 0) {
+        parts.push(`${inFlightCalls} unfinished ${inFlightCalls === 1 ? 'call' : 'calls'} cancelled`)
+      }
+      if (this.droppedTimers > 0) {
+        parts.push(`${this.droppedTimers} pending ${this.droppedTimers === 1 ? 'timer' : 'timers'} cancelled`)
+      }
+      if (this.lateErrors) parts.push(`failed after the script returned: ${this.lateErrors}`)
+      if (this.storeWarnings.length > 0) {
+        parts.push(`store commit failed (rolled back): ${this.storeWarnings.join('; ')}`)
+      }
+      if (this.storeUnsaved) parts.push(`stored values are not on the disk and are lost when DS Bot restarts: ${this.storeUnsaved}`)
       if (this.textAfterCap > 0) {
         parts.push(`${this.textAfterCap} text() after budget in log`)
       }
       parts.push(logPart)
-      return `[${parts.join(' · ')}]`
+      return closingLineOf(parts)
     }
 
     const heading = status === 'cancelled' ? 'Script cancelled' : 'Script failed'
@@ -417,7 +528,7 @@ export class ScriptOutputLedger {
       parts.push(`${inFlightCalls} ${inFlightCalls === 1 ? 'call' : 'calls'} in flight`)
     }
     parts.push(logPart)
-    return `[${parts.join(' · ')}]`
+    return closingLineOf(parts)
   }
 
   formatProgressLine({
@@ -438,10 +549,32 @@ export class ScriptOutputLedger {
     return `[${parts.join(' · ')}]`
   }
 
-  drainBufferedBlocks() {
-    if (this.buffered.length === 0) return []
-    const items = this.buffered
-    this.buffered = []
+  // One image after the other: a script can show many, and each is in memory while it is stored or
+  // checked. One that is stored already is checked once, however often the script shows it.
+  #storeInTurn(entry) {
+    entry.saving = true
+    this.imageQueue = this.imageQueue.then(async () => {
+      if (this.imageSignal?.aborted) return
+      const id = entry.block.attachment?.attachmentId
+      const block = this.storedImages.get(id) ?? await this.storeImage(entry.block)
+      if (id !== undefined) this.storedImages.set(id, block)
+      entry.block = block
+      entry.saving = false
+    })
+  }
+
+  // Waits for the images. Once `signal` is aborted, those that are still in the queue are left.
+  async imagesStored(signal) {
+    this.imageSignal = signal
+    await this.imageQueue
+  }
+
+  // While the script runs, an image that is still being stored waits for the next time, and what
+  // came after it as well, so that the order stays.
+  drainBufferedBlocks({ running = false } = {}) {
+    const open = running ? this.buffered.findIndex(item => item.saving) : -1
+    const items = open < 0 ? this.buffered : this.buffered.slice(0, open)
+    this.buffered = open < 0 ? [] : this.buffered.slice(open)
     const blocks = []
     let pendingText = []
 
@@ -454,7 +587,7 @@ export class ScriptOutputLedger {
     for (const item of items) {
       if (item.type === 'image') {
         flushText()
-        blocks.push({ type: 'image', source: item.source, ...(item.path ? { path: item.path } : {}) })
+        blocks.push(item.saving ? { type: 'text', text: '[Image not shown: the script ended before it was saved]' } : item.block)
       } else {
         pendingText.push(item.text)
       }

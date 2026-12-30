@@ -1504,6 +1504,8 @@ export function resolve(value, lookup, fallback = undefined) {
 }
 
 export const asText = value => (value === undefined || value === null ? '' : show(value))
+// A number the way a card prints it, so the card and its settled recap read the same.
+export const groupedText = value => (typeof value === 'number' && Number.isFinite(value) ? value.toLocaleString('en-US', { maximumFractionDigits: 6 }) : asText(value))
 
 function clip(text) {
   const flat = String(text).replace(/\s+/g, ' ').trim()

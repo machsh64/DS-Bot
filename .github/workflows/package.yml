@@ -193,7 +193,7 @@ jobs:
             app_update=false
             mobile_ios=false
             mobile_android=false
-            if has '^(app/(package\.json|package-lock\.json|electron-builder\.yml|\.npmrc|build/|engine/|assets/|scripts/((after-pack|before-pack|check-lifecycle|check-packed|check-update|dist|macho-uuid|prepare-runtime|seed-electron-checksums)\.|primary-runtime\.lock\.json$)|src/(update|mac-updater\.mjs))|ds-bot/(package\.json|package-lock\.json|cordis\.patch\.yml|office\.js|src/office/|src/host/computer/))'; then
+            if has '^(app/(package\.json|package-lock\.json|electron-builder\.yml|\.npmrc|build/|engine/|assets/|scripts/((after-pack|before-pack|check-lifecycle|check-packed|check-update|dist|macho-uuid|prepare-runtime|seed-electron-checksums)\.|primary-runtime\.lock\.json$)|src/(update|(mac-updater|main|host|host-process|bot-views|proxy-bridge)\.mjs$))|ds-bot/(package\.json|package-lock\.json|cordis\.patch\.yml|office\.js|src/office/|src/host/(computer/|sandbox-permission\.js$|code-mode/|browser/)))'; then
               app_package_full=true
             fi
             if has '^app/(package\.json|package-lock\.json|electron-builder\.yml|build/|scripts/(after-pack|before-pack|check-update|dist|macho-uuid)\.|src/(update|mac-updater\.mjs))'; then
@@ -441,6 +441,8 @@ jobs:
           ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
       - name: Build desktop UI bundle (Windows)
         run: npm run build
+      - name: Install Chromium for the browser tests
+        run: npx playwright-core install --only-shell chromium
       - name: Run desktop app unit tests (Windows)
         run: npm test
       - run: node scripts/seed-electron-checksums.mjs
@@ -452,7 +454,9 @@ jobs:
           # stored under their sha256 and every read is verified against it again.
           path: app/build/runtime-cache
           key: runtime-cache-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('app/scripts/primary-runtime.lock.json') }}
-      - run: npm run dist
+      # ui/dist was just built above; skip predist via --ignore-scripts to avoid running vite build
+      # twice while remaining compatible with older workflow_dispatch refs.
+      - run: npm --ignore-scripts run dist
         env:
           # CI packages are never published; fast compression cuts archive time dramatically.
           ELECTRON_BUILDER_COMPRESSION_LEVEL: '1'
@@ -519,7 +523,8 @@ jobs:
               Where-Object { $_.DisplayName -like 'DS Bot*' } |
               Select-Object -ExpandProperty DisplayVersion
           }
-          $deadline = (Get-Date).AddSeconds(240)
+          # A silent install takes about four minutes on these runners.
+          $deadline = (Get-Date).AddSeconds(600)
           while ((Installed-Version) -ne $env:NEXT_VERSION -and (Get-Date) -lt $deadline) { Start-Sleep -Seconds 3 }
           if ((Installed-Version) -ne $env:NEXT_VERSION) { throw "The installed version is $(Installed-Version), not $env:NEXT_VERSION" }
           while ((Get-Process | Where-Object { $_.Path -like '*dsbot-updater*' }) -and (Get-Date) -lt $deadline) { Start-Sleep -Seconds 2 }
@@ -599,8 +604,10 @@ jobs:
           # under dist.mjs retries, avoiding an unused binary download during npm ci.
           ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
       - name: Build desktop UI bundle (macOS)
-        if: matrix.arch == 'arm64'
         run: npm run build
+      - name: Install Chromium for the browser tests
+        if: matrix.arch == 'arm64'
+        run: npx playwright-core install --only-shell chromium
       - name: Run desktop app unit tests (macOS)
         if: matrix.arch == 'arm64'
         run: npm test
@@ -613,7 +620,9 @@ jobs:
           # stored under their sha256 and every read is verified against it again.
           path: app/build/runtime-cache
           key: runtime-cache-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('app/scripts/primary-runtime.lock.json') }}
-      - run: npm run dist
+      # ui/dist was just built above for both arm64 and x64; skip predist via --ignore-scripts so
+      # vite build runs once per job while remaining compatible with older workflow_dispatch refs.
+      - run: npm --ignore-scripts run dist
         env:
           # Ad-hoc identity '-' uses no certificate or secret, so PR signing is safe; otherwise electron-builder skips signing and leaves an unsealed bundle.
           CSC_FOR_PULL_REQUEST: 'true'
@@ -646,11 +655,15 @@ jobs:
           if [ "$expected" = x64 ]; then expected=x86_64; fi
           file -b "$exe" | grep -F "$expected"
           node scripts/check-packed.mjs "$exe"
-      # The update builds the app a second time, so it runs only for updater/installer changes
-      # (and full runs). The installed app downloads the new zip, verifies SHA-256 + codesign,
-      # and replaces /Applications/DS Bot.app atomically as it quits.
+      # The update builds the app a second time, so it runs only on arm64 for updater/installer
+      # changes (and full runs): mac-updater.mjs and the atomic bundle-swap flow are architecture-
+      # agnostic (covered by arm64 + unit tests), while running a second full electron-builder pass
+      # on the slow 10x-billed macos-26-intel runner pushes x64 past the 45-minute timeout. x64
+      # still runs full dist packaging, ditto install, codesign --verify --deep --strict, x86_64
+      # arch verification, and check-packed.mjs above. The installed app downloads the new zip,
+      # verifies SHA-256 + codesign, and replaces /Applications/DS Bot.app atomically as it quits.
       - name: Build the next version
-        if: needs.changes.outputs.app_update == 'true'
+        if: matrix.arch == 'arm64' && needs.changes.outputs.app_update == 'true'
         run: |
           next="$(node -p "const [a, b, c] = require('./package.json').version.split(/[.-]/u); [a, b, Number(c) + 1].join('.')")"
           echo "NEXT_VERSION=$next" >> "$GITHUB_ENV"
@@ -659,7 +672,7 @@ jobs:
           CSC_FOR_PULL_REQUEST: 'true'
           ELECTRON_BUILDER_COMPRESSION_LEVEL: '1'
       - name: The installed app takes the update
-        if: needs.changes.outputs.app_update == 'true'
+        if: matrix.arch == 'arm64' && needs.changes.outputs.app_update == 'true'
         run: |
           app="/Applications/DS Bot.app"
           exe="$app/Contents/MacOS/DS Bot"

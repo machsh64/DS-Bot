@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url'
 import { install } from '../src/host/local-agents/index.js'
 import { ClaudeEngine } from '../src/host/local-agents/claude.js'
 import { AcpEngine } from '../src/host/local-agents/acp.js'
+import { engineOf } from '../src/host/local-agents/engines.js'
 import { CodexEngine } from '../src/host/local-agents/codex.js'
 import { reviewApproval } from '../src/host/approval-review.js'
 import { install as installApprovals } from '../src/host/approvals.js'
@@ -213,6 +214,48 @@ test('ACP permission cwd follows host session/new and session/load, not rawInput
   engine.onNotice('session/update', { sessionId: session.acpSessionId, update: { sessionUpdate: 'tool_call', toolCallId: 'changed', kind: 'execute', status: 'completed' } })
   assert.equal((await session.next()).type, 'activity')
   assert.equal((await ask()).cwd, undefined)
+})
+
+test('CodeBuddy keeps host cwd in review evidence after an edit and an allowed command', async t => {
+  const { adapter, rt, evidence } = setup(t)
+  const route = 'local-codebuddy'
+  const engine = new AcpEngine(route, { ...engineOf(route), args: [fixture('fake-acp.mjs')] }, { findExecutable: () => process.execPath })
+  t.after(() => engine.close())
+  const session = await engine.open('s', { cwd })
+  // CodeBuddy isolates each session in its own worker (#4447), where ACP peer callbacks arrive.
+  const worker = engine.workerOf(session) ?? engine
+  worker.onNotice('session/update', {
+    sessionId: session.acpSessionId,
+    update: { sessionUpdate: 'tool_call', toolCallId: 'edit', kind: 'edit', status: 'completed' },
+  })
+  assert.equal((await session.next()).type, 'activity')
+
+  const review = reviewer()
+  for (const [i, command] of ['cd ./subdir', 'mkdir ./approval-test', 'dir ./approval-test'].entries()) {
+    const result = worker.onRequest('session/request_permission', {
+      sessionId: session.acpSessionId,
+      toolCall: { toolCallId: String(i), kind: 'execute', title: 'Run command', rawInput: { command, cwd: otherCwd } },
+      options: [{ optionId: 'allow', kind: 'allow_once' }],
+    })
+    const event = await session.next()
+    const { call } = await bridge(adapter, event)
+    await rt.localAgentTools[0].execute(JSON.parse(call.arguments), { agent, callId: call.id, name: call.name })
+    const decision = await reviewApproval(review, {
+      request: { toolName: call.name }, owner: { sessionId: 's', ownerSessionId: 's' }, evidence: evidence[i],
+      signal: options.signal, onModel() {},
+    })
+    assert.equal(decision.decision, 'allow')
+    assert.equal(review.inputs[i].action.cwd, cwd)
+    event.reply('allow')
+    assert.deepEqual(await result, { outcome: { outcome: 'selected', optionId: 'allow' } })
+    if (i === 1) {
+      worker.onNotice('session/update', {
+        sessionId: session.acpSessionId,
+        update: { sessionUpdate: 'tool_call', toolCallId: String(i), kind: 'execute', status: 'completed' },
+      })
+      assert.equal((await session.next()).type, 'activity')
+    }
+  }
 })
 
 test('Codex uses command execution cwd and the host thread cwd for file approvals', async t => {

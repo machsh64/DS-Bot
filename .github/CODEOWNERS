@@ -1,0 +1,29 @@
+# Architecture guard scripts, debt/contract baselines, and guard workflows.
+# Edits to these paths require maintainer review.
+
+/.github/CODEOWNERS @Fei2411
+/.github/workflows/pr-merge-guard.yml @Fei2411
+/.github/workflows/pr-triage-labels.yml @Fei2411
+
+/scripts/check-release-milestone.mjs @Fei2411
+/scripts/check-desktop-selectors.mjs @Fei2411
+/scripts/check-docs.mjs @Fei2411
+/scripts/check-pr-hygiene.mjs @Fei2411
+/ds-bot/scripts/ @Fei2411
+
+/ds-bot/test/composer-slot-allowlist.json @Fei2411
+/ds-bot/test/ui-architecture-debt.json @Fei2411
+/ds-bot/test/style-debt.json @Fei2411
+/ds-bot/test/rt-contract-baseline.json @Fei2411
+
+/ds-bot/test/ui-architecture-guard.test.js @Fei2411
+/ds-bot/test/ui-standard-guards.test.js @Fei2411
+/ds-bot/test/composer-slot-guard.test.js @Fei2411
+/ds-bot/test/style-debt.test.js @Fei2411
+/ds-bot/test/rt-contract.test.js @Fei2411
+/ds-bot/test/host-cycles.test.js @Fei2411
+/ds-bot/test/repo-invariants.test.js @Fei2411
+/ds-bot/test/docs-hygiene.test.js @Fei2411
+/app/test/composer-slot-guard.test.mjs @Fei2411
+/app/test/ui-cycles.test.mjs @Fei2411
+/mobile/src/ui/architecture-guard.test.ts @Fei2411

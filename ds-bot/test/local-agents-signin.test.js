@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { EventEmitter } from 'node:events'
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { test } from 'node:test'
 import { createRequire } from 'node:module'
@@ -70,7 +70,7 @@ const module = { exports: {} }
 const nav = { clipboard: { writeText: async () => {} } }
 runInNewContext(outputFiles[0].text, {
   module, exports: module.exports,
-  btoa, setTimeout, clearTimeout,
+  btoa, TextEncoder, setTimeout, clearTimeout,
   document: dom.window.document,
   navigator: nav,
   window: { matchMedia: () => ({ matches: false }), dshDesktop: {}, open: () => null },
@@ -136,8 +136,7 @@ test('conflicted custom agents stay manageable but are absent from CLI choices',
   active = () => expand(module.exports.LocalAgentsPage({ run: () => {}, Row }))
   rerender()
   assert.match(text(concrete), /Taken/)
-  assert.equal(collect(n => n.type === 'button' && text(n) === 'Edit').length, 3)
-  assert.equal(collect(n => n.type === 'button' && n.props['aria-label'] === 'Remove').length, 3)
+  for (const name of ['Taken', 'Ready', 'Legacy']) assert.equal(collect(n => n.type === 'button' && n.props['aria-label'] === `${name} actions`).length, 1)
   slots.length = 0
   slots.push({ detected: [], custom: [] }, false)
   idx = 0
@@ -241,12 +240,17 @@ test('OpenCode reports a sign-in check and shows its Sign in button (#2918)', ()
   assert.equal(shortVersion('1.5.9'), '1.5.9')
 })
 
-test('Antigravity with unknown sign-in renders its logo, Sign in button, no state label, and copies agy acp --login', async () => {
-  assert.equal(ENGINES['local-antigravity'].signIn, 'agy acp --login')
+test('Antigravity with unknown sign-in renders its logo, Sign in button, no state label, and copies agy login', async () => {
+  assert.equal(ENGINES['local-antigravity'].signIn, 'agy login')
+  assert.equal(signInFor(ENGINES['local-antigravity'], '/usr/local/bin/agy', { version: 'agy 1.5.29' }), 'agy acp --login')
+  assert.equal(signInFor(ENGINES['local-antigravity'], '/usr/local/bin/agy', { version: 'agy 1.5.30-rc.1' }), 'agy acp --login')
+  assert.equal(signInFor(ENGINES['local-antigravity'], '/usr/local/bin/agy', { version: 'agy 1.5.30' }), 'agy login')
+  assert.equal(signInFor(ENGINES['local-antigravity'], '/usr/local/bin/agy'), 'agy login', 'a missing version keeps the current-CLI manual hint')
+  assert.equal(signInFor(ENGINES['local-antigravity'], '/usr/local/bin/agy', { version: 'unparseable' }), 'agy login', 'an unparseable version keeps the current-CLI manual hint')
   const written = []
   nav.clipboard = { writeText: async (value) => { written.push(value) } }
   props = {
-    agent: { route: 'local-antigravity', name: 'Antigravity', path: '/usr/local/bin/agy', version: '1.5.9', signIn: 'agy acp --login', signedIn: null },
+    agent: { route: 'local-antigravity', name: 'Antigravity', path: '/usr/local/bin/agy', version: '1.6.1', signIn: 'agy login', signedIn: null },
     Row,
   }
   render()
@@ -255,10 +259,10 @@ test('Antigravity with unknown sign-in renders its logo, Sign in button, no stat
   const logo = collect(n => n.type === 'img' && String(n.props?.className ?? '').includes('bt-cli-logo'))[0]
   assert.ok(logo?.props?.src?.startsWith('data:image/png;base64,'), 'renders the Antigravity PNG logo')
   const ver = collect(n => String(n.props?.className ?? '').includes('bt-la-ver'))[0]
-  assert.equal(text(ver), '1.5.9')
+  assert.equal(text(ver), '1.6.1')
   click('Sign in')
   await flush()
-  assert.deepEqual(written, ['agy acp --login'])
+  assert.deepEqual(written, ['agy login'])
 })
 
 test('a CLI with no sign-in check shows Sign-in unknown instead of looking signed out (#2648)', () => {
@@ -283,6 +287,249 @@ test('a CLI whose sign-in check answered null still reads as signed out, not unk
   assert.equal(collect(n => n.type === 'button' && flatten(n).join('') === 'Sign in').length, 1, 'shows Sign in when signed out')
 })
 
+function writeCommandShim(root, name, script) {
+  if (process.platform === 'win32') {
+    const cmd = join(root, `${name}.cmd`)
+    writeFileSync(cmd, `@ECHO off\r\n"${process.execPath}" "${script}" %*\r\n`)
+    return cmd
+  }
+  const shim = join(root, name)
+  writeFileSync(shim, `#!/bin/sh\nexec "${process.execPath}" "${script}" "$@"\n`)
+  chmodSync(shim, 0o755)
+  return shim
+}
+
+async function waitForArgs(file, timeoutMs = 5000) {
+  const start = Date.now()
+  for (;;) {
+    if (existsSync(file)) {
+      const lines = readFileSync(file, 'utf8').trim().split('\n').filter(Boolean)
+      if (lines.length > 0) return JSON.parse(lines.at(-1))
+    }
+    if (Date.now() - start > timeoutMs) throw new Error(`timed out waiting for ${file}`)
+    await new Promise(resolve => setTimeout(resolve, 20))
+  }
+}
+
+function installAntigravityLoginHarness(t, { version = 'agy 1.5.32', probeSignIn: signInProbe } = {}) {
+  const root = mkdtempSync(join(tmpdir(), 'dsb-agy-begin-version-'))
+  const argsFile = join(root, 'argv.jsonl')
+  const fakeScript = join(root, 'fake-agy.mjs')
+  writeFileSync(fakeScript, `
+import { appendFileSync } from 'node:fs'
+appendFileSync(${JSON.stringify(argsFile)}, JSON.stringify(process.argv.slice(2)) + '\\n')
+process.exit(1)
+`)
+  const writeShim = name => writeCommandShim(root, name, fakeScript)
+  let executable = writeShim('agy')
+  let nextVersion = version
+  let probeHook
+  const versionProbes = []
+  const signInChecks = []
+  const saved = { ...ENGINES }
+  for (const route of Object.keys(ENGINES)) delete ENGINES[route]
+  ENGINES['local-antigravity'] = { ...saved['local-antigravity'] }
+  const owner = new Context()
+  const llm = new LlmRuntime(owner)
+  const ctx = fakeContext({ services: { llm } })
+  const rt = { ctx, state: { bots: {}, localAgents: { custom: [], sessions: {} } }, save: async () => {} }
+  installLocalAgents(rt, {
+    probeSignIn: (path, check) => {
+      signInChecks.push(check)
+      return Promise.resolve(signInProbe?.(path, check) ?? null)
+    },
+    probeVersion: (path) => {
+      versionProbes.push(path)
+      if (probeHook !== undefined) return probeHook(path)
+      return Promise.resolve({ ok: true, version: nextVersion })
+    },
+    findExecutable: name => (name === 'agy' ? executable : undefined),
+    refreshSearchDirs: async () => {},
+  })
+  t.after(async () => {
+    try {
+      await ctx.dispose()
+      await owner.fiber.dispose()
+    } finally {
+      for (const route of Object.keys(ENGINES)) delete ENGINES[route]
+      Object.assign(ENGINES, saved)
+      rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
+    }
+  })
+  return {
+    rt,
+    argsFile,
+    versionProbes,
+    signInChecks,
+    get executable() { return executable },
+    setVersion(value) { nextVersion = value },
+    setProbeHook(hook) { probeHook = hook },
+    moveExecutable(name) {
+      executable = writeShim(name)
+      return executable
+    },
+  }
+}
+
+async function waitForCondition(check, label, timeoutMs = 2000) {
+  const start = Date.now()
+  for (;;) {
+    if (await check()) return
+    if (Date.now() - start > timeoutMs) throw new Error(`timed out waiting for ${label}`)
+    await new Promise(resolve => setTimeout(resolve, 10))
+  }
+}
+
+const settleInitialScan = () => new Promise(resolve => setTimeout(resolve, 0))
+
+const unifiedCredentialProbe = (_path, check) => {
+  for (let node = check; node !== undefined; node = node.fallback) {
+    if (node.macKeychain?.account === 'antigravity-unified' || node.winCred?.target === 'gemini:antigravity-unified') return true
+  }
+  return false
+}
+
+test('the inventory sign-in probe uses a known legacy Antigravity version', async (t) => {
+  const harness = installAntigravityLoginHarness(t, { version: 'agy 1.5.29' })
+  await settleInitialScan()
+  await harness.rt.localAgentsEndpoint('local-agents', {})
+  await harness.rt.localAgentsEndpoint('local-agent-refresh', {})
+  const check = harness.signInChecks.at(-1)
+  const keychainAccounts = []
+  const winTargets = []
+  for (let node = check; node !== undefined; node = node.fallback) {
+    if (node.macKeychain?.account !== undefined) keychainAccounts.push(node.macKeychain.account)
+    if (node.winCred?.target !== undefined) winTargets.push(node.winCred.target)
+  }
+  assert.deepEqual(keychainAccounts, ['antigravity'])
+  assert.deepEqual(winTargets, ['gemini:antigravity'])
+})
+
+test('a cold-start inventory probe waits for a legacy Antigravity version before trusting unified credentials', async (t) => {
+  const harness = installAntigravityLoginHarness(t, { version: 'agy 1.5.20', probeSignIn: unifiedCredentialProbe })
+  let releaseVersion
+  harness.setProbeHook(() => new Promise((resolve) => { releaseVersion = resolve }))
+  const pending = harness.rt.localAgentsEndpoint('local-agents', {})
+  await waitForCondition(() => harness.versionProbes.length === 1, 'cold-start version probe')
+  await new Promise(resolve => setTimeout(resolve, 20))
+  releaseVersion({ ok: true, version: 'agy 1.5.20' })
+  const list = await pending
+  const agy = list.detected.find(entry => entry.route === 'local-antigravity')
+  assert.equal(agy?.signedIn, false, 'legacy agy must not treat a leftover unified Keychain item as its own credential')
+})
+
+test('one refresh after a same-path Antigravity upgrade probes the unified credential mode', async (t) => {
+  const harness = installAntigravityLoginHarness(t, { version: 'agy 1.5.29', probeSignIn: unifiedCredentialProbe })
+  const initial = await harness.rt.localAgentsEndpoint('local-agents', {})
+  assert.equal(initial.detected.find(entry => entry.route === 'local-antigravity')?.signedIn, false)
+  const probesBefore = harness.versionProbes.length
+
+  harness.setVersion('agy 1.5.32')
+  const refreshed = await harness.rt.localAgentsEndpoint('local-agent-refresh', {})
+  const agy = refreshed.detected.find(entry => entry.route === 'local-antigravity')
+  assert.equal(agy?.version, 'agy 1.5.32')
+  assert.equal(agy?.signedIn, true, 'the same refresh must use the upgraded version before choosing the credential probe')
+  assert.equal(harness.versionProbes.length, probesBefore + 1, 'the parallel version and sign-in lanes share one refresh probe')
+})
+
+test('a fresh Antigravity downgrade probe invalidates a cached unified sign-in answer', async (t) => {
+  const harness = installAntigravityLoginHarness(t, { version: 'agy 1.5.32', probeSignIn: unifiedCredentialProbe })
+  const initial = await harness.rt.localAgentsEndpoint('local-agents', {})
+  assert.equal(initial.detected.find(entry => entry.route === 'local-antigravity')?.signedIn, true)
+
+  harness.setVersion('agy 1.5.29')
+  await harness.rt.localAgentsEndpoint('local-agent-login-begin', { route: 'local-antigravity' })
+  assert.deepEqual(await waitForArgs(harness.argsFile), ['acp', '--login'])
+  const list = await harness.rt.localAgentsEndpoint('local-agents', {})
+  assert.equal(list.detected.find(entry => entry.route === 'local-antigravity')?.signedIn, false, 'the legacy credential mode must not keep the unified answer cached')
+})
+
+test('beginLogin probes a cold-start Antigravity version before choosing unified login', async (t) => {
+  const harness = installAntigravityLoginHarness(t)
+  await harness.rt.localAgentsEndpoint('local-agent-login-begin', { route: 'local-antigravity' })
+  assert.deepEqual(await waitForArgs(harness.argsFile), ['login', '--no-browser'])
+  assert.equal(harness.versionProbes.at(-1), harness.executable)
+})
+
+test('beginLogin supersedes an in-flight Antigravity version probe with a fresh one', async (t) => {
+  const harness = installAntigravityLoginHarness(t)
+  await settleInitialScan()
+  const resolvers = []
+  harness.setProbeHook(() => new Promise((resolve) => { resolvers.push(resolve) }))
+  const list = harness.rt.localAgentsEndpoint('local-agents', {})
+  await waitForCondition(() => harness.versionProbes.length === 1, 'inventory version probe')
+
+  const begin = harness.rt.localAgentsEndpoint('local-agent-login-begin', { route: 'local-antigravity' })
+  await waitForCondition(() => harness.versionProbes.length === 2, 'fresh login version probe')
+  resolvers[0]({ ok: true, version: 'agy 1.5.29' })
+  await new Promise(resolve => setTimeout(resolve, 20))
+  resolvers[1]({ ok: true, version: 'agy 1.5.32' })
+  await Promise.all([list, begin])
+  assert.deepEqual(await waitForArgs(harness.argsFile), ['login', '--no-browser'], 'the fresh probe, never the stale in-flight one, chooses the login syntax')
+})
+
+test('beginLogin re-probes an in-place Antigravity upgrade instead of trusting the cached version', async (t) => {
+  const harness = installAntigravityLoginHarness(t, { version: 'agy 1.5.29' })
+  await settleInitialScan()
+  await harness.rt.localAgentsEndpoint('local-agents', {})
+  const probesBefore = harness.versionProbes.length
+  assert.ok(probesBefore > 0, 'the inventory probe cached the old version')
+  harness.setVersion('agy 1.5.32')
+
+  await harness.rt.localAgentsEndpoint('local-agent-login-begin', { route: 'local-antigravity' })
+  assert.deepEqual(await waitForArgs(harness.argsFile), ['login', '--no-browser'])
+  assert.equal(harness.versionProbes.length, probesBefore + 1, 'explicit login performs one fresh probe')
+})
+
+test('beginLogin reprobes the replacement entry when a scan wins the version-probe race', async (t) => {
+  const harness = installAntigravityLoginHarness(t)
+  await settleInitialScan()
+  const resolvers = []
+  harness.setProbeHook(() => new Promise((resolve) => { resolvers.push(resolve) }))
+  const original = harness.executable
+  const begin = harness.rt.localAgentsEndpoint('local-agent-login-begin', { route: 'local-antigravity' })
+  await waitForCondition(() => harness.versionProbes.length === 1, 'first version probe')
+  assert.equal(harness.versionProbes[0], original)
+
+  const replacement = harness.moveExecutable('agy-replacement')
+  const list = harness.rt.localAgentsEndpoint('local-agents', {})
+  await waitForCondition(() => harness.versionProbes.length === 2, 'replacement version probe')
+  assert.equal(harness.versionProbes[1], replacement)
+
+  resolvers[0]({ ok: true, version: 'agy 1.5.29' })
+  await waitForCondition(() => harness.versionProbes.length === 3, 'fresh replacement version probe')
+  assert.equal(harness.versionProbes[2], replacement, 'explicit login supersedes even the replacement scan probe')
+  resolvers[1]({ ok: true, version: 'agy 1.5.29' })
+  await new Promise(resolve => setTimeout(resolve, 20))
+  resolvers[2]({ ok: true, version: 'agy 1.5.32' })
+  await Promise.all([list, begin])
+  assert.deepEqual(await waitForArgs(harness.argsFile), ['login', '--no-browser'])
+})
+
+test('beginLogin drops a stale Antigravity version when the fresh probe fails', async (t) => {
+  const harness = installAntigravityLoginHarness(t, { version: 'agy 1.5.32' })
+  await settleInitialScan()
+  await harness.rt.localAgentsEndpoint('local-agents', {})
+  harness.setProbeHook(() => Promise.resolve({ ok: false }))
+
+  await harness.rt.localAgentsEndpoint('local-agent-login-begin', { route: 'local-antigravity' })
+  assert.deepEqual(await waitForArgs(harness.argsFile), ['acp', '--login'], 'unknown after a failed fresh probe fails closed to the legacy syntax')
+})
+
+test('beginLogin probes the replacement executable after an Antigravity path change', async (t) => {
+  const harness = installAntigravityLoginHarness(t, { version: 'agy 1.5.29' })
+  await settleInitialScan()
+  await harness.rt.localAgentsEndpoint('local-agents', {})
+  const probesBefore = harness.versionProbes.length
+  const replacement = harness.moveExecutable('agy-new')
+  harness.setVersion('agy 1.5.32')
+
+  await harness.rt.localAgentsEndpoint('local-agent-login-begin', { route: 'local-antigravity' })
+  assert.deepEqual(await waitForArgs(harness.argsFile), ['login', '--no-browser'])
+  assert.equal(harness.versionProbes.at(-1), replacement, 'the fresh probe targets the replacement path')
+  assert.equal(harness.versionProbes.length, probesBefore + 1, 'the path reset leads to exactly one fresh probe')
+})
+
 test('Antigravity detects sign-in via macOS Keychain, Windows Credential Manager, or file fallbacks (#2479, #2684)', async (t) => {
   const { signedIn } = ENGINES['local-antigravity']
   const agy = '/bench/bin/agy'
@@ -298,22 +545,33 @@ test('Antigravity detects sign-in via macOS Keychain, Windows Credential Manager
   const hit = fromExit(0)
   const miss = fromExit(44) // security returns 44 for an item not found.
   const winMiss = fromStdout('\nCurrently stored credentials:\n\n* NONE *\n')
-  const winHit = fromStdout('\nCurrently stored credentials:\n\n    Target: LegacyGeneric:target=gemini:antigravity\n    Type: Generic\n    User: antigravity\n    Local machine persistence\n')
-  const winHitZh = fromStdout('\n当前保存的凭据:\n\n    目标: LegacyGeneric:target=gemini:antigravity\n    类型: 普通\n    用户: antigravity\n')
+  const winHit = fromStdout('\nCurrently stored credentials:\n\n    Target: LegacyGeneric:target=gemini:antigravity-unified\n    Type: Generic\n    User: antigravity\n    Local machine persistence\n')
+  const winHitZh = fromStdout('\n当前保存的凭据:\n\n    目标: LegacyGeneric:target=gemini:antigravity-unified\n    类型: 普通\n    用户: antigravity\n')
+  const winLegacyHit = fromStdout('\nCurrently stored credentials:\n\n    Target: LegacyGeneric:target=gemini:antigravity\n    Type: Generic\n    User: antigravity\n')
 
   assert.equal(await probeSignIn(agy, signedIn, { home: emptyHome, platform: 'darwin', spawnKeychain: hit, spawnWinCred: winHit }), true)
   const [file, args, options] = hit.mock.calls[0].arguments
   assert.equal(file, '/usr/bin/security')
-  assert.deepEqual(args, ['find-generic-password', '-s', 'gemini', '-a', 'antigravity'])
+  assert.deepEqual(args, ['find-generic-password', '-s', 'gemini', '-a', 'antigravity-unified'])
   assert.equal(options.stdio, 'ignore')
   assert.equal(winHit.mock.callCount(), 0, 'darwin never invokes Windows cmdkey')
   assert.equal(await probeSignIn(agy, signedIn, { home: emptyHome, platform: 'darwin', spawnKeychain: miss, spawnWinCred: winHit }), null)
   assert.equal(winHit.mock.callCount(), 0, 'darwin never invokes Windows cmdkey even after keychain miss')
 
+  // agy 1.5.30+'s unified Google session writes `antigravity-unified`; older
+  // installations may still hold only the legacy `antigravity` item.
+  const legacyAccountOnly = t.mock.fn((_file, spawnArgs, spawnOptions) => spawn(
+    process.execPath,
+    ['-e', 'process.exit(process.argv[1] === "antigravity" ? 0 : 44)', spawnArgs[4]],
+    spawnOptions,
+  ))
+  assert.equal(await probeSignIn(agy, signedIn, { home: emptyHome, platform: 'darwin', spawnKeychain: legacyAccountOnly, spawnWinCred: winMiss }), true)
+  assert.deepEqual(legacyAccountOnly.mock.calls.map(call => call.arguments[1][4]), ['antigravity-unified', 'antigravity'])
+
   const unavailable = t.mock.fn((_file, _args, options) => spawn(join(process.execPath, 'missing'), [], options))
   assert.equal(await probeSignIn(agy, signedIn, { home: emptyHome, platform: 'darwin', spawnKeychain: unavailable, spawnWinCred: winHit }), null)
 
-  // Windows Credential Manager (`zalando/go-keyring` -> `gemini:antigravity`)
+  // Windows Credential Manager (`zalando/go-keyring` -> `gemini:antigravity-unified`, legacy `gemini:antigravity`)
   assert.equal(await probeSignIn(agy, signedIn, { home: emptyHome, platform: 'win32', env: { SystemRoot: 'C:\\Windows' }, spawnKeychain: hit, spawnWinCred: winHit }), true)
   assert.equal(hit.mock.callCount(), 1, 'win32 never invokes macOS Keychain')
   const [winFile, winArgs, winOpts] = winHit.mock.calls[0].arguments
@@ -325,10 +583,14 @@ test('Antigravity detects sign-in via macOS Keychain, Windows Credential Manager
   assert.equal(await probeSignIn(agy, signedIn, { home: emptyHome, platform: 'win32', env: {}, spawnKeychain: hit, spawnWinCred: winHitZh }), true)
   assert.equal(winHitZh.mock.calls[0].arguments[0], 'cmdkey.exe')
 
+  // Windows installs before the unified session keep only the legacy target.
+  assert.equal(await probeSignIn(agy, signedIn, { home: emptyHome, platform: 'win32', env: {}, spawnWinCred: winLegacyHit }), true)
+  assert.equal(winLegacyHit.mock.callCount(), 2, 'unified target is probed before the legacy target')
+
   // ENOENT on SystemRoot\System32\cmdkey.exe falls back to bare cmdkey.exe
   const enoentThenHit = t.mock.fn((cmd, _args, opts) => {
     if (cmd !== 'cmdkey.exe') return spawn(join(root, 'missing-cmdkey'), [], opts)
-    return spawn(process.execPath, ['-e', 'process.stdout.write(process.argv[1])', '\nCurrently stored credentials:\n\n    Target: LegacyGeneric:target=gemini:antigravity\n'], opts)
+    return spawn(process.execPath, ['-e', 'process.stdout.write(process.argv[1])', '\nCurrently stored credentials:\n\n    Target: LegacyGeneric:target=gemini:antigravity-unified\n'], opts)
   })
   assert.equal(await probeSignIn(agy, signedIn, { home: emptyHome, platform: 'win32', env: { SystemRoot: 'C:\\Windows' }, spawnWinCred: enoentThenHit }), true)
   assert.deepEqual(enoentThenHit.mock.calls.map(c => c.arguments[0]), ['C:\\Windows\\System32\\cmdkey.exe', 'cmdkey.exe'])
@@ -342,9 +604,13 @@ test('Antigravity detects sign-in via macOS Keychain, Windows Credential Manager
   assert.equal(hit.mock.callCount(), 1)
   assert.equal(winHit.mock.callCount(), 1)
 
-  // Isolated profile never reads global Windows Credential Manager
-  assert.equal(await probeSignIn(agy, signedIn, { home: emptyHome, platform: 'win32', isolated: true, spawnKeychain: hit, spawnWinCred: winHit }), null)
-  assert.equal(winHit.mock.callCount(), 1)
+  // Isolated profiles never read either global OS credential store.
+  const isolatedMacHit = fromExit(0)
+  const isolatedWinHit = fromStdout('\nCurrently stored credentials:\n\n    Target: LegacyGeneric:target=gemini:antigravity-unified\n')
+  assert.equal(await probeSignIn(agy, signedIn, { home: emptyHome, platform: 'darwin', isolated: true, spawnKeychain: isolatedMacHit, spawnWinCred: isolatedWinHit }), null)
+  assert.equal(await probeSignIn(agy, signedIn, { home: emptyHome, platform: 'win32', isolated: true, spawnKeychain: isolatedMacHit, spawnWinCred: isolatedWinHit }), null)
+  assert.equal(isolatedMacHit.mock.callCount(), 0, 'isolated profile never invokes macOS Keychain')
+  assert.equal(isolatedWinHit.mock.callCount(), 0, 'isolated profile never invokes Windows Credential Manager')
 
   // File fallbacks: CLI `antigravity-oauth-token` and legacy `acp_token.json`
   const home = join(root, 'home')
@@ -391,7 +657,57 @@ test('Antigravity detects sign-in via macOS Keychain, Windows Credential Manager
   assert.equal(await probeSignIn(agy, signedIn, { home, platform: 'win32', isolated: true, spawnKeychain: hit, spawnWinCred: winMiss }), null, 'isolated profile never falls back to global acp_token.json')
 })
 
+test('a known legacy Antigravity version skips unified OS credentials but keeps file fallbacks', async (t) => {
+  const spec = ENGINES['local-antigravity']
+  const agy = '/bench/bin/agy'
+  const root = mkdtempSync(join(tmpdir(), 'dsb-agy-legacy-probe-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const emptyHome = join(root, 'empty')
+  const legacyCheck = signedInFor(spec, agy, { platform: 'darwin', version: 'agy 1.5.29' })
+  const accountAware = t.mock.fn((_file, spawnArgs, spawnOptions) => spawn(
+    process.execPath,
+    ['-e', 'process.exit(process.argv[1] === "antigravity" ? 0 : 44)', spawnArgs[4]],
+    spawnOptions,
+  ))
+  assert.equal(await probeSignIn(agy, legacyCheck, { home: emptyHome, platform: 'darwin', spawnKeychain: accountAware }), true)
+  assert.deepEqual(accountAware.mock.calls.map(call => call.arguments[1][4]), ['antigravity'], 'legacy agy never trusts the unified keychain item')
+
+  const winLegacyHit = t.mock.fn((_file, _args, spawnOptions) => spawn(
+    process.execPath,
+    ['-e', 'process.stdout.write(process.argv[1])', '\nCurrently stored credentials:\n\n    Target: LegacyGeneric:target=gemini:antigravity\n'],
+    spawnOptions,
+  ))
+  assert.equal(await probeSignIn(agy, legacyCheck, { home: emptyHome, platform: 'win32', spawnWinCred: winLegacyHit }), true)
+  assert.equal(winLegacyHit.mock.callCount(), 1, 'legacy agy never trusts the unified Windows credential target')
+
+  const home = join(root, 'home')
+  const cliFile = join(home, '.gemini', 'antigravity-cli', 'antigravity-oauth-token')
+  const legacyFile = join(home, '.gemini', 'antigravity-acp', 'acp_token.json')
+  mkdirSync(dirname(cliFile), { recursive: true })
+  writeFileSync(cliFile, JSON.stringify({ refresh_token: 'rt-cli-file' }))
+  assert.equal(await probeSignIn(agy, legacyCheck, { home, platform: 'linux' }), true, 'legacy agy keeps its pre-unified CLI file fallback')
+  mkdirSync(dirname(legacyFile), { recursive: true })
+  writeFileSync(legacyFile, JSON.stringify({ refresh_token: 'rt-legacy' }))
+  assert.equal(await probeSignIn(agy, legacyCheck, { home, platform: 'linux' }), true, 'legacy agy still accepts its legacy token file')
+
+  for (const version of [undefined, 'unparseable', 'agy 1.5.30']) {
+    const unifiedFirst = t.mock.fn((_file, spawnArgs, spawnOptions) => spawn(
+      process.execPath,
+      ['-e', 'process.exit(process.argv[1] === "antigravity" ? 0 : 44)', spawnArgs[4]],
+      spawnOptions,
+    ))
+    const check = signedInFor(spec, agy, { platform: 'darwin', version })
+    assert.equal(await probeSignIn(agy, check, { home: emptyHome, platform: 'darwin', spawnKeychain: unifiedFirst }), true)
+    assert.deepEqual(unifiedFirst.mock.calls.map(call => call.arguments[1][4]), ['antigravity-unified', 'antigravity'], `version ${version} keeps the unified-first probe`)
+
+    const fileCheck = signedInFor(spec, agy, { platform: 'linux', version })
+    rmSync(legacyFile, { force: true })
+    assert.equal(await probeSignIn(agy, fileCheck, { home, platform: 'linux' }), true, `version ${version} keeps the CLI file fallback`)
+  }
+})
+
 test('cmdkeyHasTarget matches exact Windows Credential Manager targets across locales and rejects spoofs (#2684)', () => {
+  assert.equal(cmdkeyHasTarget('\nCurrently stored credentials:\n\n    Target: LegacyGeneric:target=gemini:antigravity-unified\n    Type: Generic\n    User: antigravity\n', 'gemini:antigravity-unified'), true)
   assert.equal(cmdkeyHasTarget('\nCurrently stored credentials:\n\n    Target: LegacyGeneric:target=gemini:antigravity\n    Type: Generic\n    User: antigravity\n', 'gemini:antigravity'), true)
   assert.equal(cmdkeyHasTarget('\nCurrently stored credentials:\n\n    Target: LegacyGeneric:target=GEMINI:ANTIGRAVITY\n    Type: Generic\n', 'gemini:antigravity'), true)
   assert.equal(cmdkeyHasTarget('\n当前保存的凭据:\n\n    目标: LegacyGeneric:target=gemini:antigravity\n    类型: 普通\n', 'gemini:antigravity'), true)

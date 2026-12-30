@@ -7,7 +7,7 @@ import { t } from '../../../ds-bot/src/client/i18n.js'
 import { CloseIcon, FileIcon, FolderIcon, PaperclipIcon, PlusIcon, TerminalIcon } from '../../../ds-bot/src/client/icons.js'
 import { stepMenuFocus, useLinger, useViewport, viewBottom } from '../../../ds-bot/src/client/motion.js'
 import { PasteCard } from '../../../ds-bot/src/client/paste-card.js'
-import { quotePreviewText } from '../../../ds-bot/src/client/text-annotation.js'
+import { quotePreviewText, useAnnotationFieldSize } from '../../../ds-bot/src/client/text-annotation.js'
 
 const keepComposerFocus = event => event.preventDefault()
 
@@ -17,6 +17,7 @@ export function ComposerQuotes({ items, onUpdateNote, onRemove }) {
   const [draftNote, setDraftNote] = useState('')
   const editInputRef = useRef(null)
 
+  useAnnotationFieldSize(editInputRef, draftNote, editingId)
   useEffect(() => {
     if (!editingId) return
     editInputRef.current?.focus?.()
@@ -67,15 +68,14 @@ export function ComposerQuotes({ items, onUpdateNote, onRemove }) {
       return h('div', { key: item.id, className: 'dsb-quote-chip', role: 'listitem' }, pill, removeBtn)
     }
 
-    const editRows = Math.min(5, Math.max(1, draftNote.split('\n').length))
-    return h('div', { key: item.id, className: 'dsb-quote-row', role: 'listitem' },
+    return h('div', { key: item.id, className: 'dsb-quote-row', 'data-editing': editing || undefined, role: 'listitem' },
       h('div', { className: 'dsb-quote-row-main' },
         pill,
         editing
           ? h('textarea', {
             ref: editInputRef,
-            rows: editRows,
-            className: 'dsb-quote-note-input',
+            rows: 1,
+            className: 'dsb-quote-note-input bt-annotation-field',
             value: draftNote,
             placeholder: t('Add an annotation…'),
             'aria-label': t('Annotation'),

@@ -533,7 +533,7 @@ export function hasPath(obj, path) {
   for (let i = 0; i < path.length; i += 1) {
     if (cursor === null || cursor === undefined || typeof cursor !== 'object') return false
     const key = path[i]
-    if (!Object.prototype.hasOwnProperty.call(cursor, key)) return false
+    if (!Object.hasOwn(cursor, key)) return false
     cursor = cursor[key]
   }
   return cursor !== undefined

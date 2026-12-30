@@ -1,11 +1,10 @@
 // Bot and group management screens, mirroring the desktop details drawer and
 // settings forms: Bot details, Edit Bot, Create Bot, group settings, and the
 // "new" sheet. Every write goes through the same endpoints the desktop calls.
-import { Children, Fragment, useCallback, useContext, useEffect, useRef, useState } from 'react'
-import { useIsFocused } from '@react-navigation/native'
-import { Image, KeyboardAvoidingView, Modal, Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, View, type NativeScrollEvent, type NativeSyntheticEvent } from 'react-native'
+import { useCallback, useContext, useEffect, useRef, useState, type ComponentRef } from 'react'
+import { Alert, Image, Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, View, type NativeScrollEvent, type NativeSyntheticEvent } from 'react-native'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
-import { confirmDanger, Sheet, SheetHeader, useInSheet } from '../nav/sheet.tsx'
+import { confirmDanger, Sheet, SheetHeader } from '../nav/sheet.tsx'
 import { openChat } from '../nav/open-chat.ts'
 import * as Crypto from 'expo-crypto'
 import { listComputers, removeComputer, type StoredComputer } from '../store.ts'
@@ -17,16 +16,22 @@ import { memorySummaryText } from '../team/memory.ts'
 import { avatarPhoto } from '../team/avatar-photo.ts'
 import { botMarkState, isTopBlockInView } from '../team/mark-state.ts'
 import { MarksShown } from '../ui/avatar/LiveMark.tsx'
-import { t, timeLabel, weekdayShort } from '../ui/i18n.ts'
+import { messageClock, t, timeLabel, weekdayShort } from '../ui/i18n.ts'
 import { roomTitle } from '../ui/phrases.ts'
-import { CheckIcon, ChevronLeftIcon, ChevronRightIcon, GearIcon } from '../ui/icons.tsx'
-import { lookOf, PICKER_SHAPES } from '../../../ds-bot/src/shared/characters.js'
+import { BottomSheet } from '../ui/bottom-sheet.tsx'
+import { Button, ChoiceRow, ErrorNote, Field, InputRow, Page, PageScroll, PAGE_INSET, RadioRow, Row, Section, Segmented, SwitchRow } from '../ui/form.tsx'
+import { CheckIcon, ChevronRightIcon, CloseIcon, FolderIcon, GearIcon, PauseIcon, PlayIcon, TrashIcon } from '../ui/icons.tsx'
+import { IconButton, Press } from '../ui/press.tsx'
+import { TopBar } from '../ui/top-bar.tsx'
+import { lookOf, PICKER_SHAPES, SHAPES as CHARACTERS } from '../../../ds-bot/src/shared/characters.js'
 import { Avatar, COLOR_PAINT, RoomAvatar } from '../ui/marks.tsx'
-import { inkColor, radius, shadow, type as typeScale, useTheme, type Palette } from '../ui/tokens.ts'
+import { inkColor, radius, type as typeScale, typedRow, useTheme } from '../ui/tokens.ts'
 import type { Bot, Room, TeamState } from '../connection.ts'
 import { capabilityStatusText } from '../team/capabilities.ts'
 import { canCallEndpoint } from '../../../ds-bot/src/shared/browser-endpoints.js'
 import { ModelMenu, ModelPicker } from './model-menu.tsx'
+import { startChainedPoll, type ChainedPoller } from './chat/polling.ts'
+import { useForegroundActive } from './use-foreground-active.ts'
 import { isLocalRoute } from '../team/model-picker.ts'
 
 export const SHAPES = PICKER_SHAPES
@@ -44,132 +49,6 @@ export const roomOf = (team: TeamState | null, id: string) => team?.rooms?.find(
 const mainsOf = (team: TeamState | null) => new Set(team?.mainBotIds ?? (team?.mainBotId ? [team.mainBotId] : []))
 const isMain = (team: TeamState | null, id: string) => mainsOf(team).has(id)
 
-function Screen({ title, children }: { title: string; children: React.ReactNode }) {
-  const { p } = useTheme()
-  const insets = useSafeAreaInsets()
-  const inSheet = useInSheet()
-  return (
-    <View style={{ flex: 1, backgroundColor: p.main, paddingTop: inSheet ? 0 : insets.top }}>
-      {children}
-    </View>
-  )
-}
-
-export function BackRow({ title, onBack, end }: { title: string; onBack: () => void; end?: React.ReactNode }) {
-  const { p } = useTheme()
-  return (
-    <View style={styles.backRow}>
-      <Pressable accessibilityRole="button" accessibilityLabel={t('Back')} onPress={onBack} hitSlop={8} style={styles.backBtn}>
-        <ChevronLeftIcon size={20} color={p.ink2} />
-      </Pressable>
-      <Text style={[typeScale.rowName, { color: p.ink, flex: 1, textAlign: 'center' }]} numberOfLines={1}>{title}</Text>
-      <View style={styles.backBtn}>{end}</View>
-    </View>
-  )
-}
-
-function Section({ label, children }: { label: string; children: React.ReactNode }) {
-  const { p } = useTheme()
-  const items = Children.toArray(children).filter(Boolean)
-  return (
-    <View style={{ marginTop: 18 }}>
-      <Text style={[typeScale.caption, { color: p.ink3, paddingHorizontal: 18, marginBottom: 6, textTransform: 'uppercase', letterSpacing: 0.6, fontSize: 11 }]}>{label}</Text>
-      <View style={[styles.card, { backgroundColor: p.card, borderColor: p.line }]}>
-        {items.map((child, i) => (
-          <Fragment key={i}>
-            {i > 0 ? <View style={[styles.divider, { backgroundColor: p.line }]} /> : null}
-            {child}
-          </Fragment>
-        ))}
-      </View>
-    </View>
-  )
-}
-
-function Row({ label, hint, value, onPress, disabled, end }: { label: string; hint?: string; value?: string; onPress?: () => void; disabled?: boolean; end?: React.ReactNode }) {
-  const { p } = useTheme()
-  const body = (
-    <View style={styles.row}>
-      <View style={{ flex: 1, minWidth: 96 }}>
-        <Text style={[typeScale.settingsRow, { color: p.ink }]}>{label}</Text>
-        {hint ? <Text style={[typeScale.small, { color: p.ink3, marginTop: 2 }]}>{hint}</Text> : null}
-      </View>
-      {value !== undefined ? <Text style={[typeScale.settingsRow, { color: p.ink2, flexShrink: 1, maxWidth: '54%', textAlign: 'right' }]} numberOfLines={1}>{value}</Text> : null}
-      {end}
-      {onPress ? <View style={{ flexShrink: 0 }}><ChevronRightIcon size={16} color={p.ink3} /></View> : null}
-    </View>
-  )
-  if (!onPress || disabled) return <View style={disabled ? { opacity: 0.45 } : null}>{body}</View>
-  return <Pressable accessibilityRole="button" onPress={onPress} style={({ pressed }) => pressed ? { backgroundColor: p.hover } : null}>{body}</Pressable>
-}
-
-function Field({ label, value, placeholder, multiline, disabled, onSave }: { label: string; value?: string; placeholder?: string; multiline?: boolean; disabled?: boolean; onSave: (next: string) => void }) {
-  const { p } = useTheme()
-  const [draft, setDraft] = useState<string | null>(null)
-  return (
-    <View style={[styles.row, disabled ? { opacity: 0.45 } : null]}>
-      <View style={{ flex: 1 }}>
-        <Text style={[typeScale.settingsRow, { color: p.ink3, fontSize: 13 }]}>{label}</Text>
-        <TextInput
-          style={[typeScale.settingsRow, { color: p.ink, paddingVertical: 4 }, multiline ? { minHeight: 90, textAlignVertical: 'top' } : null]}
-          value={draft ?? value ?? ''}
-          placeholder={placeholder}
-          placeholderTextColor={p.ink3}
-          multiline={multiline}
-          editable={!disabled}
-          onChangeText={setDraft}
-          onBlur={() => { const next = (draft ?? '').trim(); setDraft(null); if (next !== (value ?? '')) onSave(next) }}
-        />
-      </View>
-    </View>
-  )
-}
-
-function SwitchRow({ label, hint, on, disabled, onChange }: { label: string; hint?: string; on: boolean; disabled?: boolean; onChange: (next: boolean) => void }) {
-  const { p } = useTheme()
-  return (
-    <View style={[styles.row, disabled ? { opacity: 0.45 } : null]}>
-      <View style={{ flex: 1 }}>
-        <Text style={[typeScale.settingsRow, { color: p.ink }]}>{label}</Text>
-        {hint ? <Text style={[typeScale.small, { color: p.ink3, marginTop: 2 }]}>{hint}</Text> : null}
-      </View>
-      <Pressable accessibilityRole="switch" accessibilityLabel={label} accessibilityState={{ checked: on, disabled }} disabled={disabled} onPress={() => onChange(!on)}
-        style={[styles.switch, { backgroundColor: on ? p.accent : p.line }]}>
-        <View style={[styles.knob, { backgroundColor: p.accentInk, alignSelf: on ? 'flex-end' : 'flex-start' }]} />
-      </Pressable>
-    </View>
-  )
-}
-
-// A choice of a few values, all in view: the same control as the phone's own settings.
-function Segmented({ options, value, disabled, onPick }: { options: { id: string; label: string }[]; value: string; disabled?: boolean; onPick: (id: string) => void }) {
-  const { p } = useTheme()
-  return (
-    <View style={[styles.segRow, disabled ? { opacity: 0.45 } : null, { backgroundColor: p.hover }]} accessibilityRole="radiogroup">
-      {options.map(option => {
-        const on = option.id === value
-        return (
-          <Pressable key={option.id} accessibilityRole="radio" accessibilityState={{ checked: on, disabled }} disabled={disabled} onPress={() => onPick(option.id)}
-            style={[styles.seg, on && [{ backgroundColor: p.card }, shadow(1)]]}>
-            <Text style={[typeScale.small, { color: on ? p.ink : p.ink2, fontWeight: on ? '600' : '400' }]} numberOfLines={1}>{option.label}</Text>
-          </Pressable>
-        )
-      })}
-    </View>
-  )
-}
-
-function DangerRow({ label, confirm, busy, disabled, onConfirm }: { label: string; confirm: string; busy?: boolean; disabled?: boolean; onConfirm: () => void }) {
-  const { p } = useTheme()
-  return (
-    <Pressable accessibilityRole="button" disabled={busy || disabled} accessibilityState={{ disabled: busy || disabled }} onPress={() => confirmDanger(confirm, label, onConfirm)} style={({ pressed }) => [styles.row, pressed && { backgroundColor: p.hover }, disabled ? { opacity: 0.45 } : null]}>
-      <Text style={[typeScale.settingsRow, { color: p.danger, flex: 1 }]}>{label}</Text>
-    </Pressable>
-  )
-}
-
-type Model = NonNullable<TeamState['models']>[number]
-
 // The last segment of a host path, Windows or POSIX; a root keeps its own spelling.
 const folderName = (path: string) => path.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || path
 
@@ -178,23 +57,32 @@ function useWrite(navigation: any) {
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const inflight = useRef(false)
-  const run = async (name: string, body: Record<string, unknown>, done?: (value: unknown) => void) => {
-    try { const value = await call(name, body); setError(null); done?.(value) }
+  const here = useRef(true)
+  useEffect(() => { here.current = true; return () => { here.current = false } }, [])
+  // Answers whether it landed. A page that is gone has nowhere to say why it did not, and
+  // nothing left to close: what `done` would leave is by then another page.
+  const run = async (name: string, body: Record<string, unknown>, done?: (value: unknown) => void): Promise<boolean> => {
+    try { const value = await call(name, body); setError(null); if (here.current) done?.(value); return true }
     catch (failure) {
       const code = (failure as { code?: string })?.code
-      if (code === 'unlock/canceled') return
-      setError(t((failure as Error)?.message ?? String(failure)))
+      if (code === 'unlock/canceled') return false
+      const reason = t((failure as Error)?.message ?? String(failure))
+      if (here.current) setError(reason)
+      else if (Platform.OS === 'web') window.alert(`${t('Not saved')}\n\n${reason}`)
+      else Alert.alert(t('Not saved'), reason)
+      return false
     }
   }
   // For a write that leaves the screen when it lands: a second tap while the first is
   // in flight would write twice and go back twice. A failure frees it to be tried again.
   const once: typeof run = async (...args) => {
-    if (inflight.current) return
+    if (inflight.current) return false
     inflight.current = true
     setBusy(true)
-    try { await run(...args) } finally { inflight.current = false; setBusy(false) }
+    try { return await run(...args) } finally { inflight.current = false; setBusy(false) }
   }
-  return { run, once, error, busy }
+  const clear = () => setError(null)
+  return { run, once, error, clear, busy }
 }
 
 // Like the desktop, a Bot or group the user just made (or duplicated) opens
@@ -209,7 +97,8 @@ function useOpenWhenListed(navigation: any) {
     setTarget(null)
     openChat(navigation, target)
   }, [target, team])
-  return setTarget
+  // Still waiting for it, a second tap would make another.
+  return [setTarget, target !== null] as const
 }
 
 // ------------------------------------------------------------ Bot details
@@ -235,80 +124,74 @@ export function BotDetails({ route, navigation }: any) {
     scrollY.current = 0
     setAvatarInView(true)
   }, [bot?.id])
-  if (bot === undefined) return <Screen title=""><BackRow title="" onBack={() => navigation.goBack()} /></Screen>
+  if (bot === undefined) return <Page><TopBar title="" onBack={() => navigation.goBack()} /></Page>
   const permissions = team?.permissions
   // The desktop's details pane (details-drawer.js): who it is, then model,
   // permission, folder, instructions, memory, usage and scheduled tasks. Its gear
   // opens the Bot settings.
   return (
-    <Screen title={bot.name}>
-      <View style={[styles.detailTop, { paddingTop: 8 }]}>
-        <RoundButton label={t('Back')} onPress={() => navigation.goBack()}><ChevronLeftIcon color={p.ink2} /></RoundButton>
-        <View style={{ flex: 1 }} />
-        <RoundButton label={t('Edit Bot')} onPress={() => navigation.navigate('BotEdit', { botId: bot.id })}><GearIcon size={18} color={p.ink2} /></RoundButton>
-      </View>
-      <ScrollView key={bot.id} contentContainerStyle={{ paddingTop: 4, paddingBottom: 40, paddingHorizontal: 18 }} onScroll={onScroll} scrollEventThrottle={100}>
+    <Page>
+      <TopBar title="" onBack={() => navigation.goBack()} end={
+        <IconButton label={t('Edit Bot')} onPress={() => navigation.navigate('BotEdit', { botId: bot.id })}><GearIcon size={22} color={p.ink} /></IconButton>
+      } />
+      <PageScroll key={bot.id} onScroll={onScroll} scrollEventThrottle={100}>
         <View style={{ alignItems: 'center' }} onLayout={event => { avatarBottom.current = event.nativeEvent.layout.y + event.nativeEvent.layout.height; syncAvatarInView() }}>
           <MarksShown.Provider value={shown && avatarInView}>
-            <Avatar bot={bot} dark={dark} size={64} ring={p.main} state={botMarkState(team, bot)} badge={false} live pokeable />
+            <Avatar bot={bot} dark={dark} size={80} ring={dark ? p.main : p.sidebar} state={botMarkState(team, bot)} badge={false} live pokeable />
           </MarksShown.Provider>
         </View>
-        <View style={{ alignItems: 'center' }}>
-          <Text style={[typeScale.rowName, { color: p.ink, marginTop: 10, fontSize: 18 }]}>{bot.name}</Text>
-          {bot.role ? <Text style={[typeScale.caption, { color: p.ink3, marginTop: 2 }]}>{bot.role}</Text> : null}
-        </View>
-        <View style={[styles.tabs, { backgroundColor: p.hover }]}>
-          <View style={[styles.tab, { backgroundColor: p.card }]}><Text style={[typeScale.small, { color: p.ink, fontWeight: '500' }]}>{t('Details')}</Text></View>
-          <Pressable accessibilityRole="tab" onPress={() => navigation.navigate('BotBrowser', { bot })} style={styles.tab}><Text style={[typeScale.small, { color: p.ink2 }]}>{t('Browser')}</Text></Pressable>
-        </View>
+        <Identity name={bot.name} under={bot.role} />
+        <ErrorNote text={error} />
+        <Section>
+          <Paragraph text={bot.instructions} empty={t('Add instructions in Bot settings')} onPress={() => navigation.navigate('BotEdit', { botId: bot.id })} />
+        </Section>
+        <Section label={t('Model')}>
+          <ModelMenu bot={bot} inlineEffort onManage={() => navigation.navigate('Settings', { screen: 'Providers', initial: false })} />
+        </Section>
+        <Section label={t('Work')}>
+          {permissions?.options && permissions.options.length > 0 ? (
+            <PermissionRow options={permissions.options} saved={bot.permission ?? permissions.defaultPreset} disabled={Boolean(team?.readOnly)}
+              onPick={permission => { if (!readOnlyNow.current) pickPreset(permission, () => { if (!readOnlyNow.current) void run('update-bot', { id: bot.id, permission }) }) }} />
+          ) : null}
+          <Row label={t('Working folder')} value={bot.workDir ? folderName(bot.workDir) : t('Team workspace')} onPress={() => navigation.navigate('Folder', { current: bot.workDir, onPick: 'bot', botId: bot.id })} />
+          <Row label={t('Browser')} onPress={() => navigation.navigate('BotBrowser', { bot })} />
+          <ScheduleRow bot={bot} onOpen={() => navigation.navigate('Schedules', { botId: bot.id, name: bot.name, sessionId: bot.sessionId })} />
+        </Section>
+        <Duty bot={bot} disabled={busy || Boolean(team?.readOnly)} run={run} onEdit={() => navigation.navigate('BotEdit', { botId: bot.id })} />
+        <Section label={t('Records')}>
+          {team?.memory === false ? null : <MemoryRow bot={bot} onOpen={() => navigation.navigate('Memory', { id: bot.id, name: bot.name, group: false })} />}
+          <UsageRow bot={bot} onOpen={() => navigation.navigate('Usage', { botId: bot.id, name: bot.name, sessionId: bot.sessionId })} />
+        </Section>
         {canCallEndpoint('new-part', Platform.OS) ? (
-          <Pressable accessibilityRole="button" accessibilityState={{ disabled: busy }} disabled={busy}
-            onPress={() => void once('new-part', { botId: bot.id, ...(bot.sessionId ? { sessionId: bot.sessionId } : {}), manual: true, clean: true }, () => { refresh?.(); navigation.goBack() })}
-            style={[styles.dropdown, { backgroundColor: p.card, borderColor: p.line, marginTop: 14, opacity: busy ? 0.6 : 1 }]}>
-            <Text style={[typeScale.settingsRow, { color: p.ink, flex: 1 }]} numberOfLines={1}>{t('Start a new part')}</Text>
-          </Pressable>
+          <Section>
+            <Row action label={t('Start a new part')} disabled={busy}
+              onPress={() => void once('new-part', { botId: bot.id, ...(bot.sessionId ? { sessionId: bot.sessionId } : {}), manual: true, clean: true }, () => navigation.goBack()).then(landed => { if (landed) refresh?.() })} />
+          </Section>
         ) : null}
-        {error ? <Text style={[typeScale.small, { color: p.danger, marginTop: 10 }]}>{error}</Text> : null}
-        <DetailTitle text={t('Model')} />
-        <ModelMenu bot={bot} inlineEffort onManage={() => navigation.navigate('Settings', { screen: 'Providers', initial: false })} />
-        {permissions?.options && permissions.options.length > 0 ? (
-          <>
-            <DetailTitle text={t('Permissions')} />
-            <PermissionPicker options={permissions.options} saved={bot.permission ?? permissions.defaultPreset} disabled={Boolean(team?.readOnly)} onPick={permission => { if (!readOnlyNow.current) pickPreset(permission, () => { if (!readOnlyNow.current) void run('update-bot', { id: bot.id, permission }) }) }} />
-          </>
-        ) : null}
-        <DetailTitle text={t('Working folder')} />
-        <Pressable accessibilityRole="button" onPress={() => navigation.navigate('Folder', { current: bot.workDir, onPick: 'bot', botId: bot.id })}
-          style={[styles.dropdown, { backgroundColor: p.card, borderColor: p.line }]}>
-          <Text style={[typeScale.settingsRow, { color: p.ink, flex: 1 }]} numberOfLines={1}>{bot.workDir ? folderName(bot.workDir) : t('Team workspace')}</Text>
-          <Text style={{ color: p.ink3, fontSize: 12 }}>⌄</Text>
-        </Pressable>
-        {bot.instructions
-          ? <Text style={[typeScale.small, { color: p.ink2, marginTop: 14 }]} numberOfLines={5}>{bot.instructions}</Text>
-          : <Pressable accessibilityRole="button" onPress={() => navigation.navigate('BotEdit', { botId: bot.id })} style={{ alignItems: 'center', paddingVertical: 14 }}>
-              <Text style={[typeScale.small, { color: p.ink3 }]}>{t('Add instructions in Bot settings')}</Text>
-            </Pressable>}
-        {team?.memory === false ? null : <MemorySummary bot={bot} onOpen={() => navigation.navigate('Memory', { id: bot.id, name: bot.name, group: false })} />}
-        <UsageSummary bot={bot} onOpen={() => navigation.navigate('Usage', { botId: bot.id, name: bot.name, sessionId: bot.sessionId })} />
-        <ScheduleSummary bot={bot} onOpen={() => navigation.navigate('Schedules', { botId: bot.id, name: bot.name, sessionId: bot.sessionId })} />
-      </ScrollView>
-    </Screen>
+      </PageScroll>
+    </Page>
   )
 }
 
-function RoundButton({ label, onPress, children }: { label: string; onPress: () => void; children: React.ReactNode }) {
+// Who a details page is about, under its mark.
+function Identity({ name, under }: { name: string; under?: string }) {
   const { p } = useTheme()
   return (
-    <Pressable accessibilityRole="button" accessibilityLabel={label} onPress={onPress} hitSlop={6}
-      style={{ width: 40, height: 40, borderRadius: 20, alignItems: 'center', justifyContent: 'center', borderWidth: StyleSheet.hairlineWidth, borderColor: p.line, backgroundColor: p.card }}>
-      {children}
-    </Pressable>
+    <View style={styles.identity}>
+      <Text accessibilityRole="header" style={[typeScale.pageTitle, { color: p.ink, fontWeight: '600', textAlign: 'center' }]}>{name}</Text>
+      {under ? <Text style={[typeScale.rowPreview, { color: p.ink3, textAlign: 'center', marginTop: 2 }]}>{under}</Text> : null}
+    </View>
   )
 }
 
-function DetailTitle({ text }: { text: string }) {
+// What a Bot is told, or a group is reminded of: the first lines, and the way to edit them.
+function Paragraph({ text, empty, disabled, onPress }: { text?: string; empty: string; disabled?: boolean; onPress: () => void }) {
   const { p } = useTheme()
-  return <Text style={[typeScale.caption, { color: p.ink2, marginTop: 18, marginBottom: 8 }]}>{text}</Text>
+  return (
+    <Press accessibilityRole="button" disabled={disabled} onPress={onPress} style={styles.paragraph}>
+      <Text style={[typeScale.rowPreview, { color: text ? p.ink : p.ink3 }]} numberOfLines={5}>{text || empty}</Text>
+    </Press>
+  )
 }
 
 const PRESET_LABELS: Record<string, string> = { 'read-only': 'Read only', 'workspace-write': 'Workspace', 'danger-full-access': 'Full access', review: 'Review for me' }
@@ -336,35 +219,17 @@ function pickPreset(permission: string | null, write: () => void) {
   write()
 }
 
-// The presets DeepSeek Harness offers, as one segmented choice (permission-picker.js).
-function PermissionPicker({ options, saved, disabled, onPick }: { options: { value: string; name: string }[]; saved?: string; disabled?: boolean; onPick: (value: string) => void }) {
+const presetChoices = (options: { value: string; name: string }[]) =>
+  options.map(option => ({ id: option.value, label: presetLabel(option.value, options), danger: option.value === 'danger-full-access' }))
+
+// The presets DeepSeek Harness offers (permission-picker.js): the one that holds, and a sheet with the rest.
+function PermissionRow({ options, saved, disabled, onPick }: { options: { value: string; name: string }[]; saved?: string; disabled?: boolean; onPick: (value: string) => void }) {
   const { p } = useTheme()
-  // Four or more presets would squeeze each full name onto a sliver of one line,
-  // so the segments wrap into two columns instead of truncating. Yoga lays out
-  // `flex: 1` children on one line even with wrap on, so each segment takes a
-  // fixed share and stops growing.
-  const wrap = options.length > 3
-  return (
-    <View style={[styles.segments, wrap ? styles.segmentsWrap : null, disabled ? { opacity: 0.45 } : null, { backgroundColor: p.hover }]} accessibilityRole="radiogroup">
-      {options.map(option => {
-        const on = option.value === saved
-        const danger = option.value === 'danger-full-access'
-        return (
-          <Pressable key={option.value} accessibilityRole="radio" accessibilityState={{ checked: on, disabled }} disabled={disabled} onPress={() => { if (!on) onPick(option.value) }}
-            style={[styles.segment, wrap ? styles.segmentWrap : null, on ? { backgroundColor: p.card } : null]}>
-            <Text style={[typeScale.small, { color: danger ? p.danger : on ? p.ink : p.ink2, fontWeight: on ? '500' : '400' }]} numberOfLines={wrap ? 2 : 1}>
-              {presetLabel(option.value, options)}
-            </Text>
-          </Pressable>
-        )
-      })}
-    </View>
-  )
+  return <ChoiceRow label={t('Permissions')} value={saved} valueColor={saved === 'danger-full-access' ? p.danger : undefined} options={presetChoices(options)} disabled={disabled} onPick={onPick} />
 }
 
 // memory-panel.js MemoryRow: how much the Bot keeps, and the way in.
-function MemorySummary({ bot, onOpen }: { bot: Bot; onOpen: () => void }) {
-  const { p } = useTheme()
+function MemoryRow({ bot, onOpen }: { bot: Bot; onOpen: () => void }) {
   const { call, team } = useTeam()
   const [count, setCount] = useState<number | null>(null)
   useEffect(() => {
@@ -372,25 +237,14 @@ function MemorySummary({ bot, onOpen }: { bot: Bot; onOpen: () => void }) {
     call('memory-view', { botId: bot.id }).then(view => { if (live) setCount((view as { entries?: unknown[] })?.entries?.length ?? 0) }).catch(() => {})
     return () => { live = false }
   }, [bot.id, team?.revision])
-  const label = count === null ? t('Loading…') : count === 0 ? t('Nothing saved yet') : count === 1 ? t('1 entry') : t('{count} entries', { count })
-  return (
-    <>
-      <DetailTitle text={t('Memory')} />
-      <Pressable accessibilityRole="button" accessibilityLabel={t("Manage {name}'s memory", { name: bot.name })} onPress={onOpen}
-        style={[styles.dropdown, { backgroundColor: p.card, borderColor: p.line }]}>
-        <Text style={[typeScale.settingsRow, { color: p.ink, flex: 1 }]}>{label}</Text>
-        <Text style={[typeScale.small, { color: p.ink3 }]}>{t('Manage')}</Text>
-        <ChevronRightIcon color={p.ink3} />
-      </Pressable>
-    </>
-  )
+  const label = count === null ? '' : count === 0 ? t('Nothing saved yet') : count === 1 ? t('1 entry') : t('{count} entries', { count })
+  return <Row label={t('Memory')} value={label} accessibilityLabel={t("Manage {name}'s memory", { name: bot.name })} onPress={onOpen} />
 }
 
 const formatTokens = (count: number) => (count >= 1e6 ? `${(count / 1e6).toFixed(1)}M` : count >= 1e3 ? `${(count / 1e3).toFixed(1)}K` : String(count))
 
-// text.js usageOf: every prompt-side bucket plus output, and the cache hit share.
-function UsageSummary({ bot, onOpen }: { bot: Bot; onOpen: () => void }) {
-  const { p } = useTheme()
+// bot-figures.js usageOf: every prompt-side bucket plus output, and the cache hit share.
+function UsageRow({ bot, onOpen }: { bot: Bot; onOpen: () => void }) {
   const { call, team } = useTeam()
   const [text, setText] = useState('')
   useEffect(() => {
@@ -404,21 +258,11 @@ function UsageSummary({ bot, onOpen }: { bot: Bot; onOpen: () => void }) {
     }).catch(() => {})
     return () => { live = false }
   }, [bot.id, team?.revision])
-  if (text === '') return null
-  return (
-    <>
-      <DetailTitle text={t('Usage')} />
-      <Pressable accessibilityRole="button" onPress={onOpen} style={{ flexDirection: 'row', justifyContent: 'space-between', minHeight: 32, alignItems: 'center' }}>
-        <Text style={[typeScale.small, { color: p.ink2 }]}>{bot.name}</Text>
-        <Text style={[typeScale.small, { color: p.ink }]}>{text}</Text>
-      </Pressable>
-    </>
-  )
+  return <Row label={t('Usage')} value={text} onPress={onOpen} />
 }
 
 // schedules.js ScheduleSummary: the Bot's active tasks, or the way to add one.
-function ScheduleSummary({ bot, onOpen }: { bot: Bot; onOpen: () => void }) {
-  const { p } = useTheme()
+function ScheduleRow({ bot, onOpen }: { bot: Bot; onOpen: () => void }) {
   const { call, team } = useTeam()
   const [view, setView] = useState<{ available?: boolean; tasks?: { id: string; botId?: string; status?: string; title?: string }[] } | null>(null)
   useEffect(() => {
@@ -427,25 +271,34 @@ function ScheduleSummary({ bot, onOpen }: { bot: Bot; onOpen: () => void }) {
     return () => { live = false }
   }, [team?.revision])
   const tasks = view?.available ? (view.tasks ?? []).filter(task => task.botId === bot.id && task.status === 'active') : []
+  return <Row label={t('Scheduled tasks')} value={tasks.length > 0 ? String(tasks.length) : undefined} onPress={onOpen}
+    hint={view?.available === false ? t('Switch on Automation tasks on the Plugins page in Settings.') : tasks.slice(0, 3).map(task => task.title).filter(Boolean).join(' · ')} />
+}
+
+// The desktop's DutyRow (details-drawer.js): what the Bot takes care of by itself, when it
+// looks next and what today came to, and the return it set.
+function Duty({ bot, disabled, run, onEdit }: { bot: Bot; disabled: boolean; run: (endpoint: string, body: Record<string, unknown>) => Promise<boolean>; onEdit: () => void }) {
+  const { p } = useTheme()
+  const { duty, nextLook: look, comeBack: back, ownToday: today } = bot
+  const on = duty?.on === true
+  const save = (patch: Record<string, unknown>) => void run('update-bot', { id: bot.id, duty: patch })
   return (
-    <>
-      <DetailTitle text={tasks.length === 0 ? t('Scheduled tasks') : t('Scheduled tasks · {count}', { count: tasks.length })} />
-      {tasks.length === 0
-        ? <Pressable accessibilityRole="button" onPress={onOpen} style={{ minHeight: 32, justifyContent: 'center' }}>
-            <Text style={[typeScale.small, { color: p.ink3 }]}>{view?.available === false ? t('Switch on Automation tasks on the Plugins page in Settings.') : t('No scheduled tasks yet. Add one')}</Text>
-          </Pressable>
-        : tasks.slice(0, 3).map(task => (
-            <Pressable key={task.id} accessibilityRole="button" onPress={onOpen} style={{ minHeight: 36, justifyContent: 'center' }}>
-              <Text style={[typeScale.small, { color: p.ink }]} numberOfLines={1}>{task.title}</Text>
-            </Pressable>
-          ))}
-    </>
+    <Section>
+      <SwitchRow label={t('Finds its own work')} on={on} disabled={disabled} onChange={next => save({ on: next })} />
+      {on ? <Paragraph text={duty?.text} empty={t('What should it take care of? Leave this empty and it asks you.')} disabled={disabled} onPress={onEdit} /> : null}
+      {today !== undefined ? <Row label={t('{count} done today', { count: today.done })} value={t('{tokens} tokens', { tokens: formatTokens(today.tokens) })} /> : null}
+      {look?.held ? <Row label={t('You stopped it')} end={disabled ? undefined : <Button label={t('Continue')} onPress={() => save({ on: true })} />} /> : null}
+      {look?.at !== undefined && look.at > Date.now() ? <Row label={look.for ?? t('Looks again')} value={messageClock(look.at)} /> : null}
+      {back ? <Row label={back.for} value={messageClock(back.at)} end={disabled ? undefined : (
+        <IconButton label={t('Cancel')} onPress={() => void run('come-back-cancel', { botId: bot.id, at: back.at })} style={styles.rowClose}><CloseIcon size={16} color={p.ink3} /></IconButton>
+      )} /> : null}
+    </Section>
   )
 }
 
 // The desktop's BotCapabilitiesCard: packs first, then by name; a switch per
 // library item, with its status for this Bot while attached.
-function BotCapabilities({ bot, team, run }: { bot: Bot; team: TeamState | null; run: (endpoint: string, body: Record<string, unknown>) => Promise<void> }) {
+function BotCapabilities({ bot, team, run }: { bot: Bot; team: TeamState | null; run: (endpoint: string, body: Record<string, unknown>) => Promise<boolean> }) {
   const library = (team as { capabilities?: { name: string; kind?: string }[] } | null)?.capabilities ?? []
   if (library.length === 0) return null
   const items = [...library].sort((a, b) => Number(b.kind === 'pack') - Number(a.kind === 'pack') || a.name.localeCompare(b.name))
@@ -455,7 +308,7 @@ function BotCapabilities({ bot, team, run }: { bot: Bot; team: TeamState | null;
     <Section label={t('Capabilities')}>
       {items.map(item => (
         <SwitchRow key={item.name} label={item.name} hint={attached.has(item.name) ? capabilityStatusText(statuses[item.name]) : undefined}
-          on={attached.has(item.name)} onChange={next => void run('bot-capability', { botId: bot.id, name: item.name, attached: next })} />
+          on={attached.has(item.name)} disabled={Boolean(team?.readOnly)} onChange={next => void run('bot-capability', { botId: bot.id, name: item.name, attached: next })} />
       ))}
     </Section>
   )
@@ -466,12 +319,30 @@ function BotCapabilities({ bot, team, run }: { bot: Bot; team: TeamState | null;
 export function BotEdit({ route, navigation }: any) {
   const { p, dark } = useTheme()
   const { team } = useTeam()
-  const { run, error } = useWrite(navigation)
+  const { run, once, error, busy } = useWrite(navigation)
   const [photoError, setPhotoError] = useState('')
-  const open = useOpenWhenListed(navigation)
+  const [open, opening] = useOpenWhenListed(navigation)
+  // What is still being typed goes with the Bot, not after it.
+  const deleting = useRef(false)
+  // A text sent alone switches the duty on; one still being typed when it is switched off must not.
+  const dutyOn = useRef(false)
   const bot = botOf(team, route.params?.botId ?? '')
-  if (bot === undefined) return <Screen title=""><BackRow title="" onBack={() => navigation.goBack()} /></Screen>
-  const save = (patch: Record<string, unknown>) => void run('update-bot', { id: bot.id, ...patch })
+  // Deleted elsewhere, or the phone turned to another computer: the fields leave with it
+  // and have nothing left to save to.
+  const gone = useRef(false)
+  gone.current = bot === undefined
+  const readOnly = Boolean(team?.readOnly)
+  const readOnlyNow = useRef(readOnly)
+  readOnlyNow.current = readOnly
+  if (bot === undefined) return <Page><TopBar title="" onBack={() => navigation.goBack()} /></Page>
+  // The switch shows its new state at once (optimistic.ts), so this follows it with no wait for the computer.
+  dutyOn.current = bot.duty?.on === true
+  const save = async (patch: Record<string, unknown>) => !readOnlyNow.current && !deleting.current && !gone.current && await run('update-bot', { id: bot.id, ...patch })
+  const remove = () => {
+    if (readOnlyNow.current || deleting.current || gone.current) return
+    deleting.current = true
+    void once('delete-bot', { id: bot.id }, () => openChat(navigation)).then(done => { deleting.current = done })
+  }
   const upload = async () => {
     setPhotoError('')
     try {
@@ -484,68 +355,72 @@ export function BotEdit({ route, navigation }: any) {
   const color = look.color
   const main = isMain(team, bot.id)
   return (
-    <Screen title={bot.name}>
-      <BackRow title={t('Settings')} onBack={() => navigation.goBack()} />
-      <ScrollView contentContainerStyle={{ paddingBottom: 40 }}>
-        <View style={{ alignItems: 'center', paddingTop: 12 }}>
-          <Avatar bot={bot} dark={dark} size={56} ring={p.main} live />
+    <Page>
+      <TopBar title={t('Edit Bot')} onBack={() => navigation.goBack()} />
+      <PageScroll key={bot.id}>
+        <View style={{ alignItems: 'center', paddingTop: 4 }}>
+          <Avatar bot={bot} dark={dark} size={72} ring={dark ? p.main : p.sidebar} live />
         </View>
-        {error || photoError ? <Text style={[typeScale.small, { color: p.danger, marginHorizontal: 18, marginTop: 10 }]}>{error || photoError}</Text> : null}
+        <ErrorNote text={error || photoError} />
         <Section label={t('Profile')}>
-          <Field label={t('Name')} value={bot.name} placeholder="Bob" onSave={name => { if (name) save({ name }) }} />
-          <Field label={t('Label')} value={bot.role} placeholder={t('Research, admin…')} onSave={role => save({ role })} />
+          <Field label={t('Name')} value={bot.name} placeholder="Bob" required disabled={readOnly} onSave={name => save({ name })} />
+          <Field label={t('Label')} value={bot.role} placeholder={t('Research, admin…')} disabled={readOnly} onSave={role => save({ role })} />
+          <Field label={t('What this Bot does')} value={bot.instructions} multiline placeholder={t('What this Bot is for…')} disabled={readOnly} onSave={instructions => save({ instructions })} />
+        </Section>
+        <Section label={t('Model')}>
+          <ModelMenu bot={bot} onManage={() => navigation.navigate('Settings', { screen: 'Providers', initial: false })} />
         </Section>
         <Section label={t('Character shape')}>
-          <PickGrid columns={5} ids={SHAPES} picked={shape} onPick={id => save({ avatar: { ...bot.avatar, shape: id } })}
+          <PickGrid columns={5} ids={SHAPES} name={shapeName} picked={shape} disabled={readOnly} onPick={id => save({ avatar: { ...bot.avatar, shape: id } })}
             draw={(id, size) => <Avatar bot={{ ...bot, avatar: { ...bot.avatar, shape: id }, color } as Bot} dark={dark} size={size * 0.72} ring={p.card} />} />
         </Section>
         <Section label={t('Character color')}>
-          <PickGrid columns={6} ids={COLORS} picked={color} onPick={id => save({ color: id })}
+          <PickGrid columns={6} ids={COLORS} name={colorName} picked={color} disabled={readOnly} onPick={id => save({ color: id })}
             draw={(id, size) => <View style={{ width: size * 0.52, height: size * 0.52, borderRadius: size, backgroundColor: COLOR_PAINT[id] ?? inkColor(id, dark) }} />} />
         </Section>
         <Section label={t('Photo')}>
-          <Row label={t('Upload photo')} onPress={() => { void upload() }} />
-          {bot.avatar?.image ? <Row label={t('Remove photo')} onPress={() => save({ avatar: { shape: bot.avatar?.shape } })} /> : null}
+          <Row action label={t('Upload photo')} disabled={readOnly} onPress={() => { void upload() }} />
+          {bot.avatar?.image ? <Row danger label={t('Remove photo')} disabled={readOnly} onPress={() => save({ avatar: { shape: bot.avatar?.shape } })} /> : null}
         </Section>
-        <Section label={t('Model')}>
-          <View style={{ padding: 12 }}><ModelMenu bot={bot} onManage={() => navigation.navigate('Settings', { screen: 'Providers', initial: false })} /></View>
+        <Section>
+          <SwitchRow label={t('Finds its own work')} on={bot.duty?.on === true} disabled={readOnly} onChange={on => { dutyOn.current = on; void save({ duty: { on } }) }} />
+          {bot.duty?.on === true ? <Field label={t('What it takes care of')} value={bot.duty.text} multiline placeholder={t('What should it take care of? Leave this empty and it asks you.')} disabled={readOnly} onSave={text => save({ duty: { text, on: dutyOn.current } })} /> : null}
         </Section>
-        <Section label={t('Instructions')}>
-          <Field label={t('What this Bot does')} value={bot.instructions} multiline placeholder={t('What this Bot is responsible for…')} onSave={instructions => save({ instructions })} />
-        </Section>
-        <Section label={t('Privacy')}>
+        <Section>
           <SwitchRow label={t('Private')} hint={t('Other Bots cannot read its folder, memory or chats, and you approve what it shares with them.')}
-            on={bot.private === true} onChange={next => save({ private: next })} />
-        </Section>
-        {bot.private === true ? null : (
-          <Section label={t('Main Bot')}>
+            on={bot.private === true} disabled={readOnly} onChange={next => save({ private: next })} />
+          {bot.private === true ? null : (
             <SwitchRow label={t('Main Bot')} hint={t('Can create and change Bots, and runs every group chat.')}
-              on={main} onChange={next => void run('set-main', { id: bot.id, main: next })} />
-          </Section>
-        )}
-        <BotCapabilities bot={bot} team={team} run={run} />
-        <Section label={t('Bot')}>
-          {bot.private === true ? null : <Row label={t('Duplicate')} hint={t('A copy with the same job and model, and fresh memory.')} onPress={() => void run('duplicate-bot', { id: bot.id }, value => open({ kind: 'bot', id: (value as Bot).id }))} />}
-          <DangerRow label={t('Delete Bot')} confirm={t('Delete {name}?', { name: bot.name })} onConfirm={() => void run('delete-bot', { id: bot.id }, () => openChat(navigation))} />
+              on={main} disabled={readOnly} onChange={next => void run('set-main', { id: bot.id, main: next })} />
+          )}
         </Section>
-      </ScrollView>
-    </Screen>
+        <BotCapabilities bot={bot} team={team} run={run} />
+        <Section>
+          {bot.private === true ? null : <Row action disabled={busy || opening || readOnly} label={t('Duplicate')} hint={t('A copy with the same job and model, and fresh memory.')} onPress={() => void once('duplicate-bot', { id: bot.id }, value => open({ kind: 'bot', id: (value as Bot).id }))} />}
+          <Row danger label={t('Delete Bot')} disabled={readOnly || busy} onPress={() => confirmDanger(t('Delete {name}?', { name: bot.name }), t('Delete Bot'), remove)} />
+        </Section>
+      </PageScroll>
+    </Page>
   )
 }
 
 // ------------------------------------------------------------ Create Bot
 
+// What the desktop calls each choice, for who cannot see it.
+const shapeName = (id: string) => t((CHARACTERS as Record<string, { label: string }>)[id]?.label ?? id)
+const colorName = (id: string) => t(id.charAt(0).toUpperCase() + id.slice(1))
+
 // Square choices in even columns that fill the card's width.
-function PickGrid({ columns, ids, picked, onPick, draw }: { columns: number; ids: string[]; picked: string; onPick: (id: string) => void; draw: (id: string, size: number) => React.ReactNode }) {
+function PickGrid({ columns, ids, name, picked, disabled = false, onPick, draw }: { columns: number; ids: string[]; name: (id: string) => string; picked: string; disabled?: boolean; onPick: (id: string) => void; draw: (id: string, size: number) => React.ReactNode }) {
   const { p } = useTheme()
   const [width, setWidth] = useState(0)
   const gap = 8
   const size = width === 0 ? 0 : Math.floor((width - gap * (columns - 1)) / columns)
   return (
-    <View onLayout={event => setWidth(event.nativeEvent.layout.width - 24)} style={[styles.grid, { gap }]}>
+    <View onLayout={event => setWidth(event.nativeEvent.layout.width - 24)} style={[styles.grid, { gap }, disabled ? { opacity: 0.45 } : null]}>
       {size > 0 ? ids.map(id => (
-        <Pressable key={id} accessibilityRole="radio" accessibilityState={{ checked: picked === id }} onPress={() => onPick(id)}
-          style={[styles.cell, { width: size, height: size }, picked === id ? { borderColor: p.accent, borderWidth: 2 } : { borderColor: p.line }]}>
+        <Pressable key={id} accessibilityRole="radio" accessibilityLabel={name(id)} accessibilityState={{ checked: picked === id, disabled }} disabled={disabled} onPress={() => onPick(id)}
+          style={({ pressed }) => [styles.cell, { width: size, height: size, borderColor: picked === id ? p.accent : 'transparent', backgroundColor: pressed || picked === id ? p.hover : 'transparent' }]}>
           {draw(id, size)}
         </Pressable>
       )) : null}
@@ -556,7 +431,7 @@ function PickGrid({ columns, ids, picked, onPick, draw }: { columns: number; ids
 export function NewBot({ navigation }: any) {
   const { p, dark } = useTheme()
   const { team } = useTeam()
-  const { run, error } = useWrite(navigation)
+  const { once, error, busy } = useWrite(navigation)
   const [name, setName] = useState('')
   const [shape, setShape] = useState('star')
   const [color, setColor] = useState('blue')
@@ -565,52 +440,48 @@ export function NewBot({ navigation }: any) {
     const usable = models.filter(m => !isLocalRoute(m.ref) && !m.needsKey)
     return (usable.find(m => m.ref === team?.defaultModel) ?? usable[0])?.ref
   })
-  const [busy, setBusy] = useState(false)
-  const open = useOpenWhenListed(navigation)
+  const [open, opening] = useOpenWhenListed(navigation)
   const finalName = name.trim() || t('New Bot')
   const clash = (team?.bots ?? []).some(bot => bot.name.toLowerCase() === finalName.toLowerCase())
-  const create = async () => {
-    if (busy || clash) return
-    setBusy(true)
-    await run('create-bot', { name: finalName, color, avatar: { shape }, ...(model !== undefined ? { model } : {}) },
+  const create = () => {
+    if (clash) return
+    void once('create-bot', { name: finalName, color, avatar: { shape }, ...(model !== undefined ? { model } : {}) },
       value => open({ kind: 'bot', id: (value as Bot).id }))
-    setBusy(false)
   }
   return (
     <Sheet>
-      <SheetHeader title={t('Create new Bot')} left={{ label: t('Cancel'), onPress: () => navigation.goBack() }}
-        right={{ label: t('Create'), onPress: () => void create(), disabled: busy || clash, strong: true }} />
-      <ScrollView contentContainerStyle={{ paddingBottom: 40 }} keyboardShouldPersistTaps="handled" automaticallyAdjustKeyboardInsets keyboardDismissMode="interactive">
-        {error ? <Text style={[typeScale.small, { color: p.danger, marginHorizontal: 18, marginTop: 10 }]}>{error}</Text> : null}
+      <SheetHeader title={t('Create new Bot')} onClose={() => navigation.goBack()} action={{ label: t('Create'), onPress: create, disabled: busy || opening || clash }} />
+      <PageScroll>
+        <ErrorNote text={error} />
         {/* The Bot as it will look, over its name, as the picks change. */}
         <View style={{ alignItems: 'center', marginTop: 8 }}>
-          <Avatar bot={{ id: '', name: finalName, avatar: { shape }, color } as Bot} dark={dark} size={72} ring={p.main} />
+          <Avatar bot={{ id: '', name: finalName, avatar: { shape }, color } as Bot} dark={dark} size={88} ring={dark ? p.main : p.sidebar} />
         </View>
         <Section label={t('Name')}>
-          <View style={styles.row}>
-            <TextInput style={[typeScale.settingsRow, { color: p.ink, flex: 1 }]} value={name} onChangeText={setName}
-              placeholder={t('New Bot')} placeholderTextColor={p.ink3} autoCapitalize="none" />
-          </View>
-          {clash ? <Text style={[typeScale.small, { color: p.danger, paddingHorizontal: 16, paddingBottom: 10 }]}>{t('Another Bot has this name.')}</Text> : null}
+          <InputRow value={name} onChangeText={setName} placeholder={t('New Bot')} autoCapitalize="none" error={clash ? t('Another Bot has this name.') : undefined} />
+        </Section>
+        <Section label={t('Model')}>
+          <ModelPicker current={model} onPick={setModel} />
         </Section>
         <Section label={t('Character shape')}>
-          <PickGrid columns={5} ids={SHAPES} picked={shape} onPick={setShape}
+          <PickGrid columns={5} ids={SHAPES} name={shapeName} picked={shape} onPick={setShape}
             draw={(id, size) => <Avatar bot={{ id: '', name: finalName, avatar: { shape: id }, color } as Bot} dark={dark} size={size * 0.72} ring={p.card} />} />
         </Section>
         <Section label={t('Character color')}>
-          <PickGrid columns={6} ids={COLORS} picked={color} onPick={setColor}
+          <PickGrid columns={6} ids={COLORS} name={colorName} picked={color} onPick={setColor}
             draw={(id, size) => <View style={{ width: size * 0.52, height: size * 0.52, borderRadius: size, backgroundColor: COLOR_PAINT[id] ?? inkColor(id, dark) }} />} />
         </Section>
-        <View style={{ marginHorizontal: 14, marginTop: 18 }}>
-          <Text style={[typeScale.caption, { color: p.ink3, marginBottom: 6, marginLeft: 4 }]}>{t('Model')}</Text>
-          <ModelPicker current={model} onPick={setModel} />
-        </View>
-      </ScrollView>
+      </PageScroll>
     </Sheet>
   )
 }
 
 // ------------------------------------------------------------ Group settings
+
+function AdminTag() {
+  const { p } = useTheme()
+  return <Text style={[typeScale.caption, styles.adminTag, { color: p.accent, backgroundColor: p.hover }]}>{t('Admin')}</Text>
+}
 
 const ROOM_MODES: [string, string][] = [['admin', 'Admin leads'], ['everyone', 'Everyone']]
 
@@ -620,7 +491,7 @@ export function GroupDetails({ route, navigation }: any) {
   const { p, dark } = useTheme()
   const { team } = useTeam()
   const room = roomOf(team, route.params?.roomId ?? '')
-  if (room === undefined) return <Screen title=""><BackRow title="" onBack={() => navigation.goBack()} /></Screen>
+  if (room === undefined) return <Page><TopBar title="" onBack={() => navigation.goBack()} /></Page>
   const bots = team?.bots ?? []
   const members = (room.members ?? []).map(id => botOf(team, id)).filter((bot): bot is Bot => bot !== undefined)
   const admin = botOf(team, room.admin ?? '')
@@ -628,73 +499,55 @@ export function GroupDetails({ route, navigation }: any) {
   const notice = (room as { notice?: string }).notice
   const title = roomTitle(room)
   return (
-    <Screen title={title}>
-      <View style={[styles.detailTop, { paddingTop: 8 }]}>
-        <RoundButton label={t('Back')} onPress={() => navigation.goBack()}><ChevronLeftIcon color={p.ink2} /></RoundButton>
-        <View style={{ flex: 1 }} />
-        <RoundButton label={t('Group settings')} onPress={() => navigation.navigate('GroupSettings', { roomId: room.id })}><GearIcon size={18} color={p.ink2} /></RoundButton>
-      </View>
-      <ScrollView contentContainerStyle={{ paddingBottom: 40, paddingHorizontal: 18 }}>
-        <View style={{ alignItems: 'center', paddingTop: 4 }}>
-          <RoomAvatar room={room} bots={bots} dark={dark} size={56} ring={p.main} />
-          <Text style={[typeScale.rowName, { color: p.ink, marginTop: 10, fontSize: 18, textAlign: 'center' }]}>{title}</Text>
-          <Text style={[typeScale.caption, { color: p.ink3, marginTop: 2 }]}>{[t('{count} members', { count: members.length }), admin ? t('Admin {name}', { name: admin.name }) : t('No admin')].join(' · ')}</Text>
+    <Page>
+      <TopBar title="" onBack={() => navigation.goBack()} end={
+        <IconButton label={t('Group settings')} onPress={() => navigation.navigate('GroupSettings', { roomId: room.id })}><GearIcon size={22} color={p.ink} /></IconButton>
+      } />
+      <PageScroll>
+        <View style={{ alignItems: 'center' }}>
+          <RoomAvatar room={room} bots={bots} dark={dark} size={80} ring={dark ? p.main : p.sidebar} />
         </View>
-        {notice
-          ? <Text style={[typeScale.small, { color: p.ink2, marginTop: 14 }]} numberOfLines={5}>{notice}</Text>
-          : <Pressable accessibilityRole="button" onPress={() => navigation.navigate('GroupSettings', { roomId: room.id })} style={{ alignItems: 'center', paddingVertical: 14 }}>
-              <Text style={[typeScale.small, { color: p.ink3 }]}>{t('Add a notice in group settings')}</Text>
-            </Pressable>}
-        <DetailTitle text={t('Members · {count}', { count: members.length })} />
-        {members.map(member => (
-          <Pressable key={member.id} accessibilityRole="button" onPress={() => navigation.navigate('BotDetails', { botId: member.id })} style={{ flexDirection: 'row', alignItems: 'center', gap: 10, minHeight: 48 }}>
-            <Avatar bot={member} dark={dark} size={32} ring={p.main} />
-            <View style={{ flex: 1 }}>
-              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+        <Identity name={title} under={[t('{count} members', { count: members.length }), admin ? t('Admin {name}', { name: admin.name }) : t('No admin')].join(' · ')} />
+        <Section>
+          <Paragraph text={notice} empty={t('Add a notice in group settings')} onPress={() => navigation.navigate('GroupSettings', { roomId: room.id })} />
+        </Section>
+        <Section label={t('Members')} inset={68}>
+          {members.map(member => (
+            <Press key={member.id} onPress={() => navigation.navigate('BotDetails', { botId: member.id })} style={styles.member}>
+              <Avatar bot={member} dark={dark} size={40} ring={p.card} />
+              <View style={{ flex: 1, minWidth: 0 }}>
                 <Text style={[typeScale.settingsRow, { color: p.ink }]} numberOfLines={1}>{member.name}</Text>
-                {member.id === room.admin ? <Text style={{ fontSize: 11, lineHeight: 16, paddingHorizontal: 6, borderRadius: 6, overflow: 'hidden', backgroundColor: p.hover, color: p.ink3 }}>{t('Admin')}</Text> : null}
+                {member.role ? <Text style={[typeScale.small, { color: p.ink3 }]} numberOfLines={1}>{member.role}</Text> : null}
               </View>
-              {member.role ? <Text style={[typeScale.caption, { color: p.ink3 }]} numberOfLines={1}>{member.role}</Text> : null}
-            </View>
-          </Pressable>
-        ))}
-        <DetailTitle text={t('Who answers')} />
-        <Text style={[typeScale.small, { color: p.ink }]}>{mode === 'admin' ? t('Admin leads') : t('Everyone')}</Text>
-        {hasRoomPermission(room) ? (
-          <>
-            <DetailTitle text={t('Permissions')} />
-            <Text style={[typeScale.small, { color: room.permission === 'danger-full-access' ? p.danger : p.ink }]}>
-              {presetLabel(room.permission ?? '', team?.permissions?.options)}
-            </Text>
-          </>
-        ) : null}
-        {team?.memory === false ? null : (
-          <>
-            <DetailTitle text={t('Memory')} />
-            <Pressable accessibilityRole="button" onPress={() => navigation.navigate('Memory', { id: room.id, name: title, group: true })}
-              style={[styles.dropdown, { backgroundColor: p.card, borderColor: p.line }]}>
-              <Text style={[typeScale.settingsRow, { color: p.ink, flex: 1 }]}>{t('Memory')}</Text>
-              <Text style={[typeScale.small, { color: p.ink3 }]}>{t('Manage')}</Text>
-              <ChevronRightIcon color={p.ink3} />
-            </Pressable>
-          </>
-        )}
-      </ScrollView>
-    </Screen>
+              {member.id === room.admin ? <AdminTag /> : null}
+              <ChevronRightIcon size={16} color={p.ink3} />
+            </Press>
+          ))}
+        </Section>
+        <Section>
+          <Row label={t('Who answers')} value={mode === 'admin' ? t('Admin leads') : t('Everyone')} />
+          {hasRoomPermission(room) ? <Row label={t('Permissions')} value={presetLabel(room.permission ?? '', team?.permissions?.options)} valueColor={room.permission === 'danger-full-access' ? p.danger : undefined} /> : null}
+          {team?.memory === false ? null : <Row label={t('Memory')} onPress={() => navigation.navigate('Memory', { id: room.id, name: title, group: true })} />}
+        </Section>
+      </PageScroll>
+    </Page>
   )
 }
 
 export function GroupSettings({ route, navigation }: any) {
   const { p, dark } = useTheme()
   const { team, hello } = useTeam()
-  const { run, error } = useWrite(navigation)
+  const { run, once, error, busy } = useWrite(navigation)
   const [photoError, setPhotoError] = useState('')
   // The host can turn read-only while a photo picker or a delete confirm is open:
   // those check the latest state when they finish, not the one they opened with.
   const readOnlyNow = useRef(false)
   readOnlyNow.current = Boolean(team?.readOnly)
+  const deleting = useRef(false)
   const room = roomOf(team, route.params?.roomId ?? '')
-  if (room === undefined) return <Screen title=""><BackRow title="" onBack={() => navigation.goBack()} /></Screen>
+  const gone = useRef(false)
+  gone.current = room === undefined
+  if (room === undefined) return <Page><TopBar title="" onBack={() => navigation.goBack()} /></Page>
   const bots = team?.bots ?? []
   const permissions = team?.permissions
   const permissionOptions = permissions?.options
@@ -707,7 +560,12 @@ export function GroupSettings({ route, navigation }: any) {
   // group cannot keep ('auto'); fall back to the first choice the group may take.
   const defaultPreset = permissionOptions?.some(option => option.value === permissions?.defaultPreset) ? permissions?.defaultPreset : undefined
   // A read-only host keeps every edit off, as the desktop group settings do.
-  const update = (patch: Record<string, unknown>) => { if (!readOnlyNow.current) void run('update-room', { id: room.id, ...patch }) }
+  const update = async (patch: Record<string, unknown>) => !readOnlyNow.current && !deleting.current && !gone.current && await run('update-room', { id: room.id, ...patch })
+  const remove = () => {
+    if (readOnlyNow.current || deleting.current || gone.current) return
+    deleting.current = true
+    void once('delete-room', { id: room.id }, () => openChat(navigation)).then(done => { deleting.current = done })
+  }
   const setPermission = (permission: string | null) => {
     if (!readOnlyNow.current) pickPreset(permission, () => update({ permission }))
   }
@@ -724,19 +582,19 @@ export function GroupSettings({ route, navigation }: any) {
   const mode = room.admin !== undefined && bots.some(b => b.id === room.admin) ? (room.mode ?? 'admin') : 'everyone'
   const title = roomTitle(room)
   return (
-    <Screen title={title}>
-      <BackRow title={t('Group settings')} onBack={() => navigation.goBack()} />
-      <ScrollView contentContainerStyle={{ paddingBottom: 40 }}>
-        {error || photoError ? <Text style={[typeScale.small, { color: p.danger, marginHorizontal: 18, marginTop: 10 }]}>{error || photoError}</Text> : null}
+    <Page>
+      <TopBar title={t('Group settings')} onBack={() => navigation.goBack()} />
+      <PageScroll key={room.id}>
+        <ErrorNote text={error || photoError} />
         <View style={{ alignItems: 'center', paddingVertical: 16 }}>
           <Pressable accessibilityRole="button" accessibilityLabel={t('Edit group avatar')} disabled={!canSetAvatar || readOnly} accessibilityState={{ disabled: !canSetAvatar || readOnly }} onPress={() => { void upload() }}>
-            <RoomAvatar room={room} bots={bots} dark={dark} size={72} ring={p.main} />
+            <RoomAvatar room={room} bots={bots} dark={dark} size={72} ring={dark ? p.main : p.sidebar} />
           </Pressable>
         </View>
         <Section label={t('Profile')}>
           <Field label={t('Name')} value={room.named === true ? room.name : ''} placeholder={t('Name after members')} disabled={readOnly} onSave={name => update({ name })} />
-          {canSetAvatar ? <Row label={t('Upload photo')} disabled={readOnly} onPress={() => { void upload() }} /> : null}
-          {canSetAvatar && (room.avatar?.image || room.avatar?.imageRef) ? <Row label={t('Remove photo')} disabled={readOnly} onPress={() => update({ avatar: null })} /> : null}
+          {canSetAvatar ? <Row action label={t('Upload photo')} disabled={readOnly} onPress={() => { void upload() }} /> : null}
+          {canSetAvatar && (room.avatar?.image || room.avatar?.imageRef) ? <Row danger label={t('Remove photo')} disabled={readOnly} onPress={() => update({ avatar: null })} /> : null}
           <Field label={t('Notice')} value={room.notice} multiline placeholder={t('Shared instructions every member reads before speaking…')} disabled={readOnly} onSave={notice => update({ notice })} />
         </Section>
         <Section label={t('Who answers')}>
@@ -755,10 +613,12 @@ export function GroupSettings({ route, navigation }: any) {
                 if (next !== undefined) setPermission(next)
               }} />
             {sharedPermission && hasPermissionOptions ? (
-              <View style={{ paddingHorizontal: 16, paddingVertical: 12 }}>
-                <PermissionPicker options={permissionOptions!} saved={room.permission} disabled={readOnly}
-                  onPick={setPermission} />
-              </View>
+              <>
+                {permissionOptions!.map(option => (
+                  <RadioRow key={option.value} label={presetLabel(option.value, permissionOptions)} danger={option.value === 'danger-full-access'} checked={option.value === room.permission} disabled={readOnly}
+                    onPress={() => { if (option.value !== room.permission) setPermission(option.value) }} />
+                ))}
+              </>
             ) : null}
           </Section>
         ) : null}
@@ -768,7 +628,7 @@ export function GroupSettings({ route, navigation }: any) {
         </Section>
         {/* Tick to add or remove a member; among members, the admin is marked and
             another member can take the role. */}
-        <Section label={t('Members · {count}', { count: members.size })}>
+        <Section label={t('Members · {count}', { count: members.size })} inset={64}>
           {bots.map(bot => {
             const inRoom = members.has(bot.id)
             const leads = room.admin === bot.id
@@ -777,19 +637,19 @@ export function GroupSettings({ route, navigation }: any) {
               <View key={bot.id} style={[styles.row, readOnly ? { opacity: 0.45 } : null]}>
                 <Pressable accessibilityRole="checkbox" accessibilityState={{ checked: inRoom, disabled: readOnly }} disabled={readOnly} onPress={toggleMember}
                   style={{ flex: 1, minWidth: 0, flexDirection: 'row', alignItems: 'center' }}>
-                  <Avatar bot={bot} dark={dark} size={32} ring={p.card} />
-                  <Text style={[typeScale.settingsRow, { color: p.ink, flex: 1, minWidth: 0, marginLeft: 10 }]} numberOfLines={1}>{bot.name}</Text>
+                  <Avatar bot={bot} dark={dark} size={36} ring={p.card} />
+                  <Text style={[typeScale.settingsRow, { color: p.ink, flex: 1, minWidth: 0, marginLeft: 12 }]} numberOfLines={1}>{bot.name}</Text>
                 </Pressable>
                 {leads ? (
                   <Pressable accessibilityRole="button" accessibilityState={{ disabled: readOnly }} disabled={readOnly} onPress={() => update({ admin: null })} hitSlop={6}>
-                    <Text style={[typeScale.caption, styles.adminTag, { color: p.accent, backgroundColor: p.hover }]}>{t('Admin')}</Text>
+                    <AdminTag />
                   </Pressable>
                 ) : inRoom ? (
                   <Pressable accessibilityRole="button" accessibilityState={{ disabled: readOnly }} disabled={readOnly} onPress={() => update({ admin: bot.id })} hitSlop={6}>
-                    <Text style={[typeScale.caption, { color: p.ink3, paddingHorizontal: 6, paddingVertical: 6 }]}>{t('Make admin')}</Text>
+                    <Text style={[typeScale.small, { color: p.ink3, paddingHorizontal: 6, paddingVertical: 8 }]}>{t('Make admin')}</Text>
                   </Pressable>
                 ) : null}
-                <Pressable accessibilityRole="checkbox" accessibilityState={{ checked: inRoom, disabled: readOnly }} disabled={readOnly} onPress={toggleMember} hitSlop={8}
+                <Pressable accessible={false} accessibilityElementsHidden importantForAccessibility="no-hide-descendants" disabled={readOnly} onPress={toggleMember} hitSlop={8}
                   style={[styles.check, { marginLeft: 4, flexShrink: 0, borderColor: inRoom ? p.accent : p.line2, backgroundColor: inRoom ? p.accent : 'transparent' }]}>
                   {inRoom ? <CheckIcon size={14} color={p.accentInk} /> : null}
                 </Pressable>
@@ -797,22 +657,22 @@ export function GroupSettings({ route, navigation }: any) {
             )
           })}
         </Section>
-        <Section label={t('Danger')}>
-          <DangerRow label={t('Delete group')} confirm={t('Delete {name}?', { name: title })} disabled={readOnly} onConfirm={() => { if (!readOnlyNow.current) void run('delete-room', { id: room.id }, () => openChat(navigation)) }} />
+        <Section>
+          <Row danger label={t('Delete group')} disabled={readOnly || busy} onPress={() => confirmDanger(t('Delete {name}?', { name: title }), t('Delete group'), remove)} />
         </Section>
-      </ScrollView>
-    </Screen>
+      </PageScroll>
+    </Page>
   )
 }
 
 export function NewGroup({ navigation }: any) {
   const { p, dark } = useTheme()
   const { team } = useTeam()
-  const { run, error } = useWrite(navigation)
+  const { once, error, busy } = useWrite(navigation)
   const [picked, setPicked] = useState<Set<string>>(new Set())
   const [admin, setAdmin] = useState<string | null>(null)
   const bots = team?.bots ?? []
-  const open = useOpenWhenListed(navigation)
+  const [open, opening] = useOpenWhenListed(navigation)
   // As on the desktop: an admin and at least one more Bot, and the admin opens
   // by asking what the group is for. The first Bot picked leads until another is chosen.
   const lead = admin !== null && picked.has(admin) ? admin : [...picked][0] ?? null
@@ -820,18 +680,16 @@ export function NewGroup({ navigation }: any) {
   const create = () => {
     if (!ready) return
     const members = [lead, ...[...picked].filter(id => id !== lead)]
-    void run('create-room', { members, admin: lead, greet: true }, value => open({ kind: 'room', id: (value as Room).id }))
+    void once('create-room', { members, admin: lead, greet: true }, value => open({ kind: 'room', id: (value as Room).id }))
   }
   return (
     <Sheet>
-      <SheetHeader title={t('Create group chat')} left={{ label: t('Cancel'), onPress: () => navigation.goBack() }}
-        right={{ label: t('Create'), onPress: create, disabled: !ready, strong: true }} />
-      <ScrollView contentContainerStyle={{ paddingBottom: 40 }}>
-        <Text style={[typeScale.small, { color: p.ink3, marginHorizontal: 18, marginTop: 14 }]}>{t('Pick at least two Bots. The admin leads the group.')}</Text>
-        {error ? <Text style={[typeScale.small, { color: p.danger, marginHorizontal: 18, marginTop: 10 }]}>{error}</Text> : null}
+      <SheetHeader title={t('Create group chat')} onClose={() => navigation.goBack()} action={{ label: t('Create'), onPress: create, disabled: !ready || busy || opening }} />
+      <PageScroll>
+        <ErrorNote text={error} />
         {/* One list: tick the members; among them, the admin is marked and another
             member can take the role. */}
-        <Section label={t('Members')}>
+        <Section label={t('Members')} footer={t('Pick at least two Bots. The admin leads the group.')} inset={64}>
           {bots.map(bot => {
             const on = picked.has(bot.id)
             const leads = on && lead === bot.id
@@ -840,16 +698,16 @@ export function NewGroup({ navigation }: any) {
               <View key={bot.id} style={styles.row}>
                 <Pressable accessibilityRole="checkbox" accessibilityState={{ checked: on }} onPress={togglePick}
                   style={{ flex: 1, minWidth: 0, flexDirection: 'row', alignItems: 'center' }}>
-                  <Avatar bot={bot} dark={dark} size={32} ring={p.card} />
-                  <Text style={[typeScale.settingsRow, { color: p.ink, flex: 1, minWidth: 0, marginLeft: 10 }]} numberOfLines={1}>{bot.name}</Text>
+                  <Avatar bot={bot} dark={dark} size={36} ring={p.card} />
+                  <Text style={[typeScale.settingsRow, { color: p.ink, flex: 1, minWidth: 0, marginLeft: 12 }]} numberOfLines={1}>{bot.name}</Text>
                 </Pressable>
-                {leads ? <Text style={[typeScale.caption, styles.adminTag, { color: p.accent, backgroundColor: p.hover, flexShrink: 0 }]}>{t('Admin')}</Text>
+                {leads ? <AdminTag />
                   : on && picked.size > 1 ? (
                     <Pressable accessibilityRole="button" onPress={() => setAdmin(bot.id)} hitSlop={6}>
-                      <Text style={[typeScale.caption, { color: p.ink3, paddingHorizontal: 6, paddingVertical: 6 }]}>{t('Make admin')}</Text>
+                      <Text style={[typeScale.small, { color: p.ink3, paddingHorizontal: 6, paddingVertical: 8 }]}>{t('Make admin')}</Text>
                     </Pressable>
                   ) : null}
-                <Pressable accessibilityRole="checkbox" accessibilityState={{ checked: on }} onPress={togglePick} hitSlop={8}
+                <Pressable accessible={false} accessibilityElementsHidden importantForAccessibility="no-hide-descendants" onPress={togglePick} hitSlop={8}
                   style={[styles.check, { marginLeft: 4, flexShrink: 0, borderColor: on ? p.accent : p.line2, backgroundColor: on ? p.accent : 'transparent' }]}>
                   {on ? <CheckIcon size={14} color={p.accentInk} /> : null}
                 </Pressable>
@@ -857,7 +715,7 @@ export function NewGroup({ navigation }: any) {
             )
           })}
         </Section>
-      </ScrollView>
+      </PageScroll>
     </Sheet>
   )
 }
@@ -875,76 +733,68 @@ export function Memory({ route, navigation }: any) {
   const [asking, setAsking] = useState(false)
   const [question, setQuestion] = useState('')
   const [answer, setAnswer] = useState<string | null>(null)
-  const [editor, setEditor] = useState<{ index: number | null; scope: string; topic: string; text: string } | null>(null)
+  const { run, once, error, clear, busy } = useWrite(navigation)
+  // `was` is the entry's text as it was opened, which names it to the computer with its topic; none for a new one.
+  const [editor, setEditor] = useState<{ was: string | null; scope: string; topic: string; text: string } | null>(null)
+  const words = useRef<ComponentRef<typeof TextInput>>(null)
   const owner = isGroup ? { roomId: id } : { botId: id }
   const load = useCallback(() => {
     void call('memory-view', isGroup ? { roomId: id } : { botId: id }).then(v => setView(v as typeof view)).catch(() => {})
   }, [call, id, isGroup])
   useEffect(() => { load() }, [load])
   const forget = (entry: { scope: string; topic: string | null; text: string }) =>
-    confirmDanger(t('Remove from memory'), t('Remove'), () => void call('memory-forget', { ...owner, scope: entry.scope, topic: entry.topic, text: entry.text }).then(load).catch(() => {}), entry.text)
+    confirmDanger(t('Remove from memory'), t('Remove'), () => void run('memory-forget', { ...owner, scope: entry.scope, topic: entry.topic, text: entry.text }).then(load), entry.text)
+  const edit = (entry: NonNullable<typeof editor>) => { clear(); setEditor(entry) }
   const saveEditor = () => {
     if (editor === null || !editor.text.trim()) return
-    const existing = editor.index !== null ? view?.entries?.[editor.index] : undefined
-    const body = { ...owner, scope: editor.scope, topic: editor.topic.trim() || null, text: existing?.text ?? '', next: editor.text.trim() }
-    const endpoint = existing === undefined ? 'memory-add' : 'memory-edit'
-    const payload = existing === undefined ? { ...owner, scope: editor.scope, topic: editor.topic.trim() || null, text: editor.text.trim() } : body
-    setEditor(null)
-    void call(endpoint, payload).then(load).catch(() => {})
+    const entry = { ...owner, scope: editor.scope, topic: editor.topic.trim() || null }
+    const text = editor.text.trim()
+    const saved = () => setEditor(null)
+    void (editor.was === null ? once('memory-add', { ...entry, text }, saved) : once('memory-edit', { ...entry, text: editor.was, next: text }, saved)).then(load)
   }
   const ask = () => { if (!question.trim()) return; setAsking(true); void call('memory-ask', { ...owner, text: question.trim() }).then(v => { const r = v as { reply?: string; view?: typeof view }; setAnswer(typeof r.reply === 'string' ? r.reply : null); if (r.view !== undefined) setView(r.view) }).catch(() => {}).finally(() => setAsking(false)) }
   const summary = memorySummaryText(view?.summary)
   return (
-    <Screen title={name}>
-      <BackRow title={t('Memory')} onBack={() => navigation.goBack()} />
-      <ScrollView contentContainerStyle={{ paddingBottom: 40 }}>
-        {summary !== null ? <Text style={[typeScale.caption, { color: p.ink3, margin: 18 }]}>{summary}</Text> : null}
-        <View style={[styles.card, { backgroundColor: p.card, borderColor: p.line, marginTop: 14 }]}>
-          <View style={styles.row}>
-            <TextInput style={[typeScale.settingsRow, { color: p.ink, flex: 1 }]} value={question} onChangeText={setQuestion}
-              placeholder={t('Ask memory')} placeholderTextColor={p.ink3} onSubmitEditing={ask} />
-            <Pressable accessibilityRole="button" onPress={ask}><Text style={[typeScale.settingsRow, { color: p.accent }]}>{asking ? '…' : t('Ask')}</Text></Pressable>
-          </View>
-          {answer !== null ? <Text style={[typeScale.settingsRow, { color: p.ink, paddingHorizontal: 16, paddingBottom: 12 }]}>{answer}</Text> : null}
-        </View>
+    <Page>
+      <TopBar title={t('Memory')} onBack={() => navigation.goBack()} />
+      <PageScroll>
+        <ErrorNote text={editor === null ? error : null} />
+        <Section>
+          <InputRow value={question} onChangeText={setQuestion} placeholder={t('Ask memory')} returnKeyType="search" onSubmitEditing={ask}
+            end={<Button label={t('Ask')} busy={asking} disabled={!question.trim()} onPress={ask} />} />
+          {answer !== null ? <Text selectable style={[typeScale.rowPreview, { color: p.ink, padding: 16 }]}>{answer}</Text> : null}
+        </Section>
+        {summary !== null ? <Section label={t('Summary')}><Text selectable style={[typeScale.rowPreview, { color: p.ink2, padding: 16 }]}>{summary}</Text></Section> : null}
         <Section label={t('{count} entries', { count: view?.entries?.length ?? 0 })}>
           {(view?.entries ?? []).map((entry, i) => {
             const by = entry.source === 'memory panel' ? t('by you') : entry.by ? t('by {name}', { name: entry.by }) : null
             const meta = [entry.added, by].filter(Boolean).join(' · ')
             return (
-              <Pressable key={i} accessibilityRole="button" onPress={() => setEditor({ index: i, scope: entry.scope, topic: entry.topic ?? '', text: entry.text })} style={styles.row}>
-                <View style={{ flex: 1 }}>
+              <View key={i} style={styles.split}>
+                <Press onPress={() => edit({ was: entry.text, scope: entry.scope, topic: entry.topic ?? '', text: entry.text })} style={styles.splitMain}>
                   {entry.topic ? <Text style={[typeScale.small, { color: p.ink3 }]}>{entry.topic}</Text> : null}
                   <Text style={[typeScale.settingsRow, { color: p.ink }]}>{entry.text}</Text>
                   {meta !== '' ? <Text style={[typeScale.small, { color: p.ink3, marginTop: 2 }]}>{meta}</Text> : null}
-                </View>
-                <Pressable accessibilityRole="button" accessibilityLabel={t('Remove from memory')} onPress={() => forget(entry)} hitSlop={8}
-                  style={{ minWidth: 44, minHeight: 44, alignItems: 'center', justifyContent: 'center' }}>
-                  <Text style={{ color: p.ink3, fontSize: 17 }}>×</Text>
-                </Pressable>
-              </Pressable>
+                </Press>
+                <IconButton label={t('Remove from memory')} onPress={() => forget(entry)} style={styles.splitEnd}><TrashIcon /></IconButton>
+              </View>
             )
           })}
           {view !== null && (view.entries ?? []).length === 0 ? <Row label={t('Nothing saved yet')} disabled /> : null}
-          <Row label={t('Add')} onPress={() => setEditor({ index: null, scope: 'own', topic: '', text: '' })} />
+          <Row action label={t('Add')} onPress={() => edit({ was: null, scope: 'own', topic: '', text: '' })} />
         </Section>
-      </ScrollView>
-      <Modal visible={editor !== null} transparent animationType="fade" onRequestClose={() => setEditor(null)}>
-        <KeyboardAvoidingView behavior={Platform.OS === 'ios' ? 'padding' : 'height'} style={styles.modalWrap}>
-          <Pressable style={styles.scrim} onPress={() => setEditor(null)} />
-          <View style={[styles.sheet, { backgroundColor: p.card, borderColor: p.line }]}>
-            <View style={styles.row}><TextInput style={[typeScale.settingsRow, { color: p.ink, flex: 1 }]} value={editor?.topic ?? ''} onChangeText={topic => setEditor(prev => prev === null ? null : { ...prev, topic })} placeholder={t('Topic')} placeholderTextColor={p.ink3} /></View>
-            <View style={[styles.divider, { backgroundColor: p.line }]} />
-            <View style={styles.row}><TextInput style={[typeScale.settingsRow, { color: p.ink, flex: 1, minHeight: 80, maxHeight: 180, textAlignVertical: 'top' }]} value={editor?.text ?? ''} onChangeText={text => setEditor(prev => prev === null ? null : { ...prev, text })} placeholder={t('Text')} placeholderTextColor={p.ink3} multiline autoFocus /></View>
-            <View style={[styles.divider, { backgroundColor: p.line }]} />
-            <View style={styles.row}>
-              <Pressable accessibilityRole="button" onPress={() => setEditor(null)} style={{ flex: 1, minHeight: 36, alignItems: 'center', justifyContent: 'center' }}><Text style={[typeScale.settingsRow, { color: p.ink2 }]}>{t('Cancel')}</Text></Pressable>
-              <Pressable accessibilityRole="button" onPress={saveEditor} style={{ flex: 1, minHeight: 36, alignItems: 'center', justifyContent: 'center' }}><Text style={[typeScale.settingsRow, { color: p.accent, fontWeight: '600' }]}>{t('Save')}</Text></Pressable>
-            </View>
-          </View>
-        </KeyboardAvoidingView>
-      </Modal>
-    </Screen>
+      </PageScroll>
+      <BottomSheet visible={editor !== null} title={editor?.was === null ? t('Add to memory') : t('Edit memory')} locked={busy}
+        onWindow={() => words.current?.focus()} onClose={() => { clear(); setEditor(null) }}>
+        <ScrollView style={styles.sheetForm} bounces={false} keyboardShouldPersistTaps="handled">
+          {/* The computer keeps an entry in the topic it was saved under. */}
+          {editor?.was === null ? <InputRow label={t('Topic')} value={editor.topic} onChangeText={topic => setEditor(prev => prev === null ? null : { ...prev, topic })} /> : null}
+          <InputRow label={t('Text')} value={editor?.text ?? ''} onChangeText={text => setEditor(prev => prev === null ? null : { ...prev, text })} multiline ref={words} autoFocus={Platform.OS !== 'android'} style={{ maxHeight: 180 }} />
+        </ScrollView>
+        <ErrorNote text={error} />
+        <View style={styles.sheetCta}><Button wide variant="primary" label={t('Save')} busy={busy} disabled={!editor?.text.trim()} onPress={saveEditor} /></View>
+      </BottomSheet>
+    </Page>
   )
 }
 
@@ -955,9 +805,9 @@ const UNITS: [string, number, string][] = [['minutes', 1, 'minutes'], ['hours', 
 
 const todayString = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}` }
 
-const whenText = (task: { kind: string; time?: string; everySeconds?: number; minutes?: number; weekdays?: number[]; expression?: string; scheduledAt?: number }) => {
+const whenText = (task: { kind: string; time?: string; everySeconds?: number; minutes?: number; weekdays?: number[]; expression?: string; scheduledAt?: string }) => {
   switch (task.kind) {
-    case 'at': return t('Once, {time}', { time: timeLabel(task.scheduledAt ?? 0) })
+    case 'at': return t('Once, {time}', { time: timeLabel(Date.parse(task.scheduledAt ?? '')) })
     case 'every': { const s = task.everySeconds ?? (task.minutes ?? 0) * 60; if (s % 86400 === 0) return s === 86400 ? t('Every day') : t('Every {count} days', { count: s / 86400 }); if (s % 3600 === 0) return s === 3600 ? t('Every hour') : t('Every {count} hours', { count: s / 3600 }); return t('Every {count} minutes', { count: Math.round(s / 60) }) }
     case 'daily': return t('Every day at {time}', { time: task.time ?? '' })
     case 'weekly': {
@@ -979,10 +829,10 @@ const whenText = (task: { kind: string; time?: string; everySeconds?: number; mi
 export function Schedules({ route, navigation }: any) {
   const { p } = useTheme()
   const { call } = useTeam()
-  const { run, error } = useWrite(navigation)
+  const { run, once, error, busy: adding } = useWrite(navigation)
   const botId = String(route.params?.botId ?? '')
   const sessionId = String(route.params?.sessionId ?? '')
-  const [tasks, setTasks] = useState<{ id: string; botId?: string; sessionId: string; title: string; prompt?: string; kind: string; status: string; time?: string; everySeconds?: number; weekdays?: number[]; expression?: string; scheduledAt?: number }[]>([])
+  const [tasks, setTasks] = useState<{ id: string; botId?: string; sessionId: string; title: string; prompt?: string; kind: string; status: string; time?: string; everySeconds?: number; weekdays?: number[]; expression?: string; scheduledAt?: string }[]>([])
   const [title, setTitle] = useState('')
   const [prompt, setPrompt] = useState('')
   const [kind, setKind] = useState('daily')
@@ -992,7 +842,6 @@ export function Schedules({ route, navigation }: any) {
   const [weekdays, setWeekdays] = useState<number[]>([1, 2, 3, 4, 5])
   const [count, setCount] = useState('1')
   const [unit, setUnit] = useState('hours')
-  const [adding, setAdding] = useState(false)
   const [canPause, setCanPause] = useState(false)
   const load = () => void call('schedules').then((v) => {
     const view = v as { tasks?: typeof tasks, canPause?: boolean }
@@ -1001,7 +850,7 @@ export function Schedules({ route, navigation }: any) {
   }).catch(() => {})
   // As on the desktop: a one-time task whose time has passed is neither paused nor resumed.
   const pausable = (task: typeof tasks[number]) => canPause && (task.status === 'active' || task.status === 'paused')
-    && !((task.kind === 'at' || task.kind === 'after') && Date.parse(String(task.scheduledAt)) <= Date.now())
+    && !((task.kind === 'at' || task.kind === 'after') && Date.parse(task.scheduledAt ?? '') <= Date.now())
   useEffect(() => { load() }, [botId])
   const when = () => {
     if (kind === 'at') { const at = new Date(`${atDate}T${atTime}`); return Number.isNaN(at.getTime()) ? null : { kind, at: at.toISOString() } }
@@ -1011,15 +860,13 @@ export function Schedules({ route, navigation }: any) {
   const create = () => {
     const timing = when()
     if (!title.trim() || !prompt.trim() || timing === null) return
-    setAdding(true)
-    void run('schedule-create', { target: botId, title: title.trim(), prompt: prompt.trim(), when: timing }, () => { setTitle(''); setPrompt(''); load() })
-    setAdding(false)
+    void once('schedule-create', { target: botId, title: title.trim(), prompt: prompt.trim(), when: timing }, () => { setTitle(''); setPrompt(''); load() })
   }
   return (
-    <Screen title={String(route.params?.name ?? '')}>
-      <BackRow title={t('Schedules')} onBack={() => navigation.goBack()} />
-      <ScrollView contentContainerStyle={{ paddingBottom: 40 }}>
-        <Section label={t('Schedules')}>
+    <Page>
+      <TopBar title={t('Scheduled tasks')} onBack={() => navigation.goBack()} />
+      <PageScroll>
+        <Section>
           {tasks.map(task => (
             <View key={task.id} style={styles.row}>
               <View style={{ flex: 1 }}>
@@ -1027,62 +874,56 @@ export function Schedules({ route, navigation }: any) {
                 <Text style={[typeScale.small, { color: p.ink3, marginTop: 2 }]}>{task.status === 'paused' ? `${whenText(task)} · ${t('Paused')}` : whenText(task)}</Text>
               </View>
               {pausable(task) ? (
-                <Pressable accessibilityRole="button" accessibilityLabel={task.status === 'active' ? t('Pause task') : t('Resume task')} onPress={() => void run('schedule-pause', { sessionId: task.sessionId ?? sessionId, id: task.id, active: task.status !== 'active' }).then(load)} hitSlop={8} style={{ marginRight: 14 }}>
-                  <Text style={{ color: p.ink3, fontSize: 15 }}>{task.status === 'active' ? '‖' : '▶\uFE0E'}</Text>
-                </Pressable>
+                <IconButton label={task.status === 'active' ? t('Pause task') : t('Resume task')} onPress={() => void run('schedule-pause', { sessionId: task.sessionId ?? sessionId, id: task.id, active: task.status !== 'active' }).then(load)}>
+                  {task.status === 'active' ? <PauseIcon /> : <PlayIcon />}
+                </IconButton>
               ) : null}
-              <Pressable accessibilityRole="button" accessibilityLabel={t('Delete task')} onPress={() => void run('schedule-delete', { sessionId: task.sessionId ?? sessionId, id: task.id }, load)} hitSlop={8}>
-                <Text style={{ color: p.ink3, fontSize: 17 }}>×</Text>
-              </Pressable>
+              <IconButton label={t('Delete task')} onPress={() => confirmDanger(t('Delete {name}?', { name: task.title }), t('Delete'), () => void run('schedule-delete', { sessionId: task.sessionId ?? sessionId, id: task.id }, load))} style={styles.rowEnd}><TrashIcon /></IconButton>
             </View>
           ))}
-          {tasks.length === 0 ? <Row label={t('Nothing saved yet')} disabled /> : null}
+          {tasks.length === 0 ? <Row label={t('No scheduled tasks yet.')} disabled /> : null}
         </Section>
         <Section label={t('New task')}>
-          <View style={styles.row}><TextInput style={[typeScale.settingsRow, { color: p.ink, flex: 1 }]} value={title} onChangeText={setTitle} placeholder={t('Morning briefing')} placeholderTextColor={p.ink3} /></View>
-          <View style={styles.row}><TextInput style={[typeScale.settingsRow, { color: p.ink, flex: 1, minHeight: 70, textAlignVertical: 'top' }]} value={prompt} onChangeText={setPrompt} placeholder={t('Sum up what changed since yesterday and what needs me today.')} placeholderTextColor={p.ink3} multiline /></View>
-          <View style={{ paddingHorizontal: 16, paddingVertical: 10 }}>
-            <Text style={[typeScale.small, { color: p.ink3, marginBottom: 6 }]}>{t('When')}</Text>
+          <InputRow label={t('Title')} value={title} onChangeText={setTitle} placeholder={t('Morning briefing')} />
+          <InputRow label={t('What to do')} value={prompt} onChangeText={setPrompt} placeholder={t('Sum up what changed since yesterday and what needs me today.')} multiline />
+          <View style={styles.control}>
+            <Text style={[typeScale.small, { color: p.ink3, marginBottom: 8 }]}>{t('When')}</Text>
             <Segmented value={kind} onPick={id => setKind(id)} options={KINDS.map(([id, label]) => ({ id, label: t(label) }))} />
           </View>
           {kind === 'at' ? (
             <View style={styles.row}>
-              <TextInput style={[typeScale.settingsRow, { color: p.ink, flex: 1 }]} value={atDate} onChangeText={setAtDate} placeholder="YYYY-MM-DD" placeholderTextColor={p.ink3} autoCapitalize="none" />
-              <TextInput style={[typeScale.settingsRow, { color: p.ink, width: 70 }]} value={atTime} onChangeText={setAtTime} placeholder="09:00" placeholderTextColor={p.ink3} autoCapitalize="none" />
+              <TextInput style={[typedRow, styles.bareInput, { color: p.ink, flex: 1 }]} value={atDate} onChangeText={setAtDate} placeholder="YYYY-MM-DD" placeholderTextColor={p.ink3} autoCapitalize="none" />
+              <TextInput style={[typedRow, styles.bareInput, { color: p.ink, width: 70, textAlign: 'right' }]} value={atTime} onChangeText={setAtTime} placeholder="09:00" placeholderTextColor={p.ink3} autoCapitalize="none" />
             </View>
           ) : null}
           {kind === 'weekly' ? (
-            <View style={[styles.row, { flexWrap: 'wrap', gap: 6 }]}>
+            <View style={[styles.row, { justifyContent: 'space-between', gap: 4 }]}>
               {[1, 2, 3, 4, 5, 6, 7].map(day => (
                 <Pressable key={day} accessibilityRole="button" accessibilityState={{ selected: weekdays.includes(day) }} onPress={() => setWeekdays(days => days.includes(day) ? days.filter(d => d !== day) : [...days, day].sort())}
-                  style={[styles.dayBtn, { borderColor: weekdays.includes(day) ? p.accent : p.line, backgroundColor: weekdays.includes(day) ? p.accent : 'transparent' }]}>
-                  <Text style={[typeScale.caption, { color: weekdays.includes(day) ? p.accentInk : p.ink2 }]}>{weekdayShort(day)}</Text>
+                  style={[styles.dayBtn, { backgroundColor: weekdays.includes(day) ? p.accent : p.hover }]}>
+                  <Text style={[typeScale.small, { color: weekdays.includes(day) ? p.accentInk : p.ink2 }]}>{weekdayShort(day)}</Text>
                 </Pressable>
               ))}
             </View>
           ) : null}
           {kind === 'daily' || kind === 'weekly' ? (
-            <View style={styles.row}><Text style={[typeScale.settingsRow, { color: p.ink3, flex: 1 }]}>{t('Time')}</Text>
-              <TextInput style={[typeScale.settingsRow, { color: p.ink, minWidth: 70, textAlign: 'right' }]} value={time} onChangeText={setTime} placeholder="09:00" placeholderTextColor={p.ink3} autoCapitalize="none" /></View>
+            <View style={styles.row}><Text style={[typeScale.settingsRow, { color: p.ink, flex: 1 }]}>{t('Time')}</Text>
+              <TextInput style={[typedRow, styles.bareInput, { color: p.ink2, minWidth: 70, textAlign: 'right' }]} value={time} onChangeText={setTime} placeholder="09:00" placeholderTextColor={p.ink3} autoCapitalize="none" /></View>
           ) : null}
           {kind === 'every' ? (
-            <View style={{ paddingHorizontal: 16, paddingVertical: 10, gap: 8 }}>
+            <View style={[styles.control, { gap: 10 }]}>
               <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
-                <Text style={[typeScale.settingsRow, { color: p.ink3 }]}>{t('Every')}</Text>
-                <TextInput style={[typeScale.settingsRow, { color: p.ink, minWidth: 72, borderWidth: 1, borderColor: p.line, borderRadius: 8, paddingHorizontal: 10, paddingVertical: 4, textAlign: 'center' }]} value={count} onChangeText={setCount} placeholder="1" placeholderTextColor={p.ink3} keyboardType="number-pad" />
+                <Text style={[typeScale.settingsRow, { color: p.ink }]}>{t('Every')}</Text>
+                <TextInput style={[typedRow, styles.count, { color: p.ink, backgroundColor: p.hover }]} value={count} onChangeText={setCount} placeholder="1" placeholderTextColor={p.ink3} keyboardType="number-pad" />
               </View>
               <Segmented value={unit} onPick={setUnit} options={UNITS.map(([id, , label]) => ({ id, label: t(label) }))} />
             </View>
           ) : null}
         </Section>
-        <View style={{ paddingHorizontal: 18, marginTop: 14 }}>
-          {error !== null ? <Text style={[typeScale.caption, { color: p.danger, marginTop: 6 }]}>{error}</Text> : null}
-          <Pressable accessibilityRole="button" disabled={!title.trim() || !prompt.trim() || adding} onPress={create} style={({ pressed }) => [styles.cta, { backgroundColor: p.accent, opacity: !title.trim() || !prompt.trim() ? 0.5 : pressed ? 0.85 : 1 }]}>
-            <Text style={[typeScale.settingsRow, { color: p.accentInk, fontWeight: '600' }]}>{t('Create task')}</Text>
-          </Pressable>
-        </View>
-      </ScrollView>
-    </Screen>
+        <ErrorNote text={error} />
+        <View style={styles.cta}><Button wide variant="primary" label={t('Create task')} disabled={!title.trim() || !prompt.trim()} busy={adding} onPress={create} /></View>
+      </PageScroll>
+    </Page>
   )
 }
 
@@ -1090,6 +931,7 @@ export function Schedules({ route, navigation }: any) {
 
 export function Folder({ route, navigation }: any) {
   const { p } = useTheme()
+  const insets = useSafeAreaInsets()
   const { call, team } = useTeam()
   const { once, error, busy } = useWrite(navigation)
   // Read live: the computer can turn read-only while this page is open.
@@ -1137,46 +979,41 @@ export function Folder({ route, navigation }: any) {
   const parent = listing?.crumbs && listing.crumbs.length > 1 ? listing.crumbs.at(-2) : undefined
   const typed = path.trim()
   return (
-    <Screen title="">
-      <BackRow title={t('Working folder')} onBack={() => navigation.goBack()} />
-      <ScrollView contentContainerStyle={{ paddingBottom: 40 }} keyboardShouldPersistTaps="handled">
-        {error ? <Text style={[typeScale.small, { color: p.danger, marginHorizontal: 18, marginTop: 10 }]}>{error}</Text> : null}
-        {listingError ? <View style={{ marginHorizontal: 18, marginTop: 10 }}>
+    <Page>
+      <TopBar title={t('Working folder')} onBack={() => navigation.goBack()} />
+      <PageScroll>
+        <ErrorNote text={error} />
+        {listingError ? <View style={{ marginHorizontal: 32, marginTop: 12 }}>
           <Text style={[typeScale.small, { color: p.danger }]}>{listingError}</Text>
           {recent.length > 0 ? <Text style={[typeScale.small, { color: p.ink }]}>{t('Pick a folder from Folders.')}</Text> : null}
         </View> : null}
         {route.params?.onPick === 'room' ? (
           <Section label={t('Folder')}>
-            <Row label={t("Each Bot's own folder")} disabled={busy || readOnly} onPress={() => choose('')} />
+            <Row action label={t("Each Bot's own folder")} disabled={busy || readOnly} onPress={() => choose('')} />
           </Section>
         ) : null}
         {recent.length > 0 ? (
           <Section label={t('Folders')}>
-            {recent.map(folder => <Row key={folder.path} label={folder.title} value={folder.path} onPress={() => browsable === false ? setPath(folder.path) : load(folder.path)} />)}
+            {recent.map(folder => <Row key={folder.path} icon={<FolderIcon size={22} />} label={folder.title} hint={folder.path} onPress={() => browsable === false ? setPath(folder.path) : load(folder.path)} />)}
           </Section>
         ) : null}
         {browsable === false ? (
           <Section label={t('Folder path')}>
-            <View style={styles.row}>
-              <TextInput style={[typeScale.settingsRow, { color: p.ink, flex: 1 }]} value={path} onChangeText={setPath}
-                placeholder={t('Full path of a folder')} placeholderTextColor={p.ink3} autoCapitalize="none" autoCorrect={false} />
-            </View>
+            <InputRow value={path} onChangeText={setPath} placeholder={t('Full path of a folder')} autoCapitalize="none" autoCorrect={false} />
           </Section>
         ) : (
           <Section label={path || '/'}>
-            {parent ? <Row label={t('Up one level')} onPress={() => load(parent.path)} /> : null}
-            {(listing?.entries ?? []).map(entry => <Row key={entry.path} label={entry.name} onPress={() => load(entry.path)} />)}
+            {parent ? <Row action label={t('Up one level')} onPress={() => load(parent.path)} /> : null}
+            {(listing?.entries ?? []).map(entry => <Row key={entry.path} icon={<FolderIcon size={22} />} label={entry.name} onPress={() => load(entry.path)} />)}
             {listing !== null && listing.entries.length === 0 ? <Row label={t('No folders inside.')} disabled /> : null}
             {listing?.truncated ? <Row label={t('Some folders are not shown.')} disabled /> : null}
           </Section>
         )}
-        <View style={{ paddingHorizontal: 18, marginTop: 14 }}>
-          <Pressable accessibilityRole="button" disabled={typed === '' || busy || readOnly} accessibilityState={{ disabled: typed === '' || busy || readOnly }} onPress={() => { if (typed !== '') choose(typed) }} style={({ pressed }) => [styles.cta, { backgroundColor: p.accent, opacity: typed === '' || busy || readOnly ? 0.5 : pressed ? 0.85 : 1 }]}>
-            <Text style={[typeScale.settingsRow, { color: p.accentInk, fontWeight: '600' }]}>{t('Use this folder')}</Text>
-          </Pressable>
-        </View>
-      </ScrollView>
-    </Screen>
+      </PageScroll>
+      <View style={[styles.footBar, { borderTopColor: p.line, paddingBottom: insets.bottom + 12 }]}>
+        <Button wide variant="primary" label={t('Use this folder')} disabled={typed === '' || busy || readOnly} onPress={() => { if (typed !== '') choose(typed) }} />
+      </View>
+    </Page>
   )
 }
 
@@ -1199,9 +1036,9 @@ export function Usage({ route, navigation }: any) {
   const pressure = stats?.contextPressure
   const context = pressure?.pressureTokens !== undefined && pressure.contextWindow ? `${Math.round(pressure.pressureTokens / pressure.contextWindow * 100)}%` : '—'
   return (
-    <Screen title={String(route.params?.name ?? '')}>
-      <BackRow title={t('Usage')} onBack={() => navigation.goBack()} />
-      <ScrollView contentContainerStyle={{ paddingBottom: 40 }}>
+    <Page>
+      <TopBar title={t('Usage')} onBack={() => navigation.goBack()} />
+      <PageScroll>
         <Section label={t('Usage')}>
           <Row label={t('Day')} value={total(summary?.day)} />
           <Row label={t('Week')} value={total(summary?.week)} />
@@ -1215,8 +1052,8 @@ export function Usage({ route, navigation }: any) {
           <Row label={t('Steps')} value={String(stats?.sessionStats?.steps ?? '—')} />
           <Row label={t('Context used')} value={context} />
         </Section>
-      </ScrollView>
-    </Screen>
+      </PageScroll>
+    </Page>
   )
 }
 
@@ -1241,33 +1078,27 @@ export function Computers({ navigation }: any) {
   const actions = useContext(ComputersCtx)
   const forget = (id: string, name: string) => confirmDanger(t('Forget {name}?', { name }), t('Forget'), () => { void removeComputer(id).then(next => { setList(next); if (computer?.hostDeviceId === id) actions.reload() }) })
   return (
-    <Screen title="">
-      <BackRow title={t('Computers')} onBack={() => navigation.goBack()} />
-      <ScrollView contentContainerStyle={{ paddingBottom: 40 }}>
-        <Section label={t('Computers')}>
+    <Page>
+      <TopBar title={t('Computers')} onBack={() => navigation.goBack()} />
+      <PageScroll>
+        <Section>
           {list.map(item => {
             const active = item.hostDeviceId === computer?.hostDeviceId
             return (
-              <View key={item.hostDeviceId} style={styles.row}>
-                <View style={{ flex: 1 }}>
-                  <Text style={[typeScale.settingsRow, { color: p.ink }]}>{item.name || item.server}</Text>
-                  <Text style={[typeScale.small, { color: p.ink3, marginTop: 2 }]}>{active ? (online ? t('Connected') : t('Connecting…')) : t('Not connected')} · {prints[item.hostDeviceId] ?? '…'}</Text>
-                </View>
-                {active ? null : (
-                  <Pressable accessibilityRole="button" onPress={() => actions.switchTo(item.hostDeviceId)} hitSlop={8}>
-                    <Text style={[typeScale.settingsRow, { color: p.accent }]}>{t('Switch')}</Text>
-                  </Pressable>
-                )}
-                <Pressable accessibilityRole="button" onPress={() => forget(item.hostDeviceId, item.name || item.server)} hitSlop={8} style={{ minWidth: 44, alignItems: 'flex-end' }}>
-                  <Text style={[typeScale.settingsRow, { color: p.ink3 }]}>{t('Forget')}</Text>
-                </Pressable>
+              <View key={item.hostDeviceId} style={styles.split}>
+                <Press accessibilityLabel={active ? undefined : `${t('Switch')} ${item.name || item.server}`} disabled={active} onPress={() => actions.switchTo(item.hostDeviceId)} style={styles.splitMain}>
+                  <Text style={[typeScale.settingsRow, { color: p.ink, fontWeight: active ? '500' : '400' }]}>{item.name || item.server}</Text>
+                  <Text style={[typeScale.small, { color: p.ink3, marginTop: 2 }]}><Text style={active && online ? { color: p.green } : undefined}>{active ? (online ? t('Connected') : t('Connecting…')) : t('Not connected')}</Text> · {prints[item.hostDeviceId] ?? '…'}</Text>
+                </Press>
+                {active ? <CheckIcon size={20} color={p.accent} /> : null}
+                <IconButton label={t('Forget {name}?', { name: item.name || item.server })} onPress={() => forget(item.hostDeviceId, item.name || item.server)} style={styles.splitEnd}><TrashIcon /></IconButton>
               </View>
             )
           })}
-          <Row label={t('Add a computer')} onPress={actions.add} />
+          <Row action label={t('Add a computer')} onPress={actions.add} />
         </Section>
-      </ScrollView>
-    </Screen>
+      </PageScroll>
+    </Page>
   )
 }
 
@@ -1282,69 +1113,58 @@ export function Secrets({ navigation }: any) {
   const secrets = (team as { secrets?: { name: string; description?: string; scope?: string | string[] }[] } | null)?.secrets ?? []
   const save = () => { if (!name.trim() || !value) return; const next = value; setValue(''); void run('secret-set', { name: name.trim(), value: next }, () => setName('')) }
   return (
-    <Screen title="">
-      <BackRow title={t('Secrets')} onBack={() => navigation.goBack()} />
-      <ScrollView contentContainerStyle={{ paddingBottom: 40 }}>
-        {error ? <Text style={[typeScale.small, { color: p.danger, marginHorizontal: 18, marginTop: 10 }]}>{error}</Text> : null}
-        <Section label={t('Secrets')}>
+    <Page>
+      <TopBar title={t('Secrets')} onBack={() => navigation.goBack()} />
+      <PageScroll>
+        <ErrorNote text={error} />
+        <Section>
           {secrets.map(secret => (
             <View key={secret.name} style={styles.row}>
               <View style={{ flex: 1 }}>
                 <Text style={[typeScale.settingsRow, { color: p.ink }]}>{secret.name}</Text>
                 {secret.scope !== undefined ? <Text style={[typeScale.small, { color: p.ink3, marginTop: 2 }]}>{secret.scope === 'all' ? t('All Bots') : (Array.isArray(secret.scope) ? secret.scope : [secret.scope]).map(id => botOf(team, id)?.name ?? id).join(', ')}</Text> : null}
               </View>
-              <Pressable accessibilityRole="button" onPress={() => confirmDanger(t('Delete {name}?', { name: secret.name }), t('Delete'), () => void run('secret-delete', { name: secret.name }))} hitSlop={8} style={{ minWidth: 44, alignItems: 'flex-end' }}>
-                <Text style={[typeScale.settingsRow, { color: p.ink3 }]}>{t('Delete')}</Text>
-              </Pressable>
+              <IconButton label={t('Delete {name}?', { name: secret.name })} onPress={() => confirmDanger(t('Delete {name}?', { name: secret.name }), t('Delete'), () => void run('secret-delete', { name: secret.name }))} style={styles.rowEnd}><TrashIcon /></IconButton>
             </View>
           ))}
           {secrets.length === 0 ? <Row label={t('Nothing saved yet')} disabled /> : null}
         </Section>
         <Section label={t('Add')}>
-          <View style={styles.row}><TextInput style={[typeScale.settingsRow, { color: p.ink, flex: 1 }]} value={name} onChangeText={setName} placeholder={t('Name')} placeholderTextColor={p.ink3} autoCapitalize="characters" /></View>
-          <View style={styles.row}><TextInput style={[typeScale.settingsRow, { color: p.ink, flex: 1 }]} value={value} onChangeText={setValue} placeholder={t('Paste or type the key')} placeholderTextColor={p.ink3} autoCapitalize="none" autoCorrect={false} secureTextEntry /></View>
+          <InputRow label={t('Name')} value={name} onChangeText={setName} placeholder="GITHUB_TOKEN" autoCapitalize="characters" autoCorrect={false} />
+          <InputRow label={t('Value')} value={value} onChangeText={setValue} placeholder={t('Paste or type the key')} autoCapitalize="none" autoCorrect={false} secureTextEntry />
         </Section>
-        <View style={{ paddingHorizontal: 18, marginTop: 14 }}>
-          <Pressable accessibilityRole="button" disabled={!name.trim() || !value} onPress={save} style={({ pressed }) => [styles.cta, { backgroundColor: p.accent, opacity: !name.trim() || !value ? 0.5 : pressed ? 0.85 : 1 }]}>
-            <Text style={[typeScale.settingsRow, { color: p.accentInk, fontWeight: '600' }]}>{t('Save')}</Text>
-          </Pressable>
-        </View>
-      </ScrollView>
-    </Screen>
+        <View style={styles.cta}><Button wide variant="primary" label={t('Save')} disabled={!name.trim() || !value} onPress={save} /></View>
+      </PageScroll>
+    </Page>
   )
 }
 
 const styles = StyleSheet.create({
-  detailTop: { flexDirection: 'row', alignItems: 'center', gap: 8, paddingHorizontal: 12, paddingBottom: 4 },
-  tabs: { flexDirection: 'row', alignSelf: 'center', borderRadius: 10, padding: 2, marginTop: 14 },
-  tab: { minWidth: 64, height: 32, borderRadius: 8, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 12 },
-  segments: { flexDirection: 'row', borderRadius: 10, padding: 2 },
-  segmentsWrap: { flexWrap: 'wrap', justifyContent: 'space-between', rowGap: 2 },
-  segment: { flex: 1, minHeight: 36, paddingVertical: 6, borderRadius: 8, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 6 },
-  segmentWrap: { flexGrow: 0, flexShrink: 0, flexBasis: '48%' },
-  dropdown: { flexDirection: 'row', alignItems: 'center', gap: 8, minHeight: 48, borderRadius: radius.card, borderWidth: StyleSheet.hairlineWidth, paddingHorizontal: 14 },
-  backRow: { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 10, paddingVertical: 8 },
-  backBtn: { width: 44, height: 44, alignItems: 'center', justifyContent: 'center' },
-  card: { marginHorizontal: 14, borderRadius: radius.card, borderWidth: StyleSheet.hairlineWidth, overflow: 'hidden', ...shadow(1) },
-  divider: { height: StyleSheet.hairlineWidth, marginLeft: 16 },
-  row: { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 16, paddingVertical: 12, minHeight: 50, gap: 10 },
-  grid: { flexDirection: 'row', flexWrap: 'wrap', paddingHorizontal: 12, paddingVertical: 10, gap: 8 },
-  cell: { width: 52, height: 52, borderRadius: 14, borderWidth: 1, alignItems: 'center', justifyContent: 'center' },
-  segRow: { flexDirection: 'row', borderRadius: 9, padding: 2 },
-  seg: { flex: 1, minHeight: 34, paddingVertical: 5, borderRadius: 7, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 6 },
-  switch: { width: 46, height: 28, borderRadius: 14, padding: 3, justifyContent: 'center' },
-  knob: { width: 22, height: 22, borderRadius: 11 },
-  check: { width: 22, height: 22, borderRadius: 11, borderWidth: 1.5, alignItems: 'center', justifyContent: 'center' },
-  adminTag: { paddingHorizontal: 8, paddingVertical: 2, borderRadius: 6, overflow: 'hidden' },
-  pillBtn: { borderRadius: 20, paddingHorizontal: 18, minHeight: 40, paddingVertical: 8, alignItems: 'center', justifyContent: 'center' },
-  cta: { minHeight: 48, borderRadius: radius.pill, paddingHorizontal: 16, alignItems: 'center', justifyContent: 'center' },
-  modalWrap: { flex: 1, justifyContent: 'center', paddingHorizontal: 20 },
-  scrim: { ...StyleSheet.absoluteFill, backgroundColor: 'rgba(0,0,0,0.4)' },
-  sheet: { maxHeight: '72%', borderRadius: radius.card, borderWidth: StyleSheet.hairlineWidth, overflow: 'hidden', ...shadow(2) },
-  menuRow: { paddingHorizontal: 18, paddingVertical: 14 },
-  pickRow: { flexDirection: 'row', alignItems: 'center', gap: 8 },
-  dayBtn: { minWidth: 36, height: 36, paddingHorizontal: 8, borderRadius: 18, borderWidth: 1, alignItems: 'center', justifyContent: 'center' },
-  tick: { position: 'absolute', top: 3, right: 3, width: 16, height: 16, borderRadius: 8, alignItems: 'center', justifyContent: 'center' },
+  // Its 44px target reaches past the row's padding, so the icon lines up with the chevrons.
+  rowClose: { marginRight: -14, marginVertical: -8 },
+  identity: { alignItems: 'center', paddingHorizontal: 32, paddingTop: 14 },
+  paragraph: { paddingHorizontal: 16, paddingVertical: 14 },
+  member: { flexDirection: 'row', alignItems: 'center', gap: 12, minHeight: 64, paddingHorizontal: 16, paddingVertical: 10 },
+  row: { flexDirection: 'row', alignItems: 'center', gap: 10, minHeight: 60, paddingHorizontal: 16, paddingVertical: 10 },
+  // A row with a second action at its end: two targets side by side, never one inside the
+  // other, so a screen reader reaches both.
+  split: { flexDirection: 'row', alignItems: 'center' },
+  splitMain: { flex: 1, minHeight: 60, paddingLeft: 16, paddingRight: 8, paddingVertical: 10, justifyContent: 'center' },
+  splitEnd: { marginRight: 4 },
+  // An icon button at a row's end keeps its 44px target but lines its glyph up with the row's edge.
+  rowEnd: { marginRight: -12 },
+  control: { paddingHorizontal: 16, paddingVertical: 14 },
+  bareInput: { padding: 0, minHeight: 24 },
+  count: { minWidth: 72, minHeight: 40, borderRadius: radius.row, paddingHorizontal: 12, paddingVertical: 0, textAlign: 'center' },
+  grid: { flexDirection: 'row', flexWrap: 'wrap', padding: 12 },
+  cell: { borderRadius: radius.dialog, borderCurve: 'continuous', borderWidth: 2, alignItems: 'center', justifyContent: 'center' },
+  check: { width: 24, height: 24, borderRadius: 12, borderWidth: 1.5, alignItems: 'center', justifyContent: 'center' },
+  adminTag: { paddingHorizontal: 8, paddingVertical: 3, borderRadius: radius.item, overflow: 'hidden', flexShrink: 0 },
+  dayBtn: { flex: 1, maxWidth: 44, height: 40, borderRadius: 20, alignItems: 'center', justifyContent: 'center' },
+  cta: { marginHorizontal: PAGE_INSET, marginTop: 24 },
+  sheetForm: { flexGrow: 0, flexShrink: 1, marginHorizontal: 4 },
+  sheetCta: { paddingHorizontal: 20, paddingTop: 8 },
+  footBar: { paddingHorizontal: PAGE_INSET, paddingTop: 12, borderTopWidth: StyleSheet.hairlineWidth },
 })
 
 interface BrowserFrame { mime: string; data: string; url?: string; title?: string }
@@ -1352,25 +1172,55 @@ interface BrowserFrame { mime: string; data: string; url?: string; title?: strin
 export function BotBrowser({ bot, navigation }: { bot: Bot; navigation: { goBack: () => void } }) {
   const { p, dark } = useTheme()
   const { team, call } = useTeam()
-  const focused = useIsFocused()
+  const active = useForegroundActive()
   const [frame, setFrame] = useState<BrowserFrame | null>(null)
   const [error, setError] = useState<string | null>(null)
+  const pollerRef = useRef<ChainedPoller | null>(null)
+  const mountedRef = useRef(true)
+  const fetchSeqRef = useRef(0)
+  useEffect(() => {
+    mountedRef.current = true
+    return () => { mountedRef.current = false }
+  }, [])
   const hold = (team as { browserHolds?: Record<string, { by?: string; reason?: string; note?: string; callId?: string }> } | null)?.browserHolds?.[bot.id]
-  const refresh = useCallback(() => {
-    void call('browser-frame', { botId: bot.id }).then(v => { setFrame(v as BrowserFrame); setError(null) },
-      (f: { code?: string; message?: string }) => setError(f?.code === 'bot/not-found' ? t('This Bot has no open browser') : f?.message ?? String(f)))
+  useEffect(() => {
+    let cancelled = false
+    const poller = startChainedPoll({
+      task: async () => {
+        const seq = ++fetchSeqRef.current
+        try {
+          const v = await call('browser-frame', { botId: bot.id })
+          if (cancelled || !mountedRef.current || fetchSeqRef.current !== seq) return
+          setFrame(v as BrowserFrame)
+          setError(null)
+        } catch (f) {
+          if (cancelled || !mountedRef.current || fetchSeqRef.current !== seq) return
+          const failure = f as { code?: string; message?: string }
+          setError(failure?.code === 'bot/not-found' ? t('This Bot has no open browser') : failure?.message ?? String(f))
+        }
+      },
+      intervalMs: 2000,
+      active: false,
+    })
+    pollerRef.current = poller
+    return () => {
+      cancelled = true
+      fetchSeqRef.current += 1
+      poller.stop()
+      if (pollerRef.current === poller) pollerRef.current = null
+    }
   }, [call, bot.id])
   useEffect(() => {
-    if (!focused) return
-    refresh()
-    const timer = setInterval(refresh, 2000)
-    return () => clearInterval(timer)
-  }, [focused, refresh])
-  const act = (endpoint: string, payload: Record<string, unknown>) => void call(endpoint, payload).catch(() => {}).then(refresh)
+    pollerRef.current?.setActive(active, { immediate: true })
+  }, [active, call, bot.id])
+  const act = (endpoint: string, payload: Record<string, unknown>) =>
+    void call(endpoint, payload).catch(() => {}).then(() => {
+      pollerRef.current?.trigger()
+    })
   return (
-    <Screen title={t('Browser')}>
-      <BackRow title={t('Browser')} onBack={() => navigation.goBack()} />
-      <ScrollView contentContainerStyle={{ padding: 14 }}>
+    <Page>
+      <TopBar title={t('Browser')} onBack={() => navigation.goBack()} />
+      <ScrollView contentContainerStyle={{ padding: PAGE_INSET }}>
         {frame?.data ? (
           <Image source={{ uri: `data:${frame.mime};base64,${frame.data}` }} style={{ width: '100%', aspectRatio: 0.62, borderRadius: radius.card, backgroundColor: p.hover }} resizeMode="contain" />
         ) : null}
@@ -1382,17 +1232,17 @@ export function BotBrowser({ bot, navigation }: { bot: Bot; navigation: { goBack
         {(team as { browser?: unknown } | null)?.browser === false ? null : <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 10, marginTop: 16 }}>
           {hold?.callId !== undefined ? (
             <>
-              <Pressable accessibilityRole="button" onPress={() => act('browser-give-back', { botId: bot.id, outcome: 'done', callId: hold.callId })} style={[styles.pillBtn, { backgroundColor: p.accent }]}><Text style={{ color: p.accentInk, fontWeight: '600' }}>{t('Done')}</Text></Pressable>
-              <Pressable accessibilityRole="button" onPress={() => act('browser-give-back', { botId: bot.id, outcome: 'skip', callId: hold.callId })} style={[styles.pillBtn, { backgroundColor: p.hover }]}><Text style={{ color: p.ink }}>{t('Skip')}</Text></Pressable>
+              <Button variant="primary" label={t('Done')} onPress={() => act('browser-give-back', { botId: bot.id, outcome: 'done', callId: hold.callId })} />
+              <Button label={t('Skip')} onPress={() => act('browser-give-back', { botId: bot.id, outcome: 'skip', callId: hold.callId })} />
             </>
           ) : hold?.by === 'user' ? (
-            <Pressable accessibilityRole="button" onPress={() => act('browser-give-back', { botId: bot.id })} style={[styles.pillBtn, { backgroundColor: p.accent }]}><Text style={{ color: p.accentInk, fontWeight: '600' }}>{t('Give back')}</Text></Pressable>
+            <Button variant="primary" label={t('Give back')} onPress={() => act('browser-give-back', { botId: bot.id })} />
           ) : (
-            <Pressable accessibilityRole="button" onPress={() => act('browser-takeover', { botId: bot.id })} style={[styles.pillBtn, { backgroundColor: p.hover }]}><Text style={{ color: p.ink }}>{t('Take over')}</Text></Pressable>
+            <Button label={t('Take over')} onPress={() => act('browser-takeover', { botId: bot.id })} />
           )}
-          <Pressable accessibilityRole="button" onPress={() => act('browser-stop', { botId: bot.id })} style={[styles.pillBtn, { backgroundColor: p.hover }]}><Text style={{ color: p.danger }}>{t('Stop')}</Text></Pressable>
+          <Button variant="danger" label={t('Stop')} onPress={() => act('browser-stop', { botId: bot.id })} />
         </View>}
       </ScrollView>
-    </Screen>
+    </Page>
   )
 }

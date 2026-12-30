@@ -15,13 +15,13 @@
 
 /* Classic composer toolbar controls: model + thinking, permission preset, active plan mode chip. */
 .dsb-classic-controls{display:flex;align-items:center;flex-wrap:wrap;gap:4px;min-width:0;flex:1 1 0;padding:2px 0}
-.dsb-classic-controls .bt-model-trigger-compact,.dsb-ctl-btn{display:inline-flex;align-items:center;gap:5px;height:30px;max-width:100%;min-width:0;padding:0 8px 0 9px;border:0;border-radius:8px;background:transparent;color:var(--bt-ink-2);font:inherit;font-size:12.5px;line-height:18px;font-weight:500;cursor:pointer;box-sizing:border-box;transition:background-color .12s ease,color .12s ease}
+.dsb-classic-controls .bt-model-trigger-compact,.dsb-ctl-btn{display:inline-flex;align-items:center;gap:5px;height:30px;max-width:100%;min-width:0;padding:0 8px 0 9px;border:0;border-radius:8px;background:transparent;color:var(--bt-ink-2);font:inherit;font-size:12px;line-height:18px;font-weight:500;cursor:pointer;box-sizing:border-box;transition:background-color .12s ease,color .12s ease}
 .dsb-classic-controls .bt-model-trigger-compact:hover:not(:disabled),.dsb-ctl-btn:hover:not(:disabled){background:var(--bt-hover);color:var(--bt-ink)}
 .dsb-classic-controls .bt-model-trigger-compact[aria-expanded=true],.dsb-ctl-btn[aria-expanded=true]{background:var(--bt-active);color:var(--bt-ink)}
 .dsb-classic-controls .bt-model-trigger-compact:focus-visible,.dsb-ctl-btn:focus-visible{outline:2px solid var(--bt-accent);outline-offset:-1px}
 .dsb-classic-controls .bt-model-trigger-compact:disabled,.dsb-ctl-btn:disabled{opacity:.48;cursor:default}
 .dsb-classic-controls .bt-model-trigger-compact{flex:0 1 auto;max-width:240px}
-.dsb-classic-controls .bt-model-trigger-compact .bt-model-name{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12.5px;line-height:18px;font-weight:500;color:inherit}
+.dsb-classic-controls .bt-model-trigger-compact .bt-model-name{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px;line-height:18px;font-weight:500;color:inherit}
 .dsb-classic-controls .bt-model-compact-effort{flex:none;padding:1px 6px;border-radius:999px;background:var(--bt-hover);color:var(--bt-ink-3);font-size:11px;line-height:15px;font-weight:500;white-space:nowrap}
 .dsb-classic-controls .bt-model-trigger-compact:hover .bt-model-compact-effort{color:var(--bt-ink-2)}
 .dsb-classic-controls .bt-model-caret{flex:none;opacity:.65}
@@ -42,8 +42,8 @@
 .dsb-perm-row-ico{flex:none;display:inline-flex;align-items:center;justify-content:center;width:18px;height:18px;margin-top:1px;color:var(--bt-ink-2)}
 .dsb-perm-row-text{flex:1 1 auto;min-width:0;display:flex;flex-direction:column;gap:2px}
 .dsb-perm-row-head{display:flex;align-items:center;gap:6px;min-width:0}
-.dsb-perm-row-desc{font-size:11.5px;line-height:16px;color:var(--bt-ink-3);white-space:normal}
-.dsb-perm-badge{flex:none;padding:1px 6px;border-radius:999px;background:color-mix(in srgb,var(--bt-accent) 12%,transparent);color:var(--bt-accent);font-size:10.5px;line-height:14px;font-weight:500}
+.dsb-perm-row-desc{font-size:12px;line-height:16px;color:var(--bt-ink-3);white-space:normal}
+.dsb-perm-badge{flex:none;padding:1px 6px;border-radius:999px;background:color-mix(in srgb,var(--bt-accent) 12%,transparent);color:var(--bt-accent);font-size:11px;line-height:14px;font-weight:500}
 
 /* Plan mode indicator chip inside the classic composer footer (28px minimum hit target on dismiss). */
 .dsb-plan-chip{flex:0 1 auto;min-width:0;max-width:100%;display:inline-flex;align-items:center;gap:5px;height:28px;padding:0 2px 0 9px;border-radius:999px;background:color-mix(in srgb,var(--bt-accent) 12%,transparent);color:var(--bt-accent);font-size:12px;line-height:16px;font-weight:500;box-sizing:border-box}
@@ -67,11 +67,11 @@
 .dsb-risk-check input{accent-color:var(--bt-accent);width:15px;height:15px;margin:0}
 .dsb-risk-error{margin:0;font-size:12px;line-height:16px;color:var(--bt-danger)}
 .dsb-risk-foot{display:flex;align-items:center;justify-content:flex-end;gap:8px;padding-top:4px}
-.dsb-risk-danger-btn{background:var(--bt-danger)!important;color:var(--bt-accent-ink,#fff)!important}
+.dsb-risk-danger-btn{background:var(--bt-danger)!important;color:var(--bt-danger-ink)!important}
 
 /* Classic DSH question card & plan review card (inside DeepView in transcript tail). */
 .dsb-cq-pager{display:flex;align-items:center;gap:8px;margin-bottom:4px}
-.dsb-cq-step{font-size:11.5px;line-height:16px;font-weight:500;color:var(--bt-ink-3);font-variant-numeric:tabular-nums}
+.dsb-cq-step{font-size:12px;line-height:16px;font-weight:500;color:var(--bt-ink-3);font-variant-numeric:tabular-nums}
 .dsb-cq-nav{display:inline-flex;align-items:center;gap:2px}
 .dsb-cq-nav-btn{width:28px;height:28px;padding:0;border:0;border-radius:8px;display:inline-grid;place-items:center;background:none;color:var(--bt-ink-2);cursor:pointer;transition:background-color .12s ease,color .12s ease}
 .dsb-cq-nav-btn:hover:not(:disabled){background:var(--bt-hover);color:var(--bt-ink)}
@@ -80,21 +80,21 @@
 .dsb-cq-head-acts{display:inline-flex;align-items:center;gap:4px;flex:none}
 .dsb-cq-timer{display:inline-flex;align-items:center;height:22px;padding:0 7px;border-radius:999px;background:var(--bt-hover);color:var(--bt-ink-3);font-size:11px;line-height:16px;font-weight:500;font-variant-numeric:tabular-nums}
 .dsb-cq-timer.is-paused{background:color-mix(in srgb,var(--bt-accent) 12%,transparent);color:var(--bt-accent)}
-.dsb-cq-hold-btn{display:inline-flex;align-items:center;height:24px;padding:0 8px;border:0;border-radius:999px;background:var(--bt-hover);color:var(--bt-ink-2);font:inherit;font-size:11.5px;line-height:16px;font-weight:500;cursor:pointer;white-space:nowrap;transition:background-color .12s ease,color .12s ease}
+.dsb-cq-hold-btn{display:inline-flex;align-items:center;height:24px;padding:0 8px;border:0;border-radius:999px;background:var(--bt-hover);color:var(--bt-ink-2);font:inherit;font-size:12px;line-height:16px;font-weight:500;cursor:pointer;white-space:nowrap;transition:background-color .12s ease,color .12s ease}
 .dsb-cq-hold-btn:hover:not(:disabled){background:var(--bt-active);color:var(--bt-ink)}
 .dsb-cq-hold-btn:focus-visible{outline:2px solid var(--bt-accent);outline-offset:1px}
 .dsb-cq-hold-btn:disabled{opacity:.5;cursor:default}
 .dsb-cq-foot{align-items:center;justify-content:space-between}
 .dsb-cq-mini{--bt-q-py:10px;--bt-q-px:14px}
-.dsb-cq-mini-btn{height:28px;padding:0 12px;font-size:12.5px}
+.dsb-cq-mini-btn{height:28px;padding:0 12px;font-size:12px}
 
 /* Plan review card in transcript tail. */
 .dsb-plan-review-head{display:flex;align-items:center;gap:10px;padding-bottom:10px;border-bottom:.5px solid var(--bt-line)}
 .dsb-plan-review-ico{flex:none;width:28px;height:28px;border-radius:8px;display:inline-grid;place-items:center;background:color-mix(in srgb,var(--bt-accent) 12%,transparent);color:var(--bt-accent)}
 .dsb-plan-review-titles{flex:1 1 auto;min-width:0;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
-.dsb-plan-review-title{margin:0;font-size:14.5px;line-height:20px;font-weight:600;color:var(--bt-ink);min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.dsb-plan-review-title{margin:0;font-size:15px;line-height:20px;font-weight:600;color:var(--bt-ink);min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .dsb-plan-review-tools{flex:none;display:inline-flex;align-items:center;gap:4px}
-.dsb-plan-review-body{padding:8px 0;max-height:240px;overflow-y:auto;font-size:13.5px;line-height:20px;color:var(--bt-ink);box-sizing:border-box}
+.dsb-plan-review-body{padding:8px 0;max-height:240px;overflow-y:auto;font-size:14px;line-height:20px;color:var(--bt-ink);box-sizing:border-box}
 .dsb-plan-review-body[data-expanded]{max-height:52vh}
 .dsb-plan-feedback{padding:4px 0}
 .dsb-plan-feedback-input{width:100%;min-height:56px;max-height:140px;padding:8px 10px;border:.5px solid var(--bt-line-2);border-radius:10px;background:var(--bt-main);color:var(--bt-ink);font:inherit;font-size:13px;line-height:19px;resize:vertical;box-sizing:border-box;outline:none}
@@ -112,13 +112,13 @@
 .dsb-plan-card-tool{flex:none;width:28px;height:28px;padding:0;border:0;border-radius:8px;display:inline-grid;place-items:center;background:none;color:var(--bt-ink-3);cursor:pointer;transition:background-color .12s ease,color .12s ease}
 .dsb-plan-card-tool:hover{background:var(--bt-hover);color:var(--bt-ink)}
 .dsb-plan-card-tool:focus-visible{outline:2px solid var(--bt-accent);outline-offset:-2px}
-.dsb-plan-card-body{padding:10px 12px;font-size:13.5px;line-height:20px;color:var(--bt-ink);max-height:420px;overflow-y:auto}
-.dsb-plan-card-note{padding:8px 12px;border-top:.5px solid var(--bt-line);background:color-mix(in srgb,var(--bt-warn) 8%,transparent);font-size:12.5px;line-height:18px;color:var(--bt-ink-2)}
+.dsb-plan-card-body{padding:10px 12px;font-size:14px;line-height:20px;color:var(--bt-ink);max-height:420px;overflow-y:auto}
+.dsb-plan-card-note{padding:8px 12px;border-top:.5px solid var(--bt-line);background:color-mix(in srgb,var(--bt-warn) 8%,transparent);font-size:12px;line-height:18px;color:var(--bt-ink-2)}
 .dsb-plan-card-note[data-tone=error]{background:var(--bt-danger-soft);color:var(--bt-danger)}
 
 /* Desktop Queue Dock alignment for both Bot and Classic composers. */
-.dsb-queue-dock{width:100%!important;max-width:min(992px,100%)!important;margin:0 auto 8px!important;padding:0!important}
-.dsb-queue-dock.dsb-queue-classic{max-width:min(780px,100%)!important}
+.dsb-queue-dock{width:100%!important;max-width:var(--dsb-composer-w,min(812px,100%))!important;margin:0 auto 8px!important;padding:0!important}
+.dsb-queue-dock.dsb-queue-classic{--dsb-composer-w:min(780px,100%)}
 .dsb-queue-dock .bt-queue-panel{border-radius:16px;border-bottom:1px solid var(--bt-line);background:var(--bt-card)}
 .dsb-queue-dock .bt-queue-panel:before{display:none}
 .dsb-queue-actions{gap:4px!important}
@@ -129,7 +129,7 @@
 .dsb-failed-meta{font-size:12px;line-height:16px;color:var(--bt-warn);overflow-wrap:anywhere}
 
 /* Calm inline status notice for Classic host slash-command output (28px dismiss hit target). */
-.dsb-composer-notice{display:flex;align-items:center;justify-content:space-between;gap:8px;margin:0 0 8px;padding:6px 8px 6px 12px;border-radius:10px;background:var(--bt-card);box-shadow:inset 0 0 0 1px var(--bt-line);font-size:12.5px;line-height:18px;color:var(--bt-ink-2);box-sizing:border-box}
+.dsb-composer-notice{display:flex;align-items:center;justify-content:space-between;gap:8px;margin:0 0 8px;padding:6px 8px 6px 12px;border-radius:10px;background:var(--bt-card);box-shadow:inset 0 0 0 1px var(--bt-line);font-size:12px;line-height:18px;color:var(--bt-ink-2);box-sizing:border-box}
 .dsb-composer-notice-text{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .dsb-composer-notice-x{flex:none;width:28px;height:28px;padding:0;border:0;border-radius:50%;display:inline-grid;place-items:center;background:none;color:var(--bt-ink-3);cursor:pointer;transition:background-color .12s ease,color .12s ease}
 .dsb-composer-notice-x:hover{background:var(--bt-hover);color:var(--bt-ink)}
@@ -139,7 +139,7 @@
 /* Section headings & directory breadcrumb in `/` and `@` composer menus (Commands, Skills, Files). */
 .dsb-cmenu-sec{padding:6px 10px 3px;font-size:11px;line-height:15px;font-weight:600;color:var(--bt-ink-3);letter-spacing:.01em;user-select:none}
 .dsb-cmenu-sec:not(:first-child){margin-top:4px;padding-top:7px;border-top:.5px solid var(--bt-line)}
-.dsb-cmenu-crumb{display:flex;align-items:center;gap:6px;padding:6px 10px;border-bottom:.5px solid var(--bt-line);font-size:11.5px;line-height:16px;color:var(--bt-ink-2);user-select:none}
+.dsb-cmenu-crumb{display:flex;align-items:center;gap:6px;padding:6px 10px;border-bottom:.5px solid var(--bt-line);font-size:12px;line-height:16px;color:var(--bt-ink-2);user-select:none}
 .dsb-cmenu-crumb svg{width:13px;height:13px;flex:none;color:var(--bt-ink-3)}
 .dsb-cmenu-crumb-path{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-family:var(--bt-mono)}
 
@@ -155,9 +155,9 @@
 .dsb-ctx-btn[data-tone=warn]{color:var(--bt-warn)}
 .dsb-ctx-btn[data-tone=danger] .dsb-ctx-fill{stroke:var(--bt-danger)}
 .dsb-ctx-btn[data-tone=danger]{color:var(--bt-danger)}
-.dsb-ctx-pct{font-size:11.5px;line-height:16px;font-weight:500}
+.dsb-ctx-pct{font-size:12px;line-height:16px;font-weight:500}
 .dsb-ctx-pop{padding:12px;display:flex;flex-direction:column;gap:8px;box-sizing:border-box}
-.dsb-ctx-head{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12.5px;line-height:18px}
+.dsb-ctx-head{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12px;line-height:18px}
 .dsb-ctx-title{font-weight:600;color:var(--bt-ink)}
 .dsb-ctx-total{color:var(--bt-ink-2);font-variant-numeric:tabular-nums}
 .dsb-ctx-bar{height:5px;border-radius:999px;background:var(--bt-hover);overflow:hidden}

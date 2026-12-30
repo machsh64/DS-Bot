@@ -12,6 +12,17 @@
         "react/rules-of-hooks": "error",
         "react/exhaustive-deps": "off"
       }
+    },
+    {
+      "files": [
+        "src/host/dsh-adapter.js",
+        "src/host/groups.js",
+        "src/host/store.js",
+        "src/host/memory.js"
+      ],
+      "rules": {
+        "no-empty": "error"
+      }
     }
   ]
 }

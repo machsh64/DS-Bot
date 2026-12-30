@@ -159,7 +159,7 @@ export const toolDefs = [
     description: 'Resume browser actions after the user finishes.',
     parameters: {},
     async execute(_args, ctx) {
-      return { text: ctx.session.resume() }
+      return { text: ctx.session.resume(ctx.origin) }
     },
   },
 ]

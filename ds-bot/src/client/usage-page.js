@@ -1,6 +1,6 @@
 import { createElement as h, startTransition, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { colorOf, MAIN_LOOK } from './characters.js'
-import { GRADIENTS, INKS, isHex, paintCss } from './inks.js'
+import { colorOf, MAIN_LOOK } from '../shared/characters.js'
+import { GRADIENTS, INKS, isHex, paintCss } from '../shared/inks.js'
 import { BotAvatar, BotMark, RoomAvatar } from './mark.js'
 import { FishLogo } from './dsh-primitives.js'
 import { CalendarIcon, ChatsIcon, ChevronLeftIcon, ChevronRightIcon, PaletteIcon } from './icons.js'
@@ -10,8 +10,9 @@ import { PROVIDER_LOGO_CSS, ProviderLogo, matchProviderId } from './provider-log
 import { ownedPopups } from './popup-ownership.js'
 import { ESCAPE_PRIORITY, useEscape } from './overlay-hooks.js'
 import { Dialog } from './ui/dialog.js'
+import { useScrollFade } from './ui/scroll-fade.js'
 import { SelectMenu } from './select-menu.js'
-import { DAY_MS, HOUR, HOUR_MS, MODEL, OWNER, RANGES, compact, dayKey, hourMs, mondayOf, percent, spanRange, summarize, tokensOf } from './usage-data.js'
+import { DAY_MS, HOUR, HOUR_MS, MODEL, OWNER, RANGES, compact, dayKey, hourMs, mondayOf, percent, spanRange, summarize, tokensOf } from '../shared/usage-data.js'
 import { memo } from './memo.js'
 import { DelayedLoading } from './delayed-loading.js'
 import { UsageQuotasCard } from './quota-strip.js'
@@ -167,7 +168,7 @@ function ownerFace(owner, roster) {
 }
 
 function kindLabel(kind, botFocus) {
-  const labels = { chat: botFocus ? t('Own chat') : t('Conversations'), group: t('Group chats'), compaction: t('Compaction and handoff'), image: t('Image reading'), memory: t('Memory'), 'session-title': t('Titles'), btw: t('Side chat'), side: t('Side chat'), other: t('Other') }
+  const labels = { chat: botFocus ? t('Own chat') : t('Conversations'), group: t('Group chats'), compaction: t('Compaction and handoff'), image: t('Image reading'), memory: t('Memory'), 'session-title': t('Titles'), btw: t('Side chat'), side: t('Side chat'), settings: t('Settings'), other: t('Other') }
   return labels[kind] ?? kind
 }
 
@@ -468,18 +469,28 @@ function SpanPicker({ span, today, oldest, active, near, onPick, onClose }) {
 const HEAT_LEVELS = [0.3, 0.52, 0.76, 1]
 
 // Each day of the last year, shaded by its tokens.
-const Heat = memo(function Heat({ view, ownerAt, modelAt, paint, index }) {
+export const Heat = memo(function Heat({ view, ownerAt, modelAt, focusId = null, paint, index }) {
   const [hover, setHover] = useState(null)
   const activeCell = useRef(null)
+  const wrapRef = useRef(null)
+  useScrollFade(wrapRef, { axis: 'x', syncKey: view.now })
   const { today, daily, months, gridData, active } = useMemo(() => {
     const day = hourMs(`${view.now.slice(0, 10)} 00`)
     const first = mondayOf(day) - (HEAT_WEEKS - 1) * 7 * DAY_MS
     const from = dayKey(first)
     const map = new Map()
-    for (const row of view.rows) {
-      if (ownerAt >= 0 ? row[OWNER] !== ownerAt : modelAt >= 0 && row[MODEL] !== modelAt) continue
-      const k = row[HOUR].slice(0, 10)
-      if (k >= from) map.set(k, (map.get(k) ?? 0) + tokensOf(row))
+    const useMetaDaily = view.dailyTotals && typeof view.dailyTotals === 'object'
+      && (view.metaFocus === undefined || view.metaFocus === (focusId ?? null))
+    if (useMetaDaily) {
+      for (const [k, value] of Object.entries(view.dailyTotals)) {
+        if (k >= from && value > 0) map.set(k, value)
+      }
+    } else {
+      for (const row of view.rows) {
+        if (ownerAt >= 0 ? row[OWNER] !== ownerAt : modelAt >= 0 && row[MODEL] !== modelAt) continue
+        const k = row[HOUR].slice(0, 10)
+        if (k >= from) map.set(k, (map.get(k) ?? 0) + tokensOf(row))
+      }
     }
     const peak = Math.max(0, ...map.values())
     const monthLabels = []
@@ -498,7 +509,7 @@ const Heat = memo(function Heat({ view, ownerAt, modelAt, paint, index }) {
     }
     const count = [...map.values()].filter(value => value > 0).length
     return { today: day, daily: map, months: monthLabels, gridData: items, active: count }
-  }, [view.now, view.rows, ownerAt, modelAt])
+  }, [view.now, view.rows, view.dailyTotals, view.metaFocus, ownerAt, modelAt, focusId])
   useEffect(() => {
     if (activeCell.current) {
       activeCell.current.removeAttribute('data-on')
@@ -523,23 +534,32 @@ const Heat = memo(function Heat({ view, ownerAt, modelAt, paint, index }) {
     const item = gridData[Number(cell.getAttribute('data-heat-i'))]
     if (item) setHoverCell(cell, item)
   }
+  const wrap = wrapRef.current
+  const placeLeft = hover
+    ? (wrap && wrap.clientWidth > 0 && wrap.scrollWidth > wrap.clientWidth
+      ? (((hover.week + 0.5) / HEAT_WEEKS) * wrap.scrollWidth - wrap.scrollLeft) >= wrap.clientWidth / 2
+      : hover.week >= HEAT_WEEKS / 2)
+    : false
   const tipSide = hover ? {
-    ...(hover.week >= HEAT_WEEKS / 2
+    ...(placeLeft
       ? { right: `calc(${((HEAT_WEEKS - hover.week) / HEAT_WEEKS) * 100}% + 8px)` }
       : { left: `calc(${((hover.week + 1) / HEAT_WEEKS) * 100}% + 8px)` }),
-    ...(hover.day < 4
+    ...(hover.day < 3
       ? { top: `calc(${(hover.day / 7) * 100}% - 2px)` }
-      : { top: 'auto', bottom: `calc(${((6 - hover.day) / 7) * 100}% - 2px)` }),
+      : hover.day === 3
+        ? { top: '50%', transform: 'translateY(-50%)' }
+        : { top: 'auto', bottom: `calc(${((6 - hover.day) / 7) * 100}% - 2px)` }),
   } : null
   const summary = active === 1 ? t('Active on 1 day in the last year') : t('Active on {count} days in the last year', { count: active })
   return h('section', { className: 'bt-us-card bt-us-heat', style: { '--i': index } },
     h('div', { className: 'bt-us-card-head' }, h('h3', null, t('Activity')), h('span', { className: 'bt-us-head-note' }, summary)),
-    h('div', { className: 'bt-us-heat-months', 'aria-hidden': true }, months),
-    h('div', { className: 'bt-us-heat-plot', onMouseLeave: () => setHoverCell(null, null) },
-      h('div', { className: 'bt-us-heat-grid', role: 'img', 'aria-label': summary, onMouseOver: onGridOver }, cells),
-      hover ? h('div', { className: 'bt-us-tip bt-us-heat-tip', style: tipSide },
-        h('div', { className: 'bt-us-tip-title' }, dates({ month: 'long', day: 'numeric', weekday: 'short' }).format(hover.ms)),
-        h('div', { className: 'bt-us-tip-total' }, t('{count} tokens', { count: full(daily.get(dayKey(hover.ms)) ?? 0) }))) : null),
+    h('div', { ref: wrapRef, className: 'bt-us-heat-wrap' },
+      h('div', { className: 'bt-us-heat-months', 'aria-hidden': true }, months),
+      h('div', { className: 'bt-us-heat-plot', onMouseLeave: () => setHoverCell(null, null) },
+        h('div', { className: 'bt-us-heat-grid', role: 'img', 'aria-label': summary, onMouseOver: onGridOver }, cells),
+        hover ? h('div', { className: 'bt-us-tip bt-us-heat-tip', style: tipSide },
+          h('div', { className: 'bt-us-tip-title' }, dates({ month: 'long', day: 'numeric', weekday: 'short' }).format(hover.ms)),
+          h('div', { className: 'bt-us-tip-total' }, t('{count} tokens', { count: full(daily.get(dayKey(hover.ms)) ?? 0) }))) : null)),
     h('div', { className: 'bt-us-heat-scale', 'aria-hidden': true }, t('Light'),
       HEAT_LEVELS.map(level => h('span', { key: level, className: 'bt-us-cell' }, h('i', { style: { background: soften(paint, level) } }))),
       t('Heavy')))
@@ -561,9 +581,36 @@ const focusOf = id => (typeof id !== 'string' ? null
   : id.startsWith('owner:') ? { kind: 'owner', key: id.slice('owner:'.length) }
   : null)
 
-export function UsagePage({ roster, actions, focusId }) {
-  const [view, setView] = useState(null)
-  const [error, setError] = useState('')
+// Bounds the host query to the active range plus its comparison span; the host adds a 26h timezone margin.
+function usageQuery(rangeId, span, focusId) {
+  const query = { includeMeta: true }
+  if (typeof focusId === 'string' && focusId !== '') query.focusKey = focusId
+  if (rangeId === 'custom' && span) {
+    const fromMs = hourMs(span.from)
+    const toMs = hourMs(span.to)
+    const [low, high] = fromMs <= toMs ? [fromMs, toMs] : [toMs, fromMs]
+    const days = Math.round((high - low) / DAY_MS) + 1
+    query.sinceMs = low - days * DAY_MS
+    query.untilMs = high + DAY_MS
+    return query
+  }
+  const nowMs = Date.now()
+  if (rangeId === '24h') query.sinceMs = nowMs - 48 * HOUR_MS
+  else if (rangeId === '7d') query.sinceMs = nowMs - 14 * DAY_MS
+  else if (rangeId === '30d') query.sinceMs = nowMs - 60 * DAY_MS
+  else if (rangeId === '12w') query.sinceMs = nowMs - (24 * 7 + 7) * DAY_MS
+  else if (rangeId === '12m') {
+    const d = new Date(nowMs)
+    query.sinceMs = Date.UTC(d.getUTCFullYear(), d.getUTCMonth() - 24, 1)
+  }
+  return query
+}
+
+export function UsagePage({ roster, actions, focusId, active = true }) {
+  const [loaded, setLoaded] = useState(null)
+  const view = loaded?.view ?? null
+  const [failed, setFailed] = useState({ key: '', message: '' })
+  const [loading, setLoading] = useState(false)
   const [rangeId, setRangeId] = useState('7d')
   const [span, setSpan] = useState(null)
   const [picking, setPicking] = useState(false)
@@ -578,7 +625,10 @@ export function UsagePage({ roster, actions, focusId }) {
   const actionsRef = useRef(actions)
   actionsRef.current = actions
   const tabs = useRef(null)
-  const focus = focusOf(focusId)
+  const normalizedFocusId = typeof focusId === 'string' && focusId !== '' ? focusId : null
+  const queryKey = `${rangeId}\n${span?.from ?? ''}\n${span?.to ?? ''}\n${normalizedFocusId ?? ''}`
+  const queryFailed = failed.key === queryKey && failed.message !== ''
+  const error = (failed.key === null || failed.key === queryKey) ? failed.message : ''
   const readOnly = Boolean(roster?.readOnly)
   const canEditColors = !readOnly && typeof actions?.setPrefs === 'function'
   const showColorEditor = editingColors && canEditColors
@@ -614,7 +664,7 @@ export function UsagePage({ roster, actions, focusId }) {
       for (const [k, v] of job.patch) next.patch.set(k, v)
       colorConfirmed.current = next
     }, (failure) => {
-      if (!unmounted.current) setError(failure?.message ?? String(failure))
+      if (!unmounted.current) setFailed({ key: null, message: failure?.message ?? String(failure) })
     }).finally(() => {
       colorInFlight.current = null
       if (!unmounted.current) setColorRev(n => n + 1)
@@ -671,52 +721,86 @@ export function UsagePage({ roster, actions, focusId }) {
     flushModelColors()
   }
   useEffect(() => {
+    if (!active) {
+      setLoading(false)
+      return undefined
+    }
     let stopped = false
     let timer
+    const isHidden = () => typeof document !== 'undefined' && document.visibilityState === 'hidden'
     const schedule = (ms) => {
       clearTimeout(timer)
-      if (stopped || (typeof document !== 'undefined' && document.visibilityState === 'hidden')) return
+      if (stopped || isHidden()) return
       timer = setTimeout(load, ms)
     }
+    const queryRangeId = rangeId
+    const querySpan = span ? { from: span.from, to: span.to } : null
+    const queryFocusId = normalizedFocusId
     const load = async () => {
+      setLoading(true)
       try {
-        const value = await actions.usage()
+        const value = await actionsRef.current.usage(usageQuery(queryRangeId, querySpan, queryFocusId))
         if (stopped) return
         // A large render: as a transition it yields to the browser while it runs.
-        startTransition(() => setView(value))
-        setError('')
+        startTransition(() => setLoaded({ view: value, rangeId: queryRangeId, span: querySpan, focusId: queryFocusId }))
+        setFailed({ key: '', message: '' })
+        setLoading(false)
         // While older chats are still being read, totals catch up quickly.
         schedule(value.scanning ? 3000 : 20000)
       } catch (failure) {
         if (stopped) return
-        setError(failure?.message ?? String(failure))
+        setFailed({ key: queryKey, message: failure?.message ?? String(failure) })
+        setLoading(false)
         schedule(10000)
       }
     }
     const onVisibility = () => {
-      if (document.visibilityState === 'hidden') clearTimeout(timer)
+      if (isHidden()) clearTimeout(timer)
       else if (!stopped) void load()
     }
     if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisibility)
-    void load()
+    if (!isHidden()) void load()
     return () => {
       stopped = true
       clearTimeout(timer)
       if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisibility)
     }
-  }, [])
+  }, [active, rangeId, span?.from, span?.to, normalizedFocusId])
 
+  const loadedRangeId = loaded?.rangeId ?? rangeId
+  const loadedSpan = loaded?.span ?? span
+  const loadedFocusId = loaded ? loaded.focusId : normalizedFocusId
+  const focus = focusOf(loadedFocusId)
+  const rangePending = loaded !== null && (
+    loaded.rangeId !== rangeId
+    || loaded.span?.from !== span?.from
+    || loaded.span?.to !== span?.to
+    || loaded.focusId !== normalizedFocusId
+  )
   const today = view?.now.slice(0, 10)
-  const range = rangeId === 'custom' && span
-    ? { ...spanRange(span.from, span.to), ends: span.to >= today }
-    : RANGES.find(item => item.id === rangeId)
+  const range = loadedRangeId === 'custom' && loadedSpan
+    ? { ...spanRange(loadedSpan.from, loadedSpan.to), ends: loadedSpan.to >= today }
+    : RANGES.find(item => item.id === loadedRangeId)
   const shaped = useMemo(() => {
     if (!view) return null
     const faces = view.owners.map(owner => ownerFace(owner, roster))
     // A model keeps its color in every range: colors go by all-time tokens unless customized.
-    const lifetime = new Map()
-    for (const row of view.rows) lifetime.set(row[MODEL], (lifetime.get(row[MODEL]) ?? 0) + tokensOf(row))
-    const autoInk = new Map([...lifetime].sort((a, b) => b[1] - a[1]).map(([model], rank) => [model, MODEL_INKS[rank % MODEL_INKS.length]]))
+    let autoInk
+    if (view.modelTotals && typeof view.modelTotals === 'object') {
+      const byKey = new Map(Object.entries(view.modelTotals)
+        .filter(([, total]) => total > 0)
+        .sort((a, b) => b[1] - a[1])
+        .map(([key], rank) => [key, MODEL_INKS[rank % MODEL_INKS.length]]))
+      autoInk = new Map()
+      view.models.forEach((model, at) => {
+        const ink = byKey.get(model.key)
+        if (ink !== undefined) autoInk.set(at, ink)
+      })
+    } else {
+      const lifetime = new Map()
+      for (const row of view.rows) lifetime.set(row[MODEL], (lifetime.get(row[MODEL]) ?? 0) + tokensOf(row))
+      autoInk = new Map([...lifetime].sort((a, b) => b[1] - a[1]).map(([model], rank) => [model, MODEL_INKS[rank % MODEL_INKS.length]]))
+    }
     const models = view.models.map((model, at) => {
       const name = model.name || model.model || t('Unknown model')
       const defaultInk = autoInk.get(at) ?? MODEL_INKS[at % MODEL_INKS.length]
@@ -744,11 +828,19 @@ export function UsagePage({ roster, actions, focusId }) {
     const face = ownerAt >= 0 ? faces[ownerAt] : modelAt >= 0 ? models[modelAt] : null
     const part = face ? summarize(view, range, keep) : all
     // The calendar dots the days with usage and opens back to the first of them, or a year.
-    const activeDays = new Set()
+    let activeDays
     let first = view.now
-    for (const row of view.rows) {
-      if (row[HOUR] < first) first = row[HOUR]
-      if (keep(row) && tokensOf(row) > 0) activeDays.add(row[HOUR].slice(0, 10))
+    const effectiveFocusId = face ? loadedFocusId : null
+    if (Array.isArray(view.activeDays) && (view.metaFocus === undefined || view.metaFocus === effectiveFocusId)) {
+      activeDays = new Set(view.activeDays)
+      if (typeof view.firstHour === 'string' && view.firstHour < first) first = view.firstHour
+    } else {
+      activeDays = new Set()
+      for (const row of view.rows) {
+        if (row[HOUR] < first) first = row[HOUR]
+        if (keep(row) && tokensOf(row) > 0) activeDays.add(row[HOUR].slice(0, 10))
+      }
+      if (typeof view.firstHour === 'string' && view.firstHour < first) first = view.firstHour
     }
     const oldest = Math.min(monthOf(hourMs(first)), addMonths(monthOf(hourMs(view.now)), -12))
     const ranked = map => [...map].filter(([, sum]) => sum.total > 0).sort((a, b) => b[1].total - a[1].total)
@@ -788,7 +880,7 @@ export function UsagePage({ roster, actions, focusId }) {
       return { key: bucket.key, tick: tickOf(range, bucket), title: titleOf(range, bucket), total: bucket.sum.total, parts, tip }
     })
     return { faces, models, ownerAt, modelAt, face, keep, all, part, series, tipSeries, fillOf, columns, ranked, isBot, activeDays, oldest }
-  }, [view, rangeId, span, by, focusId, roster, modelColors])
+  }, [view, loadedRangeId, loadedSpan, by, loadedFocusId, roster, modelColors])
   // A Bot or model opens at the top of its page, and so does the way back.
   const root = useRef(null)
   useEffect(() => { root.current?.closest('.bt-settings-scroll')?.scrollTo?.({ top: 0 }) }, [focusId])
@@ -797,13 +889,14 @@ export function UsagePage({ roster, actions, focusId }) {
     return error ? h('div', { className: 'bt-error', role: 'alert', style: { padding: 0 } }, error)
       : h('div', { className: 'bt-us', 'aria-busy': true }, h(Skeleton))
   }
-  if (view.rows.length === 0) {
+  const hasUsage = view.firstHour !== undefined ? view.firstHour !== null : view.rows.length > 0
+  if (!hasUsage) {
     return h('div', { className: 'bt-us', 'data-tour': 'usage-tabs' },
-      h(UsageQuotasCard, { key: 'quotas' }),
       h('div', { className: 'bt-us-empty' },
         h(BotMark, { look: MAIN_LOOK, size: 56, live: true }),
         h('b', null, view.scanning ? t('Reading your chats…') : t('No usage yet.')),
-        h('span', null, t('Token usage shows up here after a model is called.'))))
+        h('span', null, t('Token usage shows up here after a model is called.'))),
+      h(UsageQuotasCard, { key: 'quotas' }))
   }
   const { faces, models, ownerAt, modelAt, face, all, part, series, tipSeries, fillOf, columns, ranked, isBot, activeDays, oldest } = shaped
   const pick = next => actions.openSettings('usage', `${next.kind}:${next.key}`)
@@ -874,7 +967,7 @@ export function UsagePage({ roster, actions, focusId }) {
             kinds.length > 0
               ? kinds.map(([at, sum], index) => h(Row, { key: at, name: kindLabel(view.kinds[at], ownerAt >= 0 && isBot(ownerAt)), sum, whole, index, fill: soften(face.paint, 0.8) }))
               : nothing)),
-        h(Heat, { key: 'heat', view, ownerAt, modelAt, paint: face.paint, index: 4 })),
+        h(Heat, { key: 'heat', view, ownerAt, modelAt, focusId: loadedFocusId, paint: face.paint, index: 4 })),
     ]
   } else {
     const owners = ranked(all.owners)
@@ -883,7 +976,6 @@ export function UsagePage({ roster, actions, focusId }) {
     const usedModels = ranked(all.models)
     body = [
       h('div', { key: 'sheet', className: 'bt-us-sheet' },
-        h(UsageQuotasCard, { key: 'quotas' }),
         h(Stats, { key: 'stats', range, total: all.total, previous: all.previous }),
         h(Chart, { key: 'chart', range, columns, series, tipSeries, by, onBy: setBy, onPick: pick }),
         h('div', { key: 'pair', className: 'bt-us-pair' },
@@ -893,11 +985,12 @@ export function UsagePage({ roster, actions, focusId }) {
             bots.length > 0 && rest.length > 0 ? h('div', { className: 'bt-us-split', role: 'separator' }) : null,
             rest.map((entry, index) => ownerRow(entry, bots.length + index))),
           h(ListCard, { title: t('Models'), count: usedModels.length, aside: modelCardAside(usedModels.length), index: 3 }, usedModels.length > 0 ? usedModels.map(modelRow) : nothing)),
-        h(Heat, { key: 'heat', view, ownerAt: -1, modelAt: -1, paint: 'var(--bt-accent)', index: 4 })),
+        h(Heat, { key: 'heat', view, ownerAt: -1, modelAt: -1, focusId: null, paint: 'var(--bt-accent)', index: 4 }),
+        h(UsageQuotasCard, { key: 'quotas' })),
     ]
   }
 
-  return h('div', { ref: root, className: 'bt-us', key: focusId ?? 'all' },
+  return h('div', { ref: root, className: 'bt-us', key: loadedFocusId ?? 'all', 'aria-busy': (active && rangePending && (loading || !queryFailed)) || undefined },
     h('div', { className: 'bt-us-top', 'data-tour': 'usage-tabs' },
       h(Tabs, { label: t('Time range'), value: rangeId, onChange: chooseRange, options: rangeOptions, boxRef: tabs }),
       view.scanning ? h('span', { className: 'bt-us-note', role: 'status' }, t('Still reading older chats; totals may grow.')) : null,
@@ -907,7 +1000,7 @@ export function UsagePage({ roster, actions, focusId }) {
 }
 
 export const USAGE_CSS = `${PROVIDER_LOGO_CSS}
-.bt-us{--bt-us-ease:cubic-bezier(.22,1,.36,1);--bt-us-rest:color-mix(in srgb,var(--bt-ink) 30%,var(--bt-card));--bt-us-more:color-mix(in srgb,var(--bt-ink) 16%,var(--bt-card));display:flex;flex-direction:column;gap:14px;padding-bottom:4px}
+.bt-us{--bt-us-ease:cubic-bezier(.22,1,.36,1);--bt-us-rest:color-mix(in srgb,var(--bt-ink) 30%,var(--bt-card));--bt-us-more:color-mix(in srgb,var(--bt-ink) 16%,var(--bt-card));display:flex;flex-direction:column;gap:14px;padding-bottom:4px;container-type:inline-size}
 .bt-us-top{position:relative;z-index:4;display:flex;align-items:center;gap:14px;flex-wrap:wrap}
 /* Scrolls instead of running past the page when the column is narrower than the tabs. */
 .bt-us-tabs{position:relative;display:inline-flex;flex:none;max-width:100%;overflow-x:auto;scrollbar-width:none;padding:3px;border-radius:999px;background:var(--bt-hover)}
@@ -944,8 +1037,8 @@ export const USAGE_CSS = `${PROVIDER_LOGO_CSS}
 .bt-us-day[data-in][data-start]::before{left:50%;border-radius:0}
 .bt-us-day[data-in][data-end]::before{right:50%;border-radius:0}
 .bt-us-day[data-in][data-start][data-r]::before,.bt-us-day[data-in][data-end][data-l]::before,.bt-us-day[data-in][data-start][data-end]::before{display:none}
-.bt-us-day[data-start]>b,.bt-us-day[data-end]>b,.bt-us-day[data-start]:hover>b,.bt-us-day[data-end]:hover>b{background:var(--bt-accent);color:var(--bt-accent-ink,#fff);font-weight:600}
-.bt-us-day[data-start][data-has]::after,.bt-us-day[data-end][data-has]::after{background:color-mix(in srgb,var(--bt-accent-ink,#fff) 75%,transparent)}
+.bt-us-day[data-start]>b,.bt-us-day[data-end]>b,.bt-us-day[data-start]:hover>b,.bt-us-day[data-end]:hover>b{background:var(--bt-accent);color:var(--bt-accent-ink);font-weight:600}
+.bt-us-day[data-start][data-has]::after,.bt-us-day[data-end][data-has]::after{background:color-mix(in srgb,var(--bt-accent-ink) 75%,transparent)}
 .bt-us-day:disabled{color:var(--bt-ink-3);opacity:.45;cursor:default}
 .bt-us-pick-foot{display:flex;align-items:center;justify-content:space-between;gap:16px;margin-top:8px;padding-top:10px;border-top:1px solid var(--bt-line);font-size:12px;line-height:16px;color:var(--bt-ink-3);white-space:nowrap}
 .bt-us-pick-foot b{color:var(--bt-ink);font-weight:500}
@@ -958,7 +1051,7 @@ export const USAGE_CSS = `${PROVIDER_LOGO_CSS}
 .bt-us-sheet>.bt-us-stats,.bt-us-sheet>.bt-us-card,.bt-us-sheet>.bt-us-pair>.bt-us-card{border-radius:0}
 .bt-us-sheet>:first-child{border-radius:16px 16px 0 0}
 .bt-us-sheet>:last-child{border-radius:0 0 16px 16px}
-.bt-us-stats{display:grid;grid-template-columns:1.6fr 1fr 1fr 1fr;border-radius:16px;border:1px solid var(--bt-line);background:var(--bt-card);animation:bt-us-in .45s var(--bt-us-ease) backwards}
+.bt-us-stats{display:grid;grid-template-columns:minmax(0,1.6fr) repeat(3,minmax(0,1fr));border-radius:16px;border:1px solid var(--bt-line);background:var(--bt-card);animation:bt-us-in .45s var(--bt-us-ease) backwards}
 .bt-us-stat{display:flex;flex-direction:column;justify-content:flex-end;gap:6px;min-width:0;padding:16px 18px}
 .bt-us-stat+.bt-us-stat{border-left:1px solid var(--bt-line)}
 .bt-us-stat-head{display:flex;align-items:center;justify-content:space-between;gap:8px;min-width:0;min-height:20px}
@@ -1052,6 +1145,10 @@ button.bt-us-row:hover{background:var(--bt-hover)}
 .bt-us-profile-sub{font-size:13px;line-height:18px;color:var(--bt-ink-2)}
 .bt-us-profile-share{font-size:12px;line-height:16px;color:var(--bt-ink-3)}
 .bt-us-heat{gap:8px}
+.bt-us-heat-wrap{display:flex;flex-direction:column;gap:8px;min-width:0}
+.bt-us-heat-wrap[data-fade-x=start]{-webkit-mask-image:linear-gradient(to right,transparent,#000 22px);mask-image:linear-gradient(to right,transparent,#000 22px)}
+.bt-us-heat-wrap[data-fade-x=end]{-webkit-mask-image:linear-gradient(to left,transparent,#000 22px);mask-image:linear-gradient(to left,transparent,#000 22px)}
+.bt-us-heat-wrap[data-fade-x=both]{-webkit-mask-image:linear-gradient(to right,transparent,#000 22px,#000 calc(100% - 22px),transparent);mask-image:linear-gradient(to right,transparent,#000 22px,#000 calc(100% - 22px),transparent)}
 .bt-us-heat-months,.bt-us-heat-grid{display:grid;grid-template-columns:repeat(${HEAT_WEEKS},1fr);gap:3px}
 .bt-us-heat-months{height:14px;font-size:10px;line-height:14px;color:var(--bt-ink-3)}
 .bt-us-heat-months span{white-space:nowrap}
@@ -1085,16 +1182,20 @@ button.bt-us-row:hover{background:var(--bt-hover)}
 @keyframes bt-us-pulse{50%{opacity:.25}}
 @keyframes bt-us-shine{from{transform:translateX(-100%)}to{transform:translateX(100%)}}
 @media (prefers-reduced-motion:reduce){.bt-us *,.bt-us *::before,.bt-us *::after{animation:none!important;transition:none!important}}
-/* Narrow and mid-width viewports: stats take two columns, the calendar and heat map shrink or scroll. */
-@media (max-width:780px){
-  .bt-us-stats{grid-template-columns:repeat(2,1fr)}
+/* Narrow and mid-width panes: stats take two columns, the calendar wraps, and the heat map scrolls inside its wrapper. */
+@container (max-width:680px){
+  .bt-us-stats{grid-template-columns:repeat(2,minmax(0,1fr))}
   .bt-us-stat{padding:12px}
+  .bt-us-stat:nth-child(odd){border-left:0}
+  .bt-us-stat:nth-child(n+3){border-top:1px solid var(--bt-line)}
   .bt-us-stat-value{font-size:19px;line-height:24px;white-space:normal;flex-wrap:wrap}
   .bt-us-stat-main .bt-us-stat-value{font-size:26px;line-height:32px}
   .bt-us-month{width:min(252px,100%)}
   .bt-us-weekdays,.bt-us-days{grid-template-columns:repeat(7,minmax(0,1fr))}
+  .bt-us-pick-foot{flex-wrap:wrap;gap:4px 16px;white-space:normal}
   .bt-us-pair{grid-template-columns:1fr}
-  .bt-us-heat{overflow-x:auto}
-  .bt-us-heat-months,.bt-us-heat-grid{grid-template-columns:repeat(${HEAT_WEEKS},minmax(8px,1fr))}
+  .bt-us-heat-wrap{overflow-x:auto;overscroll-behavior-x:contain;padding:2px 2px 6px;margin:-2px -2px -6px;scrollbar-width:thin}
+  .bt-us-heat-months,.bt-us-heat-plot{min-width:${HEAT_WEEKS * 10 + (HEAT_WEEKS - 1) * 3}px}
+  .bt-us-heat-months,.bt-us-heat-grid{grid-template-columns:repeat(${HEAT_WEEKS},minmax(10px,1fr))}
 }
 `

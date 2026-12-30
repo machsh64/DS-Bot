@@ -15,7 +15,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import { tmpdir } from 'node:os'
 import { delimiter, join, posix, win32 } from 'node:path'
 import { test } from 'node:test'
-import { createCatalogManager, hasExecutable, resolveMcpPresetCommand } from '../src/host/plugins/catalog.js'
+import { CATALOG_RETRY_TTL_MS, createCatalogManager, hasExecutable, resolveMcpPresetCommand } from '../src/host/plugins/catalog.js'
 import {
   buildChildPath,
   childPathEntry,
@@ -325,7 +325,7 @@ test('entries containing control characters are rejected inside the bracket', ()
   assert.deepEqual(parseLoginPathOutput(carriage), ['/opt/ok'])
 })
 
-test('fish login shells get a list-aware join command while POSIX shells use printenv', async () => {
+test('fish login shells get a list-aware join command while POSIX shells use POSIX printf builtin (non-FHS safe)', async () => {
   const commands = []
   const probe = async (file, args) => {
     commands.push([file, args[2]])
@@ -346,10 +346,26 @@ test('fish login shells get a list-aware join command while POSIX shells use pri
 
   commands.length = 0
   await refreshUserPathDirs({ probe, platform: 'linux', shell: '/bin/zsh', env: { PATH: '/nonexistent-no-npm-here' }, exists: () => false })
-  assert.ok(commands[0]?.[1].includes('/usr/bin/printenv PATH'),
-    'POSIX shells print the exported (already colon-delimited) PATH through printenv')
+  assert.equal(commands[0]?.[1].includes('/usr/bin/printenv'), false,
+    'POSIX probe must not hardcode /usr/bin/printenv (absent on NixOS/Alpine/BusyBox)')
+  assert.ok(commands[0]?.[1].includes("printf '%s' \"$PATH\""),
+    'POSIX shells print PATH using the portable POSIX printf builtin')
   assert.ok(commands[0]?.[1].includes(LOGIN_PATH_START) && commands[0]?.[1].includes(LOGIN_PATH_END),
     'the probe command brackets its output with sentinels')
+
+  // Execute the emitted POSIX command in a real /bin/sh with unusual PATH entries (spaces, Nix store paths).
+  if (process.platform !== 'win32') {
+    const res = spawnSync('/bin/sh', ['-c', commands[0][1]], {
+      encoding: 'utf8',
+      env: { PATH: '/run/current-system/sw/bin:/opt/my tools/bin:/usr/bin' },
+    })
+    assert.equal(res.status, 0)
+    assert.deepEqual(parseLoginPathOutput(res.stdout), [
+      '/run/current-system/sw/bin',
+      '/opt/my tools/bin',
+      '/usr/bin',
+    ])
+  }
 })
 
 // The npm global bin dir contract is platform-specific: POSIX appends `bin` to the
@@ -575,8 +591,13 @@ test('an offline refresh after memory TTL expiry keeps the last complete snapsho
     assert.equal(expired.errors.length, 1, 'the failed refresh is still reported')
     assert.equal(expired.entries.some(e => e.id === 'mcp:ttl-remote'), true,
       'the expired in-memory complete catalog is retained instead of falling back to bundled-only')
-    assert.equal(expired.fetchedAt, first.fetchedAt, 'the fallback keeps its honest age so the next load retries')
+    assert.equal(expired.fetchedAt, first.fetchedAt, 'the fallback keeps its honest age for display')
 
+    // Within CATALOG_RETRY_TTL_MS, repeated non-forced loads honor cooldown without hammering the network.
+    const cooled = await manager.load()
+    assert.equal(cooled.entries.some(e => e.id === 'mcp:ttl-remote'), true)
+
+    time += CATALOG_RETRY_TTL_MS
     const secondOffline = await manager.load()
     assert.equal(secondOffline.entries.some(e => e.id === 'mcp:ttl-remote'), true,
       'repeated offline refreshes keep the same complete fallback instead of degrading later')
@@ -585,13 +606,15 @@ test('an offline refresh after memory TTL expiry keeps the last complete snapsho
     const fromDisk = await restarted.load()
     assert.equal(fromDisk.entries.some(e => e.id === 'mcp:ttl-remote'), true,
       'an expired complete disk snapshot is the offline fallback for a fresh manager')
+    time += CATALOG_RETRY_TTL_MS
     const secondFromDisk = await restarted.load()
     assert.equal(secondFromDisk.entries.some(e => e.id === 'mcp:ttl-remote'), true,
       'the disk fallback also survives repeated offline refreshes')
 
     online = true
+    time += CATALOG_RETRY_TTL_MS
     const recovered = await manager.load()
-    assert.equal(recovered.errors.length, 0, 'because the fallback stayed expired, recovery is retried immediately')
+    assert.equal(recovered.errors.length, 0, 'recovery is retried right after CATALOG_RETRY_TTL_MS without waiting 1 hour')
   } finally {
     rmSync(home, { recursive: true, force: true })
   }

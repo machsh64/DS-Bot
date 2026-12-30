@@ -2,6 +2,32 @@
 // Small observable sources and roster indexing primitives (kept dependency-free
 // so mobile/ and lightweight consumers can import directly without browser helpers).
 
+let batchDepth = 0
+const batchedListeners = new Map()
+
+// Coalesce synchronous updates across multiple sources (e.g. `roster` + `work` from a
+// single pull snapshot) so subscribers observe all new snapshots together without torn
+// intermediate states, and shared listeners run once per batch.
+export function batchSources(fn) {
+  batchDepth += 1
+  try {
+    return fn()
+  } finally {
+    batchDepth -= 1
+    if (batchDepth === 0 && batchedListeners.size > 0) {
+      const pending = Array.from(batchedListeners)
+      batchedListeners.clear()
+      for (const [listener, buckets] of pending) {
+        let active = false
+        for (const bucket of buckets) {
+          if (bucket.has(listener)) { active = true; break }
+        }
+        if (active) listener()
+      }
+    }
+  }
+}
+
 export function createSource(initial) {
   let value = initial
   const listeners = new Set()
@@ -21,6 +47,17 @@ export function createSource(initial) {
       value = resolved
       notifyScheduled = false
       notifyGen += 1
+      if (batchDepth > 0) {
+        for (const listener of listeners) {
+          let buckets = batchedListeners.get(listener)
+          if (buckets === undefined) {
+            buckets = new Set()
+            batchedListeners.set(listener, buckets)
+          }
+          buckets.add(listeners)
+        }
+        return
+      }
       for (const listener of Array.from(listeners)) listener()
     },
     // Synchronously updates the snapshot while coalescing listener broadcasts within the
@@ -70,6 +107,54 @@ function shareField(nextVal, prevVal) {
   return deepEqual(nextVal, prevVal) ? prevVal : nextVal
 }
 
+// Reuses identical per-key values from `prev` (returning `prev` directly when every
+// key and value matches deeply) so whole-map sources keep untouched entry identities.
+export function shareMap(next, prev) {
+  if (next === null || typeof next !== 'object' || Array.isArray(next)) return next
+  if (prev === null || typeof prev !== 'object' || Array.isArray(prev)) return next
+  const nextKeys = Object.keys(next)
+  const prevKeys = Object.keys(prev)
+  let allSame = nextKeys.length === prevKeys.length
+  const out = {}
+  for (let i = 0; i < nextKeys.length; i += 1) {
+    const key = nextKeys[i]
+    if (Object.hasOwn(prev, key)) {
+      const kept = deepEqual(next[key], prev[key]) ? prev[key] : next[key]
+      out[key] = kept
+      if (allSame && !Object.is(kept, prev[key])) allSame = false
+    } else {
+      out[key] = next[key]
+      allSame = false
+    }
+  }
+  return allSame ? prev : out
+}
+
+// Reuses untouched sub-maps and untouched entries inside named map keys (e.g. `work.bots`,
+// `work.waiting`, `computerLive.bots`), returning `prev` directly when nothing changed.
+export function shareScopedMap(next, prev, mapKeys) {
+  if (next === null || typeof next !== 'object' || Array.isArray(next)) return next
+  if (prev === null || typeof prev !== 'object' || Array.isArray(prev)) return next
+  const nextKeys = Object.keys(next)
+  const prevKeys = Object.keys(prev)
+  let allSame = nextKeys.length === prevKeys.length
+  const out = {}
+  for (let i = 0; i < nextKeys.length; i += 1) {
+    const key = nextKeys[i]
+    if (Object.hasOwn(prev, key)) {
+      const kept = mapKeys.has(key)
+        ? shareMap(next[key], prev[key])
+        : (deepEqual(next[key], prev[key]) ? prev[key] : next[key])
+      out[key] = kept
+      if (allSame && !Object.is(kept, prev[key])) allSame = false
+    } else {
+      out[key] = next[key]
+      allSame = false
+    }
+  }
+  return allSame ? prev : out
+}
+
 function shareByIdList(nextList, prevList, prevById) {
   if (!Array.isArray(nextList)) return []
   if (!Array.isArray(prevList) || !prevById) return nextList
@@ -90,7 +175,7 @@ const SHARED_ROSTER_FIELDS = [
   'btwCards', 'sideChats', 'learning', 'learningSettled', 'secrets', 'secretStore',
   'connectors', 'capabilities', 'capabilityStatuses', 'phone', 'api', 'secretRequests',
   'connectorRequests', 'mailRequests', 'imStatus', 'imVia', 'apiVia', 'memoryReviews',
-  'plugins', 'inbox', 'botTails', 'releaseNotes', 'closedCards', 'resolvedViews', 'imageLimits',
+  'plugins', 'inbox', 'botTails', 'releaseNotes', 'announcements', 'closedCards', 'closedCardSeqs', 'resolvedViews', 'resolvedViewsRev', 'imageLimits',
 ]
 
 // A Bot's chat is a chain of Sessions ("parts"): the Bot id is its first part's id

@@ -6,6 +6,7 @@ import { randomUUID } from 'node:crypto'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { GOAL_IDLE_NUDGES, GOAL_STAGE_REWORK_LIMIT, SOURCE_KIND } from './constants.js'
+import { goalSkillPath } from './goal-skills.js'
 import { headOf } from './text.js'
 import { output } from './tools.js'
 
@@ -456,7 +457,7 @@ const dutyOf = goal => (goal.status === 'paused'
   : goal.stages[goal.current] === undefined ? DUTY_PASSED : DUTY_ACTIVE)
 
 const DUTY_DRAFT = [
-  'Align with the user before you write it, following the goal-grill skill:',
+  `Align with the user before you write it, following the goal-grill skill. If you have no skill loader, use your read tool to open ${JSON.stringify(goalSkillPath('goal-grill'))}.`,
   `1. Find the facts yourself (files, code, records) or use delegate_work for a specific question a member can answer. ${GOAL_FOLLOW_UP} Ask the user only for facts you cannot look up.`,
   '2. List the decisions only the user can make. Ask them in one message, numbered, each with your recommended answer, so the user can reply "as recommended". Skip this when nothing is open.',
   '3. Then call group_goal start: the objective, how to check it is done (commands, tests, files, evidence), the rules to keep, and the stages in order, each with its own check and its tasks for named members.',

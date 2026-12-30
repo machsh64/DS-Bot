@@ -7,7 +7,7 @@ import { chromium } from 'playwright-core'
 
 const { outputFiles } = await build({
   stdin: {
-    contents: "export { SHELL_CSS, botOwnCss } from './src/client/styles.js'; export { UI_CSS } from './src/client/ui/index.js'",
+    contents: "export { SHELL_CSS, botOwnCss } from './src/client/styles.js'; export { UI_CSS } from './src/client/ui/index.js'; export { SETTINGS_INTENT_CSS } from './src/client/settings-intent.js'; export { aloneStyle } from './src/client/settings-live.js'; export { SETTINGS_LOOK_CSS } from './src/client/settings-look.js'",
     resolveDir: fileURLToPath(new URL('../..', import.meta.url)),
   },
   bundle: true, format: 'cjs', platform: 'browser', write: false, logLevel: 'silent',
@@ -16,14 +16,22 @@ const { outputFiles } = await build({
 const module = { exports: {} }
 runInNewContext(outputFiles[0].text, {
   module, exports: module.exports,
-  require: () => ({ createContext: () => ({}) }),
+  require: () => ({ createContext: () => ({}), createElement: () => ({}) }),
 })
-const { SHELL_CSS, UI_CSS, botOwnCss } = module.exports
+const { aloneStyle, SETTINGS_INTENT_CSS, SETTINGS_LOOK_CSS, SHELL_CSS, UI_CSS, botOwnCss } = module.exports
 
-// Match SettingsDialog and DSH's boxless slot wrapper. The plugin styles are a
+// The window of settings-intent.js with a page open: the input on top, then the page, in a
+// sheet as tall as the pane.
+const sheet = main => `<div class="bt-ui-dialog-mask" data-bt-dialog-mask="" data-variant="console" data-layer="CONSOLE"><div class="bt-ui-dialog bt-intent" data-variant="console" data-pages="">
+  <div class="bt-intent-sheet bt-settings" style="height:min(780px, 100vh - 64px)">
+    <form class="bt-intent-ask" style="width:100%;translate:-50% 0"><input class="bt-intent-input"></form>
+    ${main}
+  </div>
+</div></div>`
+// Match DSH's boxless slot wrapper. The plugin styles are a
 // minimal size-contained / self-scrolling page, not a third-party plugin copy.
 const fixture = (content, error = '', after = '') => `<!doctype html><style>
-  ${botOwnCss(UI_CSS + SHELL_CSS)}
+  ${botOwnCss(UI_CSS + SHELL_CSS)}${SETTINGS_INTENT_CSS}${SETTINGS_LOOK_CSS}
   *{animation:none!important;transition:none!important}
   [data-slot]{display:contents}
   .plugin-page{height:100%;min-height:0;display:flex;flex-direction:column;container-type:size}
@@ -31,15 +39,13 @@ const fixture = (content, error = '', after = '') => `<!doctype html><style>
   .plugin-actions{flex:none;height:32px}
   .plugin-panel{height:1200px}
 </style>
-<div class="bt-ui-dialog-mask" data-bt-dialog-mask="" data-variant="console" data-layer="CONSOLE"><div class="bt-ui-dialog bt-settings" data-variant="console">
-  <nav class="bt-settings-nav">Settings</nav>
+${sheet(`<div class="bt-settings-rail"><nav class="bt-settings-nav">Settings</nav></div>
   <div class="bt-settings-main">
     <div class="bt-settings-head"><h2>Plugin settings</h2></div>
     <div class="bt-settings-scroll bt-settings-page">${error}
-      <div class="bt-dsh-section"><div data-slot="settings.section">${content}</div></div>${after}
+      <div class="bt-dsh-section" data-page="third-party"><div data-slot="settings.section">${content}</div></div>${after}
     </div>
-  </div>
-</div></div>`
+  </div>`)}`
 
 const fullHeightPage = `<div class="plugin-page">
   <div class="plugin-body">
@@ -227,11 +233,10 @@ test('DSH settings pages keep usable height and scrolling (#1359)', async (t) =>
       const page = await browser.newPage({ viewport: { width: 800, height: 420 } })
       try {
         await page.setContent(`<!doctype html><style>
-          ${botOwnCss(UI_CSS + SHELL_CSS)}
+          ${botOwnCss(UI_CSS + SHELL_CSS)}${SETTINGS_INTENT_CSS}
           *{animation:none!important;transition:none!important}
         </style>
-        <div class="bt-ui-dialog-mask" data-bt-dialog-mask="" data-variant="console" data-layer="CONSOLE"><div class="bt-ui-dialog bt-settings" data-variant="console">
-          <nav class="bt-settings-nav">Settings</nav>
+        ${sheet(`<div class="bt-settings-rail"><nav class="bt-settings-nav">Settings</nav></div>
           <div class="bt-settings-main">
             <div class="bt-settings-head"><h2>Models</h2></div>
             <div class="bt-settings-scroll bt-settings-page">
@@ -240,8 +245,7 @@ test('DSH settings pages keep usable height and scrolling (#1359)', async (t) =>
                 <button type="button" class="bt-set-row" id="advanced-btn"><span class="bt-set-copy"><span>Advanced settings</span></span></button>
               </div>
             </div>
-          </div>
-        </div></div>`)
+          </div>`)}`)
         await page.locator('.bt-settings-scroll').evaluate(node => { node.scrollTop = node.scrollHeight })
         const layout = await page.evaluate(() => {
           const scroll = document.querySelector('.bt-settings-scroll')
@@ -567,7 +571,7 @@ test('narrow Bot/group/task/IM settings cards stack inputs and pickers instead o
           <button type="button" class="bt-set-row bt-pv-row" id="row-provider-summary">
             <span class="bt-pv-logo" data-size="32">D</span>
             <span class="bt-set-copy"><span class="bt-pv-row-title">DeepSeek OpenAI</span><span class="bt-set-hint">2 models</span></span>
-            <span class="bt-set-control"><span class="bt-pv-state" data-state="outside" title="Key set outside DS Bot"><span class="bt-pv-state-text">Key set outside DS Bot</span></span><span class="bt-pv-chevron">›</span></span>
+            <span class="bt-set-control"><span class="bt-pv-chevron">›</span></span>
           </button>
         </div>
       </section>
@@ -803,4 +807,34 @@ test('narrow Bot/group/task/IM settings cards stack inputs and pickers instead o
       }
     } finally { await page.close() }
   } finally { await browser.close() }
+})
+
+test('a setting shown alone keeps what its page says about it, and nothing else of the page', async (t) => {
+  let browser
+  try {
+    browser = await launchBrowser()
+  } catch (error) {
+    if (!process.env.CI && /not found|doesn't exist|not installed/i.test(error.message)) {
+      t.skip('Chromium or Chrome is required for the settings layout regression')
+      return
+    }
+    throw error
+  }
+  try {
+    const page = await browser.newPage()
+    await page.setContent(`<style>${aloneStyle('one', '[data-setting="api-tokens"]')}</style><div data-live="one"><div class="bt-live-page"><div class="page">
+      <h2 id="title">API</h2>
+      <section class="bt-set-section" id="server"><h3>Server</h3><div class="bt-set-card"><p role="status" id="other">Running</p></div></section>
+      <div role="alert" id="error">Name is taken</div>
+      <div role="status" id="reveal"><code>one-time</code><button>Copy</button></div>
+      <section class="bt-set-section" data-setting="api-tokens" id="tokens"><h3>Access tokens</h3><button>New token</button></section>
+      <p id="foot">More</p>
+    </div></div></div>`)
+    const shown = {}
+    for (const id of ['title', 'server', 'other', 'error', 'reveal', 'tokens', 'foot']) shown[id] = await page.locator(`#${id}`).isVisible()
+    assert.deepEqual(shown, { title: false, server: false, other: false, error: true, reveal: true, tokens: true, foot: false })
+    assert.equal(await page.locator('#reveal button').isVisible(), true)
+  } finally {
+    await browser.close()
+  }
 })

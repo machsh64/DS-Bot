@@ -22,3 +22,23 @@ export function parseWebPairingInput(input: string) {
   if (offer.device !== 'browser') throw new Error("This is the phone app's code. In Settings → Phone on the computer, use Open in a browser or Copy browser link.")
   return offer
 }
+
+/**
+ * Decides which sign-in card (if any) the Pair screen should display.
+ * An explicit sign-in requirement from the current pairing attempt always takes
+ * precedence over any lingering pending flow from the other relay protocol.
+ */
+export function resolvePairSignInCard(state: {
+  isWeb: boolean
+  dshNeedsSignIn: boolean
+  hasDshPending: boolean
+  needsSignIn: boolean
+  hasCloudSession: boolean
+  hasCloudPending: boolean
+}): 'dsh' | 'cloud' | null {
+  if (state.dshNeedsSignIn) return 'dsh'
+  if (state.needsSignIn) return 'cloud'
+  if (!state.isWeb && state.hasDshPending) return 'dsh'
+  if (state.hasCloudSession || (!state.isWeb && state.hasCloudPending)) return 'cloud'
+  return null
+}

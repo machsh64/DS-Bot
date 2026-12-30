@@ -23,14 +23,14 @@ Stored in `phone.json` (`mode: 'official' | 'custom-relay' | 'tailscale' | 'ssh'
 
 | Mode | Host Transport | Exposure & TLS |
 |---|---|---|
-| **Official relay** | Outbound `HostLink` to `wss://relay.dsbot.app/v1/link` | No open port; TLS via official relay |
+| **Official relay** | Outbound `DshHostLink` to `https://dsh.r2049.cn` (DSBot OAuth via `auth.dsbot.app`, `/api/v1/routing/host`, Control WS `/ws/v1/connect`, and independent Relay Data WS `relay.attach`/`relay.ready` when negotiated and assigned by the server, falling back to Control WS when the server omits `transport.relay.attach` or `relayEndpoint`/`relayTicket`; overrideable via `DS_BOT_DSH_REMOTE_URL` / `config.dshRemoteServer`). Retains Noise IK E2EE, local X25519 key pinning via deterministic UUIDv8 `dshDeviceIdFor`, one-time `proto=dsh` QR pairing, `bot` RPC, and UnifiedPush; `webSupported: false` while `custom-relay` keeps Web Remote | No open port; TLS via DSH Remote |
 | **Custom relay** | Outbound `HostLink` to user-entered `ws(s)://...` + live `/v1/auth-info` & `/healthz` latency test (`phone-test`) | No open port; user's own `link/server` |
 | **Tailscale** | Embedded `DirectHostLink` + cross-platform Tailscale probe (`phone-probe`) | **Default (Tailscale HTTPS):** binds strictly `127.0.0.1:<localPort>` and runs `tailscale serve --bg --https=<servePort> http://127.0.0.1:<localPort>` (never `tailscale funnel`), exposing `wss://<node>.<tailnet>.ts.net:<servePort>/v1/link` only inside the user's Tailnet with real Let's Encrypt TLS (works on iOS, Android, and Web). Cleans up via `tailscale serve --https=<servePort> off` on stop. **Direct IP option:** binds strictly to the detected `100.64.0.0/10` Tailscale IP, never `0.0.0.0`. |
 | **SSH tunnel** | Embedded `DirectHostLink` bound strictly to `127.0.0.1:<localPort>` | **Managed reverse tunnel:** spawns `ssh -N -T -o BatchMode=yes -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -R <bind>:<remotePort>:127.0.0.1:<localPort> -- <target>` (no shell, strict option-injection validation, auto-reconnect, clean `SIGTERM` teardown). **Manual forward:** keeps local listener on `127.0.0.1:<localPort>` and provides one-click copyable `ssh -N -L` / `ssh -N -R` commands. |
 
 ### 3. Security Boundaries
 
-- `phone-probe` and `phone-test` are registered via `registerChannelRoutes('phone', phoneRoutes(rt))` alongside existing `phone-*` routes, remaining computer-only (`COMPUTER_ONLY_PREFIXES` includes `phone-`).
-- `remoteState()` strips `pairing`, `ssh`, `tailscale`, `probe`, and `listening` from state snapshots sent over remote links so local host paths (such as `ssh.identityFile`) and pairing codes never cross the wire.
-- `DirectHostLink` never serves `/web/` by default, so `phone-pair` omits `browserUri` in direct modes to avoid broken browser links.
+- `phone-probe`, `phone-test`, `phone-auth-start`, `phone-auth-cancel`, and `phone-auth-signout` are registered via `registerChannelRoutes('phone', phoneRoutes(rt))` alongside existing `phone-*` routes, remaining computer-only (`COMPUTER_ONLY_PREFIXES` includes `phone-`).
+- `remoteState()` strips `pairing`, `dshAuth`, `ssh`, `tailscale`, `probe`, and `listening` from state snapshots sent over remote links so local host paths (such as `ssh.identityFile`), pending sign-in URLs, and pairing codes never cross the wire.
+- `DirectHostLink` never serves `/web/` by default and official `dsh.r2049.cn` mode currently sets `webSupported: false`, so `phone-pair` omits `browserUri` outside `custom-relay` mode to avoid broken browser links.
 - All subprocess calls (`tailscale`, `ssh`) run with `shell: false`, explicit argument arrays, `--` before SSH target, and leading-dash/control-character rejection.

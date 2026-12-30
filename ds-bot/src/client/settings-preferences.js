@@ -6,6 +6,7 @@ import { CheckIcon } from './icons.js'
 import { useAnchoredMenu } from './model-menu.js'
 import { t } from './i18n.js'
 import { LAYER } from './ui/layers.js'
+import { readServiceMember } from './host-service.js'
 
 export const PREFERENCE_ITEMS = new Set(['language', 'transcript-view', 'link-opening', 'composer-enter', 'performance-usage', 'permission'])
 
@@ -221,7 +222,7 @@ export function settingsPreferences(ctx) {
       getSnapshot: () => ctx.get('sidebarRightTabs')?.get('browser') !== undefined,
       subscribe: listener => ctx.get('sidebarRightTabs')?.subscribe(listener) ?? (() => {}),
     },
-    permissionCatalog: () => Promise.resolve().then(() => ctx.get('remote.permissionPresets')?.catalog() ?? { ok: false }),
+    permissionCatalog: () => Promise.resolve().then(() => readServiceMember(ctx, 'remote', 'permissionPresets')?.catalog() ?? { ok: false }),
     subscribePermission: (listener) => {
       const stop = ctx.get('remote')?.$on?.('permission-presets/catalog-changed', listener)
       const reset = ctx.on?.('connection/reset', listener)

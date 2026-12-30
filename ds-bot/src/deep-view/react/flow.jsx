@@ -11,7 +11,9 @@ import {
   EdgeLabelRenderer,
   getSmoothStepPath,
   applyEdgeChanges,
-  applyNodeChanges
+  applyNodeChanges,
+  useReactFlow,
+  useStore
 } from "@xyflow/react";
 import { asText } from "../core/index.js";
 import { AskButton } from "./ask.jsx";
@@ -23,6 +25,18 @@ const TONE_SET = /* @__PURE__ */ new Set(["neutral", "accent", "success", "warn"
 const NODE_CHANGES = ["dimensions", "position", "select"];
 const EDGE_CHANGES = ["select"];
 const FIT_VIEW_OPTIONS = { padding: 0.22 };
+// The library fits the graph once; a card that gets narrower would cut it off.
+function RefitOnResize() {
+  const width = useStore((state) => state.width);
+  const { fitView } = useReactFlow();
+  const fitted = useRef(0);
+  useEffect(() => {
+    if (width === 0) return;
+    if (fitted.current !== 0 && fitted.current !== width) fitView(FIT_VIEW_OPTIONS);
+    fitted.current = width;
+  }, [width, fitView]);
+  return null;
+}
 const finite = (value) => typeof value === "number" && Number.isFinite(value) ? value : 0;
 const flowToneOf = (tone) => TONE_SET.has(tone) ? tone : "neutral";
 const selectedFlowNodeId = (nodes) => nodes.find((item) => item.selected === true)?.id ?? "";
@@ -201,17 +215,13 @@ const DvuiFlowEdge = safeMemo(function DvuiFlowEdge2({ id, sourceX, sourceY, tar
   const tone = data?.tone ?? "neutral";
   const cssTone = tone === "success" ? "good" : tone;
   const color = `var(--dvui-${cssTone}-fg)`;
-  const glow = `var(--dvui-${cssTone}-glow)`;
   const reduced = usePrefersReducedMotion();
   const moving = !reduced && (data?.flow === "forward" || data?.flow === "reverse");
   const dash = data?.style === "dotted" ? "2 6" : data?.style === "dashed" || moving ? "7 7" : void 0;
   const width = data?.width ?? 2;
   const dashClass = moving ? `dvui-flow-dash${data?.flow === "reverse" ? " dvui-flow-reverse" : ""}` : void 0;
   return <>
-    {tone !== "neutral" ? <path d={path} fill="none" stroke={color} strokeWidth={width + 5} strokeLinecap="round" opacity={0.28} style={{ filter: "blur(3px)" }} /> : null}
     <BaseEdge id={id} path={path} markerEnd={markerEnd} className={dashClass} style={{ stroke: color, strokeWidth: width, strokeDasharray: dash, ...moving ? { ["--dvui-dash"]: data?.style === "dotted" ? 8 : 14 } : {} }} />
-    {moving ? <path className={`dvui-flow-beam${data?.flow === "reverse" ? " dvui-flow-reverse" : ""}`} d={path} fill="none" stroke={color} strokeWidth={width + 1.2} strokeLinecap="round" strokeDasharray="18 170" style={{ filter: `drop-shadow(0 0 5px ${glow})` }} /> : null}
-    {moving ? <circle r={2} fill={color} style={{ filter: `drop-shadow(0 0 4px ${glow})` }}><animateMotion dur="2.4s" repeatCount="indefinite" path={path} keyPoints={data?.flow === "reverse" ? "1;0" : "0;1"} keyTimes="0;1" calcMode="linear" /></circle> : null}
     {label ? <EdgeLabelRenderer><div className={`dvui-flow-edge-label${data?.focus === "related" ? " dvui-flow-related" : data?.focus === "dim" ? " dvui-flow-dim" : ""}`} style={{ transform: `translate(-50%, -50%) translate(${labelX}px,${labelY}px)` }}>{label}</div></EdgeLabelRenderer> : null}
   </>;
 });
@@ -222,6 +232,13 @@ function flowCanvasHeight(nodes) {
   const span = Math.max(...ys) - Math.min(...ys);
   return Math.min(420, Math.max(236, Math.round(span + 150)));
 }
+// The wheel and one finger belong to the page the graph sits in. Pinching, or two
+// fingers, moves the graph; a node can still be dragged.
+const leaveToPage = (event) => {
+  // Safari can give the text inside a node.
+  const target = event.target.closest ? event.target : event.target.parentElement;
+  if (event.touches.length === 1 && !target?.closest(".react-flow__node.draggable, .react-flow__minimap")) event.stopPropagation();
+};
 function FlowView({ node, lookup, setInput, t = english, editable = true, ask }) {
   const rawSelected = (() => {
     try {
@@ -317,14 +334,8 @@ function FlowView({ node, lookup, setInput, t = english, editable = true, ask })
   const height = useMemo(() => flowCanvasHeight(graph.nodes), [graph.nodes]);
   const followup = useMemo(() => ({ ask, t }), [ask, t]);
   const caption = typeof node.caption === "string" && node.caption !== "" ? node.caption : "";
-  const legendTones = useMemo(() => {
-    const tones = /* @__PURE__ */ new Set();
-    for (let i = 0; i < graph.nodes.length; i++) tones.add(graph.nodes[i].data.tone);
-    for (let i = 0; i < graph.edges.length; i++) tones.add(graph.edges[i].data?.tone ?? "neutral");
-    return [...tones];
-  }, [graph]);
   return <FlowAskContext.Provider value={followup}><div className="dvui-flow" data-focus={focusId === "" ? void 0 : focusId}>
-    <div className="dvui-flow-canvas" style={{ height }}>
+    <div className="dvui-flow-canvas" style={{ height }} onTouchStartCapture={leaveToPage}>
       <ReactFlow
     nodes={allNodes}
     edges={shownEdges}
@@ -339,6 +350,8 @@ function FlowView({ node, lookup, setInput, t = english, editable = true, ask })
     fitViewOptions={FIT_VIEW_OPTIONS}
     minZoom={0.25}
     maxZoom={2.2}
+    zoomOnScroll={false}
+    preventScrolling={false}
     nodesDraggable={editable}
     nodesConnectable={false}
     elementsSelectable={editable}
@@ -350,6 +363,7 @@ function FlowView({ node, lookup, setInput, t = english, editable = true, ask })
     panActivationKeyCode={null}
     aria-label={typeof node.label === "string" && node.label !== "" ? node.label : t("Node graph")}
   >
+        <RefitOnResize />
         <Background gap={20} className="dvui-flow-background" />
         <Controls showInteractive={false} showZoom={rfNodes.length >= 6} position="top-left" />
         {rfNodes.length >= 8 ? <MiniMap pannable zoomable position="bottom-left" /> : null}
@@ -361,7 +375,6 @@ function FlowView({ node, lookup, setInput, t = english, editable = true, ask })
       </span>
       {selected === void 0 ? null : <AskButton ask={ask} element={{ label: selected.data.label, detail: selected.data.detail }} t={t} />}
     </div>
-    {legendTones.length >= 2 ? <div className="dvui-flow-legend">{legendTones.map((tone) => <span key={tone} className={`dvui-flow-legend-item dvui-flow-edge-${tone}`}><i />{t(`tone.${tone}`)}</span>)}</div> : null}
     {caption !== "" ? <div className="dvui-caption">{caption}</div> : null}
   </div></FlowAskContext.Provider>;
 }

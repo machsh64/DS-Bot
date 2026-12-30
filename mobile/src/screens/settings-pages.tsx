@@ -1,8 +1,7 @@
-import { Children, Fragment, useEffect, useRef, useState } from 'react'
+import { Fragment, useEffect, useRef, useState } from 'react'
 import { useIsFocused } from '@react-navigation/native'
-import { Linking, Platform, Pressable, ScrollView, StyleSheet, Switch, Text, TextInput, View } from 'react-native'
-import { useSafeAreaInsets } from 'react-native-safe-area-context'
-import { confirmDanger, Sheet, SheetHeader, useInSheet } from '../nav/sheet.tsx'
+import { ActivityIndicator, Linking, Platform, ScrollView, StyleSheet, Text, View } from 'react-native'
+import { confirmDanger } from '../nav/sheet.tsx'
 import * as Clipboard from 'expo-clipboard'
 import { connectorActionOf, connectorRows, isAllowlistBlocked, type ConnectorPending, type ConnectorRow } from '../team/connectors.ts'
 import { capabilityStatusFor, capabilityStatusText, unapprovedCapabilitiesFor } from '../team/capabilities.ts'
@@ -10,61 +9,15 @@ import { useTeam } from '../team/context.tsx'
 import { useAppUpdate } from '../team/app-update-store.ts'
 import { currentAppVersion } from '../team/app-version.ts'
 import { openMobileReleaseNotes } from '../team/release-notes.ts'
+import { openMobileAnnouncements, setMobileAnnouncementsEnabled, useMobileAnnouncements } from '../team/announcements.ts'
+import { AnnouncementModal } from '../ui/AnnouncementModal.tsx'
 import { ReleaseNotesModal } from '../ui/ReleaseNotesModal.tsx'
 import { t } from '../ui/i18n.ts'
-import { ChevronLeftIcon, ChevronRightIcon } from '../ui/icons.tsx'
-import { radius, shadow, type as typeScale, useTheme } from '../ui/tokens.ts'
-
-function Screen({ children }: { children: React.ReactNode }) {
-  const { p } = useTheme()
-  const insets = useSafeAreaInsets()
-  const inSheet = useInSheet()
-  return <View style={{ flex: 1, backgroundColor: p.main, paddingTop: inSheet ? 0 : insets.top }}>{children}</View>
-}
-function Back({ title, onBack }: { title: string; onBack: () => void }) {
-  const { p } = useTheme()
-  return (
-    <View style={styles.backRow}>
-      <Pressable accessibilityRole="button" accessibilityLabel={t('Back')} onPress={onBack} hitSlop={8} style={styles.backBtn}><ChevronLeftIcon size={20} color={p.ink2} /></Pressable>
-      <Text style={[typeScale.rowName, { color: p.ink, flex: 1, textAlign: 'center' }]}>{title}</Text>
-      <View style={styles.backBtn} />
-    </View>
-  )
-}
-function Section({ label, children }: { label: string; children: React.ReactNode }) {
-  const { p } = useTheme()
-  const items = Children.toArray(children).filter(Boolean)
-  return (
-    <View style={{ marginTop: 16 }}>
-      <Text style={[typeScale.caption, { color: p.ink3, paddingHorizontal: 18, marginBottom: 6, fontSize: 11 }]}>{label}</Text>
-      <View style={[styles.card, { backgroundColor: p.card, borderColor: p.line }]}>
-        {items.map((child, i) => (
-          <Fragment key={i}>
-            {i > 0 ? <View style={[styles.divider, { backgroundColor: p.line }]} /> : null}
-            {child}
-          </Fragment>
-        ))}
-      </View>
-    </View>
-  )
-}
-function Row({ label, hint, value, onPress, end }: { label: string; hint?: string; value?: string; onPress?: () => void; end?: React.ReactNode }) {
-  const { p } = useTheme()
-  const body = (
-    <View style={styles.row}>
-      <View style={{ flex: 1, minWidth: 96 }}>
-        <Text style={[typeScale.settingsRow, { color: p.ink }]}>{label}</Text>
-        {hint ? <Text style={[typeScale.small, { color: p.ink3, marginTop: 2 }]}>{hint}</Text> : null}
-      </View>
-      {value !== undefined ? <Text style={[typeScale.settingsRow, { color: p.ink2, flexShrink: 1, maxWidth: '54%', textAlign: 'right' }]} numberOfLines={1}>{value}</Text> : null}
-      {end}
-      {onPress ? <View style={{ flexShrink: 0 }}><ChevronRightIcon size={16} color={p.ink3} /></View> : null}
-    </View>
-  )
-  return onPress ? <Pressable accessibilityRole="button" onPress={onPress} style={({ pressed }) => pressed ? { backgroundColor: p.hover } : null}>{body}</Pressable> : body
-}
-
-// ------------------------------------------------------------ Providers
+import { Button, ButtonRow, ChoiceRow, ErrorNote, InputRow, Page, PageScroll, Row, Section, Segmented, SwitchRow } from '../ui/form.tsx'
+import { CheckIcon, ChevronRightIcon } from '../ui/icons.tsx'
+import { Press } from '../ui/press.tsx'
+import { TopBar } from '../ui/top-bar.tsx'
+import { MONO, type as typeScale, useTheme } from '../ui/tokens.ts'
 
 // ------------------------------------------------------------ Providers
 
@@ -74,15 +27,14 @@ interface ProvidersView { available?: boolean; providers: ProviderItem[]; addabl
 const keyLabel = (key?: { configured?: boolean; writable?: boolean }) =>
   key?.configured !== true ? t('Needs an API key') : key.writable === true ? t('Key set') : t('Key set outside DS Bot')
 
-// A field whose label stays above it once it has a value; the placeholder alone
-// would leave a filled form with no way to tell its fields apart.
-export function LabeledInput({ label, ...props }: React.ComponentProps<typeof TextInput> & { label: string }) {
+// A line of one of these lists that opens in place, with a chevron that says which way.
+function Disclosure({ open, onPress, children }: { open: boolean; onPress: () => void; children: React.ReactNode }) {
   const { p } = useTheme()
   return (
-    <View>
-      {props.value ? <Text style={[typeScale.small, { color: p.ink3, marginBottom: 2, marginLeft: 2 }]}>{label}</Text> : null}
-      <TextInput placeholder={label} {...props} />
-    </View>
+    <Press accessibilityState={{ expanded: open }} onPress={onPress} style={styles.row}>
+      {children}
+      <View style={{ transform: [{ rotate: open ? '-90deg' : '90deg' }] }}><ChevronRightIcon size={16} color={p.ink3} /></View>
+    </Press>
   )
 }
 
@@ -99,7 +51,6 @@ export function Providers({ navigation }: any) {
   const [draft, setDraft] = useState({ provider: '', name: '', baseURL: '', api: '', key: '', typed: '' })
   const [found, setFound] = useState<{ id: string; name?: string }[] | null>(null)
   const [picked, setPicked] = useState<string[]>([])
-  const [confirm, setConfirm] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [saved, setSaved] = useState<string | null>(null)
   const load = () => {
@@ -110,8 +61,7 @@ export function Providers({ navigation }: any) {
       (f: { message?: string }) => { setLoadError(f?.message ?? String(f)) },
     ).finally(() => setLoading(false))
   }
-  useEffect(() => { load() }, [])
-  useEffect(() => { if (online && view === null) load() }, [online])
+  useEffect(() => { if (view === null) load() }, [online])
   const apply = (task: Promise<unknown>, after?: () => void) => task.then(() => { setError(null); after?.() }, (f: { code?: string; message?: string }) => { if (f?.code !== 'unlock/canceled') setError(f?.message ?? String(f)) })
   const saveKey = (id: string) => { if (key === '') return; const next = key; setKey(''); void apply(call('provider-key', { provider: id, value: next }), () => { setSaved(id); load() }) }
   const typed = draft.typed.split(/[\s,]+/).map(s => s.trim()).filter(Boolean)
@@ -135,69 +85,54 @@ export function Providers({ navigation }: any) {
   const addKnown = () => { if (draft.provider === '') return; void apply(call('provider-add', { provider: draft.provider, key: draft.key }), () => { setAdding(false); setDraft(d => ({ ...d, provider: '', key: '' })); load() }) }
   const addCustom = () => { if (!ready) return; void apply(call('provider-add', { custom: true, provider: draft.provider.trim(), name: draft.name, baseURL: draft.baseURL, api: draft.api || (view?.protocols ?? [])[0], key: draft.key, models }), () => { setAdding(false); setFound(null); setPicked([]); setDraft({ provider: '', name: '', baseURL: '', api: '', key: '', typed: '' }); load() }) }
   return (
-    <Screen>
-      <Back title={t('Model providers')} onBack={() => navigation.goBack()} />
-      <ScrollView contentContainerStyle={{ paddingBottom: 40 }}>
-        {view?.available === false ? <Text style={[typeScale.small, { color: p.ink3, margin: 18 }]}>{t('This DSH cannot set up model providers.')}</Text> : null}
-        {error ? <Text style={[typeScale.small, { color: p.danger, margin: 18 }]}>{error}</Text> : null}
+    <Page>
+      <TopBar title={t('Model providers')} onBack={() => navigation.goBack()} />
+      <PageScroll>
+        {view?.available === false ? <Text style={[typeScale.small, { color: p.ink3, marginHorizontal: 32, marginTop: 12 }]}>{t('This DSH cannot set up model providers.')}</Text> : null}
+        <ErrorNote text={error} />
         {view === null && loadError !== null ? (
-          <View style={{ margin: 18, gap: 10 }}>
-            <Text style={[typeScale.small, { color: p.danger }]}>{loadError}</Text>
-            <Pressable accessibilityRole="button" onPress={load} style={[styles.smallBtn, { backgroundColor: p.accent, alignSelf: 'flex-start' }]}>
-              <Text style={{ color: p.accentInk, fontSize: 14, fontWeight: '600' }}>{t('Try again')}</Text>
-            </Pressable>
-          </View>
-        ) : view === null && loading ? (
-          <Section label={t('Model providers')}>
-            <Row label={t('Connecting…')} />
+          <Section>
+            <View style={styles.unfold}>
+              <Text accessibilityRole="alert" style={[typeScale.rowPreview, { color: p.danger, paddingHorizontal: 16, paddingTop: 16 }]}>{loadError}</Text>
+              <ButtonRow><Button variant="primary" label={t('Try again')} onPress={load} /></ButtonRow>
+            </View>
           </Section>
+        ) : view === null && loading ? (
+          <ActivityIndicator style={{ marginTop: 48 }} color={p.accent} />
         ) : (
         <Fragment>
-        <Section label={t('Model providers · {count}', { count: view?.providers?.length ?? 0 })}>
+        <Section>
           {(view?.providers ?? []).map(provider => (
             <View key={provider.id}>
-              <Pressable accessibilityRole="button" onPress={() => setOpen(open === provider.id ? null : provider.id)} style={styles.row}>
+              <Disclosure open={open === provider.id} onPress={() => { setKey(''); setOpen(open === provider.id ? null : provider.id) }}>
                 <View style={{ flex: 1, minWidth: 0 }}>
                   <Text style={[typeScale.settingsRow, { color: p.ink }]}>{provider.name}</Text>
-                  <Text style={[typeScale.small, { color: provider.key?.configured !== true ? p.danger : p.ink3, marginTop: 2 }]}>{keyLabel(provider.key)}</Text>
+                  <Text style={[typeScale.small, { color: provider.key?.configured !== true ? p.danger : p.ink3, marginTop: 2 }]}>
+                    {[keyLabel(provider.key), provider.models.length === 0 ? t('No models') : t('{count} models', { count: provider.models.length })].join(' · ')}
+                  </Text>
                   {provider.error ? <Text style={[typeScale.small, { color: p.danger, marginTop: 2 }]}>{provider.error}</Text> : null}
                 </View>
-                <Text style={[typeScale.settingsRow, { color: p.ink2, flexShrink: 0 }]}>{provider.models.length === 0 ? t('No models') : t('{count} models', { count: provider.models.length })}</Text>
-                <View style={{ flexShrink: 0 }}><ChevronRightIcon size={16} color={p.ink3} /></View>
-              </Pressable>
+              </Disclosure>
               {open === provider.id ? (
-                <View style={{ borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: p.line }}>
+                <View style={[styles.unfold, { backgroundColor: p.hover }]}>
                   {provider.key?.writable === true ? (
-                    <View style={{ paddingHorizontal: 16, paddingVertical: 10 }}>
-                      <Text style={[typeScale.small, { color: p.ink3, marginBottom: 6 }]}>{provider.key.configured ? t('Replace the API key') : t('API key')}</Text>
-                      <TextInput style={[typeScale.settingsRow, { color: p.ink, borderWidth: 1, borderColor: p.line, borderRadius: 10, paddingHorizontal: 12, minHeight: 40, paddingVertical: 6 }]} value={key} onChangeText={setKey} placeholder={t('{provider} API key', { provider: provider.name })} placeholderTextColor={p.ink3} autoCapitalize="none" autoCorrect={false} secureTextEntry />
-                      <View style={{ flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'flex-end', gap: 8, marginTop: 8 }}>
-                        {provider.key.configured ? (
-                          <Pressable accessibilityRole="button" onPress={() => void apply(call('provider-key', { provider: provider.id, value: null }), load)} style={[styles.smallBtn, { backgroundColor: p.hover }]}>
-                            <Text style={{ color: p.danger, fontSize: 14 }}>{t('Remove key')}</Text>
-                          </Pressable>
-                        ) : null}
-                        <Pressable accessibilityRole="button" disabled={key === ''} onPress={() => saveKey(provider.id)} style={[styles.smallBtn, { backgroundColor: p.accent, opacity: key === '' ? 0.4 : 1 }]}>
-                          <Text style={{ color: p.accentInk, fontSize: 14, fontWeight: '600' }}>{t('Save')}</Text>
-                        </Pressable>
-                      </View>
-                      {saved === provider.id ? <Text style={[typeScale.small, { color: p.accent, marginTop: 6 }]}>{t('Saved.')}</Text> : null}
+                    <View>
+                      <InputRow label={provider.key.configured ? t('Replace the API key') : t('API key')} value={key} onChangeText={setKey} placeholder={t('{provider} API key', { provider: provider.name })} autoCapitalize="none" autoCorrect={false} secureTextEntry />
+                      <ButtonRow>
+                        {saved === provider.id ? <Text style={[typeScale.small, { color: p.ink2, marginRight: 'auto' }]}>{t('Saved.')}</Text> : null}
+                        {provider.key.configured ? <Button variant="danger" label={t('Remove key')} onPress={() => void apply(call('provider-key', { provider: provider.id, value: null }), load)} /> : null}
+                        <Button variant="primary" label={t('Save')} disabled={key === ''} onPress={() => saveKey(provider.id)} />
+                      </ButtonRow>
                     </View>
-                  ) : provider.key !== undefined ? <Text style={[typeScale.small, { color: p.ink3, paddingHorizontal: 16, paddingVertical: 8 }]}>{t('This key comes from outside DS Bot, such as an environment variable, and cannot be changed here.')}</Text> : null}
+                  ) : provider.key !== undefined ? <Text style={[typeScale.small, { color: p.ink3, paddingHorizontal: 16, paddingVertical: 12 }]}>{t('This key comes from outside DS Bot, such as an environment variable, and cannot be changed here.')}</Text> : null}
                   {provider.models.length > 0 ? (
-                    <View style={{ paddingHorizontal: 16, paddingBottom: 10 }}>
+                    <View style={{ paddingHorizontal: 16, paddingBottom: 14 }}>
                       <Text style={[typeScale.small, { color: p.ink3, marginBottom: 4 }]}>{t('Models')}</Text>
                       <Text style={[typeScale.small, { color: p.ink2 }]}>{provider.models.slice(0, 4).map(m => m.name ?? m.id).join(' · ')}{provider.models.length > 4 ? t(' and {count} more', { count: provider.models.length - 4 }) : ''}</Text>
                     </View>
                   ) : null}
                   {provider.removable === true ? (
-                    confirm === provider.id ? (
-                      <View style={[styles.row, { justifyContent: 'flex-end', gap: 12 }]}>
-                        <Text style={[typeScale.small, { color: p.ink2, flex: 1 }]}>{t('Remove {name}? Bots on its models need another model.', { name: provider.name })}</Text>
-                        <Pressable onPress={() => setConfirm(null)}><Text style={{ color: p.ink2, fontSize: 14 }}>{t('Keep')}</Text></Pressable>
-                        <Pressable onPress={() => { setConfirm(null); void apply(call('provider-remove', { provider: provider.id }), load) }}><Text style={{ color: p.danger, fontSize: 14, fontWeight: '600' }}>{t('Remove')}</Text></Pressable>
-                      </View>
-                    ) : <Row label={t('Remove provider')} onPress={() => setConfirm(provider.id)} />
+                    <Row danger label={t('Remove provider')} onPress={() => confirmDanger(t('Remove provider'), t('Remove'), () => void apply(call('provider-remove', { provider: provider.id }), load), t('Remove {name}? Bots on its models need another model.', { name: provider.name }))} />
                   ) : null}
                 </View>
               ) : null}
@@ -206,70 +141,53 @@ export function Providers({ navigation }: any) {
         </Section>
         {adding ? (
           <Section label={t('Add a provider')}>
-            <View style={{ paddingHorizontal: 16, paddingVertical: 10 }}>
-              <View style={[styles.segRow, { borderColor: p.line }]}>
-                {[['known', 'Known provider'], ['custom', 'Custom API']].map(([id, label]) => (
-                  <Pressable key={id} onPress={() => setMode(id as 'known' | 'custom')} style={[styles.seg, mode === id ? { backgroundColor: p.accent } : null]}>
-                    <Text style={[typeScale.caption, { color: mode === id ? p.accentInk : p.ink2, fontWeight: '500' }]}>{t(label)}</Text>
-                  </Pressable>
-                ))}
-              </View>
+            <View style={styles.control}>
+              <Segmented value={mode} onPick={next => { if (next === mode) return; setMode(next); setDraft(d => ({ ...d, provider: '' })) }} options={[{ id: 'known', label: t('Known provider') }, { id: 'custom', label: t('Custom API') }]} />
             </View>
             {mode === 'known' ? (
-              <View style={{ paddingHorizontal: 16, paddingBottom: 12 }}>
-                <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginBottom: 8 }}>
-                  {(view?.addable ?? []).map(option => (
-                    <Pressable key={option.id} onPress={() => setDraft(d => ({ ...d, provider: option.id }))} style={[styles.smallBtn, { backgroundColor: draft.provider === option.id ? p.accent : p.hover }]}>
-                      <Text style={{ color: draft.provider === option.id ? p.accentInk : p.ink2, fontSize: 14 }}>{option.name}</Text>
-                    </Pressable>
-                  ))}
-                </View>
-                <LabeledInput label={t('API key')} style={[typeScale.settingsRow, { color: p.ink, borderWidth: 1, borderColor: p.line, borderRadius: 10, paddingHorizontal: 12, height: 40, marginBottom: 8 }]} value={draft.key} onChangeText={v => setDraft(d => ({ ...d, key: v }))} placeholder={t('API key')} placeholderTextColor={p.ink3} autoCapitalize="none" autoCorrect={false} secureTextEntry />
-                <View style={{ flexDirection: 'row', gap: 12, justifyContent: 'flex-end' }}>
-                  <Pressable onPress={() => setAdding(false)}><Text style={{ color: p.ink2 }}>{t('Cancel')}</Text></Pressable>
-                  <Pressable disabled={draft.provider === ''} onPress={addKnown}><Text style={{ color: draft.provider === '' ? p.ink3 : p.accent, fontWeight: '600' }}>{t('Add')}</Text></Pressable>
-                </View>
-              </View>
+              <Fragment key="known">
+                <ChoiceRow label={t('Provider')} value={draft.provider === '' ? undefined : draft.provider} onPick={provider => setDraft(d => ({ ...d, provider }))}
+                  options={(view?.addable ?? []).map(option => ({ id: option.id, label: option.name }))} />
+                <InputRow label={t('API key')} value={draft.key} onChangeText={v => setDraft(d => ({ ...d, key: v }))} autoCapitalize="none" autoCorrect={false} secureTextEntry />
+                <ButtonRow>
+                  <Button label={t('Cancel')} onPress={() => setAdding(false)} />
+                  <Button variant="primary" label={t('Add')} disabled={draft.provider === ''} onPress={addKnown} />
+                </ButtonRow>
+              </Fragment>
             ) : (
-              <View style={{ paddingHorizontal: 16, paddingBottom: 12 }}>
-                <LabeledInput label={t('Provider name')} style={[typeScale.settingsRow, { color: p.ink, borderWidth: 1, borderColor: p.line, borderRadius: 10, paddingHorizontal: 12, height: 40, marginBottom: 6 }]} value={draft.name} onChangeText={v => setDraft(d => ({ ...d, name: v }))} placeholder={t('Provider name')} placeholderTextColor={p.ink3} autoCapitalize="none" />
-                <LabeledInput label={t('API base URL')} style={[typeScale.settingsRow, { color: p.ink, borderWidth: 1, borderColor: p.line, borderRadius: 10, paddingHorizontal: 12, height: 40, marginBottom: 6 }]} value={draft.baseURL} onChangeText={v => setDraft(d => ({ ...d, baseURL: v }))} placeholder={t('API base URL')} placeholderTextColor={p.ink3} autoCapitalize="none" autoCorrect={false} />
-                <LabeledInput label={t('Provider id')} style={[typeScale.settingsRow, { color: p.ink, borderWidth: 1, borderColor: p.line, borderRadius: 10, paddingHorizontal: 12, height: 40, marginBottom: 6 }]} value={draft.provider} onChangeText={v => setDraft(d => ({ ...d, provider: v }))} placeholder={t('Provider id')} placeholderTextColor={p.ink3} autoCapitalize="none" />
-                <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8, alignItems: 'center', marginBottom: 6 }}>
-                  <TextInput style={[typeScale.settingsRow, { color: p.ink, flex: 1, minWidth: 160, borderWidth: 1, borderColor: p.line, borderRadius: 10, paddingHorizontal: 12, minHeight: 40, paddingVertical: 6 }]} value={draft.key} onChangeText={v => setDraft(d => ({ ...d, key: v }))} placeholder={t('API key')} placeholderTextColor={p.ink3} autoCapitalize="none" autoCorrect={false} secureTextEntry />
-                  <Pressable accessibilityRole="button" disabled={draft.baseURL.trim() === ''} onPress={discover} style={[styles.smallBtn, { backgroundColor: p.hover, opacity: draft.baseURL.trim() === '' ? 0.4 : 1 }]}>
-                    <Text style={{ color: p.ink, fontSize: 14 }}>{t('Find models')}</Text>
-                  </Pressable>
-                </View>
-                {found !== null ? (
-                  <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginBottom: 6 }}>
-                    {found.map(model => (
-                      <Pressable key={model.id} onPress={() => setPicked(list => list.includes(model.id) ? list.filter(i => i !== model.id) : [...list, model.id])}
-                        style={[styles.smallBtn, { backgroundColor: picked.includes(model.id) ? p.accent : p.hover }]}>
-                        <Text style={{ color: picked.includes(model.id) ? p.accentInk : p.ink2, fontSize: 14 }}>{model.name ?? model.id}</Text>
-                      </Pressable>
-                    ))}
-                  </View>
+              <Fragment key="custom">
+                <InputRow label={t('Provider name')} value={draft.name} onChangeText={v => setDraft(d => ({ ...d, name: v }))} autoCapitalize="none" />
+                <InputRow label={t('API base URL')} value={draft.baseURL} onChangeText={v => setDraft(d => ({ ...d, baseURL: v }))} placeholder="https://" autoCapitalize="none" autoCorrect={false} keyboardType="url" />
+                {(view?.protocols ?? []).length > 1 ? (
+                  <ChoiceRow label={t('Protocol')} value={draft.api || view!.protocols![0]} options={view!.protocols!.map(id => ({ id, label: id }))} onPick={api => { setDraft(d => ({ ...d, api })); setFound(null); setPicked([]) }} />
                 ) : null}
-                <LabeledInput label={t('Or type model ids, comma separated')} style={[typeScale.settingsRow, { color: p.ink, borderWidth: 1, borderColor: p.line, borderRadius: 10, paddingHorizontal: 12, height: 40, marginBottom: 8 }]} value={draft.typed} onChangeText={v => setDraft(d => ({ ...d, typed: v }))} placeholder={t('Or type model ids, comma separated')} placeholderTextColor={p.ink3} autoCapitalize="none" />
-                <View style={{ flexDirection: 'row', gap: 12, justifyContent: 'flex-end' }}>
-                  <Pressable onPress={() => setAdding(false)}><Text style={{ color: p.ink2 }}>{t('Cancel')}</Text></Pressable>
-                  <Pressable disabled={!ready} onPress={addCustom}><Text style={{ color: !ready ? p.ink3 : p.accent, fontWeight: '600' }}>{t('Add')}</Text></Pressable>
-                </View>
-              </View>
+                <InputRow label={t('Provider id')} value={draft.provider} onChangeText={v => setDraft(d => ({ ...d, provider: v }))} autoCapitalize="none" autoCorrect={false} />
+                <InputRow label={t('API key')} value={draft.key} onChangeText={v => setDraft(d => ({ ...d, key: v }))} autoCapitalize="none" autoCorrect={false} secureTextEntry
+                  end={<Button label={t('Find models')} disabled={draft.baseURL.trim() === ''} onPress={discover} />} />
+                {(found ?? []).map(model => {
+                  const on = picked.includes(model.id)
+                  return (
+                    <Press key={model.id} accessibilityRole="checkbox" accessibilityState={{ checked: on }} onPress={() => setPicked(list => on ? list.filter(i => i !== model.id) : [...list, model.id])} style={styles.row}>
+                      <Text style={[typeScale.settingsRow, { color: p.ink, flex: 1 }]} numberOfLines={1}>{model.name ?? model.id}</Text>
+                      {on ? <CheckIcon size={20} color={p.accent} /> : null}
+                    </Press>
+                  )
+                })}
+                <InputRow label={t('Or type model ids, comma separated')} value={draft.typed} onChangeText={v => setDraft(d => ({ ...d, typed: v }))} autoCapitalize="none" autoCorrect={false} />
+                <ButtonRow>
+                  <Button label={t('Cancel')} onPress={() => setAdding(false)} />
+                  <Button variant="primary" label={t('Add')} disabled={!ready} onPress={addCustom} />
+                </ButtonRow>
+              </Fragment>
             )}
           </Section>
         ) : (
-          <View style={{ paddingHorizontal: 18, marginTop: 14 }}>
-            <Pressable accessibilityRole="button" onPress={() => setAdding(true)} style={({ pressed }) => [styles.cta, { backgroundColor: p.hover, opacity: pressed ? 0.85 : 1 }]}>
-              <Text style={[typeScale.settingsRow, { color: p.ink }]}>{t('Add a provider')}</Text>
-            </Pressable>
-          </View>
+          <Section><Row action label={t('Add a provider')} onPress={() => setAdding(true)} /></Section>
         )}
         </Fragment>
         )}
-      </ScrollView>
-    </Screen>
+      </PageScroll>
+    </Page>
   )
 }
 
@@ -348,10 +266,10 @@ export function Connectors({ navigation, route }: any) {
   }
 
   return (
-    <Screen><Back title={t('Connectors')} onBack={() => navigation.goBack()} />
-      <ScrollView contentContainerStyle={{ paddingBottom: 40 }} keyboardShouldPersistTaps="handled">
-        {error ? <Text style={[typeScale.small, { color: p.danger, margin: 18 }]}>{error}</Text> : null}
-        <Section label={t('Connectors')}>
+    <Page><TopBar title={t('Connectors')} onBack={() => navigation.goBack()} />
+      <PageScroll>
+        <ErrorNote text={error} />
+        <Section>
           {connectors.map(item => {
             const on = item.state !== 'off' && item.state !== 'needs-client'
             const allowlistBlocked = isAllowlistBlocked(item)
@@ -362,7 +280,7 @@ export function Connectors({ navigation, route }: any) {
             const draft = clientDrafts[item.id] ?? { id: '', secret: '' }
             const setDraft = (patch: Partial<{ id: string; secret: string }>) =>
               setClientDrafts(prev => ({ ...prev, [item.id]: { ...(prev[item.id] ?? { id: '', secret: '' }), ...patch } }))
-            const disconnectLabel = item.custom !== undefined ? t('Remove') : t('Disconnect')
+            const disconnect = <Button label={item.custom !== undefined ? t('Remove') : t('Disconnect')} disabled={disabled} onPress={() => void run(item.id, call('connector-disconnect', { id: item.id }))} />
             return (
               <View key={item.id} style={item.id === focusId ? { backgroundColor: p.hover } : undefined}>
                 <View style={styles.row}>
@@ -371,150 +289,87 @@ export function Connectors({ navigation, route }: any) {
                     <Text style={[typeScale.small, { color: item.state === 'error' ? p.danger : p.ink3, marginTop: 2 }]}>{connectorStatus(item)}</Text>
                   </View>
                   {hasPending || showingForm ? null
-                    : allowlistBlocked ? (
-                      item.state === 'needs-sign-in' ? (
-                        <Pressable disabled={disabled} onPress={() => void run(item.id, call('connector-disconnect', { id: item.id }))}>
-                          <Text style={{ color: p.ink2 }}>{disconnectLabel}</Text>
-                        </Pressable>
-                      ) : null
-                    ) : item.state === 'needs-sign-in' ? (
-                      <View style={{ flexDirection: 'row', gap: 12, alignItems: 'center' }}>
-                        <Pressable disabled={disabled} onPress={() => connect(item)}>
-                          <Text style={{ color: p.accent }}>{t('Sign in again')}</Text>
-                        </Pressable>
-                        <Pressable disabled={disabled} onPress={() => void run(item.id, call('connector-disconnect', { id: item.id }))}>
-                          <Text style={{ color: p.ink2 }}>{disconnectLabel}</Text>
-                        </Pressable>
-                      </View>
-                    ) : item.state === 'error' ? (
-                      <View style={{ flexDirection: 'row', gap: 12, alignItems: 'center' }}>
-                        <Pressable disabled={disabled} onPress={() => void run(item.id, call('connector-retry', { id: item.id }))}>
-                          <Text style={{ color: p.accent }}>{t('Try again')}</Text>
-                        </Pressable>
-                        <Pressable disabled={disabled} onPress={() => void run(item.id, call('connector-disconnect', { id: item.id }))}>
-                          <Text style={{ color: p.ink2 }}>{disconnectLabel}</Text>
-                        </Pressable>
-                      </View>
-                    ) : on ? (
-                      <Pressable disabled={disabled} onPress={() => void run(item.id, call('connector-disconnect', { id: item.id }))}>
-                        <Text style={{ color: p.ink2 }}>{disconnectLabel}</Text>
-                      </Pressable>
-                    ) : (
-                      <View style={{ flexDirection: 'row', gap: 12, alignItems: 'center' }}>
-                        {item.auth?.kind === 'oauth' && item.auth.token === true && item.auth.client?.id ? (
-                          <Pressable disabled={disabled} onPress={() => { setToken(''); setForm({ id: item.id, mode: 'token' }) }}>
-                            <Text style={[typeScale.small, { color: p.accent }]}>{t('Use a token instead')}</Text>
-                          </Pressable>
-                        ) : null}
-                        <Pressable disabled={disabled} onPress={() => connect(item)}>
-                          <Text style={{ color: p.accent, fontWeight: '600' }}>{disabled ? t('Connecting…') : t('Connect')}</Text>
-                        </Pressable>
-                      </View>
-                    )}
+                    : allowlistBlocked ? (item.state === 'needs-sign-in' ? disconnect : null)
+                    : item.state === 'needs-sign-in' || item.state === 'error' ? null
+                    : on ? disconnect
+                    : <Button label={disabled ? t('Connecting…') : t('Connect')} busy={disabled} onPress={() => connect(item)} />}
                 </View>
+                {!hasPending && !showingForm && !allowlistBlocked && (item.state === 'needs-sign-in' || item.state === 'error') ? (
+                  <ButtonRow>
+                    {disconnect}
+                    {item.state === 'needs-sign-in'
+                      ? <Button variant="primary" label={t('Sign in again')} busy={disabled} onPress={() => connect(item)} />
+                      : <Button variant="primary" label={t('Try again')} busy={disabled} onPress={() => void run(item.id, call('connector-retry', { id: item.id }))} />}
+                  </ButtonRow>
+                )
+                  : !hasPending && !showingForm && !on && item.auth?.kind === 'oauth' && item.auth.token === true && item.auth.client?.id ? (
+                    <ButtonRow><Button label={t('Use a token instead')} disabled={disabled} onPress={() => { setToken(''); setForm({ id: item.id, mode: 'token' }) }} /></ButtonRow>
+                  ) : null}
 
                 {pending?.kind === 'browser' ? (
-                  <View style={{ borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: p.line, paddingHorizontal: 16, paddingVertical: 10, gap: 8 }}>
-                    <Text style={[typeScale.small, { color: p.ink2 }]}>{t('Finish signing in in your browser.')}</Text>
-                    <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 12, alignItems: 'center' }}>
-                      {pending.url ? (
-                        <Pressable onPress={() => void Linking.openURL(pending.url!)}>
-                          <Text style={[typeScale.small, { color: p.accent }]}>{t('Open again')}</Text>
-                        </Pressable>
-                      ) : null}
-                      <Pressable onPress={() => { setPastingId(pastingId === item.id ? null : item.id); setCallbackInput('') }}>
-                        <Text style={[typeScale.small, { color: p.accent }]}>{t('Did not come back here?')}</Text>
-                      </Pressable>
-                      <Pressable disabled={disabled} onPress={() => void run(item.id, call('connector-cancel', { id: item.id }), () => setPastingId(null))}>
-                        <Text style={[typeScale.small, { color: p.ink2 }]}>{t('Cancel')}</Text>
-                      </Pressable>
-                    </View>
+                  <View>
+                    <Text style={[typeScale.small, styles.say, { color: p.ink2 }]}>{t('Finish signing in in your browser.')}</Text>
                     {pastingId === item.id ? (
-                      <View style={{ gap: 8 }}>
-                        <TextInput style={[typeScale.settingsRow, styles.field, { color: p.ink, borderColor: p.line }]} value={callbackInput} onChangeText={setCallbackInput}
-                          placeholder={t('Paste the address you land on')} placeholderTextColor={p.ink3} autoCapitalize="none" autoCorrect={false} />
-                        <View style={{ flexDirection: 'row', justifyContent: 'flex-end' }}>
-                          <Pressable disabled={disabled || callbackInput.trim() === ''} onPress={() => { const next = callbackInput.trim(); void run(item.id, call('connector-sign-in-code', { id: item.id, input: next }), () => { setCallbackInput(''); setPastingId(null) }) }}>
-                            <Text style={{ color: callbackInput.trim() === '' ? p.ink3 : p.accent, fontWeight: '600' }}>{t('Finish sign-in')}</Text>
-                          </Pressable>
-                        </View>
-                      </View>
+                      <InputRow value={callbackInput} onChangeText={setCallbackInput} placeholder={t('Paste the address you land on')} autoCapitalize="none" autoCorrect={false} />
                     ) : null}
+                    <ButtonRow>
+                      <Button label={t('Cancel')} disabled={disabled} onPress={() => void run(item.id, call('connector-cancel', { id: item.id }), () => setPastingId(null))} />
+                      {pastingId === item.id && pending.url ? <Button label={t('Open again')} onPress={() => void Linking.openURL(pending.url!)} /> : null}
+                      {pastingId === item.id ? (
+                        <Button variant="primary" label={t('Finish sign-in')} disabled={disabled || callbackInput.trim() === ''} onPress={() => { const next = callbackInput.trim(); void run(item.id, call('connector-sign-in-code', { id: item.id, input: next }), () => { setCallbackInput(''); setPastingId(null) }) }} />
+                      ) : (
+                        <>
+                          <Button label={t('Did not come back here?')} onPress={() => { setPastingId(item.id); setCallbackInput('') }} />
+                          {pending.url ? <Button variant="primary" label={t('Open again')} onPress={() => void Linking.openURL(pending.url!)} /> : null}
+                        </>
+                      )}
+                    </ButtonRow>
                   </View>
                 ) : null}
 
                 {pending?.kind === 'device' ? (
-                  <View style={{ borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: p.line, paddingHorizontal: 16, paddingVertical: 10, gap: 8 }}>
-                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
-                      <Text selectable style={[typeScale.settingsRow, { color: p.ink, fontFamily: 'monospace', fontWeight: '600' }]}>{pending.userCode}</Text>
-                      {pending.userCode ? (
-                        <Pressable onPress={() => void Clipboard.setStringAsync(pending.userCode!).then(() => setCopiedCode(pending.userCode!))}
-                          style={[styles.smallBtn, { backgroundColor: p.hover }]}>
-                          <Text style={[typeScale.small, { color: p.ink }]}>{t('Copy')}</Text>
-                        </Pressable>
-                      ) : null}
-                      {copiedCode !== null && copiedCode === pending.userCode ? <Text style={[typeScale.small, { color: p.accent }]}>{t('Copied to clipboard')}</Text> : null}
+                  <View>
+                    <View style={[styles.row, { paddingVertical: 0 }]}>
+                      <Text selectable style={[typeScale.pageTitle, { color: p.ink, fontFamily: MONO, flex: 1 }]}>{pending.userCode}</Text>
+                      {pending.userCode ? <Button label={copiedCode === pending.userCode ? t('Copied') : t('Copy')} onPress={() => void Clipboard.setStringAsync(pending.userCode!).then(() => setCopiedCode(pending.userCode!))} /> : null}
                     </View>
                     {pending.verificationUri ? (
-                      <Text style={[typeScale.small, { color: p.ink2 }]}>{t('Paste the code on {host} and authorize.', { host: pending.verificationUri.replace(/^https?:\/\//, '') })}</Text>
+                      <Text style={[typeScale.small, styles.say, { color: p.ink2 }]}>{t('Paste the code on {host} and authorize.', { host: pending.verificationUri.replace(/^https?:\/\//, '') })}</Text>
                     ) : null}
-                    <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 12, alignItems: 'center' }}>
-                      {pending.verificationUri ? (
-                        <Pressable onPress={() => void Linking.openURL(pending.verificationUri!)}>
-                          <Text style={[typeScale.small, { color: p.accent }]}>{t('Open again')}</Text>
-                        </Pressable>
-                      ) : null}
-                      {item.auth?.token === true ? (
-                        <Pressable disabled={disabled} onPress={() => void run(item.id, call('connector-cancel', { id: item.id }), () => { setToken(''); setForm({ id: item.id, mode: 'token' }) })}>
-                          <Text style={[typeScale.small, { color: p.accent }]}>{t('Use a token instead')}</Text>
-                        </Pressable>
-                      ) : null}
-                      <Pressable disabled={disabled} onPress={() => void run(item.id, call('connector-cancel', { id: item.id }))}>
-                        <Text style={[typeScale.small, { color: p.ink2 }]}>{t('Cancel')}</Text>
-                      </Pressable>
-                    </View>
+                    <ButtonRow>
+                      <Button label={t('Cancel')} disabled={disabled} onPress={() => void run(item.id, call('connector-cancel', { id: item.id }))} />
+                      {item.auth?.token === true ? <Button label={t('Use a token instead')} disabled={disabled} onPress={() => void run(item.id, call('connector-cancel', { id: item.id }), () => { setToken(''); setForm({ id: item.id, mode: 'token' }) })} /> : null}
+                      {pending.verificationUri ? <Button variant="primary" label={t('Open again')} onPress={() => void Linking.openURL(pending.verificationUri!)} /> : null}
+                    </ButtonRow>
                   </View>
                 ) : null}
 
                 {item.state === 'needs-client' && !hasPending ? (
-                  <View style={{ borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: p.line, paddingHorizontal: 16, paddingVertical: 10, gap: 8 }}>
-                    <LabeledInput label={t('Client ID')} style={[typeScale.settingsRow, styles.field, { color: p.ink, borderColor: p.line }]} value={draft.id} onChangeText={v => setDraft({ id: v })} placeholder={t('Client ID')} placeholderTextColor={p.ink3} autoCapitalize="none" autoCorrect={false} />
-                    <LabeledInput label={t('Client secret')} style={[typeScale.settingsRow, styles.field, { color: p.ink, borderColor: p.line }]} value={draft.secret} onChangeText={v => setDraft({ secret: v })} placeholder={t('Optional')} placeholderTextColor={p.ink3} autoCapitalize="none" autoCorrect={false} secureTextEntry />
-                    <View style={{ flexDirection: 'row', gap: 14, alignItems: 'center', justifyContent: 'flex-end' }}>
-                      <Pressable disabled={disabled} onPress={() => void run(item.id, call('connector-cancel', { id: item.id }))}>
-                        <Text style={{ color: p.ink2 }}>{t('Cancel')}</Text>
-                      </Pressable>
-                      <Pressable disabled={disabled || draft.id.trim() === ''} onPress={() => void run(item.id, call('connector-client', { id: item.id, clientId: draft.id.trim(), clientSecret: draft.secret.trim() || undefined }), view => openPending(pendingFromView(view, item.id)))}>
-                        <Text style={{ color: draft.id.trim() === '' ? p.ink3 : p.accent, fontWeight: '600' }}>{t('Continue')}</Text>
-                      </Pressable>
-                    </View>
+                  <View>
+                    <InputRow label={t('Client ID')} value={draft.id} onChangeText={v => setDraft({ id: v })} autoCapitalize="none" autoCorrect={false} />
+                    <InputRow label={t('Client secret')} value={draft.secret} onChangeText={v => setDraft({ secret: v })} placeholder={t('Optional')} autoCapitalize="none" autoCorrect={false} secureTextEntry />
+                    <ButtonRow>
+                      <Button label={t('Cancel')} disabled={disabled} onPress={() => void run(item.id, call('connector-cancel', { id: item.id }))} />
+                      <Button variant="primary" label={t('Continue')} disabled={disabled || draft.id.trim() === ''} onPress={() => void run(item.id, call('connector-client', { id: item.id, clientId: draft.id.trim(), clientSecret: draft.secret.trim() || undefined }), view => openPending(pendingFromView(view, item.id)))} />
+                    </ButtonRow>
                   </View>
                 ) : null}
 
                 {showingForm ? (
-                  <View style={{ borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: p.line, paddingHorizontal: 16, paddingVertical: 10, gap: 8 }}>
-                    <LabeledInput
-                      label={form.mode === 'key' ? t('{name} key', { name: item.name }) : t('{name} token', { name: item.name })}
-                      style={[typeScale.settingsRow, styles.field, { color: p.ink, borderColor: p.line }]}
-                      value={token} onChangeText={setToken}
-                      placeholder={form.mode === 'key' ? t('{name} key', { name: item.name }) : t('{name} token', { name: item.name })}
-                      placeholderTextColor={p.ink3} autoCapitalize="none" autoCorrect={false} secureTextEntry />
-                    {item.id === 'github' ? (
-                      <Text style={[typeScale.small, { color: p.accent }]} onPress={() => void Linking.openURL(TOKEN_URLS.github)}>{t('Create a token on GitHub')}</Text>
-                    ) : item.auth?.keyUrl ? (
-                      <Text style={[typeScale.small, { color: p.accent }]} onPress={() => void Linking.openURL(item.auth!.keyUrl!)}>{t('Get a key')}</Text>
-                    ) : null}
-                    <View style={{ flexDirection: 'row', gap: 14, alignItems: 'center', justifyContent: 'flex-end' }}>
-                      <Pressable onPress={() => { setForm(null); setToken('') }}><Text style={{ color: p.ink2 }}>{t('Cancel')}</Text></Pressable>
-                      <Pressable disabled={disabled || token.trim() === ''} onPress={() => {
+                  <View>
+                    <InputRow label={form.mode === 'key' ? t('{name} key', { name: item.name }) : t('{name} token', { name: item.name })}
+                      value={token} onChangeText={setToken} autoCapitalize="none" autoCorrect={false} secureTextEntry />
+                    <ButtonRow>
+                      {item.id === 'github' ? <Button label={t('Create a token on GitHub')} onPress={() => void Linking.openURL(TOKEN_URLS.github)} />
+                        : item.auth?.keyUrl ? <Button label={t('Get a key')} onPress={() => void Linking.openURL(item.auth!.keyUrl!)} /> : null}
+                      <Button label={t('Cancel')} onPress={() => { setForm(null); setToken('') }} />
+                      <Button variant="primary" label={t('Connect')} busy={disabled} disabled={token.trim() === ''} onPress={() => {
                         const next = token.trim()
                         setToken('')
                         const body = form.mode === 'key' ? { id: item.id, key: next } : { id: item.id, token: next }
                         void run(item.id, call('connector-connect', body), () => setForm(null))
-                      }}>
-                        <Text style={{ color: token.trim() === '' ? p.ink3 : p.accent, fontWeight: '600' }}>{disabled ? t('Connecting…') : t('Connect')}</Text>
-                      </Pressable>
-                    </View>
+                      }} />
+                    </ButtonRow>
                   </View>
                 ) : null}
               </View>
@@ -522,8 +377,8 @@ export function Connectors({ navigation, route }: any) {
           })}
           {connectors.length === 0 ? <Row label={t('No connectors')} /> : null}
         </Section>
-      </ScrollView>
-    </Screen>
+      </PageScroll>
+    </Page>
   )
 }
 
@@ -563,10 +418,10 @@ export function Capabilities({ navigation }: any) {
     call(endpoint, payload).catch((f: { code?: string; message?: string }) => { if (f?.code !== 'unlock/canceled') setError(f?.message ?? String(f)) })
   const mapText = (map?: Record<string, string>) => (map && Object.keys(map).length > 0 ? JSON.stringify(map, null, 2) : '')
   return (
-    <Screen><Back title={t('Capabilities')} onBack={() => navigation.goBack()} />
-      <ScrollView contentContainerStyle={{ paddingBottom: 40 }}>
-        {error ? <Text style={[typeScale.small, { color: p.danger, margin: 18 }]}>{error}</Text> : null}
-        <Section label={t('Capabilities')}>
+    <Page><TopBar title={t('Capabilities')} onBack={() => navigation.goBack()} />
+      <PageScroll>
+        <ErrorNote text={error} />
+        <Section>
           {items.map(item => {
             const status = capabilityStatusFor(statuses, item.name, { bots: team?.bots, item })
             const approvable = unapprovedCapabilitiesFor(items, statuses, item, team?.bots)
@@ -583,92 +438,74 @@ export function Capabilities({ navigation }: any) {
             }
             return (
               <View key={item.name}>
-                <Pressable accessibilityRole="button" onPress={() => setOpen(open === item.name ? null : item.name)} style={styles.row}>
+                <Disclosure open={open === item.name} onPress={() => setOpen(open === item.name ? null : item.name)}>
                   <View style={{ flex: 1 }}>
                     <Text style={[typeScale.settingsRow, { color: p.ink }]}>{item.name}</Text>
                     {item.description ? <Text style={[typeScale.small, { color: p.ink3, marginTop: 2 }]} numberOfLines={2}>{item.description}</Text> : null}
                     <Text style={[typeScale.small, { color: status?.state === 'needs-approval' ? p.accent : status?.state === 'error' ? p.danger : p.ink3, marginTop: 2 }]}>{[detail(item), text].filter(Boolean).join(' · ')}</Text>
                   </View>
-                  <ChevronRightIcon size={16} color={p.ink3} />
-                </Pressable>
+                </Disclosure>
                 {open === item.name ? (
-                  <View style={{ borderTopWidth: 1, borderTopColor: p.line, paddingHorizontal: 16, paddingVertical: 10 }}>
-                    <ScrollView style={{ maxHeight: 180 }}><Text selectable style={[typeScale.small, { color: p.ink2 }]}>{item.content ?? item.description ?? ''}</Text></ScrollView>
-                    <View style={{ flexDirection: 'row', gap: 14, marginTop: 10, justifyContent: 'flex-end' }}>
-                      <Pressable onPress={() => setEditing({ name: item.name, kind: item.kind ?? 'mcp', description: item.description ?? '', transport: item.transport ?? 'stdio', command: item.command ?? '', argsText: (item.args ?? []).join('\n'), envText: mapText(item.env), url: item.url ?? '', headersText: mapText(item.headers), content: item.content ?? '', items: item.items ?? [], originalName: item.name })}><Text style={{ color: p.ink2 }}>{t('Edit')}</Text></Pressable>
-                      {approvable.length > 0 ? <Pressable onPress={approveAll}><Text style={{ color: p.accent, fontWeight: '600' }}>{t('Approve')}</Text></Pressable> : null}
-                      <Pressable onPress={() => confirmDanger(t('Delete {name}?', { name: item.name }), t('Delete'), () => void act('capability-delete', { name: item.name }))}><Text style={{ color: p.danger }}>{t('Delete')}</Text></Pressable>
-                    </View>
+                  <View style={[styles.unfold, { backgroundColor: p.hover }]}>
+                    <ScrollView nestedScrollEnabled style={styles.source} contentContainerStyle={{ padding: 16, paddingBottom: 4 }}><Text selectable style={[typeScale.small, { color: p.ink2 }]}>{item.content ?? item.description ?? ''}</Text></ScrollView>
+                    <ButtonRow>
+                      <Button variant="danger" label={t('Delete')} onPress={() => confirmDanger(t('Delete {name}?', { name: item.name }), t('Delete'), () => void act('capability-delete', { name: item.name }))} />
+                      <Button label={t('Edit')} onPress={() => setEditing({ name: item.name, kind: item.kind ?? 'mcp', description: item.description ?? '', transport: item.transport ?? 'stdio', command: item.command ?? '', argsText: (item.args ?? []).join('\n'), envText: mapText(item.env), url: item.url ?? '', headersText: mapText(item.headers), content: item.content ?? '', items: item.items ?? [], originalName: item.name })} />
+                      {approvable.length > 0 ? <Button variant="primary" label={t('Approve')} onPress={approveAll} /> : null}
+                    </ButtonRow>
                   </View>
                 ) : null}
               </View>
             )
           })}
-          {items.length === 0 && editing === null ? <Row label={t('Save an MCP server or skill first.')} /> : null}
+          {items.length === 0 && editing === null ? <Row label={t('Nothing saved yet')} disabled /> : null}
         </Section>
         {editing === null ? (
-          <View style={{ paddingHorizontal: 18, marginTop: 14 }}>
-            <Pressable accessibilityRole="button" onPress={() => setEditing({ name: '', kind: 'mcp', description: '', transport: 'stdio', command: '', argsText: '', envText: '', url: '', headersText: '', content: '', items: [] })} style={[styles.cta, { backgroundColor: p.hover }]}>
-              <Text style={[typeScale.settingsRow, { color: p.ink }]}>{t('Add capability')}</Text>
-            </Pressable>
-          </View>
+          <Section><Row action label={t('Add capability')} onPress={() => setEditing({ name: '', kind: 'mcp', description: '', transport: 'stdio', command: '', argsText: '', envText: '', url: '', headersText: '', content: '', items: [] })} /></Section>
         ) : (
           <Section label={editing.originalName !== undefined ? t('Edit capability') : t('Add capability')}>
-            <View style={{ paddingHorizontal: 16, paddingVertical: 10, gap: 8 }}>
-              <LabeledInput label={t('Name')} style={[typeScale.settingsRow, styles.field, { color: p.ink, borderColor: p.line }]} value={editing.name} editable={editing.originalName === undefined} onChangeText={v => setField('name', v)} placeholder={t('Name')} placeholderTextColor={p.ink3} autoCapitalize="none" />
-              <View style={[styles.segRow, { borderColor: p.line }]}>
-                {[['mcp', 'MCP'], ['skill', 'Skill'], ['pack', 'Pack']].map(([id, label]) => (
-                  <Pressable key={id} disabled={editing.originalName !== undefined} onPress={() => setField('kind', id)} style={[styles.seg, editing.kind === id ? { backgroundColor: p.accent } : null]}>
-                    <Text style={[typeScale.caption, { color: editing.kind === id ? p.accentInk : p.ink2, fontWeight: '500' }]}>{t(label)}</Text>
-                  </Pressable>
-                ))}
+            {editing.originalName === undefined ? (
+              <View style={styles.control}>
+                <Segmented value={editing.kind} onPick={id => setField('kind', id)} options={[{ id: 'mcp', label: t('MCP') }, { id: 'skill', label: t('Skill') }, { id: 'pack', label: t('Pack') }]} />
               </View>
-              <LabeledInput label={t('Description')} style={[typeScale.settingsRow, styles.field, { color: p.ink, borderColor: p.line }]} value={editing.description} onChangeText={v => setField('description', v)} placeholder={t('Description')} placeholderTextColor={p.ink3} />
-              {editing.kind === 'mcp' ? (
-                <>
-                  <View style={[styles.segRow, { borderColor: p.line }]}>
-                    {[['stdio', 'Local command'], ['streamable-http', 'HTTP server']].map(([id, label]) => (
-                      <Pressable key={id} onPress={() => setField('transport', id)} style={[styles.seg, editing.transport === id ? { backgroundColor: p.accent } : null]}>
-                        <Text style={[typeScale.caption, { color: editing.transport === id ? p.accentInk : p.ink2, fontWeight: '500' }]}>{t(label)}</Text>
-                      </Pressable>
-                    ))}
-                  </View>
-                  {editing.transport === 'stdio' ? (
-                    <>
-                      <LabeledInput label={t('Command')} style={[typeScale.settingsRow, styles.field, { color: p.ink, borderColor: p.line }]} value={editing.command} onChangeText={v => setField('command', v)} placeholder={t('Command')} placeholderTextColor={p.ink3} autoCapitalize="none" />
-                      <LabeledInput label={t('Arguments (one per line)')} style={[typeScale.small, styles.field, styles.multi, { color: p.ink, borderColor: p.line }]} value={editing.argsText} onChangeText={v => setField('argsText', v)} placeholder={t('Arguments (one per line)')} placeholderTextColor={p.ink3} multiline />
-                      <LabeledInput label={t('Environment')} style={[typeScale.small, styles.field, styles.multi, { color: p.ink, borderColor: p.line }]} value={editing.envText} onChangeText={v => setField('envText', v)} placeholder='{"API_KEY": "$DSH_SECRET_MY_KEY"}' placeholderTextColor={p.ink3} multiline autoCapitalize="none" />
-                    </>
-                  ) : (
-                    <>
-                      <LabeledInput label={t('URL')} style={[typeScale.settingsRow, styles.field, { color: p.ink, borderColor: p.line }]} value={editing.url} onChangeText={v => setField('url', v)} placeholder={t('URL')} placeholderTextColor={p.ink3} autoCapitalize="none" autoCorrect={false} />
-                      <LabeledInput label={t('Headers')} style={[typeScale.small, styles.field, styles.multi, { color: p.ink, borderColor: p.line }]} value={editing.headersText} onChangeText={v => setField('headersText', v)} placeholder='{"API_KEY": "$DSH_SECRET_MY_KEY"}' placeholderTextColor={p.ink3} multiline autoCapitalize="none" />
-                    </>
-                  )}
-                </>
-              ) : editing.kind === 'skill' ? (
-                <LabeledInput label={t('Skill instructions')} style={[typeScale.small, styles.field, styles.multi, { color: p.ink, borderColor: p.line }]} value={editing.content} onChangeText={v => setField('content', v)} placeholder={t('Skill instructions')} placeholderTextColor={p.ink3} multiline />
-              ) : (
-                library.length === 0 ? <Text style={[typeScale.small, { color: p.ink3 }]}>{t('Save an MCP server or skill first.')}</Text> : (
-                  <View style={{ gap: 6 }}>
-                    {library.map(name => (
-                      <Pressable key={name} onPress={() => setField('items', editing.items.includes(name) ? editing.items.filter(i => i !== name) : [...editing.items, name])} style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-                        <Text style={{ color: editing.items.includes(name) ? p.accent : p.ink3 }}>{editing.items.includes(name) ? '✓' : '○'}</Text>
-                        <Text style={[typeScale.settingsRow, { color: p.ink }]}>{name}</Text>
-                      </Pressable>
-                    ))}
-                  </View>
-                )
-              )}
-              <View style={{ flexDirection: 'row', gap: 14, justifyContent: 'flex-end', marginTop: 4 }}>
-                <Pressable onPress={() => setEditing(null)}><Text style={{ color: p.ink2 }}>{t('Cancel')}</Text></Pressable>
-                <Pressable disabled={editing.name.trim() === ''} onPress={saveCapability}><Text style={{ color: editing.name.trim() === '' ? p.ink3 : p.accent, fontWeight: '600' }}>{editing.originalName !== undefined ? t('Save changes') : t('Add capability')}</Text></Pressable>
+            ) : null}
+            <InputRow label={t('Name')} value={editing.name} disabled={editing.originalName !== undefined} onChangeText={v => setField('name', v)} autoCapitalize="none" />
+            <InputRow label={t('Description')} value={editing.description} onChangeText={v => setField('description', v)} />
+            {editing.kind === 'mcp' ? (
+              <View style={styles.control}>
+                <Segmented value={editing.transport} onPick={id => setField('transport', id)} options={[{ id: 'stdio', label: t('Local command') }, { id: 'streamable-http', label: t('HTTP server') }]} />
               </View>
-            </View>
+            ) : null}
+            {editing.kind === 'mcp' && editing.transport === 'stdio' ? (
+              <>
+                <InputRow label={t('Command')} value={editing.command} onChangeText={v => setField('command', v)} autoCapitalize="none" autoCorrect={false} style={styles.code} />
+                <InputRow label={t('Arguments (one per line)')} value={editing.argsText} onChangeText={v => setField('argsText', v)} multiline autoCapitalize="none" autoCorrect={false} style={styles.code} />
+                <InputRow label={t('Environment')} value={editing.envText} onChangeText={v => setField('envText', v)} placeholder='{"API_KEY": "$DSH_SECRET_MY_KEY"}' multiline autoCapitalize="none" autoCorrect={false} style={styles.code} />
+              </>
+            ) : editing.kind === 'mcp' ? (
+              <>
+                <InputRow label={t('URL')} value={editing.url} onChangeText={v => setField('url', v)} autoCapitalize="none" autoCorrect={false} keyboardType="url" style={styles.code} />
+                <InputRow label={t('Headers')} value={editing.headersText} onChangeText={v => setField('headersText', v)} placeholder='{"API_KEY": "$DSH_SECRET_MY_KEY"}' multiline autoCapitalize="none" autoCorrect={false} style={styles.code} />
+              </>
+            ) : editing.kind === 'skill' ? (
+              <InputRow label={t('Skill instructions')} value={editing.content} onChangeText={v => setField('content', v)} multiline style={styles.code} />
+            ) : library.length === 0 ? <Row label={t('Save an MCP server or skill first.')} disabled /> : library.map(name => {
+              const on = editing.items.includes(name)
+              return (
+                <Press key={name} accessibilityRole="checkbox" accessibilityState={{ checked: on }} onPress={() => setField('items', on ? editing.items.filter(i => i !== name) : [...editing.items, name])} style={styles.row}>
+                  <Text style={[typeScale.settingsRow, { color: p.ink, flex: 1 }]} numberOfLines={1}>{name}</Text>
+                  {on ? <CheckIcon size={20} color={p.accent} /> : null}
+                </Press>
+              )
+            })}
+            <ButtonRow>
+              <Button label={t('Cancel')} onPress={() => setEditing(null)} />
+              <Button variant="primary" label={editing.originalName !== undefined ? t('Save changes') : t('Add capability')} disabled={editing.name.trim() === ''} onPress={saveCapability} />
+            </ButtonRow>
           </Section>
         )}
-      </ScrollView>
-    </Screen>
+      </PageScroll>
+    </Page>
   )
 }
 
@@ -683,14 +520,14 @@ export function Location({ navigation }: any) {
   useEffect(() => { if (focused) void call('folders').then(v => setWorkspace((v as { team?: string })?.team ?? '')).catch(() => {}) }, [focused, team?.revision])
   const dataPath = (team as { dataPath?: string } | null)?.dataPath
   return (
-    <Screen><Back title={t('Location')} onBack={() => navigation.goBack()} />
-      <ScrollView contentContainerStyle={{ paddingBottom: 40 }}>
-        <Section label={t('Location')}>
-          <Row label={t('Team workspace')} value={workspace} onPress={() => navigation.navigate('Folder', { current: workspace, onPick: 'team' })} />
-          {dataPath !== undefined ? <Row label={t('Data location')} value={dataPath} /> : null}
+    <Page><TopBar title={t('Location')} onBack={() => navigation.goBack()} />
+      <PageScroll>
+        <Section>
+          <Row label={t('Team workspace')} hint={workspace} onPress={() => navigation.navigate('Folder', { current: workspace, onPick: 'team' })} />
+          {dataPath !== undefined ? <Row label={t('Data location')} hint={dataPath} /> : null}
         </Section>
-      </ScrollView>
-    </Screen>
+      </PageScroll>
+    </Page>
   )
 }
 
@@ -734,42 +571,42 @@ export function Updates({ navigation }: any) {
   const loadLog = () => { if (log !== null) { setLog(null); return } void call('diagnostics-log').then(v => setLog(typeof v === 'string' ? v.split('\n') : [])).catch(() => {}) }
   const clearDiag = () => { void call('diagnostics-clear').catch(() => {}) }
   return (
-    <Screen><Back title={t('Updates & diagnostics')} onBack={() => navigation.goBack()} />
-      <ScrollView contentContainerStyle={{ paddingBottom: 40 }}>
-        <Section label={t('DS Bot')}>
-          <Row label={update?.current ? `DS Bot ${update.current}` : t('DS Bot')} value={updateText(update)} />
-          {update?.notes ? <Row label={t('What is new')} value={update.notes} /> : null}
-          {update?.available === true ? <Row label={t('Install update')} onPress={() => void call('update-install')} /> : null}
-          <Row label={busy ? t('Checking for updates…') : t('Check for updates')} onPress={busy ? undefined : check} />
+    <Page><TopBar title={t('Updates & diagnostics')} onBack={() => navigation.goBack()} />
+      <PageScroll>
+        <Section>
+          <Row label={update?.current ? `DS Bot ${update.current}` : t('DS Bot')} hint={updateText(update)} />
+          {update?.notes ? <Row label={t('What is new')} hint={update.notes} /> : null}
+          {update?.available === true ? <Row action label={t('Install update')} onPress={() => void call('update-install')} /> : null}
+          <Row action={!busy} disabled={busy} label={busy ? t('Checking for updates…') : t('Check for updates')} onPress={busy ? undefined : check} />
         </Section>
-        <Section label={t('DSH')}>
-          <Row label={dsh?.current ? `DSH ${dsh.current}` : t('DSH')} value={dshText(dsh)} />
-          {dsh?.available === true ? <Row label={t('Install DSH update')} onPress={() => void call('dsh-update-install')} /> : null}
+        <Section>
+          <Row label={dsh?.current ? `DSH ${dsh.current}` : t('DSH')} hint={dshText(dsh)} />
+          {dsh?.available === true ? <Row action label={t('Install DSH update')} onPress={() => void call('dsh-update-install')} /> : null}
         </Section>
         <Section label={t('Diagnostics')}>
           <Row label={t('Log entries')} value={diag !== null ? String(diag.total ?? diag.entries?.length ?? 0) : '—'} />
-          {diag?.entries?.length ? <Row label={t('Last entry')} value={diag.entries[diag.entries.length - 1]?.text ?? ''} /> : null}
+          {diag?.entries?.length ? <Row label={t('Last entry')} hint={diag.entries[diag.entries.length - 1]?.text ?? ''} /> : null}
           <Row label={log === null ? t('Diagnostics log') : t('Hide log')} onPress={loadLog} />
           {log !== null ? (
-            <View style={{ borderTopWidth: 1, borderTopColor: p.line, paddingHorizontal: 16, paddingVertical: 10 }}>
-              <ScrollView style={{ maxHeight: 200 }}>
-                {log.map((line, i) => <Text key={i} style={[typeScale.small, { color: p.ink2, fontFamily: 'monospace' }]}>{line}</Text>)}
+            <View style={[styles.unfold, { backgroundColor: p.hover }]}>
+              <ScrollView nestedScrollEnabled style={styles.source} contentContainerStyle={{ padding: 16, paddingBottom: 4 }}>
+                {log.map((line, i) => <Text key={i} style={[typeScale.caption, { color: p.ink2, fontFamily: MONO }]}>{line}</Text>)}
               </ScrollView>
-              <Pressable accessibilityRole="button" onPress={() => { void Clipboard.setStringAsync(log.join('\n')); setCopied(true); setTimeout(() => setCopied(false), 1500) }} style={{ marginTop: 8 }}>
-                <Text style={{ color: p.accent }}>{copied ? t('Copied') : t('Copy all')}</Text>
-              </Pressable>
+              <ButtonRow><Button label={copied ? t('Copied') : t('Copy all')} onPress={() => { void Clipboard.setStringAsync(log.join('\n')); setCopied(true); setTimeout(() => setCopied(false), 1500) }} /></ButtonRow>
             </View>
           ) : null}
-          <Row label={t('Clear diagnostics')} onPress={() => confirmDanger(t('Clear diagnostics?'), t('Clear'), clearDiag)} />
+          <Row danger label={t('Clear diagnostics')} onPress={() => confirmDanger(t('Clear diagnostics?'), t('Clear'), clearDiag)} />
         </Section>
-      </ScrollView>
-    </Screen>
+      </PageScroll>
+    </Page>
   )
 }
 
 export function About({ navigation }: any) {
+  const { p } = useTheme()
   const { call, computer } = useTeam()
   const appUpdate = useAppUpdate()
+  const anState = useMobileAnnouncements()
   // The state carries no versions; the update check knows both.
   const [versions, setVersions] = useState<{ update?: { current?: string }; current?: string; dsh?: { current?: string } | null } | null>(null)
   useEffect(() => {
@@ -781,10 +618,11 @@ export function About({ navigation }: any) {
   const appLabel = Platform.OS === 'android' && appUpdate.hasUpdate && appUpdate.release
     ? `${appVersion} → ${appUpdate.release.version}`
     : appVersion
+  const anDisabledByEnv = anState.disabledByEnv
   return (
-    <Screen><Back title={t('About')} onBack={() => navigation.goBack()} />
-      <ScrollView contentContainerStyle={{ paddingBottom: 40 }}>
-        <Section label={t('About')}>
+    <Page><TopBar title={t('About')} onBack={() => navigation.goBack()} />
+      <PageScroll>
+        <Section>
           <Row label={t('DS Bot')} value={version} />
           {dsh !== undefined ? <Row label={t('DSH')} value={dsh} /> : null}
           <Row
@@ -793,28 +631,37 @@ export function About({ navigation }: any) {
             onPress={Platform.OS === 'android' ? () => navigation.navigate('AppUpdate') : undefined}
           />
           <Row label={t('Release notes')} onPress={() => openMobileReleaseNotes({ current: appVersion })} />
+          <Row
+            label={t('Announcements')}
+            value={anState.pending.length > 0 ? String(anState.pending.length) : undefined}
+            onPress={() => openMobileAnnouncements()}
+          />
+          <SwitchRow
+            label={t('Official notices')}
+            hint={anDisabledByEnv ? t('Turned off by {env}.', { env: anDisabledByEnv }) : undefined}
+            on={anState.effectiveEnabled}
+            disabled={Boolean(anDisabledByEnv)}
+            onChange={next => { void setMobileAnnouncementsEnabled(next) }}
+          />
           <Row label={t('Computer')} value={computer?.name ?? '—'} />
         </Section>
         <Section label={t('Licenses')}>
           <Row label={t('DS Bot')} hint={t('Apache License 2.0')} onPress={() => void Linking.openURL('https://github.com/Fei-Craft/DS-Bot/blob/main/LICENSE')} />
           <Row label={t('Repository')} hint="github.com/Fei-Craft/DS-Bot" onPress={() => void Linking.openURL('https://github.com/Fei-Craft/DS-Bot')} />
         </Section>
-      </ScrollView>
+      </PageScroll>
       <ReleaseNotesModal host="manual" />
-    </Screen>
+      <AnnouncementModal host="manual" />
+    </Page>
   )
 }
 
 const styles = StyleSheet.create({
-  backRow: { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 10, paddingVertical: 8 },
-  backBtn: { width: 44, height: 44, alignItems: 'center', justifyContent: 'center' },
-  card: { marginHorizontal: 14, borderRadius: radius.card, borderWidth: StyleSheet.hairlineWidth, overflow: 'hidden', ...shadow(1) },
-  divider: { height: StyleSheet.hairlineWidth, marginLeft: 16 },
-  row: { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 16, paddingVertical: 10, minHeight: 50, gap: 10 },
-  smallBtn: { borderRadius: 10, paddingHorizontal: 12, minHeight: 36, paddingVertical: 6, alignItems: 'center', justifyContent: 'center' },
-  segRow: { flexDirection: 'row', borderWidth: 1, borderRadius: radius.pill, overflow: 'hidden' },
-  seg: { flex: 1, minHeight: 38, paddingVertical: 6, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 8 },
-  cta: { minHeight: 48, borderRadius: radius.pill, paddingHorizontal: 16, alignItems: 'center', justifyContent: 'center' },
-  field: { borderWidth: 1, borderRadius: 10, paddingHorizontal: 12, minHeight: 40, paddingVertical: 6 },
-  multi: { minHeight: 80, paddingVertical: 10, textAlignVertical: 'top', fontFamily: 'monospace' },
+  row: { flexDirection: 'row', alignItems: 'center', gap: 12, minHeight: 60, paddingHorizontal: 16, paddingVertical: 10 },
+  // What a row opens in place sits one tone down from the card.
+  unfold: { overflow: 'hidden' },
+  control: { paddingHorizontal: 16, paddingVertical: 12 },
+  say: { paddingHorizontal: 16, paddingTop: 2 },
+  source: { maxHeight: 220 },
+  code: { fontFamily: MONO, fontSize: 14 },
 })

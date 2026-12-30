@@ -6,7 +6,9 @@ import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
 import { Context } from '@deepseek-ai/cordis'
 import { createToolResultMessage, LlmError, ToolCallId } from '@deepseek-ai/dsh-llm'
-import { Session } from '@deepseek-ai/dsh-session'
+import { createTestSession } from './test-session.js'
+import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
+import { MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
 import SystemPrompt, { renderPrompt } from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime, { defineTool } from '@deepseek-ai/dsh-tools'
 import { mountBrowserPlugin } from '../src/host/browser/mount.js'
@@ -345,6 +347,8 @@ test('P0-2: side.js plugin unload between persist() and complete() returns entry
 test('P1-2: real DSH SystemPrompt places shared bot-team-rules (640) and DSH static sections (800..10200) ahead of per-Bot tail (10300..10320)', async (t) => {
   const home = mkdtempSync(join(tmpdir(), 'dsb-p12-order-'))
   const ctx = new Context()
+  await ctx.plugin(MemorySessionDataService)
+  await ctx.plugin(SessionProjectionRegistry)
   await ctx.plugin(SystemPrompt)
   t.after(async () => {
     await ctx.fiber.dispose()
@@ -451,6 +455,8 @@ test('P1-2: real DSH SystemPrompt places shared bot-team-rules (640) and DSH sta
 test('P1-2: capabilities feature-packs catalog stays byte-identical across MCP mounts with zero volatile tool counts', async (t) => {
   const home = mkdtempSync(join(tmpdir(), 'dsb-p12-caps-'))
   const ctx = new Context()
+  await ctx.plugin(MemorySessionDataService)
+  await ctx.plugin(SessionProjectionRegistry)
   await ctx.plugin(SystemPrompt)
   t.after(async () => {
     await ctx.fiber.dispose()
@@ -735,7 +741,7 @@ test('P2-1: time-context.js scans eventsBackwards at most once on cold miss, ref
       },
     }
     installTimeContext(rt)
-    const preStep = ctx.listeners.get('agent/pre-step').at(-1)
+    const preStep = ctx.listeners.get('agent/pre-step').find(fn => /lastClockAt/.test(String(fn)))
     const runStep = () => preStep(
       { agent: { id: 's1', session: {} }, signal: AbortSignal.timeout(5_000) },
       async () => ({ kind: 'enter', messages: [] }),
@@ -772,6 +778,8 @@ test('P2-1: time-context.js scans eventsBackwards at most once on cold miss, ref
 
 test('P2-1: browser/mount.js skips already-checked surface nodes in O(1) AND still fixes mid-array surfaceOp:replace nodes', async (t) => {
   const ctx = new Context()
+  await ctx.plugin(MemorySessionDataService)
+  await ctx.plugin(SessionProjectionRegistry)
   await ctx.plugin(SystemPrompt)
   await ctx.plugin(ToolRuntime)
   t.after(async () => { await ctx.fiber.dispose() })
@@ -802,7 +810,7 @@ test('P2-1: browser/mount.js skips already-checked surface nodes in O(1) AND sti
   await ctx.plugin(plugin)
 
   // Construct a real DSH Session with an already-clean browser_screenshot result + a later user message.
-  const session = Session.create('s-browser')
+  const session = await createTestSession(t, 's-browser')
   const callEvent = session.append('tool/call', {
     turn: 1,
     step: 1,

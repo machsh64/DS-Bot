@@ -22,15 +22,15 @@ class DsBotUnifiedPushReceiver : BroadcastReceiver() {
     const val ACTION_MESSAGE = "org.unifiedpush.android.connector.MESSAGE"
     private const val MAX_ENDPOINT_LENGTH = 1024
     private const val MAX_MESSAGE_BYTES = 8192
-  }
 
-  private fun isSafeEndpoint(raw: String): Boolean {
-    if (raw.isEmpty() || raw.length > MAX_ENDPOINT_LENGTH) return false
-    return try {
-      val parsed = URL(raw)
-      parsed.protocol.lowercase(Locale.US) == "https" && parsed.userInfo == null && !parsed.host.isNullOrBlank()
-    } catch (_: Exception) {
-      false
+    internal fun isSafeEndpoint(raw: String): Boolean {
+      if (raw.isEmpty() || raw.length > MAX_ENDPOINT_LENGTH) return false
+      return try {
+        val parsed = URL(raw)
+        parsed.protocol.lowercase(Locale.US) == "https" && parsed.userInfo == null && !parsed.host.isNullOrBlank()
+      } catch (_: Exception) {
+        false
+      }
     }
   }
 

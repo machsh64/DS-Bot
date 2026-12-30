@@ -631,7 +631,7 @@ test('index.js probeVersions uses epoch guards so a slow pre-refresh version pro
   await refreshSearchDirs()
   const saved = { ...ENGINES }
   for (const route of Object.keys(ENGINES)) delete ENGINES[route]
-  ENGINES['local-devin-cli'] = { ...saved['local-devin-cli'], command: process.execPath, commands: [process.execPath], version: ['-v'] }
+  ENGINES['local-antigravity'] = { ...saved['local-antigravity'], command: process.execPath, commands: [process.execPath], version: ['-v'], signIn: 'agy acp --login' }
   t.after(() => {
     for (const route of Object.keys(ENGINES)) delete ENGINES[route]
     Object.assign(ENGINES, saved)
@@ -652,9 +652,9 @@ test('index.js probeVersions uses epoch guards so a slow pre-refresh version pro
       seenEnvs.push(env)
       versionCalls += 1
       if (versionCalls === 1) {
-        return new Promise((resolve) => { releaseSlowVersion = () => resolve({ ok: true, version: 'devin 1.0.0' }) })
+        return new Promise((resolve) => { releaseSlowVersion = () => resolve({ ok: true, version: 'agy 1.5.29' }) })
       }
-      return { ok: true, version: 'devin 2.0.0' }
+      return { ok: true, version: 'agy 1.5.32' }
     },
   })
 
@@ -662,13 +662,17 @@ test('index.js probeVersions uses epoch guards so a slow pre-refresh version pro
   while (releaseSlowVersion === undefined) await new Promise(resolve => setTimeout(resolve, 10))
 
   const refreshed = await rt.localAgentsEndpoint('local-agent-refresh', {})
-  assert.equal(refreshed.detected.find(entry => entry.route === 'local-devin-cli')?.version, 'devin 2.0.0')
+  const refreshedAgy = refreshed.detected.find(entry => entry.route === 'local-antigravity')
+  assert.equal(refreshedAgy?.version, 'agy 1.5.32')
+  assert.equal(refreshedAgy?.signIn, 'agy login', 'a successful version probe refreshes the version-dependent manual hint')
 
   // Late pre-refresh version probe resolves after refresh completed.
   releaseSlowVersion()
   await slowList
 
   const after = await rt.localAgentsEndpoint('local-agents', {})
-  assert.equal(after.detected.find(entry => entry.route === 'local-devin-cli')?.version, 'devin 2.0.0')
+  const afterAgy = after.detected.find(entry => entry.route === 'local-antigravity')
+  assert.equal(afterAgy?.version, 'agy 1.5.32')
+  assert.equal(afterAgy?.signIn, 'agy login', 'the stale slow probe must not restore the legacy hint')
   assert.equal(seenEnvs[0]?.MISE_OFFLINE, '1')
 })

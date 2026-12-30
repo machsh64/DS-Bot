@@ -190,3 +190,131 @@ test('attachContextMenu pops native Electron Menu only when template is non-empt
   wc.emit('context-menu', {}, { isEditable: false, selectionText: 'again' })
   assert.equal(popped.length, 1, 'detached listener no longer pops')
 })
+
+const EDIT_AND_SPEECH_ROLES = [
+  'undo',
+  'redo',
+  'cut',
+  'copy',
+  'paste',
+  'pasteAndMatchStyle',
+  'delete',
+  'selectAll',
+  'startSpeaking',
+  'stopSpeaking',
+]
+
+function collectRoleItems(template) {
+  const map = new Map()
+  for (const item of template) {
+    if (item.role) map.set(item.role, item)
+    if (Array.isArray(item.submenu)) {
+      for (const sub of item.submenu) {
+        if (sub.role) map.set(sub.role, sub)
+      }
+    }
+  }
+  return map
+}
+
+test('darwin + de editable context menu sets explicit German labels on all edit and speech roles (#1626)', () => {
+  const { wc } = fakeWebContents()
+  const tpl = buildContextMenuTemplate(
+    { isEditable: true, selectionText: 'Hallo', editFlags: { canUndo: true, canRedo: false, canCut: true, canCopy: true, canPaste: true, canDelete: true, canSelectAll: true } },
+    { platform: 'darwin', lang: 'de', webContents: wc },
+  )
+  const byRole = collectRoleItems(tpl)
+  const expected = {
+    undo: 'Widerrufen',
+    redo: 'Wiederholen',
+    cut: 'Ausschneiden',
+    copy: 'Kopieren',
+    paste: 'Einsetzen',
+    pasteAndMatchStyle: 'Einsetzen und Stil anpassen',
+    delete: 'Löschen',
+    selectAll: 'Alles auswählen',
+    startSpeaking: 'Sprachausgabe starten',
+    stopSpeaking: 'Sprachausgabe stoppen',
+  }
+  for (const role of EDIT_AND_SPEECH_ROLES) {
+    const item = byRole.get(role)
+    assert.ok(item, `missing role ${role}`)
+    assert.equal(item.role, role)
+    assert.equal(item.label, expected[role], `role ${role} should use macOS German label`)
+  }
+  assert.equal(byRole.get('redo').enabled, false)
+  assert.equal(byRole.get('undo').enabled, true)
+  assert.ok(tpl.some(item => item.label === 'Sprachausgabe' && Array.isArray(item.submenu)))
+})
+
+test('all 8 locales localize every edit and speech role without falling back to English (#1626)', () => {
+  const { wc } = fakeWebContents()
+  const locales = ['en', 'zh', 'zh-TW', 'ja', 'ko', 'es', 'fr', 'de']
+  const enTpl = buildContextMenuTemplate(
+    { isEditable: true, selectionText: 'hello' },
+    { platform: 'darwin', lang: 'en', webContents: wc },
+  )
+  const enByRole = collectRoleItems(enTpl)
+  for (const role of EDIT_AND_SPEECH_ROLES) {
+    const item = enByRole.get(role)
+    assert.ok(item, `en missing role ${role}`)
+    assert.equal(typeof item.label, 'string')
+    assert.ok(item.label.trim().length > 0, `en role ${role} label must be non-empty`)
+  }
+
+  for (const lang of locales.slice(1)) {
+    const tpl = buildContextMenuTemplate(
+      { isEditable: true, selectionText: 'hello' },
+      { platform: 'darwin', lang, webContents: wc },
+    )
+    const byRole = collectRoleItems(tpl)
+    for (const role of EDIT_AND_SPEECH_ROLES) {
+      const item = byRole.get(role)
+      assert.ok(item, `${lang} missing role ${role}`)
+      assert.equal(item.role, role)
+      assert.equal(typeof item.label, 'string', `${lang} role ${role} must have explicit string label`)
+      assert.ok(item.label.trim().length > 0, `${lang} role ${role} label must be non-empty`)
+      assert.notEqual(item.label, enByRole.get(role).label, `${lang} role ${role} must not fall back to English`)
+    }
+    const winTpl = buildContextMenuTemplate(
+      { isEditable: true, selectionText: 'hello' },
+      { platform: 'win32', lang, webContents: wc },
+    )
+    const winByRole = collectRoleItems(winTpl)
+    for (const role of ['undo', 'redo', 'cut', 'copy', 'paste', 'delete', 'selectAll']) {
+      assert.equal(winByRole.get(role)?.label, byRole.get(role)?.label)
+      assert.equal(winByRole.get(role)?.role, role)
+    }
+    assert.equal(winByRole.has('pasteAndMatchStyle'), false)
+    assert.equal(winByRole.has('startSpeaking'), false)
+    assert.equal(winByRole.has('stopSpeaking'), false)
+  }
+})
+
+test('non-editable selection keeps roles and localizes copy, selectAll, and macOS speech submenu (#1626)', () => {
+  const { wc } = fakeWebContents()
+  const deTpl = buildContextMenuTemplate(
+    { isEditable: false, selectionText: 'Hallo Welt' },
+    { platform: 'darwin', lang: 'de', webContents: wc },
+  )
+  const deByRole = collectRoleItems(deTpl)
+  assert.equal(deByRole.get('copy')?.label, 'Kopieren')
+  assert.equal(deByRole.get('copy')?.role, 'copy')
+  assert.equal(deByRole.get('selectAll')?.label, 'Alles auswählen')
+  assert.equal(deByRole.get('selectAll')?.role, 'selectAll')
+  assert.equal(deByRole.get('startSpeaking')?.label, 'Sprachausgabe starten')
+  assert.equal(deByRole.get('startSpeaking')?.role, 'startSpeaking')
+  assert.equal(deByRole.get('stopSpeaking')?.label, 'Sprachausgabe stoppen')
+  assert.equal(deByRole.get('stopSpeaking')?.role, 'stopSpeaking')
+
+  const zhWinTpl = buildContextMenuTemplate(
+    { isEditable: false, selectionText: '你好' },
+    { platform: 'win32', lang: 'zh', webContents: wc },
+  )
+  const zhWinByRole = collectRoleItems(zhWinTpl)
+  assert.equal(zhWinByRole.get('copy')?.label, '复制')
+  assert.equal(zhWinByRole.get('copy')?.role, 'copy')
+  assert.equal(zhWinByRole.get('selectAll')?.label, '全选')
+  assert.equal(zhWinByRole.get('selectAll')?.role, 'selectAll')
+  assert.equal(zhWinByRole.has('startSpeaking'), false)
+})

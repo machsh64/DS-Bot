@@ -4,12 +4,12 @@
 
 ## Figma 远程 MCP 暂无法直接连接
 
-Figma 远程 MCP 服务（`https://mcp.figma.com/mcp`）目前仅向 Figma MCP Catalog 白名单内的客户端开放，对未收录客户端的动态注册（DCR）直接返回 `HTTP 403 Forbidden`（[#1217](https://github.com/Fei-Craft/DS-Bot/issues/1217)），自建 Figma OAuth 应用也无法申请 `mcp:connect` 权限。
+Figma 远程 MCP 服务（`https://mcp.figma.com/mcp`）目前仅向 Figma MCP Catalog 白名单内的客户端开放，对未收录客户端的动态注册（DCR）直接返回 `HTTP 403 Forbidden`（[#1217](https://github.com/Fei-Craft/DS-Bot/issues/1217)），自建 Figma OAuth 应用也无法申请 `mcp:connect` 权限，因此内置连接器目录不再展示 Figma。
 
 **替代用法（官方本地 MCP）：**
 
 1. 在 **Figma 桌面端**开启 Dev Mode 本地 MCP 服务（需要 Dev 或 Full 席位，默认监听 `http://127.0.0.1:3845/mcp`）。
-2. 在 DS Bot 中打开 **设置 → 连接器 → 设计 → Figma**，点击 **添加本地服务**（或在 **自定义 → 地址** 中填入 `http://127.0.0.1:3845/mcp`，保持 **登录** 开关关闭）。
+2. 在 DS Bot 中打开 **设置 → 连接器 → 自定义 → 地址**，填入 **名字**（例如 `Figma`）和 **服务器地址** `http://127.0.0.1:3845/mcp`，保持 **登录** 开关关闭，再点击 **添加**。
 
 ## macOS 上 Kiro CLI 需要本地代理时，Bot 的模型列表不完整
 
@@ -41,25 +41,36 @@ Figma 远程 MCP 服务（`https://mcp.figma.com/mcp`）目前仅向 Figma MCP C
    ```sh
    # 可选：先运行 fail-all 诊断，一次列出全部违规项
    npm exec --legacy-peer-deps --package=ds-bot \
-     --package=@deepseek-ai/cordis@4.1.0 \
-     --package=@deepseek-ai/dsh-error@0.2.2-rc.5 \
-     --package=@deepseek-ai/dsh-scope@0.2.2-rc.5 \
-     --package=@deepseek-ai/dsh-session@0.2.2-rc.5 \
-     --package=@deepseek-ai/dsh-session-format-catalog@0.2.2-rc.5 \
+     --package=@deepseek-ai/cordis@4.3.0 \
+     --package=@deepseek-ai/dsh-error@0.4.0-rc.1 \
+     --package=@deepseek-ai/dsh-scope@0.4.0-rc.1 \
+     --package=@deepseek-ai/dsh-session@0.4.0-rc.1 \
+     --package=@deepseek-ai/dsh-session-format-catalog@0.4.0-rc.1 \
      -- ds-bot repair-session --check "/path/to/session.v4.jsonl.zstd"
 
    # 生成经过校验的修复副本，不修改原文件
    npm exec --legacy-peer-deps --package=ds-bot \
-     --package=@deepseek-ai/cordis@4.1.0 \
-     --package=@deepseek-ai/dsh-error@0.2.2-rc.5 \
-     --package=@deepseek-ai/dsh-scope@0.2.2-rc.5 \
-     --package=@deepseek-ai/dsh-session@0.2.2-rc.5 \
-     --package=@deepseek-ai/dsh-session-format-catalog@0.2.2-rc.5 \
+     --package=@deepseek-ai/cordis@4.3.0 \
+     --package=@deepseek-ai/dsh-error@0.4.0-rc.1 \
+     --package=@deepseek-ai/dsh-scope@0.4.0-rc.1 \
+     --package=@deepseek-ai/dsh-session@0.4.0-rc.1 \
+     --package=@deepseek-ai/dsh-session-format-catalog@0.4.0-rc.1 \
      -- ds-bot repair-session "/path/to/session.v4.jsonl.zstd" "/path/to/repaired.zstd"
    ```
 
    该命令仅为离线修复安装指定版本的 DSH 库，不会更改已安装的插件或 DSH。输入报错中给出的日志路径，并指定一个尚不存在的输出文件（或使用 `--in-place "/path/to/session.v4.jsonl.zstd"`，会先在同目录写入带 SHA-256 校验的 `.corrupt-*.bak` 备份后再原子替换）。命令支持移回回合外替换块、修剪孤儿 `tool/result` 簇、从 0 重编 `seq` 并重写全部事件引用，写入前会通过 DSH 严格 v4 校验；无法安全修复的损坏会拒绝写入并输出全部违规清单。
 3. 把原文件（或 `.corrupt-*.bak` 备份）保存到会话存储目录之外。将修复后的副本放回原路径并使用原文件名。如果 `storages/session_projcache/sessions/` 中有该会话的 JSON 缓存文件，也先将其移走，让 DSH 重建缓存，然后重启 DS Bot。
+
+## 已归档的 Bot 会话仍占用磁盘空间
+
+归档只做标记，不会删除会话日志（[#2508](https://github.com/Fei-Craft/DS-Bot/issues/2508)）。Bot 私聊或群聊的早期会话段虽然已归档，仍可能用于回看、搜索或恢复。DS Bot 不会自动清理已归档会话占用的空间。
+
+**离线处理办法（适用于 DSH 0.2.2-rc.5 的 JSONL 存储布局）：** 只移走能够确认已弃用且无引用的单个会话；无法确认就保留。
+
+1. 确认出问题的宿主或 Space 实际使用的数据根目录。彻底退出 DS Bot 桌面应用（包括托盘），停止使用同一份数据的所有 DSH 进程、服务或容器，包括共享该目录的其他 profile。只关浏览器标签页不够。离线备份配套的 `sessions/`、`storages/` 和 Bot 数据目录（默认 `bot/`，也可能由插件的 `home` 配置指定）。
+2. 在该根目录下的 `storages/workspace.json` 中，确认会话 ID 完整匹配 `global.archivedSessionIds` 里的成员。这个列表也可能包含已归档的经典会话，并不是 Bot 日志的清理名单。核对整个 Bot `state.json` 的键和值：当前会话、历史段、群成员会话、旧版任务和未完成的换段都可能引用归档。也要保留 `coordination.sqlite` 中尚未完成的工作、投递或交接引用的会话，以及计划任务、其他会话和共享这份数据的其他程序仍在引用的会话。仅凭 `state.json` 中找不到 ID，不能判定可以移走。
+3. 在 `sessions/<项目键>/` 下找到与该 ID 唯一对应且含有 `session.v4.jsonl.zstd`（未压缩时为 `session.v4.jsonl`）的目录。没有匹配、存在多个匹配或布局不一致时，跳过。只把该会话目录及其全部文件移到 DSH 存储以外的私密备份位置，并保留相对路径。不要移走整个项目目录，也不要改动 `workspace.json`、Bot 状态或数据库。要释放 DSH 所在盘的空间，请移到另一块盘；在同一块盘内移动不会释放空间。
+4. 重启同一个宿主，确认当前聊天、早期会话段、群聊历史和计划任务正常。DSH 可能仍保留归档条目，但文件不在时无法打开该会话的历史。需要撤销时，再次停止所有共享数据的宿主，把目录移回原路径后重启。在确认不再需要历史前，保留备份；删除最后一份副本不可撤销。
 
 ## 还没发出的消息里，「@名字」显示成文件
 

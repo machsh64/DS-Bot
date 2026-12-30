@@ -1,6 +1,182 @@
 // Generated from src/shared/release-notes.json and ../CHANGELOG.md by `npm run build` (scripts/build-client.mjs). Do not edit by hand.
 export const RELEASE_NOTES = [
   {
+    "version": "0.5.0",
+    "date": "2026-12-30",
+    "notes": {
+      "zh": {
+        "items": [
+          "新增路由模式与独立工作会话，复杂任务在后台并行执行，主对话随时可聊",
+          "设置页顶部支持直接输入想改的内容，默认完整展示，也可切为简洁输入条",
+          "代码模式默认开启，复杂多步任务更快更省额度",
+          "插件与连接器整合为统一扩展中心，连接引导更顺滑并新增多家内置连接器",
+          "新增实时语音对话，外观新增主题强调色，安卓端体验同步升级",
+          "新增 DSH 远程中转连接，在「关于」中支持版本回滚与 Alpha 抢先版通道",
+          "Bot 可开启主动发现后续任务，需要你拍板时会第一时间提示",
+          "MCP 工具改为按需加载，大幅降低日常对话上下文开销",
+          "桌面端冷启动、长会话滚动与内存占用全面优化",
+          "修复多处任务卡住、图片加载、权限边界与跨平台界面细节问题"
+        ],
+        "intro": "全新设置与工作会话、扩展中心升级、代码模式默认开启，更轻更快。",
+        "cards": [
+          {
+            "id": "settings-layout",
+            "title": "全新设置页",
+            "preview": "settings-layout",
+            "summary": "默认完整展示，顶部可直接输入改动，也可切为简洁输入条。",
+            "platforms": [
+              "desktop",
+              "plugin"
+            ],
+            "action": {
+              "type": "choice",
+              "key": "settingsLayout",
+              "options": [
+                {
+                  "value": "legacy",
+                  "label": "完整设置页",
+                  "statusLabel": "当前完整页"
+                },
+                {
+                  "value": "intent",
+                  "label": "简洁输入条",
+                  "statusLabel": "当前输入条"
+                }
+              ]
+            }
+          },
+          {
+            "id": "extensions-hub",
+            "title": "扩展中心升级",
+            "preview": "extensions-hub",
+            "summary": "插件和连接器放在一起，按名称就能找到。",
+            "platforms": [
+              "desktop",
+              "plugin"
+            ],
+            "action": {
+              "type": "navigate",
+              "page": "plugins",
+              "label": "打开扩展页"
+            }
+          },
+          {
+            "id": "alpha-channel",
+            "title": "Alpha 抢先版",
+            "preview": "alpha-channel",
+            "summary": "提前体验新功能，可在「关于」切回稳定版。",
+            "platforms": [
+              "desktop",
+              "plugin",
+              "mobile"
+            ],
+            "action": {
+              "type": "choice",
+              "key": "updateChannel",
+              "options": [
+                {
+                  "value": "stable",
+                  "label": "保持稳定版",
+                  "statusLabel": "当前稳定版"
+                },
+                {
+                  "value": "alpha",
+                  "label": "切换 Alpha 版",
+                  "statusLabel": "已切至 Alpha"
+                }
+              ]
+            }
+          }
+        ]
+      },
+      "en": {
+        "items": [
+          "Router mode and Worker Sessions run independent tasks in parallel while your main chat stays responsive",
+          "Type what you want to change at the top of Settings, or switch to the compact Settings bar anytime",
+          "Code Mode is now on by default for faster, lower-cost multi-step work",
+          "Plugins and Connectors share one searchable Extensions hub with guided setup and new built-in connectors",
+          "Added live voice conversations, customizable accent colors in Appearance, and a smoother Android experience",
+          "Added DSH Remote relay support, one-click version rollback, and the Alpha preview channel in About",
+          "Optional Bot initiative lets Bots spot follow-up work and check in when they need your call",
+          "MCP tools now load on demand to keep everyday conversations lighter",
+          "Faster desktop startup, smoother long-chat scrolling, and lower memory usage",
+          "Fixed stalled foreground tasks, workspace image previews, permission edge cases, and cross-platform polish"
+        ],
+        "intro": "Redesigned Settings, Worker Sessions, unified Extensions, default-on Code Mode, and faster performance.",
+        "cards": [
+          {
+            "id": "settings-layout",
+            "title": "Redesigned settings",
+            "preview": "settings-layout",
+            "summary": "Full settings open by default with a top input bar, or switch to the compact bar.",
+            "platforms": [
+              "desktop",
+              "plugin"
+            ],
+            "action": {
+              "type": "choice",
+              "key": "settingsLayout",
+              "options": [
+                {
+                  "value": "legacy",
+                  "label": "Full settings",
+                  "statusLabel": "Full view active"
+                },
+                {
+                  "value": "intent",
+                  "label": "Compact bar",
+                  "statusLabel": "Compact bar active"
+                }
+              ]
+            }
+          },
+          {
+            "id": "extensions-hub",
+            "title": "Unified Extensions",
+            "preview": "extensions-hub",
+            "summary": "Plugins and Connectors now live together with instant search.",
+            "platforms": [
+              "desktop",
+              "plugin"
+            ],
+            "action": {
+              "type": "navigate",
+              "page": "plugins",
+              "label": "Open Extensions"
+            }
+          },
+          {
+            "id": "alpha-channel",
+            "title": "Alpha preview",
+            "preview": "alpha-channel",
+            "summary": "Try new features early, and switch back to Stable anytime.",
+            "platforms": [
+              "desktop",
+              "plugin",
+              "mobile"
+            ],
+            "action": {
+              "type": "choice",
+              "key": "updateChannel",
+              "options": [
+                {
+                  "value": "stable",
+                  "label": "Stay on Stable",
+                  "statusLabel": "On Stable"
+                },
+                {
+                  "value": "alpha",
+                  "label": "Switch to Alpha",
+                  "statusLabel": "On Alpha"
+                }
+              ]
+            }
+          }
+        ]
+      }
+    }
+  },
+  {
     "version": "0.4.15",
     "date": "2026-12-20",
     "notes": {

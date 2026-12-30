@@ -108,6 +108,8 @@ export function useHoverIntent({
       },
     }
     const openNow = (reason = 'hover') => {
+      if (s.opts.disabled) return
+      if (reason !== 'pin' && typeof window !== 'undefined' && noHover()) return
       clearOpen()
       clearClose()
       if (s.open) return

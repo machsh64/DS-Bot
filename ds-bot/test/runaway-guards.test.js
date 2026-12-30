@@ -24,7 +24,7 @@ import weixinPlatform from '../src/host/im/platforms/weixin.js'
 import { failureText } from '../src/client/turn-error.js'
 import { fakeContext } from './fake-ctx.js'
 
-// Matches the real DSH `@deepseek-ai/dsh-tool-executor-ptc` `tool/ptc-dispatch` event
+// Matches the real DSH `@deepseek-ai/dsh-tool-registry-ptc` `tool/ptc-dispatch` event
 // contract: `{ rootCallId, parentCallId, subCallId, name, arguments, isError,
 // error?: info, content }` — `error` is the durable `{name, code}` info of the child
 // call's failure, exactly as `tool/result` carries it.
@@ -310,28 +310,28 @@ test('retryPolicy.mode=always short-circuits fatal codes, isolates MALFORMED_RES
   const signal = new AbortController().signal
 
   for (const fatalCode of ['QUOTA', 'AUTH', 'LOCAL_AGENT_SESSION_LOST', 'IMAGE_OFFLOAD_REQUIRED', 'INVALID_REQUEST']) {
-    const res = await ctx.waterfall('agent/request-error', {
+    const res = await ctx.waterfall('agent/request-finish', {
       agent,
       turn: 1,
       step: 1,
       signal,
-      provider: 'mock',
+      config: { provider: 'mock' },
       retryPolicy: alwaysPolicy,
-      failure: { code: fatalCode, message: `fatal ${fatalCode}` },
+      reason: { kind: 'error', failure: { code: fatalCode, message: `fatal ${fatalCode}` } },
     }, () => undefined)
     assert.equal(res, undefined, `fatal ${fatalCode} under mode=always must not retry`)
   }
 
   let retried = 0
   for (let i = 0; i < ALWAYS_RETRY_MAX + 5; i += 1) {
-    const decision = await ctx.waterfall('agent/request-error', {
+    const decision = await ctx.waterfall('agent/request-finish', {
       agent,
       turn: 1,
       step: 2,
       signal,
-      provider: 'mock',
+      config: { provider: 'mock' },
       retryPolicy: alwaysPolicy,
-      failure: { code: 'SERVER', message: 'upstream 500' },
+      reason: { kind: 'error', failure: { code: 'SERVER', message: 'upstream 500' } },
     }, () => undefined)
     if (decision?.kind === 'retry') retried += 1
     else break
@@ -342,14 +342,14 @@ test('retryPolicy.mode=always short-circuits fatal codes, isolates MALFORMED_RES
   // independent 2-retry budget and never loops infinitely.
   let malformedRetried = 0
   for (let i = 0; i < 5; i += 1) {
-    const decision = await ctx.waterfall('agent/request-error', {
+    const decision = await ctx.waterfall('agent/request-finish', {
       agent,
       turn: 1,
       step: 2,
       signal,
-      provider: 'mock',
+      config: { provider: 'mock' },
       retryPolicy: alwaysPolicy,
-      failure: { code: 'MALFORMED_RESPONSE', message: 'Tool call "bash" had invalid JSON' },
+      reason: { kind: 'error', failure: { code: 'MALFORMED_RESPONSE', message: 'Tool call "bash" had invalid JSON' } },
     }, () => undefined)
     if (decision?.kind === 'retry') malformedRetried += 1
     else break
@@ -818,7 +818,7 @@ test('#3003: a run_code CODE_RUN_FAILED echoing child user refusals stays neutra
   const botId = (await call('state', {})).value.mainBotId
   const sid = rt.chatOf(botId)
 
-  // Real contract (@deepseek-ai/dsh-tool-executor-ptc): a child refusal inside the
+  // Real contract (@deepseek-ai/dsh-tool-registry-ptc): a child refusal inside the
   // script is thrown back into it, so the outer run_code tool/result then fails with
   // code CODE_RUN_FAILED. The refusal was the user's decision, not the program's
   // failure: the outer result must stay neutral like its child.

@@ -3,7 +3,7 @@ import { test } from 'node:test'
 import { z } from 'zod'
 import * as cuaProtocol from '@deepseek-ai/dsh-cua/protocol'
 const CuaRequest = cuaProtocol.Request
-const CuaSystemPointerRequest = cuaProtocol.SystemInputRequest ?? cuaProtocol.SystemPointerRequest
+const CuaSystemInputRequest = cuaProtocol.SystemInputRequest ?? cuaProtocol.SystemPointerRequest
 import { inlineToolSchemaRefs, plainToolSchema } from '../src/host/tool-schema.js'
 
 // The schema public#1508 reported from an MCP connector: a union with no type of its
@@ -377,7 +377,7 @@ const findSchemaRefKeywords = (node, path = 'root', seen = new WeakSet()) => {
 // which emits a self-referencing $defs.__schema0 for z.json(). Gemini 4 rejects
 // the required reference cycle at $defs.__schema0.anyOf.5.additionalProperties.
 test('inlineToolSchemaRefs breaks recursive z.json() $ref cycles in the real cua schemas while keeping all operations (#2657)', () => {
-  for (const [label, zodSchema] of [['SystemPointerRequest', CuaSystemPointerRequest], ['Request', CuaRequest]]) {
+  for (const [label, zodSchema] of [['SystemInputRequest', CuaSystemInputRequest], ['Request', CuaRequest]]) {
     const raw = { ...z.record(z.string(), z.json()).parse(z.toJSONSchema(zodSchema)), type: 'object' }
     assert.ok(findSchemaRefKeywords(raw).length > 0, `${label} starts with z.json() $defs/$ref`)
     const snapshot = JSON.parse(JSON.stringify(raw))

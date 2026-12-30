@@ -1,11 +1,15 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { test } from 'node:test'
-import { LoopbackMcp, META_CALL_TOOL, META_LIST_TOOLS, flattenSchema, packMcpTools } from '../src/host/local-agents/mcp.js'
+import { DEFAULT_CORE_TOOLS, LoopbackMcp, META_CALL_TOOL, META_LIST_TOOLS, flattenSchema, packMcpTools } from '../src/host/local-agents/mcp.js'
 import { ENGINES, engineOf, localTeamCall } from '../src/host/local-agents/engines.js'
 import { LocalAgentAdapter } from '../src/host/local-agents/adapter.js'
+import { botBrowserToolDefs } from '../src/host/browser-plugins.js'
+import { BUILTIN_PACKS } from '../src/host/builtin-packs.js'
+import { CATALOG_PACK_TOOLS, GROUP_ONLY_TOOLS, LAZY_MCP_TOOLS } from '../src/host/constants.js'
 import { fakeContext } from './fake-ctx.js'
 import { createRuntime } from '../index.js'
 
@@ -356,5 +360,251 @@ test('LocalAgentAdapter.ensureMcp wires spec.mcpSchemaBudget into LoopbackMcp (#
     mcp.close()
     mcp.server.closeAllConnections()
     await adapter.dispose()
+  }
+})
+
+const TIER1_CORE_TOOLS = [
+  'approve_agent_action',
+  'delegate_work',
+  'ask_back',
+  'answer_work',
+  'note_bot',
+  'list_bots',
+  'post_to_group',
+  'present',
+  'read_group_chat',
+  'group_task',
+  'bot_recall',
+  'bot_remember',
+  'ask_user',
+  'come_back',
+  'read_own_chat',
+  'group_goal',
+  'group_schedule_create',
+  'schedule_create',
+  'schedule_list',
+]
+
+const packedBytesOf = tools => tools.reduce((sum, tool) => sum + Buffer.byteLength(JSON.stringify(tool), 'utf8'), 0)
+
+const HOST_DIR = join(dirname(fileURLToPath(import.meta.url)), '..', 'src', 'host')
+const readStringLiterals = (source, constName) => {
+  const match = new RegExp(`const\\s+${constName}\\s*=\\s*\\[([^\\]]+)\\]`, 'u').exec(source)
+  assert.ok(match, `expected constant ${constName} to exist in source`)
+  return [...match[1].matchAll(/'([^']+)'/gu)].map(item => item[1])
+}
+const readDefinedToolNames = (source) => [...source.matchAll(/defineTool\(\{\s*name:\s*'([^']+)'/gu)].map(item => item[1])
+
+test('DEFAULT_CORE_TOOLS preserves Tier 1 order and contains only unique canonical bridged tool names (#4800)', () => {
+  assert.deepEqual(DEFAULT_CORE_TOOLS.slice(0, TIER1_CORE_TOOLS.length), TIER1_CORE_TOOLS)
+  assert.equal(new Set(DEFAULT_CORE_TOOLS).size, DEFAULT_CORE_TOOLS.length, 'DEFAULT_CORE_TOOLS has no duplicate names')
+
+  const home = mkdtempSync(join(tmpdir(), 'dsb-mcp-canonical-'))
+  try {
+    const ctx = fakeContext()
+    const rt = createRuntime(ctx, { home, browser: true, browserPluginApi: { toolDefs: botBrowserToolDefs } })
+    // Derive bridged harness and on-demand connector/OCR tool names from their
+    // defining host sources so renames or removals fail this guard immediately.
+    const localAgentsSrc = readFileSync(join(HOST_DIR, 'local-agents', 'index.js'), 'utf8')
+    const ocrSrc = readFileSync(join(HOST_DIR, 'deepseek-services.js'), 'utf8')
+    const mailSrc = readFileSync(join(HOST_DIR, 'connectors', 'mail', 'index.js'), 'utf8')
+    const bridgedScheduleNames = readStringLiterals(localAgentsSrc, 'BRIDGED_SCHEDULE_TOOLS')
+    const bridgedHarnessExtra = readStringLiterals(localAgentsSrc, 'BRIDGED_HARNESS_TOOLS')
+    const ocrToolNames = readDefinedToolNames(ocrSrc)
+    const mailToolNames = readDefinedToolNames(mailSrc)
+    assert.ok(bridgedScheduleNames.length > 0, 'parsed BRIDGED_SCHEDULE_TOOLS from local-agents/index.js')
+    assert.ok(ocrToolNames.includes('read_document'), 'parsed read_document from deepseek-services.js')
+    assert.ok(mailToolNames.includes('mail_search'), 'parsed mail tools from connectors/mail/index.js')
+
+    const canonicalBridged = new Set([
+      ...rt.teamTools.map(tool => tool.name),
+      ...(rt.localAgentTools ?? []).map(tool => tool.name),
+      ...bridgedScheduleNames,
+      ...bridgedHarnessExtra,
+      ...ocrToolNames,
+      ...mailToolNames,
+    ])
+    const unknown = DEFAULT_CORE_TOOLS.filter(name => !canonicalBridged.has(name))
+    assert.deepEqual(unknown, [], `every DEFAULT_CORE_TOOLS entry must be a real bridged tool name: ${unknown.join(', ')}`)
+    ctx.dispose?.()
+  } finally {
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('packMcpTools promotes Tier 2 high-frequency tools ahead of smaller unprioritized tools without displacing Tier 1 (#4800)', () => {
+  // 1. Tier 2 promotion over tiny unprioritized tools when headroom permits.
+  const catalog = [
+    makeSizedTool('approve_agent_action', 400),
+    makeSizedTool('delegate_work', 1_200),
+    makeSizedTool('list_bots', 400),
+    // Tier 2 tools (larger than the rare tools below).
+    makeSizedTool('browser_snapshot', 800),
+    makeSizedTool('browser_click', 500),
+    makeSizedTool('bot_forget', 900),
+    makeSizedTool('create_group', 1_100),
+    // Tiny unprioritized tools that used to crowd out Tier 2 via smallest-first fill.
+    makeSizedTool('delete_capability', 60),
+    makeSizedTool('list_secrets', 60),
+    makeSizedTool('unwatch', 60),
+    makeSizedTool('read_event', 60),
+    makeSizedTool('delete_group', 60),
+    // Large overflow tool to guarantee progressive disclosure activates.
+    makeSizedTool('save_capability', 2_400),
+  ]
+  const promoBudget = 6_600
+  const promo = packMcpTools(catalog, { schemaBudget: promoBudget })
+  assert.ok(packedBytesOf(promo.tools) <= promoBudget, `packed bytes (${packedBytesOf(promo.tools)}) <= ${promoBudget}`)
+  assert.ok(promo.deferred.length > 0)
+  const promoNames = new Set(promo.tools.map(tool => tool.name))
+  assert.ok(promoNames.has(META_LIST_TOOLS))
+  assert.ok(promoNames.has(META_CALL_TOOL))
+  // Tier 1 stays directly exposed.
+  assert.ok(promoNames.has('approve_agent_action'))
+  assert.ok(promoNames.has('delegate_work'))
+  assert.ok(promoNames.has('list_bots'))
+  // Tier 2 tools claim remaining headroom ahead of smaller unprioritized tools.
+  assert.ok(promoNames.has('browser_snapshot'), 'Tier 2 browser_snapshot promoted ahead of smaller rare tools')
+  assert.ok(promoNames.has('browser_click'), 'Tier 2 browser_click promoted ahead of smaller rare tools')
+  assert.ok(promoNames.has('bot_forget'), 'Tier 2 bot_forget promoted ahead of smaller rare tools')
+  assert.ok(!promoNames.has('delete_capability'), 'smaller unprioritized delete_capability stays deferred')
+  assert.ok(!promoNames.has('unwatch'), 'smaller unprioritized unwatch stays deferred')
+
+  // 2. Tier 1 non-displacement: even when Tier 2 tools are much smaller, Tier 1 always wins first.
+  const tightCatalog = [
+    makeSizedTool('approve_agent_action', 500),
+    makeSizedTool('delegate_work', 1_500),
+    makeSizedTool('post_to_group', 1_100),
+    makeSizedTool('bot_remember', 1_500),
+    // Tiny Tier 2 tools that must never displace any fitting Tier 1 tool.
+    makeSizedTool('browser_open', 100),
+    makeSizedTool('browser_press', 100),
+    makeSizedTool('schedule_view', 100),
+    makeSizedTool('browser_exec', 300),
+    makeSizedTool('save_capability', 2_000),
+  ]
+  // directBudget = tightBudget - metaBase(773) - inlineReserve(600) -> ~5,327 B fits all 4 Tier 1 tools (~5,150 B)
+  // with ~177 B left (room for at most one tiny tool, never displacing Tier 1).
+  const tightBudget = 6_700
+  const tight = packMcpTools(tightCatalog, { schemaBudget: tightBudget })
+  assert.ok(packedBytesOf(tight.tools) <= tightBudget, `tight packed bytes (${packedBytesOf(tight.tools)}) <= ${tightBudget}`)
+  assert.ok(tight.deferred.length > 0)
+  const tightNames = new Set(tight.tools.map(tool => tool.name))
+  assert.ok(tightNames.has(META_LIST_TOOLS))
+  assert.ok(tightNames.has(META_CALL_TOOL))
+  for (const name of ['approve_agent_action', 'delegate_work', 'post_to_group', 'bot_remember']) {
+    assert.ok(tightNames.has(name), `Tier 1 tool ${name} must never be displaced by Tier 2`)
+  }
+})
+
+test('packMcpTools uses DM headroom for Tier 2 browser & management tools under Antigravity budget (#4800)', () => {
+  const budget = ENGINES['local-antigravity'].mcpSchemaBudget
+  const hiddenGroup = new Set([...GROUP_ONLY_TOOLS, 'group_relay'])
+  const hiddenCatalog = new Set([...CATALOG_PACK_TOOLS, ...LAZY_MCP_TOOLS])
+
+  const home = mkdtempSync(join(tmpdir(), 'dsb-mcp-dm-'))
+  try {
+    const ctx = fakeContext()
+    const rt = createRuntime(ctx, { home, browser: true, browserPluginApi: { toolDefs: botBrowserToolDefs } })
+    const allTools = [...rt.teamTools, ...(rt.localAgentTools ?? [])]
+
+    // DM session with Bot Browser (and desktop pane tools): group-only tools are absent,
+    // so Tier 2 interactive browser tools claim headroom ahead of tiny rare tools.
+    const dmWithBrowser = allTools.filter(tool => !hiddenGroup.has(tool.name) && !hiddenCatalog.has(tool.name))
+    const packedDmBrowser = packMcpTools(dmWithBrowser, { schemaBudget: budget })
+    assert.ok(packedBytesOf(packedDmBrowser.tools) <= budget, `DM+browser packed (${packedBytesOf(packedDmBrowser.tools)} B) <= ${budget}`)
+    assert.ok(packedDmBrowser.deferred.length > 0)
+    const dmBrowserNames = new Set(packedDmBrowser.tools.map(tool => tool.name))
+    assert.ok(dmBrowserNames.has(META_LIST_TOOLS))
+    assert.ok(dmBrowserNames.has(META_CALL_TOOL))
+    for (const name of ['approve_agent_action', 'delegate_work', 'bot_recall', 'bot_remember', 'ask_user', 'come_back']) {
+      assert.ok(dmBrowserNames.has(name), `DM Tier 1 tool ${name} stays directly exposed`)
+    }
+    assert.ok(dmBrowserNames.has('browser_exec'), 'DM browser_exec promoted ahead of tiny rare tools')
+    assert.ok(dmBrowserNames.has('browser_snapshot'), 'DM browser_snapshot promoted ahead of tiny rare tools')
+    assert.ok(dmBrowserNames.has('browser_click'), 'DM browser_click promoted ahead of tiny rare tools')
+    assert.ok(!dmBrowserNames.has('delete_capability'), 'rare delete_capability stays deferred')
+    assert.ok(!dmBrowserNames.has('list_secrets'), 'rare list_secrets stays deferred')
+    assert.ok(!dmBrowserNames.has('unwatch'), 'rare unwatch stays deferred')
+
+    // DM session without any browser tools: Tier 2 coordination/memory/management tools claim headroom.
+    const dmNoBrowser = dmWithBrowser.filter(tool => !tool.name.startsWith('browser_') && tool.name !== 'read_browser' && tool.name !== 'open_browser')
+    const packedDmNoBrowser = packMcpTools(dmNoBrowser, { schemaBudget: budget })
+    assert.ok(packedBytesOf(packedDmNoBrowser.tools) <= budget, `DM-no-browser packed (${packedBytesOf(packedDmNoBrowser.tools)} B) <= ${budget}`)
+    assert.ok(packedDmNoBrowser.deferred.length > 0)
+    const dmNoBrowserNames = new Set(packedDmNoBrowser.tools.map(tool => tool.name))
+    assert.ok(dmNoBrowserNames.has(META_LIST_TOOLS))
+    assert.ok(dmNoBrowserNames.has(META_CALL_TOOL))
+    assert.ok(dmNoBrowserNames.has('cancel_work'), 'Tier 2 cancel_work promoted when browser tools are absent')
+    assert.ok(dmNoBrowserNames.has('bot_forget'), 'Tier 2 bot_forget promoted when browser tools are absent')
+    assert.ok(dmNoBrowserNames.has('stop_bot'), 'Tier 2 stop_bot promoted when browser tools are absent')
+    assert.ok(!dmNoBrowserNames.has('unwatch'), 'rare unwatch stays deferred')
+    assert.ok(!dmNoBrowserNames.has('read_event'), 'rare read_event stays deferred')
+
+    // Group session: Tier 1 group + coordination + memory tools remain intact and never displaced.
+    const groupTools = allTools.filter(tool => !hiddenCatalog.has(tool.name) && tool.name !== 'group_relay')
+    const packedGroup = packMcpTools(groupTools, { schemaBudget: budget })
+    assert.ok(packedBytesOf(packedGroup.tools) <= budget, `Group packed (${packedBytesOf(packedGroup.tools)} B) <= ${budget}`)
+    assert.ok(packedGroup.deferred.length > 0)
+    const groupNames = new Set(packedGroup.tools.map(tool => tool.name))
+    assert.ok(groupNames.has(META_LIST_TOOLS))
+    assert.ok(groupNames.has(META_CALL_TOOL))
+    for (const name of ['approve_agent_action', 'delegate_work', 'post_to_group', 'read_group_chat', 'group_task', 'bot_recall', 'bot_remember']) {
+      assert.ok(groupNames.has(name), `Group Tier 1 tool ${name} stays directly exposed`)
+    }
+
+    // Production bridged harness tools (present + schedule_* + ~2.7 KB plugin_manager)
+    // consume additional Tier 1 bytes; verify Main and non-Main DM sessions across
+    // Bot Browser, read-only desktop browser, and headless catalogs stay <= budget.
+    const bridgedHarnessTools = [
+      makeSizedTool('present', 858),
+      makeSizedTool('schedule_create', 2_418),
+      makeSizedTool('schedule_list', 339),
+      makeSizedTool('schedule_view', 17),
+      makeSizedTool('schedule_edit', 1_275),
+      makeSizedTool('plugin_manager', 2_550),
+    ]
+    const hiddenMainOnly = new Set(BUILTIN_PACKS['team-admin'].tools)
+    const dmReadonlyBrowser = dmWithBrowser.filter(tool => !tool.name.startsWith('browser_'))
+    for (const [role, filterRole] of [
+      ['main', () => true],
+      ['non-main', tool => !hiddenMainOnly.has(tool.name)],
+    ]) {
+      const dmBridgedBrowser = [...dmWithBrowser.filter(filterRole), ...bridgedHarnessTools]
+      const packedBridgedBrowser = packMcpTools(dmBridgedBrowser, { schemaBudget: budget })
+      assert.ok(packedBytesOf(packedBridgedBrowser.tools) <= budget, `${role} DM+harness+browser (${packedBytesOf(packedBridgedBrowser.tools)} B) <= ${budget}`)
+      assert.ok(packedBridgedBrowser.deferred.length > 0)
+      const bridgedBrowserNames = new Set(packedBridgedBrowser.tools.map(tool => tool.name))
+      assert.ok(bridgedBrowserNames.has(META_LIST_TOOLS))
+      assert.ok(bridgedBrowserNames.has(META_CALL_TOOL))
+      for (const name of ['approve_agent_action', 'delegate_work', 'present', 'bot_recall', 'bot_remember', 'ask_user', 'come_back', 'schedule_list']) {
+        assert.ok(bridgedBrowserNames.has(name), `${role} DM+harness Tier 1 ${name} stays directly exposed`)
+      }
+      assert.ok(bridgedBrowserNames.has('browser_exec'), `${role} DM+harness+browser promotes Tier 2 browser_exec`)
+      assert.ok(bridgedBrowserNames.has('browser_resume'), `${role} DM+harness+browser pairs Tier 2 browser_resume`)
+      assert.ok(!bridgedBrowserNames.has('delete_capability'), `${role} DM+harness+browser defers delete_capability`)
+      assert.ok(!bridgedBrowserNames.has('list_secrets'), `${role} DM+harness+browser defers list_secrets`)
+
+      const dmBridgedReadonly = [...dmReadonlyBrowser.filter(filterRole), ...bridgedHarnessTools]
+      const packedBridgedReadonly = packMcpTools(dmBridgedReadonly, { schemaBudget: budget })
+      assert.ok(packedBytesOf(packedBridgedReadonly.tools) <= budget, `${role} DM+harness+readonly-browser (${packedBytesOf(packedBridgedReadonly.tools)} B) <= ${budget}`)
+      assert.ok(packedBridgedReadonly.deferred.length > 0)
+      const bridgedReadonlyNames = new Set(packedBridgedReadonly.tools.map(tool => tool.name))
+      assert.ok(bridgedReadonlyNames.has('open_browser'), `${role} DM+harness+readonly-browser promotes Tier 2 open_browser`)
+      assert.ok(!bridgedReadonlyNames.has('delete_capability'), `${role} DM+harness+readonly-browser defers delete_capability`)
+
+      const dmBridgedNoBrowser = [...dmNoBrowser.filter(filterRole), ...bridgedHarnessTools]
+      const packedBridgedNoBrowser = packMcpTools(dmBridgedNoBrowser, { schemaBudget: budget })
+      assert.ok(packedBytesOf(packedBridgedNoBrowser.tools) <= budget, `${role} DM+harness-no-browser (${packedBytesOf(packedBridgedNoBrowser.tools)} B) <= ${budget}`)
+      assert.ok(packedBridgedNoBrowser.deferred.length > 0)
+      const bridgedNoBrowserNames = new Set(packedBridgedNoBrowser.tools.map(tool => tool.name))
+      assert.ok(bridgedNoBrowserNames.has('schedule_view'), `${role} DM+harness-no-browser promotes Tier 2 schedule_view`)
+      assert.ok(bridgedNoBrowserNames.has('cancel_work'), `${role} DM+harness-no-browser promotes Tier 2 cancel_work`)
+      assert.ok(!bridgedNoBrowserNames.has('delete_capability'), `${role} DM+harness-no-browser defers delete_capability`)
+      assert.ok(!bridgedNoBrowserNames.has('list_secrets'), `${role} DM+harness-no-browser defers list_secrets`)
+    }
+    ctx.dispose?.()
+  } finally {
+    rmSync(home, { recursive: true, force: true })
   }
 })

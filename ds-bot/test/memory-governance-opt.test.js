@@ -14,6 +14,9 @@ import { tidyRequest } from '../src/host/memory-copy.js'
 import { teamRepoNoiseProblem } from '../src/host/memory-entries.js'
 import { fakeContext } from './fake-ctx.js'
 
+// The privacy guard checks session IDs anywhere in a path. A short ID
+// such as p4 can occur in a generated temporary directory (#4448).
+const VAULT_ID = 'private-vault-memory-governance-fixture'
 const BASE_TEAM = {
   version: 1,
   mainBotIds: ['m1'],
@@ -23,7 +26,7 @@ const BASE_TEAM = {
     m1: { id: 'm1', sessionId: 'm1', name: 'Chief', role: 'Lead', model: 'deepseek/v4', instructions: '', capabilities: [], createdAt: 1 },
     b2: { id: 'b2', sessionId: 'b2', name: 'Coder', role: 'Backend Engineer', model: 'deepseek/v4', instructions: 'Focus on host reliability.', capabilities: [], createdAt: 2 },
     b3: { id: 'b3', sessionId: 'b3', name: 'Retired', role: 'Old Role', model: 'deepseek/v4', instructions: '', hidden: true, capabilities: [], createdAt: 3 },
-    p4: { id: 'p4', sessionId: 'p4', name: 'Vault', role: 'Private Notes', model: 'deepseek/v4', instructions: '', private: true, capabilities: [], createdAt: 4 },
+    [VAULT_ID]: { id: VAULT_ID, sessionId: VAULT_ID, name: 'Vault', role: 'Private Notes', model: 'deepseek/v4', instructions: '', private: true, capabilities: [], createdAt: 4 },
   },
   rooms: {},
   capabilities: { items: {} },
@@ -178,7 +181,8 @@ test('teamRepoNoiseProblem rejects single-repo volatile details while sparing st
 })
 
 test('memory-review injects Bot instructions and AGENTS.md, gates team repo noise, and keeps sidebar-hidden Bots on catch-up', async (t) => {
-  const project = mkdtempSync(join(tmpdir(), 'ds-bot-proj-rev-'))
+  // Keep the old p4 marker to verify it no longer makes a public project private.
+  const project = mkdtempSync(join(tmpdir(), 'ds-bot-p4-proj-rev-'))
   t.after(() => rmSync(project, { recursive: true, force: true, maxRetries: 5 }))
   writeFileSync(join(project, 'AGENTS.md'), '# Project Rules\n- Never commit build artifacts.\n')
 
@@ -332,7 +336,7 @@ test('update_bot discloses leftover memory/skills without leaking private Bots, 
   const vaultDir = mkdtempSync(join(tmpdir(), 'ds-bot-vault-dir-'))
   t.after(() => rmSync(vaultDir, { recursive: true, force: true, maxRetries: 5 }))
   const seed = JSON.parse(JSON.stringify(BASE_TEAM))
-  seed.bots.p4.workDir = vaultDir
+  seed.bots[VAULT_ID].workDir = vaultDir
   seed.bots.b5 = { id: 'b5', sessionId: 'b5', name: 'LocalCli', role: 'CLI Worker', model: 'local-claude-code/sonnet', instructions: '', capabilities: [], createdAt: 5 }
   seed.capabilities = {
     items: {
@@ -344,9 +348,9 @@ test('update_bot discloses leftover memory/skills without leaking private Bots, 
 
   const home = mkdtempSync(join(tmpdir(), 'ds-bot-tools-hyg-'))
   mkdirSync(join(home, 'memory', 'bots', 'b2'), { recursive: true })
-  mkdirSync(join(home, 'memory', 'bots', 'p4'), { recursive: true })
+  mkdirSync(join(home, 'memory', 'bots', VAULT_ID), { recursive: true })
   writeFileSync(join(home, 'memory', 'bots', 'b2', 'MEMORY.md'), '# Memory\n\n- Old fact [id: x001; added: 2026-10-01]\n\n## Index\n')
-  writeFileSync(join(home, 'memory', 'bots', 'p4', 'MEMORY.md'), '# Memory\n\n- Private secret note [id: p001; added: 2026-10-01]\n\n## Index\n')
+  writeFileSync(join(home, 'memory', 'bots', VAULT_ID, 'MEMORY.md'), '# Memory\n\n- Private secret note [id: p001; added: 2026-10-01]\n\n## Index\n')
 
   const env = start({ seed, home })
   t.after(() => env.stop())
@@ -362,7 +366,7 @@ test('update_bot discloses leftover memory/skills without leaking private Bots, 
   const privByMain = await env.tool('update_bot', { bot: 'Vault', role: 'Archive' }, 'm1')
   assert.match(privByMain, /private Bot/)
   assert.doesNotMatch(privByMain, /saved memory/)
-  const privSelf = await env.tool('update_bot', { role: 'Archive' }, 'p4')
+  const privSelf = await env.tool('update_bot', { role: 'Archive' }, VAULT_ID)
   assert.match(privSelf, /Updated Vault\. Note: Vault still has 1 saved memory entry/)
 
   // Attaching a runtime skill (saved or built-in catalog) to a local-agent Bot appends a warning; MCP does not.

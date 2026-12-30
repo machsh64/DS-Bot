@@ -7,7 +7,7 @@ CI 按改动范围运行单元测试、浏览器测试、桌面打包与更新�
 ## 准备
 
 - Windows 10 / 11 x64，或 macOS（Apple 芯片）。
-- 官方的 DSH Desktop，版本和 README 里写的一致（现在是 `0.2.2-rc.5`）。只从 DeepSeek Harness 官方渠道下载。
+- 官方的 DSH Desktop，版本和 README 里写的一致（现在是 `0.4.0-rc.1`）。只从 DeepSeek Harness 官方渠道下载。
 - 要发的包：在 `ds-bot/` 里运行 `npm pack`，得到 `ds-bot-<版本>.tgz`。
 - 桌面应用的安装包：在 `app/` 里运行 `npm run dist`，得到 `app/dist-pack/DS-Bot-<版本>-win-x64.exe`。`app/package.json` 和 `ds-bot/package.json` 的版本号要一样。
 - 也可以用发版工作流的试运行：在 GitHub 的 Actions 里选 Release → Run workflow，勾着 dry run 运行。跑完后在这次运行的页面下载 Windows 安装包、两个 Mac zip 与 Linux AppImage/deb（保留 7 天）。它们和 Release 里的文件在同样的 runner 上、用同样的方法打包，不发布任何东西。
@@ -71,7 +71,7 @@ CI 按改动范围运行单元测试、浏览器测试、桌面打包与更新�
 | 5.1 | 第一次打开 | 让你给 Main Bot「Chief」选模型，选好后它打招呼 | |
 | 5.2 | 让 Chief 建一个 Bot | 新 Bot 出现在侧栏，并打招呼 | |
 | 5.3 | 在 Bot 详情里换模型、改思考强度 | 下一条消息用新设置 | |
-| 5.4 | 设置总控台：打开默认落到 Overview，按 `⌘K` / `Ctrl+K` 搜一个设置项和 Bot；进 Appearance 改主题/强调色/布局 | Overview 显示正常，搜索可直达目标页或 Bot，Appearance 实时预览生效且不崩 | |
+| 5.4 | 设置：打开只有一个输入框，输入设置名直接调；点右侧按钮进入 Overview，按 `⌘K` / `Ctrl+K` 输入一个设置项和 Bot 的名字；进 Appearance 改主题/强调色/布局 | Overview 显示正常，输入框可直达目标页或 Bot，Appearance 实时预览生效且不崩 | |
 | 5.5 | 设置 → Team → Bots → 在 Main Bot 下拉框里换一个 Bot | 新的 Main Bot 排在侧栏最上面；原来的不再是 Main Bot（Bot 详情里的开关则可单独添加多个 Main Bot） | |
 | 5.6 | 侧栏右键一个 Bot 或群 → Pin，再 Unpin；把侧栏拖窄再看一次 | 置顶后出现小图钉，取消后消失；窄栏时图钉在头像右上角 | |
 | 5.7 | 设置 → Usage | 有总量、走势、Bot 和模型排行、活跃度；切换时间范围，数字跟着变；点一个 Bot 打开它的页面，返回箭头回到总览 | |
@@ -94,7 +94,7 @@ CI 按改动范围运行单元测试、浏览器测试、桌面打包与更新�
 |---|---|---|---|
 | 7.1 | 设置 → Tools → Capabilities：给一个 Bot 切换某项能力的三档（常驻 / 清单 / 关） | 保存成功；常驻从下一条消息生效，清单项进入功能包清单 | |
 | 7.2 | 让 Bot 加一个本地 MCP 命令 | 运行前先请你批准 | |
-| 7.3 | 设置 → Connect → Connectors → GitHub（用一个只读的测试 token） | 连接后显示账号；断开后状态回到 off | |
+| 7.3 | 设置 → Extensions → Connectors → GitHub（用一个只读的测试 token） | 连接后显示账号；断开后状态回到 off | |
 
 ## 8. 密钥
 

@@ -125,13 +125,13 @@ test('one ping without a receipt is forgiven when the next one is answered', asy
   assert.deepEqual(warnings, [])
 })
 
-test('a half-open socket is dropped after two unanswered pings, the waiting send stays retryable, and the new socket carries it', async (t) => {
+test('a half-open socket is dropped after two unanswered pings, the already-written send fails as unknown, and sends after reconnect succeed', async (t) => {
   // The first connection subscribes and then never answers anything again.
   const gateway = await fakeGateway({
     behavior: (index, packet) => (index === 1 && packet.cmd !== 'aibot_subscribe' ? 'silent' : 'ok'),
   })
-  // The send timeout is far past the heartbeat verdict: the send must not be
-  // left to time out into an unknown-delivery drop.
+  // The send timeout is far past the heartbeat verdict: the heartbeat must drop
+  // the dead socket promptly instead of waiting 20s for sendTimeoutMs.
   const { handle, statuses, warnings, readyCount } = connectTo(gateway, t, { sendTimeoutMs: 20_000 })
   assert.ok(await until(() => readyCount() === 1))
   const readyAt = statuses.find(status => status.state === 'ready').at
@@ -147,18 +147,22 @@ test('a half-open socket is dropped after two unanswered pings, the waiting send
 
   const outcome = await inFlight
   assert.ok(outcome.error, 'the send on the dead socket rejects')
-  assert.notEqual(outcome.error.unknown, true, 'a dropped socket is a retryable failure, not an unknown delivery')
+  assert.equal(outcome.error.unknown, true, 'a frame already written before heartbeat loss is unknown so replay cannot duplicate it')
   assert.match(outcome.error.message, /closed before send was acknowledged/)
+
+  // A new send queued while reconnecting (before transmit) stays retryable.
+  const whileDisconnected = await handle.send({ key: 'u1', kind: 'direct' }, { text: 'queued while down' }).then(() => undefined, err => err)
+  assert.ok(whileDisconnected && whileDisconnected.unknown !== true && whileDisconnected.permanent !== true)
 
   assert.ok(await until(() => statuses.some(status => status.state === 'connecting' && status.at >= readyAt)), 'reports connecting while it reconnects')
   assert.ok(await until(() => gateway.connections.length === 2 && readyCount() === 2), 'reconnects and subscribes again')
   const reconnectedAt = statuses.filter(status => status.state === 'ready')[1].at
   assert.ok(reconnectedAt - droppedAt >= RETRY_DELAYS_MS[0] - 50, 'the reconnect waits out the backoff')
 
-  // The core retries the same message object; the new socket delivers it.
-  const retried = await handle.send({ key: 'u1', kind: 'direct' }, message)
+  // Subsequent sends on the replacement socket succeed cleanly.
+  const retried = await handle.send({ key: 'u1', kind: 'direct' }, { text: 'after reconnect' })
   assert.equal(retried.messageId, 'm2')
-  assert.ok(gateway.connections[1].frames.some(packet => packet.cmd === 'aibot_send_msg' && packet.body.markdown.content === 'reply during the outage'))
+  assert.ok(gateway.connections[1].frames.some(packet => packet.cmd === 'aibot_send_msg' && packet.body.markdown.content === 'after reconnect'))
 })
 
 test('the replacement socket starts its own heartbeat: the dead socket\'s missed pings and timer never judge it', async (t) => {

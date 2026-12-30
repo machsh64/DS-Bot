@@ -13,7 +13,7 @@ import { build } from 'esbuild'
 const assistantStream = fileURLToPath(import.meta.resolve('@deepseek-ai/dsh-llm/assistant-stream'))
 const utilValues = fileURLToPath(import.meta.resolve('@deepseek-ai/dsh-util-values'))
 const stubs = {
-  'cells.js': 'export const Bubbles = ({ texts }) => ({ type: "bubbles", props: { texts, children: texts } })\nexport const ThinkingRow = ({ text, live }) => ({ type: "thinking", props: { text, live, children: [text] } })\nexport const AgentActivityRow = ({ items, live }) => ({ type: "agent-activity", props: { items, live, children: items ?? [] } })\nexport const EarlierParts = () => null\nexport const PartLine = () => null\nexport const NewDivider = () => ({ type: "new-divider", props: { className: "bt-new-sep", children: [] } })\nexport const unseenSince = (visit, time) => typeof visit?.seen === "number" && Number.isFinite(time) && time > visit.seen && time <= visit.entered\nexport const ChatRows = (props) => ({ type: "chat-rows", props: { ...props, children: [] } })\nexport const Shimmer = () => null\nexport const Elapsed = () => null\nexport const workPhrase = () => ""\nexport const ToolCell = (props) => ({ type: "tool-cell", props: { ...props, children: [] } })\nexport const isBotTool = name => ["show_view", "ask_user", "request_secret", "message_bot", "computer_handoff"].includes(name)\n',
+  'cells.js': 'export const Bubbles = ({ texts }) => ({ type: "bubbles", props: { texts, children: texts } })\nexport const ThinkingRow = ({ text, live }) => ({ type: "thinking", props: { text, live, children: [text] } })\nexport const AgentActivityRow = ({ items, live }) => ({ type: "agent-activity", props: { items, live, children: items ?? [] } })\nexport const EarlierParts = () => null\nexport const PartLine = () => null\nexport const ReadAloudButton = () => null\nexport const NewDivider = () => ({ type: "new-divider", props: { className: "bt-new-sep", children: [] } })\nexport const unseenSince = (visit, time) => typeof visit?.seen === "number" && Number.isFinite(time) && time > visit.seen && time <= visit.entered\nexport const ChatRows = (props) => ({ type: "chat-rows", props: { ...props, children: [] } })\nexport const Shimmer = () => null\nexport const Elapsed = () => null\nexport const workPhrase = () => ""\nexport const ToolCell = (props) => ({ type: "tool-cell", props: { ...props, children: [] } })\nexport const isBotTool = name => ["show_view", "ask_user", "request_secret", "message_bot", "computer_handoff"].includes(name)\n',
   'widget-cell.js': 'export const WidgetCell = () => null\nexport const ViewTail = () => null\nexport const AnsweredReply = () => null\n',
   'model-menu.js': 'export const ModelChoiceTail = () => null\nexport const ModelKeyCard = () => null\nexport const ModelMenu = () => null\nexport const Caret = () => null\nexport const useAnchoredMenu = () => ({ open: false, setOpen() {}, triggerRef: { current: null }, menuRef: { current: null }, style: {} })\nexport const modelOf = () => null\nexport const manageModels = () => undefined\n',
   'api.js': 'export const call = (...args) => globalThis.__testCall(...args)\n',
@@ -383,7 +383,24 @@ test('disabled composer with draft text marks send as blocked and CSS hides voic
   const appCss = readFileSync(new URL('../ui/src/app.css', import.meta.url), 'utf8')
   assert.match(appCss, /\.dsb-send:disabled:not\(\[data-blocked\]\):not\(\[data-sending\]\)\{display:none\}/)
   assert.match(appCss, /\[data-bt-composer\]:has\(\.dsb-send:disabled:not\(\[data-blocked\]\):not\(\[data-sending\]\)\):not\(\[data-running\]\):not\(:has\(\.dsb-continue-btn\)\) \.bt-voice\{display:inline-grid\}/)
-  assert.match(appCss, /\[data-bt-composer\]:has\(\.dsb-send:disabled:not\(\[data-blocked\]\):not\(\[data-sending\]\)\):not\(\[data-running\]\) \.bt-mic:not\(\[aria-pressed=true\]\)\{/)
+  // Only the send button wears the accent; an empty group composer leaves the mic quiet.
+  assert.doesNotMatch(appCss, /\.bt-mic:not\(\[aria-pressed=true\]\)\{[^}]*--bt-accent/)
+})
+
+test('the inline quote-note editor uses the row focus ring instead of a textarea outline', () => {
+  const appCss = readFileSync(new URL('../ui/src/app.css', import.meta.url), 'utf8')
+  assert.match(appCss, /\.dsb-quote-row \.dsb-quote-note-input:focus\{outline:none\}/)
+  assert.match(appCss, /\.dsb-quote-row\[data-editing\]\{border-color:color-mix\(in srgb,var\(--bt-accent\) 55%,var\(--bt-line-2\)\);box-shadow:0 0 0 1px color-mix\(in srgb,var\(--bt-accent\) 24%,transparent\);background:var\(--bt-main\)\}/)
+})
+
+test('Composer Send and Stop have enabled-only press feedback without scale under reduced motion', () => {
+  const appCss = readFileSync(new URL('../ui/src/app.css', import.meta.url), 'utf8')
+  assert.match(appCss, /\.dsb-send,\.dsb-stop\{[^}]*transition:[^}]*var\(--bt-tap-scale-transition,scale \.15s ease\)/)
+  assert.match(appCss, /\.dsb-send:not\(:disabled\):active,\.dsb-stop:not\(:disabled\):active\{scale:\.9\}/)
+  assert.match(appCss, /@media \(prefers-reduced-motion:reduce\)\{\.dsb-send:not\(:disabled\):active,\.dsb-stop:not\(:disabled\):active\{scale:none;opacity:\.8\}\}/)
+  assert.match(appCss, /body:is\(\[data-bt-effects=reduced\],\[data-bt-effects=off\],\[data-bt-motion=quiet\]\) :is\(\.dsb-send,\.dsb-stop\)\{transition:none\}/)
+  assert.match(appCss, /body:is\(\[data-bt-effects=reduced\],\[data-bt-effects=off\],\[data-bt-motion=quiet\]\) :is\(\.dsb-send,\.dsb-stop\):not\(:disabled\):active\{scale:none;opacity:\.8\}/)
+  assert.match(appCss, /\.dsb-send:focus-visible,\.dsb-stop:focus-visible,[^{]+\{outline:/)
 })
 
 test('clearing an unconfirmed draft and typing the same message starts a new send', async () => {

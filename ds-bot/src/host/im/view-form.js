@@ -15,6 +15,7 @@ function schema(view) {
         { node, label: node.cancelLabel ?? 'Cancel', values: { confirmed: false } })
     } else if (node.type === 'options') {
       if (node.multi === true) actions.push({ node, label: 'Select options', values: {} })
+      else if (node.allowCustom === true) actions.push({ node, label: 'Choose an option', values: {} })
       else for (const option of node.options) actions.push({ node, label: option.label, values: { selected: [option.label] } })
     }
   }
@@ -27,8 +28,11 @@ export function imViewFormText(view, code) {
   const lines = [`Card ${code} — answer with !card ${code}`]
   for (const [index, action] of actions.entries()) {
     lines.push(`${actions.length > 1 ? `${index + 1}. ` : ''}${action.label}`)
-    if (action.node.type === 'options' && action.node.multi === true) {
-      lines.push(`Options (select at least 1): ${action.node.options.map((option, i) => `${i + 1}=${option.label}`).join('; ')}`)
+    if (action.node.type === 'options' && (action.node.multi === true || action.node.allowCustom === true)) {
+      const prompt = action.node.multi === true
+        ? (action.node.allowCustom === true ? 'Options (select at least 1, or enter custom text)' : 'Options (select at least 1)')
+        : 'Options (choose 1, or enter custom text)'
+      lines.push(`${prompt}: ${action.node.options.map((option, i) => `${i + 1}=${option.label}`).join('; ')}`)
     }
   }
   for (const [index, { node, form }] of fields.entries()) {
@@ -48,12 +52,15 @@ export function imViewFormText(view, code) {
   }
   if (actions.some(action => action.node.type === 'form' && action.node.cancelLabel)) lines.push(`Cancel: !card ${code} cancel (choose an action first if there are several forms)`)
   const first = actions[0]
-  const picks = first?.node.type === 'options' && first.node.multi === true ? ' 1' : ''
+  const picks = first?.node.type === 'options' && (first.node.multi === true || first.node.allowCustom === true) ? ' 1' : ''
   const index = fields.findIndex(field => field.form === undefined || field.form === first?.node.id)
   const field = fields[index]
   const sample = field === undefined ? '' : field.form !== undefined ? field.node.value || 'example'
     : field.node.type === 'toggle' ? 'yes' : field.node.type === 'choice' ? '1' : inputDefault(field.node)
-  lines.push(`Reply example: !card ${code}${actions.length > 1 ? ' 1' : ''}${picks}${field === undefined ? '' : `\\n${index + 1}: ${String(sample).replaceAll('\n', '\\n')}`} (\\n means a new line)`)
+  const exampleHead = `!card ${code}${actions.length > 1 ? ' 1' : ''}${picks}`
+  lines.push(field === undefined
+    ? `Reply example: ${exampleHead}`
+    : `Reply example: ${exampleHead}\n${index + 1}: ${String(sample).replace(/\r?\n/g, '\n')}`)
   lines.push('In groups, mention the Bot before !card. Bare codes never answer cards.')
   if (fields.length > 0) lines.push('Use <n>: <value> lines; values continue until the next numbered line. Omitted inputs and fields use defaults.')
   return lines.join('\n')
@@ -71,30 +78,62 @@ export function isLegacyImViewFormAnswer(text) {
 export function parseImViewForm(view, text) {
   const { actions, fields } = schema(view)
   const [head, ...lines] = text.replaceAll('\r\n', '\n').split('\n')
-  const tokens = head.trim() === '' ? [] : head.trim().split(/\s+/)
+  const trimmedHead = head.trim()
+  const tokens = trimmedHead === '' ? [] : trimmedHead.split(/\s+/)
   let action
-  if (tokens[0]?.toLowerCase() === 'cancel') {
+  let remainder = trimmedHead
+  const singleAllowCustomOptions = actions.length === 1 && actions[0].node.type === 'options' && actions[0].node.allowCustom === true
+  if (tokens[0]?.toLowerCase() === 'cancel' && !singleAllowCustomOptions) {
     const cancellable = actions.filter(item => item.node.type === 'form' && item.node.cancelLabel)
     if (cancellable.length !== 1) return { error: 'Choose the form action number before cancel.' }
     action = cancellable[0]
-  } else if (actions.length === 1) action = actions[0]
-  else {
+  } else if (actions.length === 1) {
+    action = actions[0]
+  } else {
     const index = tokens.shift()
     if (!/^[1-9]\d*$/.test(index ?? '')) return { error: 'Choose an action number.' }
     action = actions[Number(index) - 1]
+    remainder = trimmedHead.slice(index.length).trim()
   }
   if (action === undefined) return { error: 'Unknown action number.' }
   const values = { ...action.values }
-  const canceled = tokens[0]?.toLowerCase() === 'cancel'
+  let label = action.label
+  const isAllowCustomOptions = action.node.type === 'options' && action.node.allowCustom === true
+  const canceled = !isAllowCustomOptions && tokens[0]?.toLowerCase() === 'cancel'
   if (canceled) {
     if (tokens.length !== 1 || lines.some(line => line.trim() !== '') || action.node.type !== 'form' || !action.node.cancelLabel) return { error: 'This action cannot be canceled.' }
     values.canceled = true
   } else if (action.node.type === 'options' && action.node.multi === true) {
-    const picks = tokens.join(' ')
-    if (!/^\d+(?:(?:\s*,\s*|\s+)\d+)*$/.test(picks)) return { error: 'Select option numbers separated by spaces or commas.' }
-    const indices = picks.split(/[\s,]+/).map(Number)
-    if (indices.some(index => action.node.options[index - 1] === undefined)) return { error: 'An option number is out of range.' }
-    values.selected = indices.map(index => action.node.options[index - 1].label)
+    if (action.node.allowCustom === true) {
+      if (remainder === '') return { error: 'Select options or enter custom text.' }
+      const parts = /[,;]/.test(remainder)
+        ? remainder.split(/[,;]+/).map(part => part.trim()).filter(Boolean)
+        : /^\d+(?:\s+\d+)*$/.test(remainder)
+          ? remainder.split(/\s+/)
+          : [remainder]
+      if (parts.length === 0) return { error: 'Select options or enter custom text.' }
+      const selected = []
+      for (const part of parts) {
+        const option = (/^[1-9]\d*$/.test(part) ? action.node.options[Number(part) - 1] : undefined)
+          ?? action.node.options.find(item => item.label === part)
+        selected.push(option !== undefined ? option.label : part)
+      }
+      values.selected = selected
+      label = selected.join(', ')
+    } else {
+      const picks = tokens.join(' ')
+      if (!/^\d+(?:(?:\s*,\s*|\s+)\d+)*$/.test(picks)) return { error: 'Select option numbers separated by spaces or commas.' }
+      const indices = picks.split(/[\s,]+/).map(Number)
+      if (indices.some(index => action.node.options[index - 1] === undefined)) return { error: 'An option number is out of range.' }
+      values.selected = indices.map(index => action.node.options[index - 1].label)
+    }
+  } else if (action.node.type === 'options' && action.node.allowCustom === true) {
+    if (remainder === '') return { error: 'Choose an option number, exact label, or enter custom text.' }
+    const option = (/^[1-9]\d*$/.test(remainder) ? action.node.options[Number(remainder) - 1] : undefined)
+      ?? action.node.options.find(item => item.label === remainder)
+    const chosen = option !== undefined ? option.label : remainder
+    values.selected = [chosen]
+    label = chosen
   } else if (tokens.length > 0) return { error: 'Put field values on numbered lines: <n>: <value>.' }
 
   const given = new Map()
@@ -153,5 +192,5 @@ export function parseImViewForm(view, text) {
   if (Object.keys(inputs).length > 0) values.inputs = inputs
   if (action.node.type === 'form' && !canceled) values.fields = formValues
   const checked = validateViewAnswer(view, action.node.id, values)
-  return checked.error === undefined ? { action: action.node.id, values: checked, label: canceled ? 'Canceled' : action.label } : { error: checked.error }
+  return checked.error === undefined ? { action: action.node.id, values: checked, label: canceled ? 'Canceled' : label } : { error: checked.error }
 }

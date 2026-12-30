@@ -5,6 +5,7 @@ import { installStyles } from './style-install.js'
 
 let hostCollapsedReader = null
 let hostNodeSync = null
+let hostSlotEmptiedSync = null
 
 export function registerHostCollapsed(reader) {
   hostCollapsedReader = typeof reader === 'function' ? reader : null
@@ -33,6 +34,19 @@ export function registerHostNodeSync(sync) {
 
 export function syncHostAncestors(node) {
   if (hostNodeSync && node) hostNodeSync(node)
+}
+
+// Plugin-only hook notified when `CellEmpty` flips `data-bt-emptied` on a slot,
+// letting `adapter-dsh.js` mirror emptied state onto host wrappers without CSS `:has()`.
+export function registerHostSlotSync(sync) {
+  hostSlotEmptiedSync = typeof sync === 'function' ? sync : null
+  return () => {
+    if (hostSlotEmptiedSync === sync) hostSlotEmptiedSync = null
+  }
+}
+
+export function syncHostSlotEmptied(slot, emptied) {
+  if (hostSlotEmptiedSync && slot) hostSlotEmptiedSync(slot, emptied)
 }
 
 const room = { rule: null }

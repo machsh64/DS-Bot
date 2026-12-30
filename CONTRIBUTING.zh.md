@@ -17,6 +17,7 @@
 3. **任何地方都不放真实密钥。** 不要提交 API key、token、cookie、`DSH_HOME` 目录、日志，或带个人信息的截图。测试和测试台用脚本化的模拟模型，不需要密钥。
 4. **只用原创素材。** 不要从其他产品或网站复制代码、文字、图标、logo 或其他图形。唯一例外是与 Apache 2.0 兼容许可的代码：注明出处，并把它的声明加进 `NOTICE` 文件。这条规则针对 DS Bot 自己的界面；如果只是标示 DS Bot 连接的第三方产品（例如 Bot 运行所用的 Agent CLI），应使用该产品的官方 logo，并在 `NOTICE` 中注明来源和权利人。
 5. **每个改动都要测试。** 每个改动都要跑单元测试和客户端检查（见[测试改动](#测试改动)）。
+6. **前端改动尽量小，与 DS Bot 风格统一。** 优先在现有布局、入口和交互模式里做最小必要改动，不顺手重做无关界面，也不引入与 DS Bot 格格不入的样式。动前端前先读 [docs/design/ui-standard.md](docs/design/ui-standard.md)，并遵守[前端与界面改动](#前端与界面改动)。
 
 ## 协作方式
 
@@ -62,11 +63,12 @@
 ### Pull Request
 
 1. 向 `dev` 提 Pull Request，按模板填写。用 `Fixes #<号>` 关联 Issue；修 bug 的 PR 一定要写明修的是哪个 bug。从 fork 提 Pull Request 时，请保持勾选 **Allow edits from maintainers**，方便维护者在合并前解决冲突或做小调整。
-2. 在模板的 **Changelog** 一栏写一句用户能看到的变化，没有就写「无」。不要改 `CHANGELOG.md`：维护者发版时根据这些句子统一写。
-3. CI 通过且独立审查通过（带有 `review/approved` 标签）后，用 **Create a merge commit** 合并到 `dev`，然后删除分支。
-4. 合进 `dev` 的修复不会关闭对应的 Issue：`Fixes #<号>` 只在合入默认分支时生效。Issue 会一直开着，直到发版，意思是「已在 `dev` 修复，尚未发版」。
+2. 凡涉及用户可见的界面改动，须保持改动尽量小且聚焦，在描述中写明影响的区域、组件与交互变化，并附真实的 **改前 / 改后（Before / After）** 对比截图（覆盖明暗双主题）。如果改动涉及较大布局重构、新增顶层入口或调整既定视觉方向，动工前先在 Issue 或 Discussions 与维护者达成一致。
+3. 在模板的 **Changelog** 一栏写一句用户能看到的变化，没有就写「无」。不要改 `CHANGELOG.md`：维护者发版时根据这些句子统一写。
+4. CI 通过且独立审查通过（带有 `review/approved` 标签）后，用 **Create a merge commit** 合并到 `dev`，然后删除分支。
+5. 合进 `dev` 的修复不会关闭对应的 Issue：`Fixes #<号>` 只在合入默认分支时生效。Issue 会一直开着，直到发版，意思是「已在 `dev` 修复，尚未发版」。
 
-一个 Pull Request 只对应一个 Issue。大改动拆成多个 Pull Request。
+一个 Pull Request 只对应一个 Issue。大改动（尤其是前端改动）拆成多个聚焦的小 Pull Request。
 
 ### 为高质量 Issue 署名 Co-author
 
@@ -108,7 +110,7 @@
 
 需要：
 
-- Node.js `22.19` 或更高（或 `24` 及以上）。
+- Node.js `24.22.3` 或更高（或 `26.13.1` 及以上）。
 - Git。
 - 仅测试台需要：pnpm `11`，以及插件测试所用 DSH 版本的 DeepSeek Harness 源码。
 
@@ -131,7 +133,7 @@ npm run harness
 ```sh
 cd ..
 git clone https://github.com/deepseek-ai/deepseek-harness.git
-git -C deepseek-harness checkout dsh-v0.2.2-rc.5
+git -C deepseek-harness checkout dsh-v0.4.0-rc.1
 (cd deepseek-harness && pnpm install)
 ```
 
@@ -168,11 +170,15 @@ node scripts/build-link.mjs --check    # 校验 link.js
 npm run lint                           # oxlint
 ```
 
+开发时想更快得到反馈，可运行 `npm run test:changed`：它只跑当前 git 改动影响的顶层单元测试（读取暂存、未暂存和未跟踪的文件；`--base <ref>` 按 merge base 比较，`--list` 只列出选中的测试）。它沿静态 import 依赖图查找受影响的 `test/*.test.js`，遇到共享测试基础设施改动会回退到全部顶层单测。它只是本地辅助，不替代 `npm test`，CI 也不会运行它。
+
 改动涉及其他包时，同步运行对应检查：
 
 ```sh
 # app/
-ELECTRON_SKIP_BINARY_DOWNLOAD=1 npm ci && npm run build && npm test
+ELECTRON_SKIP_BINARY_DOWNLOAD=1 npm ci && npm run build
+npx playwright-core install --only-shell chromium   # 装一次即可；缺浏览器时，浏览器测试在本地跳过，在 CI 报错
+npm test
 node ../scripts/check-desktop-selectors.mjs
 
 # link/
@@ -185,7 +191,7 @@ npm ci --prefix ../link && npm ci && npm run typecheck && npm test
 npm test
 ```
 
-CI（`.github/workflows/test.yml`）按改动路径在 PR 上分包运行 `ds-bot`（Linux 分片单测 + 生成产物校验 + lint；路径过滤覆盖 `ds-bot/`、`link/` 与源码启动器 `start.cmd`、`start.command`、`start.sh`、`start.ps1`、`scripts/start.mjs`）、`ds-bot-browser`、`app`、`mobile`、`link`、`cloud-auth`、`docker`，并对所有 PR 执行 `scan`，统一汇总到必检项 **Test result**（与 `.github/workflows/pr-merge-guard.yml` 的 **PR merge guard** 并列）。Windows 跨平台测试、Node 22、Docker 与桌面/移动端原生打包在每日 `dev` Nightly CI、合向 `main` 的发版/热修 PR、手动触发或带 `ci/full-package` 标签的 PR 中运行。想在本地运行泄漏与规范扫描，在仓库根目录执行：
+CI（`.github/workflows/test.yml`）按改动路径在 PR 上分包运行 `ds-bot`（Linux 分片单测 + 生成产物校验 + lint；路径过滤覆盖 `ds-bot/`、`link/` 与源码启动器 `start.cmd`、`start.command`、`start.sh`、`start.ps1`、`scripts/start.mjs`）、`ds-bot-browser`、`app`、`mobile`、`link`、`cloud-auth`、`telemetry`、`docker`，并对所有 PR 执行 `scan`，统一汇总到必检项 **Test result**（与 `.github/workflows/pr-merge-guard.yml` 的 **PR merge guard** 并列）。Draft PR 默认运行 **draft light（轻量模式）**：仅跑 `changes` 与 `scan`，跳过重型与发版任务，且 **Test result** 会故意保持失败并提示转为 Ready 后再合并。给 draft PR 挂上 `ci/run-draft` 标签可通过 `.github/workflows/run-draft.yml` 按需触发完整测试矩阵；只要 PR 仍处于 draft 状态且标签未移除，后续 push（`synchronize`）与 `reopened` 也会继续触发全量测试。Windows 跨平台测试、Node 26、Docker 与桌面/移动端原生打包在每日 `dev` Nightly CI、合向 `main` 的发版/热修 PR、手动触发或带 `ci/full-package` 标签的 PR 中运行。想在本地运行泄漏与规范扫描，在仓库根目录执行：
 
 ```sh
 mkdir -p /tmp/ds-bot-tree && git archive HEAD | tar -x -C /tmp/ds-bot-tree && node scripts/scan.mjs /tmp/ds-bot-tree
@@ -223,14 +229,21 @@ dev/bench.sh dev 3081 8771 reset    # 模拟模型 + DSH Web；数据在 ../.dsh
 
 - 一个改动只做一件事。
 - 不要手改生成产物（`client.js`、`assets/deep-view-rich.js`、`office.js`、`src/shared/release-notes-generated.js`、`link.js`）。改源码后在 `ds-bot/` 运行 `npm run build`，两者一起提交。
-- 遵守界面与架构门禁：
-  - `ds-bot/src/client/` 与 `app/ui/src/` 统一复用 `ds-bot/src/client/ui/` 中的标准载体（`DeepView`、`DynamicIsland`、`Dialog`、`Slider`、`PopoverMenu`、`LAYER`、`controls.js`）；颜色用 `--bt-*` 变量，圆角只用 `0`、`4`、`6`、`8`、`10`、`12`、`16`、`18`、`20`、`22`、`999px`、`50%`、`inherit`，弹簧用 `motion.js`。由 `ui-architecture-guard.test.js`、`composer-slot-guard.test.js`、`style-debt.test.js`、`scripts/check-desktop-selectors.mjs` 与 `mobile/src/ui/architecture-guard.test.ts` 强制检查；清理已有债务后运行 `node scripts/style-debt.mjs --write` 或 `node scripts/ui-architecture-guard.mjs --write` 同步下调基线。
-  - 保持 `ds-bot/src/host/` 无 ESM 循环依赖（`host-cycles.test.js`）并与 `rt` 契约一致（`rt-contract.test.js`）。
-  - 在 `ds-bot/src/client/` 和 `ds-bot/src/shared/` 新增的任何 `t('...')` 文案，都须同步补齐所有多语言包（`ds-bot/src/client/locales/{zh,ja,ko,es,fr,de}.js`，由 `i18n.test.js` 校验）。
+- 保持 `ds-bot/src/host/` 无 ESM 循环依赖（`host-cycles.test.js`）并与 `rt` 契约一致（`rt-contract.test.js`）。
 - 跟随改动周围代码的风格。只有当代码本身看不出原因时才写注释。
 - 提交说明用英文。标题简短，用祈使句（如 "Keep group replies visible"），在正文里写原因。
 - 提交的作者是做出改动的人。用 AI 工具辅助时，不要把它加为作者，也不要加 `Co-authored-by` 行；在工具里关掉这个设置。促成改动的高质量外部 Issue 或被采纳想法的人类提出者，可以按规范署名（见[为高质量 Issue 署名 Co-author](#为高质量-issue-署名-co-author)）。
 - 不要改 [CHANGELOG.md](CHANGELOG.md)。把用户能看到的变化写在 Pull Request 的 Changelog 一栏。
+
+### 前端与界面改动
+
+前端 Pull Request 必须做到改动克制、聚焦，视觉与交互一眼看上去就是 DS Bot 原生风格：
+
+- **改动尽量小。** 只改解决当前问题所必需的最小界面范围。优先复用现有页面、菜单、设置分组与交互入口，不要顺手重构无关界面、随意新增独立面板/工具栏/开关，或大面积重写样式。涉及较大布局调整或新增独立表面时，先在 Issue 或 Discussions 与维护者对齐再开工。
+- **与 DS Bot 视觉和交互风格保持统一。** 改界面前先读 [docs/design/ui-standard.md](docs/design/ui-standard.md)，并以现有标杆表面（顶部胶囊 `DynamicIsland`、设置窗、对话卡片）为准。界面保持简洁克制、不言自明：不堆砌多余说明文字（设置项默认不加说明小字），不引入外来视觉风格、硬编码色值、发光渐变、厚重边框/阴影或常驻干扰动画，并同时核对浅色/深色及内置主题下的效果。
+- **只用标准交互载体与样式令牌。** `ds-bot/src/client/` 与 `app/ui/src/` 必须组合 `ds-bot/src/client/ui/index.js` 的唯一载体（`DeepView` / `DeepViewRow`、`DynamicIsland`、`Dialog`、`LiquidSurface`、`Slider`、`PopoverMenu` / `HoverTip`、`LAYER`、`controls.js`），移动端复用 `mobile/src/ui/`；严禁新造平行卡片壳、裸原生控件（`<select>`、`<input type="range">`、零散 `role="switch"`）、私有弹窗壳或输入框上方状态栏。颜色只用 `--bt-*` 变量，圆角只用 `0`、`4`、`6`、`8`、`10`、`12`、`16`、`18`、`20`、`22`、`999px`、`50%`、`inherit`，形状动效只用 `motion.js` 弹簧常量。由 `ui-architecture-guard.test.js`、`composer-slot-guard.test.js`、`style-debt.test.js`、`ui-standard-guards.test.js`、`scripts/check-desktop-selectors.mjs` 与 `mobile/src/ui/architecture-guard.test.ts` 强制门禁；清理已有债务后在仓库根目录运行 `node ds-bot/scripts/style-debt.mjs --write` 或 `node ds-bot/scripts/ui-architecture-guard.mjs --write` 下调基线，未经维护者 `ui-slot-approved` 签字不得抬高基线或扩充白名单。
+- **守住首屏体积与多语言一致。** 非首屏重模块走按需懒加载，避免无故推高桌面端首屏 JS 体积（改动桌面端前端时可在 `app/` 运行 `npm run first-load` 检查）。在 `ds-bot/src/client/`、`ds-bot/src/shared/` 与 `app/ui/src/` 新增的任何 `t('...')` 英文源文案，都须同步补齐 6 份手写翻译包（`ds-bot/src/client/locales/{zh,ja,ko,es,fr,de}.js`；`zh-TW` 由 `zh.js` 自动转换生成，仅特殊术语需在 `zh-tw.js` 的 `DICT_OVERRIDES` 中覆写；由 `i18n.test.js` 校验）。
+- **实机/预览验证并附前后对比截图。** 提 PR 前在实际界面中检查明暗双主题与所有受影响的交互状态，并在 PR 模板里附上真实的改前 / 改后对比截图。
 
 ## 报告问题
 

@@ -9,6 +9,7 @@ import { dirname } from 'node:path'
 import { within } from './folders.js'
 import { toolSchemasByName, toolSchemasOf } from './tools.js'
 import { unquote } from './text.js'
+import { executionRoomId } from './threads.js'
 import { fileTargetsOf as targetsOf, patchParserAvailable } from './native-targets.js'
 
 export const MAX_EXTRA_DIRS = 8
@@ -30,12 +31,15 @@ export function install(rt) {
   // than DSH's sandbox escalation, so DS Bot's auto-approval and "Always allow" grants
   // apply only to model-backed Sessions, while extra folders still reach the CLI prompt,
   // Claude's `--add-dir`, and the workspace right panel.
-  const onLocalAgent = bot => !['model', undefined].includes(rt.engineOfBot?.(bot))
+  const onLocalAgent = (bot, sessionId) => rt.workerOwners?.has(sessionId)
+    ? rt.isLocalAgentSession?.(sessionId) === true : !['model', undefined].includes(rt.engineOfBot?.(bot))
   // A group's own Session only relays and has none.
   const extraDirsOfSession = (sessionId) => {
     const botId = sessionId === undefined ? undefined : rt.selfOf(sessionId)
     if (botId === undefined) return []
-    return extraDirsOf({ botId, roomId: rt.groupOwners.get(sessionId)?.roomId ?? rt.taskOwners?.get(sessionId)?.roomId })
+    const roomId = executionRoomId(rt, sessionId)
+    if (roomId !== undefined && rt.workerOwners?.has(sessionId) && !rt.roomOf(roomId)?.members.includes(botId)) return []
+    return extraDirsOf({ botId, roomId })
   }
   // The Bot and group a Session works for now. An archived segment or a part being
   // switched has no live owner: its group may no longer be in the live indexes, so its
@@ -44,12 +48,17 @@ export function install(rt) {
     if (typeof sessionId !== 'string' || sessionId === '') return undefined
     if (rt.pastOwners?.has(sessionId) === true) return undefined
     if (rt.state?.switching && Object.hasOwn(rt.state.switching, sessionId)) return undefined
-    const group = rt.groupOwners?.get(sessionId)
-    const botId = rt.chatOwners?.get(sessionId) ?? group?.botId
+    const worker = rt.workerOwners?.get(sessionId)
+    if (worker) {
+      if (worker.status !== 'running' || (worker.roomId && !rt.roomOf(worker.roomId)?.members.includes(worker.botId))) return
+      return { botId: worker.botId, roomId: worker.roomId, workerId: worker.id, workerRun: worker.runId }
+    }
+    const botId = rt.chatOwners?.get(sessionId) ?? rt.groupOwners?.get(sessionId)?.botId
     if (botId === undefined) return undefined
-    return { botId, roomId: group?.roomId ?? rt.taskOwners?.get(sessionId)?.roomId }
+    return { botId, roomId: executionRoomId(rt, sessionId) }
   }
   const sameOwner = (a, b) => a !== undefined && b !== undefined && a.botId === b.botId && a.roomId === b.roomId
+    && a.workerId === b.workerId && a.workerRun === b.workerRun
 
   // Saved as real paths, in the order given, without repeats. The team workspace may be one.
   async function cleanExtraDirs(input) {
@@ -94,7 +103,7 @@ export function install(rt) {
   // extra folders. Only a Session that may write its own folder writes the others too.
   async function covered(call, sessionId) {
     const owner = liveOwnerOf(sessionId)
-    if (owner === undefined || onLocalAgent(rt.botOf(owner.botId))) return false
+    if (owner === undefined || onLocalAgent(rt.botOf(owner.botId), sessionId)) return false
     const extras = extraDirsOf(owner)
     const policy = ctx.get?.('sandboxPolicy')?.resolve?.({ session: call.session })
     const base = rt.sessionFolder(call.session)
@@ -112,7 +121,7 @@ export function install(rt) {
     // The checks above wait on the disk: the segment may have rotated, the folders or the
     // Bot's engine changed, or the Session turned read-only or moved while they ran.
     const latest = liveOwnerOf(sessionId)
-    if (!sameOwner(owner, latest) || onLocalAgent(rt.botOf(latest.botId))) return false
+    if (!sameOwner(owner, latest) || onLocalAgent(rt.botOf(latest.botId), sessionId)) return false
     if (JSON.stringify(extraDirsOf(latest)) !== JSON.stringify(extras)) return false
     const latestPolicy = ctx.get?.('sandboxPolicy')?.resolve?.({ session: call.session })
     if (latestPolicy?.mode !== 'workspace-write') return false
@@ -142,8 +151,8 @@ export function install(rt) {
     const extras = extraDirsOfSession(sessionId)
     if (extras.length === 0) return ''
     const bot = sessionId === undefined ? undefined : rt.botOf(rt.selfOf(sessionId))
-    if (bot !== undefined && onLocalAgent(bot)) {
-      const cap = rt.localAgentCapability?.(bot)
+    if (bot !== undefined && onLocalAgent(bot, sessionId)) {
+      const cap = rt.localAgentCapability?.(rt.workerOwners?.has(sessionId) ? sessionId : bot)
       const note = cap?.engineKind === 'claude'
         ? 'Use full paths for files there. These folders are also passed to your CLI workspace via --add-dir.'
         : 'Use full paths for files there. Your local agent CLI applies its own file permissions when working in these folders.'
@@ -192,7 +201,7 @@ export function install(rt) {
   // local agents, and > MAX_EXTRA_DIRS.
   async function resolvableExtraDirs({ session, botId, roomId, name, args }) {
     const bot = rt.botOf(botId)
-    if (bot === undefined || bot.private === true || onLocalAgent(bot)) return []
+    if (bot === undefined || bot.private === true || onLocalAgent(bot, session?.id)) return []
     const room = rt.roomOf(roomId)
     if (roomId !== undefined && room === undefined) return []
     const targets = targetsOf(name, args)
@@ -237,13 +246,15 @@ export function install(rt) {
   // changed would save a folder for a Session that may no longer write there.
   const grantContextOf = (session, botId) => {
     const bot = rt.botOf(botId)
-    if (bot === undefined || onLocalAgent(bot)) return undefined
+    if (bot === undefined || onLocalAgent(bot, session?.id)) return undefined
     const policy = ctx.get?.('sandboxPolicy')?.resolve?.({ session })
     if (policy?.mode !== 'workspace-write') return undefined
     const cwd = session?.header?.cwd
     const base = rt.sessionFolder(session)
     if (base === undefined) return undefined
-    return { mode: policy.mode, workspaceRoot: policy.workspaceRoot ?? cwd, cwd, base, engine: rt.engineOfBot?.(bot) }
+    const worker = rt.workerOwners?.get(session.id)
+    const engine = worker ? worker.model : rt.engineOfBot?.(bot)
+    return { mode: policy.mode, workspaceRoot: policy.workspaceRoot ?? cwd, cwd, base, engine }
   }
   const sameGrantContext = (expected, session, botId) => {
     if (expected === undefined) return true
@@ -252,11 +263,15 @@ export function install(rt) {
       && latest.cwd === expected.cwd && latest.base === expected.base && latest.engine === expected.engine
   }
 
-  const isSessionActiveForGrant = ({ sessionId, botId, roomId, taskId }) => {
+  const isSessionActiveForGrant = ({ sessionId, botId, roomId, taskId, workerId, workerRun }) => {
     if (sessionId === undefined) return true
     if (typeof sessionId !== 'string' || sessionId === '') return false
     if (rt.pastOwners?.has(sessionId) === true) return false
     if (rt.state?.switching && Object.hasOwn(rt.state.switching, sessionId)) return false
+    if (workerId !== undefined || rt.workerOwners?.has(sessionId)) {
+      return workerId !== undefined && workerRun !== undefined
+        && sameOwner({ botId, roomId, workerId, workerRun }, liveOwnerOf(sessionId))
+    }
     if (taskId !== undefined) {
       const liveTask = rt.taskOwners?.get(sessionId)
       if (!liveTask || liveTask.taskId !== taskId || liveTask.botId !== botId) return false
@@ -288,12 +303,13 @@ export function install(rt) {
   // the approval was open), incoming & existing folders, MAX_EXTRA_DIRS, root/home/ancestor
   // guards, and privacy clashes without mutating `holder.extraDirs` or saving state. Call
   // `verifySync()` + `commit()` only after settling.
-  async function prepareGrantExtraDirs({ botId, roomId, dirs, scope, sessionId, taskId, session, context } = {}) {
+  async function prepareGrantExtraDirs(options = {}) {
+    const { botId, roomId, dirs, scope, sessionId, session, context } = options
     await rt.load()
-    if (!isSessionActiveForGrant({ sessionId, botId, roomId, taskId })) throw refused()
+    if (!isSessionActiveForGrant(options)) throw refused()
     if (!sameGrantContext(context, session, botId)) throw refused()
     const bot = rt.botOf(botId)
-    if (bot === undefined || bot.private === true || onLocalAgent(bot)) throw refused()
+    if (bot === undefined || bot.private === true || onLocalAgent(bot, sessionId)) throw refused()
     const room = rt.roomOf(roomId)
     if (roomId !== undefined && room === undefined) throw refused()
     const holderIsRoom = room?.workDir !== undefined
@@ -315,10 +331,10 @@ export function install(rt) {
     }
     const snapshot = JSON.stringify(current)
     const verifySync = () => {
-      if (!isSessionActiveForGrant({ sessionId, botId, roomId, taskId })) return false
+      if (!isSessionActiveForGrant(options)) return false
       if (!sameGrantContext(context, session, botId)) return false
       const latestBot = rt.botOf(botId)
-      if (latestBot === undefined || latestBot.private === true || onLocalAgent(latestBot)) return false
+      if (latestBot === undefined || latestBot.private === true || onLocalAgent(latestBot, sessionId)) return false
       const latestRoom = rt.roomOf(roomId)
       if (roomId !== undefined && latestRoom === undefined) return false
       const latestIsRoom = latestRoom?.workDir !== undefined

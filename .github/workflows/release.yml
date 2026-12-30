@@ -229,14 +229,11 @@ jobs:
             echo "android_fallback_size=$fallback_size"
           } | tee -a "$GITHUB_OUTPUT"
 
-  publish:
-    name: Check and publish
+  pack-plugin:
+    name: Check and pack plugin
     needs: validate
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    permissions:
-      contents: write
-      id-token: write
     defaults:
       run:
         shell: bash
@@ -246,13 +243,10 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-          registry-url: https://registry.npmjs.org
           cache: npm
           cache-dependency-path: |
             ds-bot/package-lock.json
             link/package-lock.json
-      # Trusted Publishing needs npm 11.5.1 or later.
-      - run: npm install -g npm@11.6.2 --no-fund --no-audit
 
       # The tests rebuild link.js from ../link and run its Relay Server, which have their own packages.
       - name: Install the phone link's packages
@@ -275,27 +269,61 @@ jobs:
           key: ${{ steps.harness-cache.outputs.cache-primary-key }}
       - run: npm test
       - run: npm run lint
+      - name: Pack plugin tarball
+        run: npm pack
+      - name: Upload plugin tarball artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ds-bot-plugin
+          path: ds-bot/ds-bot-*.tgz
+          retention-days: 7
+          if-no-files-found: error
 
-      - name: Pack (dry run)
-        if: github.event_name == 'workflow_dispatch' && inputs.dry_run
-        run: npm pack --dry-run
-
+  publish:
+    name: Publish ds-bot to npm
+    needs: [validate, pack-plugin]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      # Trusted Publishing needs npm 11.5.1 or later.
+      - run: npm install -g npm@11.6.2 --no-fund --no-audit
+      - name: Download plugin tarball artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: ds-bot-plugin
+          path: ${{ runner.temp }}/plugin
+      - name: Verify plugin tarball artifact
+        run: |
+          set -euo pipefail
+          version="$(node -p "require('./ds-bot/package.json').version")"
+          tgz="$RUNNER_TEMP/plugin/ds-bot-${version}.tgz"
+          if [ ! -f "$tgz" ]; then
+            echo "::error::Expected plugin tarball $tgz not found."
+            exit 1
+          fi
+          ls -lh "$tgz"
       - name: Publish
         if: github.event_name == 'release' || (!inputs.dry_run && github.ref == 'refs/heads/main')
         run: |
-          tag="$(node -p "const v = require('./package.json').version; /-alpha(?:\.|$)/i.test(v) ? 'alpha' : v.includes('-') ? 'next' : 'latest'")"
-          echo "Publishing $(node -p "require('./package.json').version") with the npm tag $tag"
-          npm publish --provenance --access public --tag "$tag"
-
-      # The release keeps the package file for installs without npm.
-      - name: Attach the package to the release
-        if: github.event_name == 'release'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.event.release.tag_name }}
-        run: |
-          npm pack
-          gh release upload "$TAG" "ds-bot-$(node -p "require('./package.json').version").tgz" --clobber
+          set -euo pipefail
+          version="$(node -p "require('./ds-bot/package.json').version")"
+          tgz="$RUNNER_TEMP/plugin/ds-bot-${version}.tgz"
+          tag="$(node -p "const v = require('./ds-bot/package.json').version; /-alpha(?:\.|$)/i.test(v) ? 'alpha' : v.includes('-') ? 'next' : 'latest'")"
+          echo "Publishing $version with the npm tag $tag"
+          npm publish "$tgz" --provenance --access public --tag "$tag"
 
   app-windows:
     name: Desktop app installer (Windows)
@@ -746,10 +774,11 @@ jobs:
 
   downloads:
     name: Download table, checksums and Latest
-    needs: [validate, publish, app-windows, app-macos-arm64, app-linux, app-android]
+    needs: [validate, pack-plugin, publish, app-windows, app-macos-arm64, app-linux, app-android]
     if: >-
       ${{ !cancelled() &&
           needs.validate.result == 'success' &&
+          needs.pack-plugin.result == 'success' &&
           needs.publish.result == 'success' &&
           needs.app-windows.result == 'success' &&
           needs.app-macos-arm64.result == 'success' &&
@@ -759,6 +788,8 @@ jobs:
     timeout-minutes: 20
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     defaults:
       run:
         shell: bash
@@ -774,6 +805,11 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
+      - name: Download plugin tarball artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: ds-bot-plugin
+          path: ${{ runner.temp }}/plugin
       - name: Download Windows package artifact
         uses: actions/download-artifact@v4
         with:
@@ -828,6 +864,29 @@ jobs:
             "$RUNNER_TEMP/packages/DS-Bot-$version-mac-arm64.zip" \
             "$RUNNER_TEMP/packages/DS-Bot-$version-linux-amd64.deb"
           node scripts/release-upload.mjs "$TAG" "$RUNNER_TEMP"/packages/* "$RUNNER_TEMP"/attach/*
+      # The release keeps the package file for installs without npm.
+      - name: Attach plugin tarball to the release
+        if: github.event_name == 'release'
+        run: |
+          set -euo pipefail
+          version="$(node -p "require('../ds-bot/package.json').version")"
+          tgz="$RUNNER_TEMP/plugin/ds-bot-${version}.tgz"
+          if [ ! -f "$tgz" ]; then
+            echo "::error::Expected plugin tarball $tgz not found."
+            exit 1
+          fi
+          gh release upload "$TAG" "$tgz" --clobber
+      - name: Attest primary release binaries provenance
+        if: github.event_name == 'release'
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            ${{ runner.temp }}/plugin/ds-bot-*.tgz
+            ${{ runner.temp }}/packages/DS-Bot-*.exe
+            ${{ runner.temp }}/packages/DS-Bot-*.zip
+            ${{ runner.temp }}/packages/DS-Bot-*.AppImage
+            ${{ runner.temp }}/packages/DS-Bot-*.deb
+            ${{ runner.temp }}/packages/DS-Bot-*.apk
       - name: Put the download table on top of the notes
         if: github.event_name == 'release'
         run: gh release edit "$TAG" --notes-file "$RUNNER_TEMP/body.md"
@@ -844,6 +903,8 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     defaults:
       run:
         shell: bash
@@ -889,6 +950,11 @@ jobs:
           # early downloaders never observe an archive missing from the checksum file.
           node scripts/release-upload.mjs "$TAG" "$RUNNER_TEMP"/attach/*
           node scripts/release-upload.mjs "$TAG" "$RUNNER_TEMP"/packages/*
+      - name: Attest macOS x64 archive provenance
+        if: github.event_name == 'release'
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: ${{ runner.temp }}/packages/DS-Bot-*-mac-x64.zip
       - name: Refresh the download table on the release
         if: github.event_name == 'release'
         run: gh release edit "$TAG" --notes-file "$RUNNER_TEMP/body.md"

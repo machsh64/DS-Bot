@@ -1336,3 +1336,39 @@ test('TailscaleServeBridge rejects non-loopback previousTargets, skips onBeforeW
   assert.equal(raceFake.state.config.Web, undefined, 'stop() waited for in-flight timed-out write and cleaned up the leaked route')
   assert.deepEqual(raceEvents, ['removed'])
 })
+
+test('testRelayServer surfaces capacity copy on HTTP 429 and 503 without extra fallback requests', async () => {
+  const seen429 = []
+  const res429 = await testRelayServer('wss://relay.example.com/v1/link', {
+    fetchFn: async (url) => {
+      seen429.push(url)
+      return new Response('rate limited', { status: 429 })
+    },
+  })
+  assert.equal(res429.ok, false)
+  assert.equal(res429.status, 429)
+  assert.equal(res429.code, 'RATE_LIMITED')
+  assert.equal(res429.error, 'The relay server is busy right now due to high traffic. Please try again later.')
+  assert.deepEqual(seen429, ['https://relay.example.com/v1/auth-info'])
+
+  const seen503 = []
+  const res503 = await testRelayServer('wss://relay.example.com/v1/link', {
+    fetchFn: async (url) => {
+      seen503.push(url)
+      if (url.endsWith('/v1/auth-info')) return new Response('not found', { status: 404 })
+      return new Response('unavailable', { status: 503 })
+    },
+  })
+  assert.equal(res503.ok, false)
+  assert.equal(res503.status, 503)
+  assert.equal(res503.code, 'SERVER_FULL')
+  assert.equal(res503.error, 'The relay server is currently at capacity. Please try again later.')
+  assert.deepEqual(seen503, ['https://relay.example.com/v1/auth-info', 'https://relay.example.com/healthz'])
+
+  const resCapJson = await testRelayServer('wss://relay.example.com/v1/link', {
+    fetchFn: async () => new Response(JSON.stringify({ authMode: 'required', capacityCode: 'SERVER_FULL' }), { status: 200 }),
+  })
+  assert.equal(resCapJson.ok, false)
+  assert.equal(resCapJson.code, 'SERVER_FULL')
+  assert.equal(resCapJson.error, 'The relay server is currently at capacity. Please try again later.')
+})

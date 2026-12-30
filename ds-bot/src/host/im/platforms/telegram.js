@@ -1,15 +1,24 @@
 // Telegram Bot API adapter: getUpdates long polling in, sendMessage out. Parts of the
 // protocol mapping follow dsh-im (MIT, © 2026 xmanrui — see NOTICE).
 import { chunkTelegram, hasVisibleTelegramText, telegramGraphemes, telegramGraphemeEnds, telegramHtmlText, telegramPrefixEnd, toPlain, unescapeTelegramHtml } from '../format.js'
-import { discardBody, FILE_LIMIT, IMAGE_LIMIT, readCappedBytes } from './media.js'
-import { retryDelay, retryWait } from './retry.js'
+import { detectImageMediaType, discardBody, fetchTimeoutOf, fetchWithDeadline, FILE_LIMIT, IMAGE_LIMIT, isPreConnectError, readCappedBytes, readJson, sanitizeFilename } from './media.js'
+import { MAX_TIMER_MS, parseRetryAfter, parseRetryAfterMs, retryDelay, retryWait } from './retry.js'
 
 const CLOUD_API = 'https://api.telegram.org'
 const TEXT_LIMIT = 4096
 const POLL_TIMEOUT = 50
 // Cloud Bot API `getFile` rejects files larger than 20 MiB.
 const TELEGRAM_MAX_FILE_BYTES = 20 * 1024 * 1024
+const TELEGRAM_IMAGE_MAX_BYTES = 10 * 1024 * 1024
+const TELEGRAM_FILE_MAX_BYTES = 50 * 1024 * 1024
 const UPDATES = ['message', 'callback_query']
+const DELIVERY_METHODS = new Set(['sendMessage', 'sendPhoto', 'sendAnimation', 'sendDocument'])
+const CALLBACK_ACK_TIMEOUT_MS = 5_000
+
+// Retried multi-chunk sends must not repeat chunks already posted: the core
+// retries the same message object, so delivered chunks are tracked here and
+// retries resume at the first chunk that did not complete.
+const delivered = new WeakMap()
 
 const reason = (error) => {
   const text = [error, error?.cause].map(part => String(part?.message ?? part ?? '')).filter(Boolean).join(': ')
@@ -21,8 +30,56 @@ const nameOf = (from) => {
   return from?.username ? `@${from.username}` : (name || String(from?.id ?? ''))
 }
 
+const encodeChatKey = (chatId, message) => (
+  message?.is_topic_message === true && typeof message.message_thread_id === 'number' && Number.isSafeInteger(message.message_thread_id)
+    ? `${chatId}:${message.message_thread_id}`
+    : String(chatId)
+)
+
+const parseChatKey = (key) => {
+  const raw = String(key ?? '')
+  const sep = raw.indexOf(':')
+  if (sep === -1) return { chatId: raw, threadId: undefined }
+  const chatId = raw.slice(0, sep)
+  const threadRaw = raw.slice(sep + 1)
+  if (!/^\d+$/.test(threadRaw)) return { chatId: raw, threadId: undefined }
+  const threadId = Number(threadRaw)
+  return Number.isSafeInteger(threadId) ? { chatId, threadId } : { chatId: raw, threadId: undefined }
+}
+
+const telegramRetryAfter = (body, headers) => {
+  const fromBodyMs = parseRetryAfterMs(body?.parameters?.retry_after, { allowZero: true, maxMs: MAX_TIMER_MS })
+  if (fromBodyMs !== undefined) return fromBodyMs / 1000
+  return parseRetryAfter(headers, { allowZero: true, ceil: false, clampPast: false, maxSeconds: Math.floor(MAX_TIMER_MS / 1000) })
+}
+
+const telegramError = (body, response) => {
+  const code = Number(body?.error_code)
+  const status = Number.isFinite(code) && code > 0 ? code : response.status
+  const error = new Error(String(body?.description ?? `Telegram answered ${response.status}`))
+  error.status = status
+  error.permanent = status >= 400 && status < 500 && status !== 429
+  if (!error.permanent) {
+    const retryAfter = telegramRetryAfter(body, response.headers)
+    if (retryAfter !== undefined) error.retryAfter = retryAfter
+  }
+  return error
+}
+
+const realReplyOf = (message) => {
+  const reply = message?.reply_to_message
+  if (reply === null || typeof reply !== 'object') return undefined
+  if (reply.forum_topic_created !== undefined) return undefined
+  return reply
+}
+
+const isNotModified = error => error?.status === 400 && /message is not modified/i.test(String(error?.message ?? ''))
+
 export default {
   id: 'telegram',
+  quote: true,
+  imageMaxBytes: TELEGRAM_IMAGE_MAX_BYTES,
+  fileMaxBytes: TELEGRAM_FILE_MAX_BYTES,
 
   async check(fields, env) {
     const token = String(fields.token ?? '').trim()
@@ -39,63 +96,102 @@ export default {
     const base = `${api}/bot${token}`
     const fileBase = `${api}/file/bot${token}`
     let stopped = false
+    const stopping = new AbortController()
     // Every call in flight keeps its own controller, so stop() ends them all —
     // a long poll must not outlive the adapter by ~65 s and collide with the
     // restarted one (Telegram answers 409).
     const inFlight = new Set()
     let selfName = ''
+    const defaultTimeoutMs = fetchTimeoutOf(env, 30_000)
+    const conflictWindowMs = Number(env.config?.conflictTimeoutMs) > 0
+      ? Number(env.config.conflictTimeoutMs)
+      : (POLL_TIMEOUT + 15) * 1000
 
-    const call = async (method, params, { download = false, timeout = 30_000, limit = FILE_LIMIT } = {}) => {
-      const abort = new AbortController()
-      inFlight.add(abort)
-      if (stopped) abort.abort(stoppedError())
-      const timer = setTimeout(() => abort.abort(new Error('timeout')), timeout)
-      timer.unref?.()
-      try {
-        const response = await env.fetch(download ? `${fileBase}/${method}` : `${base}/${method}`, download ? { signal: abort.signal } : {
+    const stoppedError = () => Object.assign(new Error('stopped'), { stopped: true })
+    const interruptedByStopError = () => new Error('Telegram connection stopped before delivery')
+
+    const call = async (method, params, { download = false, timeout = defaultTimeoutMs, limit = FILE_LIMIT } = {}) => {
+      const delivery = !download && DELIVERY_METHODS.has(method)
+      if (stopped || stopping.signal.aborted) {
+        throw delivery ? interruptedByStopError() : stoppedError()
+      }
+      // Track background/poll/idempotent calls in `inFlight` so stop() aborts
+      // long polls (preventing 409 collisions) and reads promptly. Non-idempotent
+      // delivery POSTs finish on their normal deadline so stop() never aborts a
+      // send mid-flight and replays a duplicate on the restarted connection.
+      const abort = delivery ? undefined : new AbortController()
+      if (abort !== undefined) {
+        inFlight.add(abort)
+        if (stopped) abort.abort(stoppedError())
+      }
+      const url = download ? `${fileBase}/${method}` : `${base}/${method}`
+      const init = download
+        ? { signal: abort.signal }
+        : {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify(params),
-          signal: abort.signal,
-        })
-        if (download) {
-          if (!response.ok) {
-            await discardBody(response)
-            // 429 (and any 5xx/network failure further down) can succeed on a
-            // retry: only a genuine client error is permanent. Marking 429
-            // permanent stripped the attachment and advanced the offset past
-            // a message that a retry would have delivered whole.
-            throw Object.assign(new Error(`Telegram answered ${response.status}`), { status: response.status, permanent: response.status >= 400 && response.status < 500 && response.status !== 429 })
-          }
-          const got = await readCappedBytes(response, limit)
-          if (got.overLimit || got.bytes === undefined) {
-            throw Object.assign(new Error(`exceeds ${Math.round(limit / (1024 * 1024))} MB download limit`), { permanent: true })
-          }
-          return got.bytes
+          ...(abort !== undefined ? { signal: abort.signal } : {}),
         }
-        const body = await response.json().catch(() => ({}))
-        if (!body.ok) {
-          const error = new Error(String(body.description ?? `Telegram answered ${response.status}`))
-          error.status = body.error_code ?? response.status
-          if (body.parameters?.retry_after !== undefined) error.retryAfter = Number(body.parameters.retry_after)
-          error.permanent = error.status >= 400 && error.status < 500 && error.status !== 429
-          throw error
-        }
-        return body.result
+      let headersReceived = false
+      try {
+        return await fetchWithDeadline(env.fetch, url, init, async (response, signal) => {
+          headersReceived = true
+          if (download) {
+            if (!response.ok) {
+              await discardBody(response)
+              // 429 (and any 5xx/network failure further down) can succeed on a
+              // retry: only a genuine client error is permanent. Marking 429
+              // permanent stripped the attachment and advanced the offset past
+              // a message that a retry would have delivered whole.
+              throw telegramError({}, response)
+            }
+            const got = await readCappedBytes(response, limit, signal)
+            if (got.overLimit || got.bytes === undefined) {
+              throw Object.assign(new Error(`exceeds ${Math.round(limit / (1024 * 1024))} MB download limit`), { permanent: true })
+            }
+            return got.bytes
+          }
+          let jsonOk = false
+          let body
+          const bodySignal = delivery && !response.ok ? AbortSignal.any([signal, stopping.signal]) : signal
+          try {
+            ({ ok: jsonOk, value: body } = await readJson(response, { allowInvalid: true, signal: bodySignal }))
+          } catch (error) {
+            if (!response.ok) {
+              const failure = telegramError({}, response)
+              failure.cause = error
+              throw failure
+            }
+            if (delivery) {
+              throw Object.assign(new Error('Telegram did not finish answering in time'), { unknown: true, cause: error })
+            }
+            if (stopped) throw stoppedError()
+            throw error
+          }
+          if (response.ok && (!jsonOk || body === null || typeof body !== 'object' || Array.isArray(body)) && delivery) {
+            throw Object.assign(new Error('Telegram returned an unreadable delivery response'), { unknown: true })
+          }
+          if (!response.ok || !body?.ok) throw telegramError(body, response)
+          return body.result
+        }, timeout)
       } catch (error) {
-        if (stopped) throw stoppedError()
+        if (error?.unknown === true || error?.permanent === true || error?.status !== undefined) throw error
+        if (!delivery && stopped) throw stoppedError()
         if (error?.name === 'AbortError' || error?.name === 'TimeoutError') {
-          const timeout = new Error('Telegram did not answer in time')
-          timeout.unknown = true
-          throw timeout
+          if (delivery) {
+            throw Object.assign(new Error('Telegram did not answer in time'), { unknown: true, cause: error })
+          }
+          throw Object.assign(new Error('Telegram did not answer in time'), { cause: error })
+        }
+        if (delivery && !headersReceived && !isPreConnectError(error)) {
+          throw Object.assign(new Error('Telegram connection broke before answering the send'), { unknown: true, cause: error })
         }
         throw error
       } finally {
-        clearTimeout(timer)
-        inFlight.delete(abort)
+        if (abort !== undefined) inFlight.delete(abort)
       }
     }
-    const stoppedError = () => Object.assign(new Error('stopped'), { stopped: true })
 
     const getMe = async () => {
       const me = await call('getMe', {})
@@ -105,8 +201,9 @@ export default {
 
     const strip = (text) => {
       if (selfName === '') return text
+      const selfLower = selfName.toLowerCase()
       const field = /(?:^|\n)\d+:/.exec(text)?.index ?? text.length
-      const header = text.slice(0, field).replace(/(?<![\w.@])@\w+(?![\w.-])/g, mention => mention === selfName ? '' : mention)
+      const header = text.slice(0, field).replace(/(?<![\w.@])@\w+(?![\w.-])/g, mention => (mention.toLowerCase() === selfLower ? '' : mention))
       return header.trimStart() + text.slice(field)
     }
 
@@ -149,16 +246,37 @@ export default {
       }
     }
 
+    const photoArea = item => (Number(item?.width) || 0) * (Number(item?.height) || 0)
+    const photoBytes = item => (typeof item?.file_size === 'number' && item.file_size > 0 ? item.file_size : 0)
+    const isBetterPhoto = (candidate, current) => {
+      const candArea = photoArea(candidate)
+      const currArea = photoArea(current)
+      if (candArea !== currArea) return candArea > currArea
+      return photoBytes(candidate) >= photoBytes(current)
+    }
+
     const fileBlocks = async (message) => {
       const images = []
       const files = []
       const notes = []
       const photoItems = Array.isArray(message.photo) ? message.photo.filter(item => item !== null && typeof item === 'object') : []
-      const photo = photoItems.length > 0 ? photoItems.reduce((a, b) => ((b?.file_size ?? 0) > (a?.file_size ?? 0) ? b : a)) : undefined
+      // Prefer the largest pixel area, breaking ties by file_size and then the
+      // later entry (Telegram orders photo sizes smallest→largest).
+      const photo = photoItems.length > 0
+        ? photoItems.reduce((a, b) => (isBetterPhoto(b, a) ? b : a))
+        : undefined
       if (photo?.file_id !== undefined) {
         const got = await fetchMedia(photo, 'photo')
-        if (got.data !== undefined) images.push({ mediaType: 'image/jpeg', data: Buffer.from(got.data).toString('base64') })
-        else if (got.note !== undefined) notes.push(got.note)
+        if (got.data !== undefined) {
+          const mediaType = detectImageMediaType(got.data)
+          if (mediaType !== undefined) {
+            images.push({ mediaType, data: Buffer.from(got.data).toString('base64') })
+          } else {
+            files.push({ name: sanitizeFilename(got.file?.file_path?.split('/').pop(), 'photo'), data: got.data })
+          }
+        } else if (got.note !== undefined) {
+          notes.push(got.note)
+        }
       }
       // Check animation before document: Telegram also sets document on animations for compatibility.
       const media = [
@@ -173,7 +291,7 @@ export default {
         const [kind, item] = media
         const got = await fetchMedia(item, kind)
         if (got.data !== undefined) {
-          files.push({ name: item.file_name ?? got.file.file_path?.split('/').pop() ?? kind, data: got.data })
+          files.push({ name: sanitizeFilename(item.file_name ?? got.file?.file_path?.split('/').pop(), kind), data: got.data })
         } else if (got.note !== undefined) {
           notes.push(got.note)
         }
@@ -192,15 +310,27 @@ export default {
         }
         const message = update.message
         const chat = (message.chat !== null && typeof message.chat === 'object') ? message.chat : {}
+        if (chat.id === undefined || chat.id === null || String(chat.id) === '') {
+          env.log?.warn?.('ds-bot im: telegram skipped a message frame missing chat.id')
+          return
+        }
         const kind = chat.type === 'private' ? 'direct' : 'group'
         const from = (message.from !== null && typeof message.from === 'object') ? message.from : {}
         const raw = String(message.text ?? message.caption ?? '')
-        const entities = Array.isArray(message.entities) ? message.entities : []
+        const entities = Array.isArray(message.entities)
+          ? message.entities
+          : (Array.isArray(message.caption_entities) ? message.caption_entities : [])
+        const reply = realReplyOf(message)
+        const selfLower = selfName.toLowerCase()
+        const selfHandle = selfLower.startsWith('@') ? selfLower.slice(1) : selfLower
+        const escapedHandle = selfHandle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+        const selfMentionRe = escapedHandle !== '' ? new RegExp(`(?<![\\w.@])@${escapedHandle}(?![\\w-]|\\.\\w)`, 'i') : undefined
+        const selfCommandRe = escapedHandle !== '' ? new RegExp(`^/\\w+@${escapedHandle}(?![\\w-]|\\.\\w)`, 'i') : undefined
         const mentioned = kind === 'group' && (
-          (selfName !== '' && raw.includes(selfName))
-          || entities.some(entity => entity?.type === 'mention' && raw.slice(entity.offset, entity.offset + entity.length) === selfName)
-          || message.reply_to_message?.from?.is_bot === true && selfName !== '' && message.reply_to_message?.from?.username === selfName.slice(1)
-          || /^\/\w+@/.test(raw) && raw.toLowerCase().includes(selfName.toLowerCase())
+          (selfMentionRe !== undefined && selfMentionRe.test(raw))
+          || (selfLower !== '' && entities.some(entity => entity?.type === 'mention' && raw.slice(entity.offset, entity.offset + entity.length).toLowerCase() === selfLower))
+          || (reply?.from?.is_bot === true && selfHandle !== '' && String(reply?.from?.username ?? '').toLowerCase() === selfHandle)
+          || (selfCommandRe !== undefined && selfCommandRe.test(raw))
         )
         // The host drops a group message that does not address the Bot, so its
         // media is never fetched: a download that keeps failing would otherwise
@@ -209,14 +339,21 @@ export default {
           ? { images: [], files: [], notes: [] }
           : await fileBlocks(message)
         const body = kind === 'group' ? strip(raw) : raw
+        const quote = reply !== undefined
+          ? {
+            ids: reply.message_id === undefined || reply.message_id === null ? [] : [String(reply.message_id)],
+            text: String(message.quote?.text ?? reply.text ?? reply.caption ?? ''),
+          }
+          : undefined
         await handlers.onMessage({
-          chat: { key: String(chat.id), kind, title: chat.title ?? nameOf(from) },
+          chat: { key: encodeChatKey(chat.id, message), kind, title: chat.title ?? nameOf(from) },
           sender: { id: String(from.id ?? ''), name: nameOf(from) },
           text: [body, ...notes].filter(Boolean).join('\n'),
           images,
           files,
           mentioned,
           messageId: message.message_id,
+          ...(quote !== undefined ? { quote } : {}),
         })
         return
       }
@@ -228,14 +365,18 @@ export default {
         const query = update.callback_query
         const message = (query.message !== null && typeof query.message === 'object') ? query.message : {}
         const chat = (message.chat !== null && typeof message.chat === 'object') ? message.chat : {}
+        if (chat.id === undefined || chat.id === null || String(chat.id) === '') {
+          env.log?.warn?.('ds-bot im: telegram skipped a callback frame missing chat.id')
+          return
+        }
         const from = (query.from !== null && typeof query.from === 'object') ? query.from : {}
-        await call('answerCallbackQuery', { callback_query_id: query.id }).catch(() => {})
+        await call('answerCallbackQuery', { callback_query_id: query.id }, { timeout: CALLBACK_ACK_TIMEOUT_MS }).catch(() => {})
         // Answering the callback was another network round trip: the adapter may
         // have been stopped while it was in flight, and delivering the action now
         // must not look like a failure (which would wedge this update's retry).
         if (stopped) throw stoppedError()
         await handlers.onAction({
-          chat: { key: String(chat.id), kind: chat.type === 'private' ? 'direct' : 'group', title: chat.title ?? nameOf(from) },
+          chat: { key: encodeChatKey(chat.id, message), kind: chat.type === 'private' ? 'direct' : 'group', title: chat.title ?? nameOf(from) },
           sender: { id: String(from.id ?? ''), name: nameOf(from) },
           data: String(query.data ?? ''),
           messageId: message.message_id,
@@ -249,6 +390,7 @@ export default {
     let attempt = 0
     let deliveryFailures = 0
     let ready = false
+    let conflictSince
     // The first getMe is part of the poll loop: a network failure there is a retry,
     // not the end of the connection (#1119). A refused token stops instead.
     const poll = async () => {
@@ -266,6 +408,7 @@ export default {
           // trusted, so it is retried like a network failure rather than treated
           // as an empty batch.
           if (!Array.isArray(updates)) throw Object.assign(new Error('Telegram answered a malformed update list'), { malformed: true })
+          conflictSince = undefined
           let batchComplete = true
           for (const update of updates) {
             if (stopped) return
@@ -273,7 +416,7 @@ export default {
             // so one malformed entry never wedges the whole batch. Any object
             // without a numeric update_id never moves the offset, so it cannot
             // be confirmed either — same treatment.
-            if (update === null || typeof update !== 'object') {
+            if (update === null || typeof update !== 'object' || typeof update.update_id !== 'number' || !Number.isFinite(update.update_id)) {
               env.log?.warn?.('ds-bot im: telegram skipped a malformed update frame')
               continue
             }
@@ -302,7 +445,9 @@ export default {
                 env.log?.warn?.('ds-bot im: telegram update failed, will retry: %s', reason(error))
                 deliveryFailures += 1
                 batchComplete = false
-                await retryWait(retryDelay(deliveryFailures - 1))
+                const asked = Number(error?.retryAfter)
+                const wait = Number.isFinite(asked) && asked >= 0 ? asked * 1000 : retryDelay(deliveryFailures - 1)
+                await retryWait(wait, stopping.signal)
                 if (stopped) return
                 break
               }
@@ -321,8 +466,22 @@ export default {
         } catch (error) {
           if (error.stopped || stopped) return
           if (error.status === 409) {
-            handlers.onStatus({ state: 'error', error: 'A webhook or another program uses this bot' })
-            return
+            if (/webhook/i.test(String(error.message ?? ''))) {
+              handlers.onStatus({ state: 'error', error: 'A webhook or another program uses this bot' })
+              return
+            }
+            const now = Date.now()
+            conflictSince ??= now
+            if (now - conflictSince >= conflictWindowMs) {
+              handlers.onStatus({ state: 'error', error: 'A webhook or another program uses this bot' })
+              return
+            }
+            handlers.onStatus({ state: 'retrying', error: reason(error) })
+            const remaining = Math.max(1, conflictWindowMs - (now - conflictSince))
+            const wait = Math.min(retryDelay(attempt), remaining)
+            attempt += 1
+            await retryWait(wait, stopping.signal)
+            continue
           }
           // A refused token will not fix itself; a network failure is retried at the
           // preset's retry_after, or after a growing wait.
@@ -331,103 +490,184 @@ export default {
             return
           }
           handlers.onStatus({ state: 'retrying', error: reason(error) })
-          const wait = error.retryAfter !== undefined ? Math.max(0, Number(error.retryAfter)) * 1000 : retryDelay(attempt)
+          const asked = Number(error?.retryAfter)
+          const wait = Number.isFinite(asked) && asked >= 0 ? asked * 1000 : retryDelay(attempt)
           attempt += 1
-          await retryWait(wait)
+          await retryWait(wait, stopping.signal)
         }
       }
     }
     void poll()
 
-    const send = async (chat, { text, buttons }) => {
+    const send = async (chat, message) => {
+      if (stopped || stopping.signal.aborted) throw stoppedError()
+      const { text, buttons } = message
+      const rawText = String(text ?? '')
+      const { chatId, threadId } = parseChatKey(chat.key)
+      const threadParam = threadId !== undefined ? { message_thread_id: threadId } : {}
       const chunks = chunkTelegram(text, TEXT_LIMIT)
-      let messageId
-      for (const [index, chunk] of chunks.entries()) {
-        const markup = index === chunks.length - 1 && buttons?.length > 0
-          ? { reply_markup: { inline_keyboard: buttons.map(button => [{ text: button.label, callback_data: button.data }]) } }
-          : {}
-        const sendOne = async (body) => {
-          try {
-            return await call('sendMessage', { chat_id: chat.key, text: body, parse_mode: 'HTML', ...markup })
-          } catch (error) {
-            // Telegram rejects entities it cannot parse; the same text goes plain.
-            if (body !== chunk.text && /can't parse entities|parse entities/i.test(String(error?.message ?? ''))) {
-              return await call('sendMessage', { chat_id: chat.key, text: chunk.text, ...markup })
-            }
-            throw error
-          }
-        }
-        const sent = await sendOne(chunk.html)
-        messageId = sent?.message_id ?? messageId
-      }
-      return { messageId }
-    }
-
-    const sendImage = async (chat, image) => {
-      const bytes = Buffer.isBuffer(image?.data) ? image.data : Buffer.from(image?.data ?? [])
-      if (bytes.byteLength === 0) throw Object.assign(new Error('Empty image'), { permanent: true })
-      const upload = async (method, field) => {
-        const form = new FormData()
-        form.append('chat_id', String(chat.key))
-        form.append(field, new Blob([bytes], { type: image.mediaType || 'image/png' }), image.name || 'image.png')
-        const abort = new AbortController()
-        inFlight.add(abort)
-        if (stopped) abort.abort(stoppedError())
-        const timer = setTimeout(() => abort.abort(new Error('timeout')), 30_000)
-        try {
-          const response = await env.fetch(`${base}/${method}`, { method: 'POST', body: form, signal: abort.signal })
-          const body = await response.json().catch(() => ({}))
-          if (!body.ok) {
-            const error = new Error(String(body.description ?? `Telegram answered ${response.status}`))
-            error.status = body.error_code ?? response.status
-            if (body.parameters?.retry_after !== undefined) error.retryAfter = Number(body.parameters.retry_after)
-            error.permanent = error.status >= 400 && error.status < 500 && error.status !== 429
-            throw error
-          }
-          return { messageId: body.result?.message_id }
-        } catch (error) {
-          if (stopped) throw stoppedError()
-          if (abort.signal.aborted || error?.name === 'AbortError' || error?.name === 'TimeoutError') {
-            throw Object.assign(new Error('Telegram did not answer in time'), { unknown: true })
-          }
-          throw error
-        } finally {
-          clearTimeout(timer)
-          inFlight.delete(abort)
-        }
-      }
-      if (image.mediaType === 'image/gif') return upload('sendAnimation', 'animation')
+      const prev = delivered.get(message)
+      const done = prev?.text === rawText ? prev : undefined
+      let count = done?.count ?? 0
+      let messageId = done?.messageId
+      const parts = done?.parts ? [...done.parts] : []
       try {
-        return await upload('sendPhoto', 'photo')
+        for (const [index, chunk] of chunks.entries()) {
+          if (index < count) continue
+          if (stopped || stopping.signal.aborted) throw interruptedByStopError()
+          const markup = index === chunks.length - 1 && buttons?.length > 0
+            ? { reply_markup: { inline_keyboard: buttons.map(button => [{ text: button.label, callback_data: button.data }]) } }
+            : {}
+          const sendOne = async (body) => {
+            try {
+              return await call('sendMessage', { chat_id: chatId, ...threadParam, text: body, parse_mode: 'HTML', ...markup })
+            } catch (error) {
+              // Telegram rejects entities it cannot parse; the same text goes plain.
+              if (body !== chunk.text && /can't parse entities|parse entities/i.test(String(error?.message ?? ''))) {
+                if (stopped || stopping.signal.aborted) throw interruptedByStopError()
+                return await call('sendMessage', { chat_id: chatId, ...threadParam, text: chunk.text, ...markup })
+              }
+              throw error
+            }
+          }
+          const sent = await sendOne(chunk.html)
+          const sentId = sent?.message_id
+          if (sentId !== undefined) {
+            messageId = sentId
+            parts.push({ ids: [String(sentId)], text: chunk.text })
+          }
+          count += 1
+          delivered.set(message, { text: rawText, count, messageId, parts })
+        }
+        delivered.delete(message)
+        return { messageId, parts }
       } catch (error) {
-        // Tall screenshots or WebP files can exceed sendPhoto's dimension/format limits;
-        // fall back to sendDocument so the user still gets the original image intact.
-        if (/PHOTO_INVALID_DIMENSIONS|IMAGE_PROCESS_FAILED|PHOTO_SAVE_FILE_INVALID/i.test(String(error?.message ?? ''))) {
-          return upload('sendDocument', 'document')
+        if (parts.length > 0 && error && typeof error === 'object' && error.parts === undefined) {
+          error.parts = parts
         }
         throw error
       }
     }
 
+    const uploadMultipart = async (chat, method, field, { data, name, mediaType, fallbackName }) => {
+      if (stopped || stopping.signal.aborted) throw interruptedByStopError()
+      const { chatId, threadId } = parseChatKey(chat.key)
+      const form = new FormData()
+      form.append('chat_id', chatId)
+      if (threadId !== undefined) form.append('message_thread_id', String(threadId))
+      const filename = sanitizeFilename(name, fallbackName)
+      form.append(field, new Blob([data], { type: mediaType || 'application/octet-stream' }), filename)
+      let headersReceived = false
+      try {
+        // Non-idempotent multipart uploads finish on their normal deadline instead
+        // of aborting mid-POST on stop(), while stalled non-2xx error bodies still
+        // tear down promptly via stopping.signal.
+        return await fetchWithDeadline(env.fetch, `${base}/${method}`, { method: 'POST', body: form }, async (response, signal) => {
+          headersReceived = true
+          let jsonOk = false
+          let body
+          const bodySignal = !response.ok ? AbortSignal.any([signal, stopping.signal]) : signal
+          try {
+            ({ ok: jsonOk, value: body } = await readJson(response, { allowInvalid: true, signal: bodySignal }))
+          } catch (error) {
+            if (!response.ok) {
+              const failure = telegramError({}, response)
+              failure.cause = error
+              throw failure
+            }
+            throw Object.assign(new Error('Telegram did not finish answering in time'), { unknown: true, cause: error })
+          }
+          if (response.ok && (!jsonOk || body === null || typeof body !== 'object' || Array.isArray(body))) {
+            throw Object.assign(new Error('Telegram returned an unreadable delivery response'), { unknown: true })
+          }
+          if (!response.ok || !body?.ok) throw telegramError(body, response)
+          return { messageId: body.result?.message_id }
+        }, defaultTimeoutMs)
+      } catch (error) {
+        if (error?.unknown === true || error?.permanent === true || error?.status !== undefined) throw error
+        if (error?.name === 'AbortError' || error?.name === 'TimeoutError') {
+          throw Object.assign(new Error('Telegram did not answer in time'), { unknown: true, cause: error })
+        }
+        if (!headersReceived && !isPreConnectError(error)) {
+          throw Object.assign(new Error('Telegram connection broke before answering the send'), { unknown: true, cause: error })
+        }
+        throw error
+      }
+    }
+
+    const sendImage = async (chat, image) => {
+      if (stopped || stopping.signal.aborted) throw stoppedError()
+      const bytes = Buffer.isBuffer(image?.data) ? image.data : Buffer.from(image?.data ?? [])
+      if (bytes.byteLength === 0) throw Object.assign(new Error('Empty image'), { permanent: true })
+      if (bytes.byteLength > TELEGRAM_IMAGE_MAX_BYTES) throw Object.assign(new Error('Image too large for Telegram'), { permanent: true })
+      const payload = { data: bytes, name: image.name, mediaType: image.mediaType || 'image/png', fallbackName: 'image.png' }
+      if (image.mediaType === 'image/gif') return uploadMultipart(chat, 'sendAnimation', 'animation', payload)
+      try {
+        return await uploadMultipart(chat, 'sendPhoto', 'photo', payload)
+      } catch (error) {
+        // Tall screenshots or WebP files can exceed sendPhoto's dimension/format limits;
+        // fall back to sendDocument so the user still gets the original image intact.
+        if (/PHOTO_INVALID_DIMENSIONS|IMAGE_PROCESS_FAILED|PHOTO_SAVE_FILE_INVALID/i.test(String(error?.message ?? ''))) {
+          if (stopped || stopping.signal.aborted) throw interruptedByStopError()
+          return uploadMultipart(chat, 'sendDocument', 'document', payload)
+        }
+        throw error
+      }
+    }
+
+    const sendFile = async (chat, file) => {
+      if (stopped || stopping.signal.aborted) throw stoppedError()
+      const bytes = Buffer.isBuffer(file?.data) ? file.data : Buffer.from(file?.data ?? [])
+      if (bytes.byteLength === 0) throw Object.assign(new Error('Empty file'), { permanent: true })
+      if (bytes.byteLength > TELEGRAM_FILE_MAX_BYTES) throw Object.assign(new Error('File too large for Telegram'), { permanent: true })
+      return uploadMultipart(chat, 'sendDocument', 'document', {
+        data: bytes,
+        name: file.name,
+        mediaType: file.mediaType || 'application/octet-stream',
+        fallbackName: 'file',
+      })
+    }
+
     return {
       send,
       sendImage,
+      sendFile,
       edit: async (chat, messageId, { text, buttons, sentLength }) => {
+        if (stopped || stopping.signal.aborted) throw stoppedError()
+        const { chatId } = parseChatKey(chat.key)
         const markup = { reply_markup: { inline_keyboard: (buttons ?? []).map(button => [{ text: button.label, callback_data: button.data }]) } }
         const pair = editedPair(text, sentLength)
         try {
-          await call('editMessageText', { chat_id: chat.key, message_id: messageId, text: pair.html, parse_mode: 'HTML', ...markup })
+          await call('editMessageText', { chat_id: chatId, message_id: messageId, text: pair.html, parse_mode: 'HTML', ...markup })
         } catch (error) {
+          if (isNotModified(error)) return
           if (/can't parse entities|parse entities/i.test(String(error?.message ?? ''))) {
-            await call('editMessageText', { chat_id: chat.key, message_id: messageId, text: pair.text, ...markup })
+            if (stopped || stopping.signal.aborted) throw interruptedByStopError()
+            try {
+              await call('editMessageText', { chat_id: chatId, message_id: messageId, text: pair.text, ...markup })
+            } catch (plainError) {
+              if (isNotModified(plainError)) return
+              if ((stopped || stopping.signal.aborted) && plainError?.permanent !== true && plainError?.status === undefined) {
+                throw interruptedByStopError()
+              }
+              throw plainError
+            }
             return
+          }
+          if ((stopped || stopping.signal.aborted) && error?.permanent !== true && error?.status === undefined) {
+            throw interruptedByStopError()
           }
           throw error
         }
       },
-      typing: chat => call('sendChatAction', { chat_id: chat.key, action: 'typing' }).catch(() => {}),
+      typing: (chat) => {
+        const { chatId, threadId } = parseChatKey(chat.key)
+        const threadParam = threadId !== undefined ? { message_thread_id: threadId } : {}
+        return call('sendChatAction', { chat_id: chatId, ...threadParam, action: 'typing' }).catch(() => {})
+      },
       stop: () => {
         stopped = true
+        stopping.abort(stoppedError())
         for (const abort of inFlight) abort.abort(stoppedError())
       },
     }
@@ -583,12 +823,13 @@ const apiBase = env => String(env.config?.api ?? 'https://api.telegram.org').rep
 // One Bot API call without the connection's abort bookkeeping, used by `check`
 // before a connection exists.
 async function callApi(env, token, method, params) {
-  const response = await env.fetch(`${apiBase(env)}/bot${token}/${method}`, {
+  return await fetchWithDeadline(env.fetch, `${apiBase(env)}/bot${token}/${method}`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify(params),
-  })
-  const body = await response.json().catch(() => ({}))
-  if (!body.ok) throw new Error(String(body.description ?? `Telegram answered ${response.status}`))
-  return body.result
+  }, async (response, signal) => {
+    const { value: body } = await readJson(response, { allowInvalid: true, signal })
+    if (response.ok === false || !body?.ok) throw new Error(String(body?.description ?? `Telegram answered ${response.status}`))
+    return body.result
+  }, fetchTimeoutOf(env, 30_000))
 }

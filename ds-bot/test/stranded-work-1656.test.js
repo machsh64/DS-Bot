@@ -183,7 +183,7 @@ const firstWorkInbox = (rt, workId, { kind } = {}) =>
 test('#1656: interrupted delegated work notifies the caller exactly once with actionable detail', async (t) => {
   const rig = await createRig(t)
 
-  await rig.delegate({ to: 'Writer', goal: 'Slow task A', when: 'now' })
+  await rig.delegate({ to: 'Writer', goal: 'Slow task A', when: 'now', deliver_to: 'me' })
   const workA = rig.rt.coordDb.listWorks({ botId: 'b', activeOnly: true }).find(w => w.kind === 'task')
   assert.ok(workA, 'work A created')
   const parentWork = rig.rt.coordDb.listWorks({ botId: 'a', activeOnly: true }).find(w => w.kind === 'foreground')
@@ -219,7 +219,7 @@ test('#1656: interrupted delegated work notifies the caller exactly once with ac
 test('#1656: statusOf reports interrupted delegated work as needing verification, not waiting for the user or still working', async (t) => {
   const rig = await createRig(t)
 
-  await rig.delegate({ to: 'Writer', goal: 'Slow task A', when: 'now' })
+  await rig.delegate({ to: 'Writer', goal: 'Slow task A', when: 'now', deliver_to: 'me' })
   const workA = rig.rt.coordDb.listWorks({ botId: 'b', activeOnly: true }).find(w => w.kind === 'task')
 
   await failWriterTurnAfterTool(rig)
@@ -252,7 +252,7 @@ test('#1656: statusOf reports interrupted delegated work as needing verification
 test('#1656: normal long turns and clean completions are never flagged as interrupted', async (t) => {
   const rig = await createRig(t)
 
-  await rig.delegate({ to: 'Writer', goal: 'Slow task A', when: 'now' })
+  await rig.delegate({ to: 'Writer', goal: 'Slow task A', when: 'now', deliver_to: 'me' })
   const workA = rig.rt.coordDb.listWorks({ botId: 'b', activeOnly: true }).find(w => w.kind === 'task')
 
   // A healthy turn completing after a tool call settles done — no notice, no verification hold.

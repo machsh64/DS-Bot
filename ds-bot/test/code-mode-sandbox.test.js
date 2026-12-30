@@ -20,6 +20,8 @@ import {
   ScriptWorkerPool,
   minimalWorkerEnv,
   probePermissionFlag,
+  resolveWorkerScriptPath,
+  workerSpawnOptions,
 } from '../src/host/code-mode/sandbox-host.js'
 
 const DS_BOT_ROOT = resolve(import.meta.dirname, '..')
@@ -313,15 +315,299 @@ describe('code-mode sandbox host and worker', () => {
       `,
       bindings: [{ path: ['hold'], toolName: 'hold' }],
       limits: { maxInflightCalls: 4 },
-      onToolCall: ({ signal }) => new Promise((_resolve, reject) => {
-        signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true })
-      }),
+      onToolCall: () => new Promise(resolve => setTimeout(resolve, 50, null)),
     })
 
     const limitRes = await limitRun.result
     assert.equal(limitRes.status, 'completed')
     assert.equal(limitRes.returnValue.started, 4)
     assert.match(limitRes.returnValue.syncErr, /Too many concurrent tool calls/)
+  })
+
+  it('finishes the calls a script did not await, unless it ends with exit()', async () => {
+    const started = []
+    const finished = []
+    const onToolCall = async ({ input, signal }) => {
+      started.push(input.n)
+      await new Promise((resolve, reject) => {
+        const timer = setTimeout(resolve, 40)
+        signal.addEventListener('abort', () => { clearTimeout(timer); reject(new Error('aborted')) }, { once: true })
+      })
+      if (input.n === 13) throw new Error('disk full')
+      finished.push(input.n)
+      return input.n * 10
+    }
+    const start = code => pool.run({ code, bindings: [{ path: ['save'], toolName: 'save' }], onToolCall }).result
+
+    const each = await start(`
+      const out = []
+      ;[1, 2].forEach(async n => {
+        out.push(await tools.save({ n }))
+        out.push(await tools.save({ n: n + 2 }))
+      })
+      return out
+    `)
+    assert.equal(each.status, 'completed')
+    assert.deepEqual(each.returnValue, [10, 20, 30, 40])
+    assert.deepEqual(finished, [1, 2, 3, 4])
+    assert.equal(each.inFlightCount, 0)
+    assert.equal(each.lateErrors, undefined)
+
+    const failed = await start('tools.save({ n: 13 }); return "done"')
+    assert.equal(failed.returnValue, 'done')
+    assert.equal(failed.lateErrors.length, 1)
+    assert.match(failed.lateErrors[0], /save.*disk full/)
+
+    // Handled late rejections via .catch(), .then(_, onRejected), .finally().catch(),
+    // Promise.allSettled(), Promise.all().catch(), and winning Promise.race() stay silent.
+    const caughtTexts = []
+    const caught = await pool.run({
+      code: 'tools.save({ n: 13 }).catch(e => text("caught:" + e.message)); return "ok"',
+      bindings: [{ path: ['save'], toolName: 'save' }],
+      onToolCall,
+      onText: ev => caughtTexts.push(ev.value),
+    }).result
+    assert.equal(caught.status, 'completed')
+    assert.equal(caught.returnValue, 'ok')
+    assert.equal(caught.lateErrors, undefined)
+    assert.equal(caughtTexts.length, 1)
+    assert.match(caughtTexts[0], /^caught:.*disk full/)
+
+    const thenHandled = await start('tools.save({ n: 13 }).then(() => {}, () => "handled"); return "ok"')
+    assert.equal(thenHandled.lateErrors, undefined)
+
+    const finallyHandled = await start('tools.save({ n: 13 }).finally(() => {}).catch(() => {}); return "ok"')
+    assert.equal(finallyHandled.lateErrors, undefined)
+
+    const settled = await start('Promise.allSettled([tools.save({ n: 13 })]); return "ok"')
+    assert.equal(settled.lateErrors, undefined)
+
+    const allCaught = await start('Promise.all([tools.save({ n: 13 })]).catch(() => {}); return "ok"')
+    assert.equal(allCaught.lateErrors, undefined)
+
+    const raceWon = await pool.run({
+      code: 'Promise.race([tools.save({ n: 1 }), tools.save({ n: 13 })]); return "ok"',
+      bindings: [{ path: ['save'], toolName: 'save' }],
+      onToolCall: async ({ input }) => {
+        await new Promise(resolve => setTimeout(resolve, input.n === 1 ? 5 : 40))
+        if (input.n === 13) throw new Error('disk full')
+        return input.n * 10
+      },
+    }).result
+    assert.equal(raceWon.status, 'completed')
+    assert.equal(raceWon.lateErrors, undefined)
+
+    const fallbackOk = await start('tools.save({ n: 13 }).catch(() => tools.save({ n: 7 })); return "ok"')
+    assert.equal(fallbackOk.lateErrors, undefined)
+    assert.ok(finished.includes(7))
+
+    // Handled fire-and-forget async functions (try/catch around await, asyncFn().catch(),
+    // hoisted async declarations, and async class/object methods) must NOT produce false lateErrors.
+    const asyncIifeCaught = await start('(async () => { try { await tools.save({ n: 13 }) } catch {} })(); return "ok"')
+    assert.equal(asyncIifeCaught.lateErrors, undefined)
+
+    const forEachCaught = await start('[1, 13].forEach(async n => { try { await tools.save({ n }) } catch {} }); return "ok"')
+    assert.equal(forEachCaught.lateErrors, undefined)
+
+    const asyncFnDotCatch = await start('bg().catch(() => {}); return "ok"\nasync function bg() { return await tools.save({ n: 13 }) }')
+    assert.equal(asyncFnDotCatch.lateErrors, undefined)
+
+    const asyncSecondAwaitCaught = await start(`
+      async function bg() {
+        await tools.save({ n: 1 })
+        try { await tools.save({ n: 13 }) } catch {}
+      }
+      bg()
+      return "ok"
+    `)
+    assert.equal(asyncSecondAwaitCaught.lateErrors, undefined)
+
+    const asyncMethodCaught = await start(`
+      class Base { tag() { return "base" } }
+      class Runner extends Base {
+        async go(n, extra, opt = 1)
+        {
+          try { await tools.save({ n }) } catch { return super.tag() + ":" + this.tag() + ":" + arguments.length }
+        }
+      }
+      const strictObj = {
+        async check(a, b) {
+          'use strict'
+          return this === undefined
+        },
+      }
+      const detached = strictObj.check
+      const res = await new Runner().go(13)
+      new Runner().go(13)
+      return {
+        res,
+        goLen: Runner.prototype.go.length,
+        checkLen: strictObj.check.length,
+        detachedStrict: await detached(),
+      }
+    `)
+    assert.equal(asyncMethodCaught.status, 'completed', JSON.stringify(asyncMethodCaught.error))
+    assert.deepEqual(asyncMethodCaught.returnValue, {
+      res: 'base:base:1',
+      goLen: 2,
+      checkLen: 2,
+      detachedStrict: true,
+    })
+    assert.equal(asyncMethodCaught.lateErrors, undefined)
+
+    const resolveWrapCaught = await start('Promise.resolve(tools.save({ n: 13 })).catch(() => {}); return "ok"')
+    assert.equal(resolveWrapCaught.lateErrors, undefined)
+
+    // Unhandled derived rejections MUST still surface in lateErrors (including adoption via
+    // Promise.resolve().then(), new Promise(), and uncaught async functions/methods).
+    const thenOnly = await start('tools.save({ n: 13 }).then(v => v * 2); return "ok"')
+    assert.equal(thenOnly.lateErrors?.length, 1)
+    assert.match(thenOnly.lateErrors[0], /disk full/)
+
+    const finallyOnly = await start('tools.save({ n: 13 }).finally(() => {}); return "ok"')
+    assert.equal(finallyOnly.lateErrors?.length, 1)
+    assert.match(finallyOnly.lateErrors[0], /disk full/)
+
+    const catchRethrow = await start('tools.save({ n: 13 }).catch(e => { throw new Error("rethrow:" + e.message) }); return "ok"')
+    assert.equal(catchRethrow.lateErrors?.length, 1)
+    assert.match(catchRethrow.lateErrors[0], /rethrow:.*disk full/)
+
+    const allUncaught = await start('Promise.all([tools.save({ n: 13 })]); return "ok"')
+    assert.equal(allUncaught.lateErrors?.length, 1)
+    assert.match(allUncaught.lateErrors[0], /disk full/)
+
+    const splitBranch = await start('const p = tools.save({ n: 13 }); p.catch(() => {}); p.then(v => v); return "ok"')
+    assert.equal(splitBranch.lateErrors?.length, 1)
+    assert.match(splitBranch.lateErrors[0], /disk full/)
+
+    const fallbackFail = await start('tools.save({ n: 13 }).catch(() => tools.save({ n: 13 })); return "ok"')
+    assert.equal(fallbackFail.lateErrors?.length, 1)
+    assert.match(fallbackFail.lateErrors[0], /disk full/)
+
+    const forEachFail = await start('[1, 13].forEach(async n => { await tools.save({ n }) }); return "ok"')
+    assert.equal(forEachFail.lateErrors?.length, 1)
+    assert.match(forEachFail.lateErrors[0], /disk full/)
+
+    const resolveThenUncaught = await start('Promise.resolve().then(() => tools.save({ n: 13 })); return "ok"')
+    assert.equal(resolveThenUncaught.lateErrors?.length, 1)
+    assert.match(resolveThenUncaught.lateErrors[0], /disk full/)
+
+    const resolveThenCaught = await start('Promise.resolve().then(() => tools.save({ n: 13 })).catch(() => {}); return "ok"')
+    assert.equal(resolveThenCaught.lateErrors, undefined)
+
+    const newPromiseUncaught = await start('new Promise((res, rej) => { tools.save({ n: 13 }).then(res, rej) }); return "ok"')
+    assert.equal(newPromiseUncaught.lateErrors?.length, 1)
+    assert.match(newPromiseUncaught.lateErrors[0], /disk full/)
+
+    const newPromiseCaught = await start('new Promise((res, rej) => { tools.save({ n: 13 }).then(res, rej) }).catch(() => {}); return "ok"')
+    assert.equal(newPromiseCaught.lateErrors, undefined)
+
+    const asyncPostToolThrow = await start('(async () => { await tools.save({ n: 1 }); throw new Error("post-tool boom") })(); return "ok"')
+    assert.equal(asyncPostToolThrow.lateErrors?.length, 1)
+    assert.match(asyncPostToolThrow.lateErrors[0], /post-tool boom/)
+
+    const asyncMethodUncaught = await start('const obj = { async go() { await tools.save({ n: 13 }) } }; obj.go(); return "ok"')
+    assert.equal(asyncMethodUncaught.lateErrors?.length, 1)
+    assert.match(asyncMethodUncaught.lateErrors[0], /disk full/)
+
+    const asyncGenUncaught = await start('async function* gen() { yield await tools.save({ n: 13 }) }; gen().next(); return "ok"')
+    assert.equal(asyncGenUncaught.lateErrors?.length, 1)
+    assert.match(asyncGenUncaught.lateErrors[0], /disk full/)
+
+    const asyncGenCaught = await start('async function* gen() { yield await tools.save({ n: 13 }) }; gen().next().catch(() => {}); return "ok"')
+    assert.equal(asyncGenCaught.lateErrors, undefined)
+
+    const staticBlockUncaught = await start('class C { static /* { */ { async function bg() { await tools.save({ n: 13 }) } bg() } }; return "ok"')
+    assert.equal(staticBlockUncaught.lateErrors?.length, 1)
+    assert.match(staticBlockUncaught.lateErrors[0], /disk full/)
+
+    const switchCaseUncaught = await start('switch (2) { case 1: async function bg() { await tools.save({ n: 13 }) } break; case 2: bg(); break }; return "ok"')
+    assert.equal(switchCaseUncaught.lateErrors?.length, 1)
+    assert.match(switchCaseUncaught.lateErrors[0], /disk full/)
+
+    const emptyLateReject = await start('tools.save({ n: 1 }).then(() => Promise.reject("")); return "ok"')
+    assert.equal(emptyLateReject.lateErrors?.length, 1)
+    assert.ok(emptyLateReject.lateErrors[0].length > 0)
+
+    const throwingSpeciesLate = await start(`
+      let armed = false
+      class BadSpecies extends Promise {
+        static get [Symbol.species]() { if (armed) throw new Error('species boom'); return Promise }
+      }
+      const p = new BadSpecies((res, rej) => { tools.save({ n: 13 }).then(res, rej) })
+      armed = true
+      try { p.then(() => {}) } catch {}
+      return "ok"
+    `)
+    assert.equal(throwingSpeciesLate.lateErrors?.length, 1)
+    assert.match(throwingSpeciesLate.lateErrors[0], /disk full/)
+
+    // Unbounded late rejections with large strings must stay capped and never drop store() ops.
+    const lateFlood = await start(`
+      store('kept', 'yes', 'must survive late rejection flood')
+      const slow = tools.save({ n: 1 })
+      slow.then(() => {
+        for (let i = 0; i < 100; i++) {
+          Promise.reject('E' + i + ':' + 'x'.repeat(20_000))
+        }
+      })
+      return 'flood-ok'
+    `)
+    assert.equal(lateFlood.status, 'completed', JSON.stringify(lateFlood.error))
+    assert.equal(lateFlood.returnValue, 'flood-ok')
+    assert.equal(lateFlood.storeOps?.length, 1)
+    assert.equal(lateFlood.storeOps[0].key, 'kept')
+    assert.equal(lateFlood.storeOps[0].json, '"yes"')
+    assert.ok(lateFlood.lateErrors && lateFlood.lateErrors.length >= 2 && lateFlood.lateErrors.length <= 65)
+    assert.ok(lateFlood.lateErrors.every(m => m.length <= 4097))
+    const summaryLine = lateFlood.lateErrors.at(-1)
+    const m = /^\.\.\. and (\d+) more unhandled rejection\(s\)$/.exec(summaryLine)
+    assert.ok(m, `expected overflow summary line, got ${JSON.stringify(summaryLine)}`)
+    assert.equal((lateFlood.lateErrors.length - 1) + Number(m[1]), 100)
+
+    // Custom [Symbol.species] returning a non-Promise object must not crash .then().
+    const customSpecies = await start(`
+      class FakeP extends Promise {
+        static get [Symbol.species]() {
+          return function FakeCtor(exec) { exec(() => {}, () => {}); return { fake: true } }
+        }
+      }
+      const fp = FakeP.resolve(1)
+      const derived = fp.then(x => x + 1)
+      return {
+        fake: derived.fake === true,
+        instOk: Promise.resolve(1) instanceof Promise,
+        sameRef: (() => { const p = Promise.resolve(1); return Promise.resolve(p) === p })(),
+      }
+    `)
+    assert.equal(customSpecies.status, 'completed', JSON.stringify(customSpecies.error))
+    assert.deepEqual(customSpecies.returnValue, { fake: true, instOk: true, sameRef: true })
+
+    // Hostile prototype tampering cannot suppress unhandled late errors.
+    const hostile = await start('Map.prototype.forEach = () => {}; Promise.prototype.then = () => {}; tools.save({ n: 13 }); return "ok"')
+    assert.equal(hostile.lateErrors?.length, 1)
+    assert.match(hostile.lateErrors[0], /disk full/)
+
+    const exited = await start('tools.save({ n: 9 }); exit()')
+    assert.equal(exited.status, 'exited')
+    assert.equal(exited.inFlightCount, 1)
+    assert.ok(started.includes(9) && !finished.includes(9))
+  })
+
+  it('keeps stored values out of the script heap until load() asks for them', async () => {
+    const heapBytes = 8 * 1024 * 1024
+    const storeSnapshot = Object.fromEntries(['a', 'b', 'c', 'd'].map(key => [key, { json: JSON.stringify(key.repeat(3 * 1024 * 1024)), desc: key }]))
+    storeSnapshot.huge = { json: JSON.stringify('h'.repeat(9 * 1024 * 1024)), desc: '' }
+    const start = code => pool.run({ code, storeSnapshot, storeLimits: { maxEntryBytes: 16 << 20, maxTotalBytes: 32 << 20, maxKeys: 9 }, limits: { heapBytes } }).result
+
+    const small = await start('store("a", undefined); return [storeKeys().map(k => k.key + ":" + k.bytes), load("a") ?? null, load("b").length]')
+    assert.equal(small.status, 'completed', JSON.stringify(small.error))
+    assert.deepEqual(small.returnValue, [['b:3145730', 'c:3145730', 'd:3145730', 'huge:9437186'], null, 3145728])
+    assert.deepEqual(small.storeOps, [{ op: 'delete', key: 'a' }])
+
+    const big = await start('try { load("huge") } catch (error) { return error.message }')
+    assert.equal(big.status, 'completed', JSON.stringify(big.error))
+    assert.match(big.returnValue, /"huge" does not fit in the memory/)
   })
 
   it('transfers > 64 KiB strings via binary slots in both Host->Guest and Guest->Host directions', async () => {
@@ -535,6 +821,164 @@ describe('code-mode sandbox host and worker', () => {
     const ok = await followUp.result
     assert.equal(ok.status, 'completed')
     assert.equal(ok.returnValue, 'alive')
+  })
+
+  it('still returns objects, calls tools and stores after a large result made its memory grow', async () => {
+    const log = 'x'.repeat(6_000_000)
+    const inputs = []
+    const run = async code => {
+      const res = await pool.run({
+        code,
+        bindings: [{ path: ['read'], toolName: 'read' }],
+        onToolCall: async ({ input }) => {
+          inputs.push(input)
+          return { value: log, isExecuteResult: false }
+        },
+      }).result
+      assert.equal(res.status, 'completed', JSON.stringify(res.error))
+      return res
+    }
+    const filtered = await run('const log = await tools.read({}); const lines = log.match(/x{1,60}/g); return { total: lines.length, first: lines[0].length }')
+    assert.deepEqual(filtered.returnValue, { total: 100_000, first: 60 })
+
+    const parallel = await run("const parts = await Promise.all([1, 2, 3].map(() => tools.read({}))); return { lengths: parts.map(part => part.toUpperCase().length), nested: { ok: true } }")
+    assert.deepEqual(parallel.returnValue, { lengths: [6_000_000, 6_000_000, 6_000_000], nested: { ok: true } })
+
+    inputs.length = 0
+    await run("const log = await tools.read({}); const twice = log.toUpperCase() + log; await tools.read({ file_path: 'a', range: { from: 1, tags: ['b', 'c'] }, seen: twice.length })")
+    assert.deepEqual(inputs[1], { file_path: 'a', range: { from: 1, tags: ['b', 'c'] }, seen: 12_000_000 })
+
+    const stored = await run("store('out', 'v'.repeat(7 * 1024 * 1024)); return { ok: true }")
+    assert.deepEqual([stored.returnValue, stored.storeOps?.length, stored.storeOpsError], [{ ok: true }, 1, undefined])
+  })
+
+  it('does not run out of memory by calling many tools, and returns an object as often as a value refers to it', async () => {
+    const inputs = []
+    const lines = []
+    const res = await pool.run({
+      code: `
+        for (let i = 0; i < 6000; i++) await tools.read({ file_path: 'f' + i })
+        for (let i = 0; i < 3000; i++) text({ line: i })
+        const shared = { a: 1, tags: ['x'] }
+        return Array.from({ length: 6000 }, () => shared)
+      `,
+      bindings: [{ path: ['read'], toolName: 'read' }],
+      onText: ev => lines.push(ev.value.line),
+      onToolCall: async ({ input }) => { inputs.push(input.file_path); return { value: 'ok' } },
+    }).result
+    assert.equal(res.status, 'completed', JSON.stringify(res.error))
+    assert.deepEqual(inputs, Array.from({ length: 6000 }, (_, i) => `f${i}`))
+    assert.deepEqual(lines, Array.from({ length: 3000 }, (_, i) => i))
+    assert.equal(res.returnValue.length, 6000)
+    assert.ok(res.returnValue.every(item => item.a === 1 && item.tags[0] === 'x'))
+  })
+
+  it('refuses a small value that needs gigabytes as JSON, wherever it leaves the script', async () => {
+    const make = 'let x = { v: 1 }; for (let i = 0; i < 40; i++) x = { l: x, r: x }; '
+    const run = (code, limits) => pool.run({
+      code: make + code,
+      bindings: [{ path: ['send'], toolName: 'send' }],
+      limits,
+      storeLimits: { maxEntryBytes: 64 * 1024 },
+      onToolCall: async () => assert.fail('the call must not be sent'),
+    }).result
+    const refused = `const of = fn => { try { fn(); return 'passed' } catch (e) { return e.name + ': ' + e.message } }; `
+    const [inside, returned] = await Promise.all([
+      run(refused + "return { tool: of(() => tools.send(x)), store: of(() => store('k', x)) }", { maxInflightInputBytes: 64 * 1024 }),
+      // Up to 64 MB may leave as a result, so on most machines the time limit comes first.
+      run('return x', { cpuMs: 1000 }),
+    ])
+    assert.equal(inside.status, 'completed', JSON.stringify(inside.error))
+    assert.match(inside.returnValue.tool, /^RangeError: In-flight tool input size \(more than 65536 bytes\) exceeds limit/)
+    assert.match(inside.returnValue.store, /^RangeError: Store entry "k" exceeds maxEntryBytes \(more than 65536\)/)
+    assert.equal(inside.storeOps?.length ?? 0, 0)
+    assert.equal(returned.status, 'failed')
+    assert.match(returned.error.message, /too large to leave the script|CPU step limit/)
+
+    const again = await run('return 1')
+    assert.equal(again.returnValue, 1)
+  })
+
+  it('takes a store entry of exactly the largest size', async () => {
+    const limits = { store: { maxEntryBytes: 64 } }
+    const size = value => Buffer.byteLength(JSON.stringify(value))
+    for (const value of ['a'.repeat(62), { k: 'b'.repeat(56) }, Array.from({ length: 21 }, () => 11), { fn: undefined, list: [null, true, { x: 'é'.repeat(20) }] }]) {
+      const fits = size(value) <= 64
+      const res = await pool.run({ code: `store('k', ${JSON.stringify(value)}); return 1`, storeLimits: limits.store, limits }).result
+      assert.equal(res.status, fits ? 'completed' : 'failed', `${size(value)} bytes: ${JSON.stringify(res.error)}`)
+    }
+  })
+
+  it('keeps store() writes of a script that ends near the heap limit', async () => {
+    const heapBytes = 8 * 1024 * 1024
+    let nearLimit = 0
+    for (const megabytes of [1, 2, 2.5, 3, 3.25, 3.5, 3.75]) {
+      const res = await pool.run({
+        code: `
+          store('out', 'v'.repeat(${Math.floor(megabytes * 1024 * 1024)}))
+          return 'ok'
+        `,
+        limits: { heapBytes },
+      }).result
+      if (res.status !== 'completed') continue
+      nearLimit = megabytes
+      assert.equal(res.storeOpsError ?? null, null)
+      assert.equal(res.storeOps?.length, 1, `${megabytes} MiB was lost without an error`)
+    }
+    assert.ok(nearLimit >= 2, `only ${nearLimit} MiB fitted`)
+  })
+
+  it('ends a script that put endless code where its result, its writes or its error are read', async () => {
+    const spin = '{ while (true) {} }'
+    const run = code => pool.run({
+      code,
+      bindings: [{ path: ['read'], toolName: 'read' }],
+      limits: { cpuMs: 150 },
+      onToolCall: async () => ({ value: { ok: true }, isExecuteResult: true }),
+      signal: AbortSignal.timeout(10_000),
+    }).result
+
+    // The writes are read after the script's limits are lifted, so none of its code may run there.
+    for (const trap of [
+      `Object.prototype.toJSON = () => ${spin}`,
+      `Array.prototype.toJSON = () => ${spin}`,
+      `Array.from = () => ${spin}`,
+      `Map.prototype.values = Map.prototype.forEach = () => ${spin}`,
+      `for (const field of ['op', 'json', 'desc', 'length', '0']) Object.defineProperty(Object.prototype, field, { get() ${spin}, set() {} })`,
+      `const set = Map.prototype.set; Map.prototype.set = function (key, value) { return set.call(this, key, value?.op ? { get op() ${spin} } : value) }`,
+    ]) {
+      for (const [end, status] of [['return 1', 'completed'], ['exit()', 'exited']]) {
+        const res = await run(`store('k', 1); ${trap}; store('late', 2); ${end}`)
+        assert.equal(res.status, status, `${trap}; ${end}: ${JSON.stringify(res.error)}`)
+        assert.deepEqual(res.storeOps, [
+          { op: 'set', key: 'k', json: '1', desc: '' },
+          { op: 'set', key: 'late', json: '2', desc: '' },
+        ], `${trap}; ${end}`)
+      }
+    }
+
+    // A result and a tool's answer can only be read by running such code, within the step limit.
+    for (const code of [
+      `return { toJSON() ${spin} }`,
+      `return { get value() ${spin} }`,
+      `Object.defineProperty(Object.prototype, 'then', { get() ${spin} }); await tools.read({}); return 1`,
+    ]) {
+      const res = await run(code)
+      assert.deepEqual([res.status, res.error?.origin], ['failed', 'interrupted'], `${code}: ${JSON.stringify(res)}`)
+      assert.match(res.error.message, /CPU step limit exceeded/i)
+    }
+
+    for (const code of [
+      `throw { get message() ${spin} }`,
+      `throw new Proxy({}, { get() ${spin} })`,
+      `throw { get message() { const kept = []; while (true) kept.push('x'.repeat(1000) + kept.length) } }`,
+    ]) {
+      const res = await run(code)
+      assert.equal(res.status, 'failed', `${code}: ${JSON.stringify(res)}`)
+    }
+
+    const healthy = await run('return (await tools.read({})).ok')
+    assert.deepEqual([healthy.status, healthy.returnValue], ['completed', true])
   })
 
   it('attributes 1-based line/column, settled tool, and toolUseId on uncaught errors', async () => {
@@ -808,6 +1252,106 @@ describe('code-mode sandbox host and worker', () => {
     assert.equal(electronHost.TZ, 'UTC')
     assert.equal(electronHost.SECRET_KEY, undefined)
     assert.equal(electronHost.ELECTRON_RUN_AS_NODE, '1')
+  })
+
+  it('charges UTF-8 byte length in fromGuestHandle and caps oversized done frames without crashing or dropping storeOps', async () => {
+    // 1. CJK string (250 UTF-16 code units < 512, but 750 UTF-8 bytes > 512) must be rejected by fromGuestHandle.
+    const cjkInputRes = await pool.run({
+      code: `
+        let errMsg = null
+        try {
+          tools.send({ data: '中'.repeat(250) })
+        } catch (e) {
+          errMsg = e.message
+        }
+        return errMsg
+      `,
+      bindings: [{ path: ['send'], toolName: 'send' }],
+      limits: { maxInflightInputBytes: 512 },
+      onToolCall: async () => assert.fail('oversized CJK input must be rejected before dispatch'),
+    }).result
+    assert.equal(cjkInputRes.status, 'completed')
+    assert.match(cjkInputRes.returnValue, /In-flight tool input size \(more than 512 bytes\) exceeds limit/)
+
+    // 2. Large returnValue + valid storeOps whose combined slots exceed 32 MiB must gracefully truncate
+    //    returnValue and commit storeOps cleanly without crashing the worker.
+    const combinedOversized = await pool.run({
+      code: `
+        store('saved', 'a'.repeat(15 * 1024 * 1024), 'keep-me')
+        return 'b'.repeat(20 * 1024 * 1024)
+      `,
+      storeLimits: { maxEntryBytes: 16 * 1024 * 1024, maxTotalBytes: 24 * 1024 * 1024, maxKeys: 16 },
+      limits: { heapBytes: 96 * 1024 * 1024 },
+    }).result
+    assert.equal(combinedOversized.status, 'completed', JSON.stringify(combinedOversized.error))
+    assert.equal(combinedOversized.storeOpsError, undefined)
+    assert.equal(combinedOversized.storeOps?.length, 1)
+    assert.equal(combinedOversized.storeOps[0].op, 'set')
+    assert.equal(combinedOversized.storeOps[0].key, 'saved')
+    assert.equal(JSON.parse(combinedOversized.storeOps[0].json).length, 15 * 1024 * 1024)
+    assert.match(combinedOversized.returnValue, /return value truncated to fit 32 MiB IPC frame limit/)
+
+    // 3. CJK returnValue exceeding 32 MiB UTF-8 (12M chars = 36 MiB UTF-8, only 12M UTF-16 code units)
+    //    with storeOps must preserve storeOps; without storeOps must fail cleanly without crashing the worker.
+    const cjkWithStore = await pool.run({
+      code: `
+        store('keep', { ok: true })
+        return '中'.repeat(12 * 1024 * 1024)
+      `,
+      limits: { heapBytes: 96 * 1024 * 1024 },
+    }).result
+    assert.equal(cjkWithStore.status, 'completed', JSON.stringify(cjkWithStore.error))
+    assert.deepEqual(cjkWithStore.storeOps, [{ op: 'set', key: 'keep', json: '{"ok":true}', desc: '' }])
+    assert.match(cjkWithStore.returnValue, /return value omitted/)
+
+    const cjkNoStore = await pool.run({
+      code: `return '中'.repeat(12 * 1024 * 1024)`,
+      limits: { heapBytes: 96 * 1024 * 1024 },
+    }).result
+    assert.equal(cjkNoStore.status, 'failed')
+    assert.equal(cjkNoStore.error.origin, 'program')
+    assert.match(cjkNoStore.error.message, /too large to leave the script/)
+    assert.doesNotMatch(cjkNoStore.error.message, /crashed/i)
+
+    // Worker pool stays healthy after all oversized return cases.
+    const healthy = await pool.run({ code: `return 'ok'` }).result
+    assert.equal(healthy.status, 'completed')
+    assert.equal(healthy.returnValue, 'ok')
+  })
+
+  it('matches Windows env keys case-insensitively in minimalWorkerEnv and enables windowsHide in workerSpawnOptions', () => {
+    const winEnv = minimalWorkerEnv({
+      windir: 'C:\\Windows',
+      Temp: 'C:\\Users\\Alice\\AppData\\Local\\Temp',
+      Tmp: 'C:\\Users\\Alice\\AppData\\Local\\Temp',
+      SystemRoot: 'C:\\Windows',
+      lc_all: 'en_US.UTF-8',
+      TEMP_TOKEN: 'secret-should-be-dropped',
+      OPENAI_API_KEY: 'sk-secret',
+    }, { node: '24.22.2' })
+    assert.deepEqual(winEnv, {
+      windir: 'C:\\Windows',
+      Temp: 'C:\\Users\\Alice\\AppData\\Local\\Temp',
+      Tmp: 'C:\\Users\\Alice\\AppData\\Local\\Temp',
+      SystemRoot: 'C:\\Windows',
+      lc_all: 'en_US.UTF-8',
+    })
+
+    const opts = workerSpawnOptions({ windir: 'C:\\Windows', SECRET: 'no' }, { node: '24.22.2', electron: '44.7.0' })
+    assert.equal(opts.windowsHide, true)
+    assert.deepEqual(opts.stdio, ['pipe', 'pipe', 'pipe'])
+    assert.deepEqual(opts.env, { windir: 'C:\\Windows', ELECTRON_RUN_AS_NODE: '1' })
+  })
+
+  it('resolves sandbox-worker.mjs from app.asar.unpacked when unpacked beside app.asar', () => {
+    const posixPacked = '/Applications/DS Bot.app/Contents/Resources/app.asar/node_modules/ds-bot/src/host/code-mode/sandbox-worker.mjs'
+    const posixUnpacked = '/Applications/DS Bot.app/Contents/Resources/app.asar.unpacked/node_modules/ds-bot/src/host/code-mode/sandbox-worker.mjs'
+    assert.equal(resolveWorkerScriptPath(posixPacked, { exists: p => p === posixUnpacked }), posixUnpacked)
+    assert.equal(resolveWorkerScriptPath(posixPacked, { exists: () => false }), posixPacked)
+
+    const winPacked = 'C:\\Program Files\\DS Bot\\resources\\app.asar\\node_modules\\ds-bot\\src\\host\\code-mode\\sandbox-worker.mjs'
+    const winUnpacked = 'C:\\Program Files\\DS Bot\\resources\\app.asar.unpacked\\node_modules\\ds-bot\\src\\host\\code-mode\\sandbox-worker.mjs'
+    assert.equal(resolveWorkerScriptPath(winPacked, { exists: p => p === winUnpacked }), winUnpacked)
   })
 })
 

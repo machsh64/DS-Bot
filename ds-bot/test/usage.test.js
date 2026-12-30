@@ -4,11 +4,16 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { Context } from '@deepseek-ai/cordis'
-import { SESSION_FORMAT_VERSION, Session, SessionId, SessionStore } from '@deepseek-ai/dsh-session'
+import { SESSION_FORMAT_VERSION, SessionId } from '@deepseek-ai/dsh-session'
+import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted'
+import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
+import SessionStore from '@deepseek-ai/dsh-session-store'
+import { createTestSession } from './test-session.js'
 import * as Jsonl from '@deepseek-ai/dsh-session-persistence-jsonl'
 import SqliteSessionQueryEngine from '@deepseek-ai/dsh-session-query-sqlite'
 import { apply } from '../index.js'
 import { foldCalls, install as installUsage, sqliteLedger } from '../src/host/usage.js'
+import { DAY_MS, HOUR as ROW_HOUR, MODEL as ROW_MODEL, OWNER as ROW_OWNER, RANGES, spanRange, summarize, tokensOf } from '../src/shared/usage-data.js'
 import { fakeContext } from './fake-ctx.js'
 
 const header = (provider, model) => ({ type: 'request/header', data: { header: { config: { provider, model } }, reason: 'change' } })
@@ -138,7 +143,7 @@ for (const version of [2, 3, 4, 5]) test(`SQLite v${version} backfills slots wit
   ledger.add(callRow('live'))
   ledger.commit('s', { rows: [callRow('logged', { time: HOUR })], mark: callMark })
   if (version === 5) {
-    db.exec('ALTER TABLE marks DROP COLUMN revision; PRAGMA user_version = 5')
+    db.exec('DROP INDEX IF EXISTS call_slots_slot; ALTER TABLE marks DROP COLUMN revision; PRAGMA user_version = 5')
   } else {
     db.exec(`DROP TRIGGER calls_insert; DROP TRIGGER calls_delete; DROP TRIGGER calls_replace; DROP TABLE call_slots; ALTER TABLE calls DROP COLUMN calls; ALTER TABLE marks DROP COLUMN revision; PRAGMA user_version = ${version}`)
     if (version === 2) db.exec('ALTER TABLE marks DROP COLUMN listed')
@@ -146,9 +151,10 @@ for (const version of [2, 3, 4, 5]) test(`SQLite v${version} backfills slots wit
   const migrated = sqliteLedger(DatabaseSync, path)
   try {
     checkSlots(migrated, db)
-    // Stay on user_version = 5 with additive `revision` column so downgrades never drop metered calls.
+    // Stay on user_version = 5 with additive revision column + call_slots_slot index so downgrades never drop metered calls.
     assert.equal(db.prepare('PRAGMA user_version').get().user_version, 5)
     assert.ok(db.prepare('PRAGMA table_info(marks)').all().some(col => col.name === 'revision'))
+    assert.ok(db.prepare('PRAGMA index_list(call_slots)').all().some(idx => idx.name === 'call_slots_slot'))
     assert.equal(migrated.mark('s').through, 1)
     assert.equal(migrated.mark('s').revision, null)
     migrated.add(callRow('live', { time: 2 * HOUR, calls: 4 }))
@@ -189,7 +195,13 @@ function start(home, { listedExtra, logsExtra, subagentsExtra, background = fals
   const pages = []
   const warnings = []
   const ctx = fakeContext()
-  ctx.logger.warn = (template, ...args) => warnings.push([template, ...args])
+  ctx.logger.warn = (template, ...args) => {
+    const text = [template, ...args].map(v => String(v ?? '')).join(' ')
+    // Headless Linux environments without Chromium log a startup browser-slot fallback
+    // unrelated to usage ledger diagnostics.
+    if (text.includes('plugin slot browser fell back')) return
+    warnings.push([template, ...args])
+  }
   ctx.sessionController = {
     list: async () => ({ items: [
       { sessionId: 's-x', projections: { kind: 'cached', asOfSeq: 1, values: {} } },
@@ -210,7 +222,7 @@ function start(home, { listedExtra, logsExtra, subagentsExtra, background = fals
   }
   let route
   ctx.connection.fetch.register = (options) => { route = options; return () => {} }
-  apply(ctx, { home })
+  apply(ctx, { home, browserExecutablePath: process.execPath })
   const call = async (endpoint, payload) => {
     const response = await route.fetch(new Request('http://localhost/api/bot', { method: 'POST', body: JSON.stringify({ endpoint, payload }) }))
     return response.json()
@@ -1376,6 +1388,8 @@ test('real DSH zstd persistence + sessionQuery contract: incremental revision ca
     await host.fiber.dispose()
     rmSync(root, { recursive: true, force: true, maxRetries: 5 })
   })
+  await host.plugin(PersistedSessionDataService)
+  await host.plugin(SessionProjectionRegistry)
   await host.plugin(SessionStore)
   await host.plugin(SessionPersistence, { root: sessionsRoot })
   await host.plugin(SqliteSessionQueryEngine, { path: ':memory:', openAt: 'never' })
@@ -1411,7 +1425,7 @@ test('real DSH zstd persistence + sessionQuery contract: incremental revision ca
   }
   const writeSession = async (id, createdAt, build) => {
     const hdr = makeHeader(id, createdAt)
-    const session = Session.create(hdr.id, undefined, hdr)
+    const session = await createTestSession(t, hdr.id, { header: hdr })
     build(session)
     const handle = await host.sessionPersistence.create(hdr)
     try {
@@ -1639,3 +1653,653 @@ test('legacy v5 ended mark without revision reconciles modified ended log once t
   assert.equal(totals(v2)['Chief/chat'], 10 + 250)
   await second.ctx.dispose()
 })
+
+test('bounded usageView with sinceMs, untilMs, ownerKey, focusKey, and includeMeta matches unfiltered results across time zones and DST', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'ds-bot-usage-bounded-'))
+  let env
+  t.after(async () => {
+    try {
+      await env?.ctx?.dispose()
+    } finally {
+      rmSync(home, { recursive: true, force: true, maxRetries: 5 })
+    }
+  })
+
+  // Anchor around US spring-forward DST (2026-03-08 02:00 America/New_York) and recent window.
+  const now = Date.now()
+  const dstBefore = Date.parse('2026-03-08T06:30:00Z') // 01:30 EST
+  const dstAfter = Date.parse('2026-03-08T07:30:00Z')  // 03:30 EDT
+  const oldTime = now - 400 * DAY_MS // Older than 53 weeks (exercises activeSlotsBefore)
+  const midTime = now - 40 * DAY_MS  // Within 53 weeks, outside 7d+comparison
+  const prevWeek = now - 10 * DAY_MS // Inside 7d comparison window
+  const recent = now - 2 * DAY_MS    // Inside 7d current window
+
+  const sessions = {
+    's-b1': {
+      revision: '1:1:100:1000:1000',
+      updatedAt: 1000,
+      events: [
+        header('deepseek', 'v4-pro'),
+        // Large old usage so v4-pro is #1 all-time even when absent in recent 7d window.
+        message(1, 0, usage(50_000, 10_000), oldTime),
+        message(2, 0, usage(400, 100), dstBefore),
+        message(3, 0, usage(500, 100), dstAfter),
+        message(4, 0, usage(300, 50), midTime),
+        header('deepseek', 'v4-flash'),
+        message(5, 0, usage(200, 40, 20), prevWeek),
+        message(6, 0, usage(150, 30, 10), recent),
+      ],
+    },
+    's-b2': {
+      revision: '1:2:100:1000:1000',
+      updatedAt: 1000,
+      events: [
+        header('anthropic', 'claude-4'),
+        message(1, 0, usage(1000, 200), midTime),
+        message(2, 0, usage(600, 100), prevWeek),
+        message(3, 0, usage(800, 150), recent),
+      ],
+    },
+    's-other': {
+      revision: '1:3:100:1000:1000',
+      updatedAt: 1000,
+      events: [
+        header('kimi', 'k3'),
+        message(1, 0, usage(90, 10), recent),
+      ],
+    },
+  }
+  env = startWithPersistence(home, { sessions })
+  env.rt.state.bots = {
+    b1: { id: 'b1', name: 'Chief', sessionId: 's-b1', segments: [] },
+    b2: { id: 'b2', name: 'Writer', sessionId: 's-b2', segments: [] },
+  }
+  env.rt.botOf = id => env.rt.state.bots[id]
+  env.rt.chatOf = id => env.rt.state.bots[id]?.sessionId ?? id
+
+  const rankModelsFromRows = (view) => {
+    const totalsByKey = new Map()
+    for (const row of view.rows) {
+      const key = view.models[row[ROW_MODEL]].key
+      totalsByKey.set(key, (totalsByKey.get(key) ?? 0) + tokensOf(row))
+    }
+    return [...totalsByKey.entries()].sort((a, b) => b[1] - a[1]).map(([key]) => key)
+  }
+
+  const dailyFromRows = (view, keep = () => true) => {
+    const todayMs = Date.UTC(Number(view.now.slice(0, 4)), Number(view.now.slice(5, 7)) - 1, Number(view.now.slice(8, 10)))
+    const mondayMs = todayMs - ((new Date(todayMs).getUTCDay() + 6) % 7) * DAY_MS
+    const fromDay = new Date(mondayMs - 52 * 7 * DAY_MS).toISOString().slice(0, 10)
+    const map = {}
+    for (const row of view.rows) {
+      if (!keep(row)) continue
+      const day = row[ROW_HOUR].slice(0, 10)
+      if (day >= fromDay) map[day] = (map[day] ?? 0) + tokensOf(row)
+    }
+    return map
+  }
+
+  const activeDaysFromRows = (view, keep = () => true) => {
+    const days = new Set()
+    for (const row of view.rows) {
+      if (keep(row) && tokensOf(row) > 0) days.add(row[ROW_HOUR].slice(0, 10))
+    }
+    return [...days].sort()
+  }
+
+  for (const timeZone of ['UTC', 'America/New_York', 'Asia/Shanghai', 'Pacific/Kiritimati', 'Pacific/Pago_Pago']) {
+    const full = await env.rt.usageView({ timeZone })
+    // Unfiltered call preserves legacy shape with no extra meta properties.
+    assert.equal('firstHour' in full, false)
+    assert.equal('modelTotals' in full, false)
+    assert.equal('dailyTotals' in full, false)
+    assert.equal('activeDays' in full, false)
+
+    const bounded7d = await env.rt.usageView({
+      timeZone,
+      sinceMs: now - 14 * DAY_MS,
+      includeMeta: true,
+    })
+    assert.ok(bounded7d.rows.length < full.rows.length)
+
+    // 7d summarize + previous comparison must match unfiltered exactly.
+    const range7d = RANGES.find(r => r.id === '7d')
+    const fullSum = summarize(full, range7d)
+    const boundedSum = summarize(bounded7d, range7d)
+    assert.deepEqual(boundedSum.total, fullSum.total)
+    assert.equal(boundedSum.previous, fullSum.previous)
+    assert.deepEqual(boundedSum.buckets.map(b => b.sum), fullSum.buckets.map(b => b.sum))
+
+    // Lifetime metadata parity: firstHour, modelTotals rank, dailyTotals (53w), activeDays.
+    assert.equal(bounded7d.firstHour, full.rows[0][ROW_HOUR])
+    const boundedRanks = Object.entries(bounded7d.modelTotals).sort((a, b) => b[1] - a[1]).map(([key]) => key)
+    assert.deepEqual(boundedRanks, rankModelsFromRows(full))
+    assert.deepEqual({ ...bounded7d.dailyTotals }, dailyFromRows(full))
+    assert.deepEqual(bounded7d.activeDays, activeDaysFromRows(full))
+
+    // Custom span spanning the DST boundary matches unfiltered exactly.
+    const dstSpan = spanRange('2026-03-07', '2026-03-09')
+    const boundedDst = await env.rt.usageView({
+      timeZone,
+      sinceMs: Date.parse('2026-03-04T00:00:00Z'),
+      untilMs: Date.parse('2026-03-10T00:00:00Z'),
+      includeMeta: true,
+    })
+    const fullDstSum = summarize(full, dstSpan)
+    const boundedDstSum = summarize(boundedDst, dstSpan)
+    assert.deepEqual(boundedDstSum.total, fullDstSum.total)
+    assert.equal(boundedDstSum.previous, fullDstSum.previous)
+
+    // Focus drill-down by owner and model (including a model absent in recent 7d).
+    const fullB1At = full.owners.findIndex(o => o.key === 'b1')
+    const focusedOwner = await env.rt.usageView({
+      timeZone,
+      sinceMs: now - 14 * DAY_MS,
+      focusKey: 'owner:b1',
+      includeMeta: true,
+    })
+    assert.deepEqual({ ...focusedOwner.dailyTotals }, dailyFromRows(full, r => r[ROW_OWNER] === fullB1At))
+    assert.deepEqual(focusedOwner.activeDays, activeDaysFromRows(full, r => r[ROW_OWNER] === fullB1At))
+
+    const fullProAt = full.models.findIndex(m => m.key === 'deepseek/v4-pro')
+    const focusedModel = await env.rt.usageView({
+      timeZone,
+      sinceMs: now - 14 * DAY_MS,
+      focusKey: 'model:deepseek/v4-pro',
+      includeMeta: true,
+    })
+    assert.ok(focusedModel.models.some(m => m.key === 'deepseek/v4-pro'))
+    assert.deepEqual({ ...focusedModel.dailyTotals }, dailyFromRows(full, r => r[ROW_MODEL] === fullProAt))
+    assert.deepEqual(focusedModel.activeDays, activeDaysFromRows(full, r => r[ROW_MODEL] === fullProAt))
+
+    // ownerKey filter returns only that owner's rows.
+    const onlyB2 = await env.rt.usageView({ timeZone, sinceMs: now - 30 * DAY_MS, ownerKey: 'b2' })
+    assert.deepEqual(onlyB2.owners.map(o => o.key), ['b2'])
+    assert.ok(onlyB2.rows.length > 0)
+  }
+
+  // Empty selected window with older usage still returns non-null firstHour.
+  const emptyWindow = await env.rt.usageView({
+    timeZone: 'UTC',
+    sinceMs: Date.parse('2020-01-01T00:00:00Z'),
+    untilMs: Date.parse('2020-01-02T00:00:00Z'),
+    includeMeta: true,
+  })
+  assert.deepEqual(emptyWindow.rows, [])
+  assert.equal(typeof emptyWindow.firstHour, 'string')
+})
+
+test('usage channel endpoint forwards optional filter parameters', async (t) => {
+  const { call, stop } = start()
+  t.after(stop)
+  const full = (await call('usage', { timeZone: 'UTC' })).value
+  const filtered = (await call('usage', {
+    timeZone: 'UTC',
+    ownerKey: 'b1',
+    sinceMs: 0,
+    untilMs: 2 * HOUR,
+    includeMeta: true,
+  })).value
+  assert.deepEqual(filtered.owners.map(o => o.key), ['b1'])
+  assert.equal(filtered.firstHour, full.rows[0][ROW_HOUR])
+  assert.ok(Object.keys(filtered.modelTotals).length > 0)
+  assert.ok(Array.isArray(filtered.activeDays))
+})
+
+test('sqliteLedger.owner fetches a single stored owner row by session id', async (t) => {
+  const { ledger } = await openBook(t)
+  assert.equal(ledger.owner('missing'), undefined)
+  ledger.setOwner('s-parent', { owner: 'b-old', name: 'OldBot' })
+  assert.deepEqual(ledger.owner('s-parent'), { owner: 'b-old', name: 'OldBot' })
+  assert.equal(ledger.owner('other'), undefined)
+})
+
+test('routine non-ownership saves keep ownershipRevision and cached owner/group maps intact', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'ds-bot-usage-ownrev-'))
+  writeFileSync(join(home, 'state.json'), JSON.stringify({
+    version: 1,
+    mainBotIds: ['b1'],
+    revision: 1,
+    bots: {
+      b1: { id: 'b1', sessionId: 's-b1', segments: [{ sessionId: 'b1', endedAt: LONG_AGO }], name: 'Chief', instructions: '', createdAt: 1 },
+      b2: { id: 'b2', sessionId: 's-b2', name: 'Writer', instructions: '', createdAt: 2 },
+    },
+    rooms: {
+      r1: { id: 'r1', name: 'Design', named: true, members: ['b1', 'b2'], admin: 'b1', mode: 'everyone', notice: '', sessions: { b1: 's-g1' }, segments: {}, log: [], createdAt: 3 },
+    },
+    agents: {
+      a1: { id: 'a1', name: 'DSH Agent', sessions: ['s-a1'], createdAt: 4 },
+    },
+    exchanges: [],
+    exchangeTurns: {},
+    questions: {},
+    whaleStored: true,
+  }))
+  const ctx = fakeContext()
+  ctx.sessionController = {
+    list: async () => ({ items: [] }),
+    projections: async () => ({ asOfSeq: -1, values: {} }),
+    page: async () => ({ records: [], hasMore: false }),
+  }
+  const rt = apply(ctx, { home, usageRescanAfterMs: 0 })
+  t.after(async () => {
+    await ctx.dispose()
+    rmSync(home, { recursive: true, force: true, maxRetries: 5 })
+  })
+
+  await rt.load()
+  const meter = ctx.listeners.get('llm/stream').at(-1)
+  const triggerStream = (sessionId) => meter({ sessionId, messages: [] }, () => 'ok')
+
+  // First journal populates the ownership snapshot cache and SQLite owners/kinds.
+  triggerStream('s-b1')
+  await new Promise(resolve => setTimeout(resolve, 30))
+
+  // Wrap chatOf and sessionOfRoom to detect any rebuild of ownershipSnapshot / inGroup.
+  let chatOfCalls = 0
+  let roomOfCalls = 0
+  const origChatOf = rt.chatOf
+  const origSessionOfRoom = rt.sessionOfRoom
+  rt.chatOf = (id) => { chatOfCalls += 1; return origChatOf(id) }
+  rt.sessionOfRoom = (room) => { roomOfCalls += 1; return origSessionOfRoom(room) }
+
+  const revBefore = rt.ownershipRevision()
+  const stateRevBefore = rt.state.revision
+  for (let i = 0; i < 5; i += 1) {
+    rt.state.prefs.counter = i
+    rt.state.exchanges.push({ id: `ex-${i}`, from: 'b1', to: 'b2', text: 'hi', time: i })
+    await rt.save()
+    // Repeated calls on an already-journaled session and a brand-new session both hit the cache.
+    triggerStream('s-b1')
+    triggerStream('s-g1')
+    triggerStream('s-b2')
+    rt.recordUsage({ sessionId: 's-a1', kind: 'title', provider: 'deepseek', model: 'v4-flash', usage: { inputTokens: 5, outputTokens: 2 } })
+    await new Promise(resolve => setTimeout(resolve, 15))
+  }
+
+  assert.ok(rt.state.revision > stateRevBefore, 'routine saves must still advance state.revision')
+  assert.equal(rt.ownershipRevision(), revBefore, 'routine non-ownership saves must not advance ownershipRevision')
+  assert.equal(chatOfCalls, 0, 'routine saves must not rebuild owner map cache')
+  assert.equal(roomOfCalls, 0, 'routine saves must not rebuild group session set')
+
+  // Verify owners and group kind were still journaled accurately for all sessions.
+  const { DatabaseSync } = await import('node:sqlite')
+  const db = new DatabaseSync(join(home, 'usage.sqlite'))
+  try {
+    const ownerRow = id => db.prepare('SELECT owner, name FROM owners WHERE session = ?').get(id)
+    const kindRow = id => db.prepare('SELECT kind FROM kinds WHERE session = ?').get(id)
+    assert.deepEqual({ ...ownerRow('s-b1') }, { owner: 'b1', name: 'Chief' })
+    assert.deepEqual({ ...ownerRow('s-g1') }, { owner: 'b1', name: 'Chief' })
+    assert.deepEqual({ ...ownerRow('s-b2') }, { owner: 'b2', name: 'Writer' })
+    assert.deepEqual({ ...ownerRow('s-a1') }, { owner: 'agent:a1', name: 'DSH Agent' })
+    assert.equal(kindRow('s-g1')?.kind, 'group')
+  } finally {
+    db.close()
+  }
+})
+
+test('bot rename, segment rotation, room session addition, agent changes, and external adopt advance ownershipRevision and update journaled records', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'ds-bot-usage-ownmut-'))
+  const statePath = join(home, 'state.json')
+  writeFileSync(statePath, JSON.stringify({
+    version: 1,
+    mainBotIds: ['b1'],
+    revision: 1,
+    bots: {
+      b1: { id: 'b1', sessionId: 's-b1', segments: [], name: 'Chief', instructions: '', createdAt: 1 },
+    },
+    rooms: {
+      r1: { id: 'r1', name: 'Alpha', named: true, members: ['b1'], admin: 'b1', mode: 'everyone', notice: '', sessions: {}, segments: {}, log: [], createdAt: 2 },
+    },
+    agents: {
+      a1: { id: 'a1', name: 'DSH Agent', sessions: ['s-a1'], createdAt: 3 },
+    },
+    exchanges: [],
+    exchangeTurns: {},
+    questions: {},
+    whaleStored: true,
+  }))
+  const ctx = fakeContext()
+  ctx.sessionController = {
+    list: async () => ({ items: [] }),
+    projections: async () => ({ asOfSeq: -1, values: {} }),
+    page: async () => ({ records: [], hasMore: false }),
+  }
+  const rt = apply(ctx, { home, usageRescanAfterMs: 0 })
+  t.after(async () => {
+    await ctx.dispose()
+    rmSync(home, { recursive: true, force: true, maxRetries: 5 })
+  })
+
+  await rt.load()
+  const meter = ctx.listeners.get('llm/stream').at(-1)
+  const triggerStream = (sessionId) => meter({ sessionId, messages: [] }, () => 'ok')
+  const readLedger = async (sessionId) => {
+    const { DatabaseSync } = await import('node:sqlite')
+    const db = new DatabaseSync(join(home, 'usage.sqlite'))
+    try {
+      const owner = db.prepare('SELECT owner, name FROM owners WHERE session = ?').get(sessionId)
+      const kind = db.prepare('SELECT kind FROM kinds WHERE session = ?').get(sessionId)
+      return { owner: owner ? { ...owner } : undefined, kind: kind?.kind }
+    } finally {
+      db.close()
+    }
+  }
+
+  triggerStream('s-b1')
+  await new Promise(resolve => setTimeout(resolve, 30))
+  assert.deepEqual((await readLedger('s-b1')).owner, { owner: 'b1', name: 'Chief' })
+
+  // 1. Bot rename
+  let rev = rt.ownershipRevision()
+  rt.state.bots.b1.name = 'Commander'
+  await rt.save()
+  assert.ok(rt.ownershipRevision() > rev, 'bot rename must advance ownershipRevision')
+  triggerStream('s-b1')
+  await new Promise(resolve => setTimeout(resolve, 30))
+  assert.deepEqual((await readLedger('s-b1')).owner, { owner: 'b1', name: 'Commander' })
+
+  // 2. Segment rotation
+  rev = rt.ownershipRevision()
+  rt.state.bots.b1.segments.push({ sessionId: 's-b1', endedAt: LONG_AGO })
+  rt.state.bots.b1.sessionId = 's-b1-v2'
+  await rt.save()
+  assert.ok(rt.ownershipRevision() > rev, 'segment rotation must advance ownershipRevision')
+  triggerStream('s-b1-v2')
+  await new Promise(resolve => setTimeout(resolve, 30))
+  assert.deepEqual((await readLedger('s-b1-v2')).owner, { owner: 'b1', name: 'Commander' })
+
+  // 3. Adding a room session
+  rev = rt.ownershipRevision()
+  rt.state.rooms.r1.sessions.b1 = 's-r1-b1'
+  await rt.save()
+  assert.ok(rt.ownershipRevision() > rev, 'adding a room session must advance ownershipRevision')
+  triggerStream('s-r1-b1')
+  await new Promise(resolve => setTimeout(resolve, 30))
+  assert.deepEqual(await readLedger('s-r1-b1'), { owner: { owner: 'b1', name: 'Commander' }, kind: 'group' })
+
+  // 4. Agent session & name update
+  rev = rt.ownershipRevision()
+  rt.state.agents.a1.sessions.push('s-a2')
+  rt.state.agents.a1.name = 'Renamed Agent'
+  await rt.save()
+  assert.ok(rt.ownershipRevision() > rev, 'agent session/name update must advance ownershipRevision')
+  triggerStream('s-a2')
+  await new Promise(resolve => setTimeout(resolve, 30))
+  assert.deepEqual((await readLedger('s-a2')).owner, { owner: 'agent:a1', name: 'Renamed Agent' })
+
+  // 5. External state adoption updates ownershipRevision immediately
+  rev = rt.ownershipRevision()
+  const external = JSON.parse(readFileSync(statePath, 'utf8'))
+  external.revision += 10
+  external.bots.b1.name = 'AdoptedChief'
+  external.rooms.r1.sessions.b1 = 's-r1-adopted'
+  writeFileSync(statePath, JSON.stringify(external))
+  // Simulate losing and reclaiming lock / external change detection on refresh.
+  await rt.refresh()
+  // If this host held the lock, force adoption via a save that sees the changed file stamp.
+  if (rt.ownershipRevision() === rev) {
+    await rt.save().catch(() => {})
+    await new Promise(resolve => setTimeout(resolve, 30))
+  }
+  assert.ok(rt.ownershipRevision() > rev, 'adopting external ownership change must advance ownershipRevision')
+  triggerStream('s-r1-adopted')
+  await new Promise(resolve => setTimeout(resolve, 30))
+  assert.deepEqual(await readLedger('s-r1-adopted'), { owner: { owner: 'b1', name: 'AdoptedChief' }, kind: 'group' })
+})
+
+test('deleted-parent child session resolves inherited owner via single-row lookup without calling book.owners()', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'ds-bot-usage-child-'))
+  writeFileSync(join(home, 'state.json'), JSON.stringify({
+    version: 1,
+    mainBotIds: ['b1'],
+    revision: 1,
+    bots: {
+      b1: { id: 'b1', sessionId: 's-b1', segments: [], name: 'Chief', instructions: '', createdAt: 1 },
+    },
+    rooms: {},
+    agents: {},
+    exchanges: [],
+    exchangeTurns: {},
+    questions: {},
+    whaleStored: true,
+  }))
+  const listedItems = [
+    { sessionId: 's-mid', parentSessionId: 's-deleted-root', origin: 'subagent', projections: { kind: 'cached', asOfSeq: 0, values: {} } },
+    { sessionId: 's-leaf', parentSessionId: 's-mid', origin: 'subagent', projections: { kind: 'cached', asOfSeq: 0, values: {} } },
+  ]
+  const ctx = fakeContext()
+  ctx.sessionController = {
+    list: async () => ({ items: listedItems }),
+    projections: async () => ({ asOfSeq: -1, values: {} }),
+    page: async () => ({ records: [], hasMore: false }),
+  }
+  const rt = apply(ctx, { home, usageRescanAfterMs: 0 })
+  t.after(async () => {
+    await ctx.dispose()
+    rmSync(home, { recursive: true, force: true, maxRetries: 5 })
+  })
+
+  await rt.load()
+  // Prime `listed` with the child chain while `s-deleted-root` is not yet in SQLite owners.
+  await rt.usageView({ timeZone: 'UTC' })
+
+  // Seed `s-deleted-root` in SQLite owners (simulating a previously journaled deleted bot).
+  const { DatabaseSync } = await import('node:sqlite')
+  const db = new DatabaseSync(join(home, 'usage.sqlite'))
+  db.prepare("INSERT OR REPLACE INTO owners (session, owner, name) VALUES ('s-deleted-root', 'b-gone', 'GoneBot')").run()
+  db.close()
+
+  // Trigger a model stream for `s-leaf`: journal must walk `s-leaf -> s-mid -> s-deleted-root`
+  // via the cached parent map and resolve `s-deleted-root` via single-row lookup.
+  const meter = ctx.listeners.get('llm/stream').at(-1)
+  meter({ sessionId: 's-leaf', messages: [] }, () => 'ok')
+  await new Promise(resolve => setTimeout(resolve, 30))
+
+  const verifyDb = new DatabaseSync(join(home, 'usage.sqlite'))
+  try {
+    const row = verifyDb.prepare('SELECT owner, name FROM owners WHERE session = ?').get('s-leaf')
+    assert.deepEqual(row ? { ...row } : undefined, { owner: 'b-gone', name: 'GoneBot' })
+  } finally {
+    verifyDb.close()
+  }
+})
+
+test('usageView falls back to overview metadata with metaFocus null for unknown or zero-token focusKey', async (t) => {
+  const { call, stop } = start()
+  t.after(stop)
+  const overview = (await call('usage', { timeZone: 'UTC', includeMeta: true })).value
+  assert.equal(overview.metaFocus, null)
+  assert.ok(overview.activeDays.length > 0)
+
+  for (const focusKey of ['owner:nonexistent', 'model:unknown/model', 'malformed']) {
+    const fallback = (await call('usage', { timeZone: 'UTC', includeMeta: true, focusKey })).value
+    assert.equal(fallback.metaFocus, null, `expected metaFocus null for ${focusKey}`)
+    assert.deepEqual(fallback.dailyTotals, overview.dailyTotals, `expected overview dailyTotals for ${focusKey}`)
+    assert.deepEqual(fallback.activeDays, overview.activeDays, `expected overview activeDays for ${focusKey}`)
+  }
+})
+
+test('usageView scopes includeMeta (firstHour, modelTotals, dailyTotals, activeDays) and focusKey by ownerKey', async (t) => {
+  const { call, stop } = start()
+  t.after(stop)
+  // In start():
+  // - b1 (Chief): b1 (t=0, deepseek/v4-flash, 160), s-b1 (t=1h, deepseek/v4-flash, 220), s-sub (t=1h, deepseek/v4-flash, 10), s-g1 (t=1h, deepseek/v4-pro, 330)
+  // - a1 (DSH Agent): s-a1 (t=1h, deepseek/v4-flash, 77)
+  // - other: s-x (t=2h, kimi/k3, 44)
+  const otherMeta = (await call('usage', { timeZone: 'UTC', ownerKey: 'other', includeMeta: true })).value
+  assert.equal(otherMeta.firstHour, '1970-01-01 02')
+  assert.deepEqual(otherMeta.modelTotals, { 'kimi/k3': 44 })
+  assert.deepEqual(otherMeta.activeDays, ['1970-01-01'])
+
+  const agentMeta = (await call('usage', { timeZone: 'UTC', ownerKey: 'agent:a1', includeMeta: true })).value
+  assert.equal(agentMeta.firstHour, '1970-01-01 01')
+  assert.deepEqual(agentMeta.modelTotals, { 'deepseek/v4-flash': 77 })
+  assert.deepEqual(agentMeta.activeDays, ['1970-01-01'])
+
+  // focusKey targeting a different owner must not bypass ownerKey or inject that owner into owners.
+  const crossOwner = (await call('usage', { timeZone: 'UTC', ownerKey: 'other', focusKey: 'owner:b1', includeMeta: true })).value
+  assert.equal(crossOwner.metaFocus, null)
+  assert.equal(crossOwner.firstHour, '1970-01-01 02')
+  assert.deepEqual(crossOwner.modelTotals, { 'kimi/k3': 44 })
+  assert.deepEqual(crossOwner.owners.map(o => o.key), ['other'])
+
+  // focusKey targeting a model unused by ownerKey must not inject that model or leak another owner's activeDays.
+  const unusedModel = (await call('usage', { timeZone: 'UTC', ownerKey: 'other', focusKey: 'model:deepseek/v4-pro', includeMeta: true })).value
+  assert.equal(unusedModel.metaFocus, null)
+  assert.deepEqual(unusedModel.models.map(m => m.key), ['kimi/k3'])
+  assert.deepEqual(unusedModel.modelTotals, { 'kimi/k3': 44 })
+
+  // focusKey targeting a model used by ownerKey intersects both filters.
+  const usedModel = (await call('usage', { timeZone: 'UTC', ownerKey: 'b1', focusKey: 'model:deepseek/v4-pro', includeMeta: true })).value
+  assert.equal(usedModel.metaFocus, 'model:deepseek/v4-pro')
+  assert.equal(usedModel.firstHour, '1970-01-01 00')
+  assert.deepEqual(usedModel.modelTotals, { 'deepseek/v4-flash': 390, 'deepseek/v4-pro': 330 })
+  assert.deepEqual(usedModel.activeDays, ['1970-01-01'])
+})
+
+test('usageView excludeAgents strips DSH agents from rows, dailyTotals, activeDays, modelTotals, firstHour, and metaFocus', async (t) => {
+  const { usageRoutes } = await import('../src/host/channel-routes/history.js')
+  const { call, stop } = start(undefined, {
+    logsExtra: {
+      // Give DSH Agent a1 an earlier day (1970-01-02) and an agent-only model, while non-agent b1 has 1970-01-03.
+      'b1': [header('deepseek', 'v4-flash'), message(1, 0, usage(100, 10, 50), 2 * DAY_MS)],
+      's-b1': [header('deepseek', 'v4-flash'), message(1, 0, usage(200, 20), 2 * DAY_MS + HOUR)],
+      's-g1': [header('deepseek', 'v4-pro'), message(1, 0, usage(300, 30), 2 * DAY_MS + HOUR)],
+      's-sub': [header('deepseek', 'v4-flash'), message(1, 0, usage(5, 5), 2 * DAY_MS + HOUR)],
+      's-x': [header('kimi', 'k3'), message(1, 0, usage(40, 4), 2 * DAY_MS + 2 * HOUR)],
+      's-a1': [header('anthropic', 'agent-secret'), message(1, 0, usage(70, 7), DAY_MS)],
+    },
+  })
+  t.after(stop)
+  // Warm up ledger scan via normal usage call.
+  const full = (await call('usage', { timeZone: 'UTC', includeMeta: true })).value
+  assert.equal(full.owners.some(o => o.kind === 'agent'), true)
+  assert.equal(full.activeDays.includes('1970-01-02'), true, 'unfiltered view includes agent-only day')
+  assert.equal(full.firstHour, '1970-01-02 00', 'unfiltered firstHour comes from earlier agent slot')
+  assert.equal(full.modelTotals['anthropic/agent-secret'], 77)
+
+  // Install usage on a dedicated fresh home with timestamped session logs and drive usageRoutes directly.
+  const home2 = mkdtempSync(join(tmpdir(), 'ds-bot-usage-excl-'))
+  const ctx2 = fakeContext()
+  t.after(async () => {
+    await ctx2.dispose()
+    rmSync(home2, { recursive: true, force: true, maxRetries: 5 })
+  })
+  const nowDayMs = Date.UTC(2026, 11, 20, 10, 0, 0)
+  const agentOnlyDayMs = nowDayMs - 2 * DAY_MS
+  const botHistoryDayMs = nowDayMs - 5 * DAY_MS
+  const logs2 = {
+    's-b1': [
+      header('deepseek', 'v4-flash'),
+      message(1, 0, usage(100, 50), botHistoryDayMs),
+      message(2, 0, usage(200, 100), nowDayMs),
+    ],
+    's-a1': [
+      header('anthropic', 'agent-secret'),
+      message(1, 0, usage(500, 200), agentOnlyDayMs),
+      header('deepseek', 'v4-flash'),
+      message(2, 0, usage(90, 10), nowDayMs),
+    ],
+  }
+  for (const log of Object.values(logs2)) log.forEach((event, seq) => { event.seq = seq })
+  ctx2.sessionController = {
+    list: async () => ({ items: [] }),
+    projections: async ({ sessionId }) => (logs2[sessionId] ? { asOfSeq: logs2[sessionId].length - 1, values: {} } : null),
+    page: async ({ address, throughSeq, beforeSeq }) => {
+      const events = (logs2[address.sessionId] ?? []).filter(event => event.seq <= throughSeq && (beforeSeq === undefined || event.seq < beforeSeq))
+      return { records: events.map(event => ({ event })), hasMore: false }
+    },
+  }
+  const state2 = {
+    version: 1,
+    mainBotIds: ['b1'],
+    revision: 1,
+    bots: { b1: { id: 'b1', sessionId: 's-b1', name: 'Chief', instructions: '', createdAt: 1 } },
+    rooms: {},
+    agents: { a1: { id: 'a1', name: 'Secret Agent', sessions: ['s-a1'], createdAt: 2 } },
+    exchanges: [],
+    exchangeTurns: {},
+    questions: {},
+  }
+  const rt2 = {
+    home: home2,
+    ctx: ctx2,
+    state: state2,
+    config: {},
+    warn: () => {},
+    load: async () => {},
+    botOf: id => state2.bots[id],
+    chatOf: id => state2.bots[id]?.sessionId ?? id,
+    roomOf: () => undefined,
+    sessionOfRoom: room => room?.sessionId,
+    onSessionReleased: () => () => {},
+    originalSessionId: id => id,
+    isRetiring: () => false,
+    own: (map, id) => map[id],
+    cachedCatalog: () => [],
+  }
+  installUsage(rt2)
+
+  const routeHandler = usageRoutes(rt2).usage.handler
+  const browserView = await routeHandler({
+    body: { timeZone: 'UTC', sinceMs: nowDayMs - DAY_MS, includeMeta: true },
+    meta: { browser: true, allowBrowserAgents: false },
+  })
+  assert.deepEqual(browserView.owners.map(o => o.key), ['b1'])
+  assert.deepEqual(browserView.models.map(m => m.key), ['deepseek/v4-flash'])
+  assert.equal(browserView.firstHour, '2026-12-15 10')
+  assert.deepEqual({ ...browserView.modelTotals }, { 'deepseek/v4-flash': 450 })
+  assert.deepEqual(browserView.activeDays, ['2026-12-15', '2026-12-20'], 'agent-only Dec 18 day must be excluded while non-agent Dec 15 history stays intact')
+  assert.equal(browserView.dailyTotals['2026-12-18'], undefined)
+  assert.equal(browserView.dailyTotals['2026-12-15'], 150)
+  assert.equal(browserView.dailyTotals['2026-12-20'], 300, 'Dec 20 total must exclude agent tokens')
+  assert.equal(browserView.metaFocus, null)
+
+  // Attempting to focus an agent owner or agent-only model fails closed to non-agent overview with metaFocus: null.
+  for (const focusKey of ['owner:agent:a1', 'model:anthropic/agent-secret']) {
+    const focused = await routeHandler({
+      body: { timeZone: 'UTC', includeMeta: true, focusKey },
+      meta: { browser: true, allowBrowserAgents: false },
+    })
+    assert.equal(focused.metaFocus, null, `browser without agent access must ignore ${focusKey}`)
+    assert.deepEqual(focused.owners.map(o => o.key), ['b1'])
+    assert.deepEqual(focused.activeDays, ['2026-12-15', '2026-12-20'])
+  }
+
+  // Attempting to query ownerKey: 'agent:a1' directly returns empty data and zero agent metadata.
+  const directAgent = await routeHandler({
+    body: { timeZone: 'UTC', ownerKey: 'agent:a1', includeMeta: true },
+    meta: { browser: true, allowBrowserAgents: false },
+  })
+  assert.deepEqual(directAgent.rows, [])
+  assert.deepEqual(directAgent.owners, [])
+  assert.deepEqual(directAgent.activeDays, [])
+  assert.equal(directAgent.firstHour, null)
+
+  // Desktop-app browser (`allowBrowserAgents: true`) still receives full agent usage.
+  const desktopBrowser = await routeHandler({
+    body: { timeZone: 'UTC', includeMeta: true },
+    meta: { browser: true, allowBrowserAgents: true },
+  })
+  assert.equal(desktopBrowser.owners.some(o => o.key === 'agent:a1'), true)
+  assert.equal(desktopBrowser.activeDays.includes('2026-12-18'), true)
+})
+
+test('sqliteLedger applies excludeSessions even when sessions filter is also provided', async (t) => {
+  const { ledger } = await openBook(t)
+  const slotMs = 15 * 60_000
+  const slotEarly = Math.floor(Date.parse('2026-12-10T10:00:00Z') / slotMs)
+  const slotMid = Math.floor(Date.parse('2026-12-15T10:00:00Z') / slotMs)
+  const slotLate = Math.floor(Date.parse('2026-12-20T10:00:00Z') / slotMs)
+  ledger.add({ key: 'c1', session: 's-agent', time: slotEarly * slotMs, provider: 'anthropic', model: 'agent-only', kind: 'chat', input: 400, cacheRead: 0, cacheWrite: 0, output: 100, calls: 1 })
+  ledger.add({ key: 'c2', session: 's-bot', time: slotMid * slotMs, provider: 'deepseek', model: 'chat', kind: 'chat', input: 100, cacheRead: 0, cacheWrite: 0, output: 50, calls: 1 })
+  ledger.add({ key: 'c3', session: 's-bot', time: slotLate * slotMs, provider: 'deepseek', model: 'chat', kind: 'chat', input: 200, cacheRead: 0, cacheWrite: 0, output: 50, calls: 1 })
+  const combined = { sessions: new Set(['s-agent', 's-bot']), excludeSessions: new Set(['s-agent']) }
+  assert.equal(ledger.minSlot(combined), slotMid)
+  assert.deepEqual(ledger.modelTotals(combined), [{ provider: 'deepseek', model: 'chat', total: 400 }])
+  assert.deepEqual(ledger.slotTotals(slotEarly, combined), [{ slot: slotMid, total: 150 }, { slot: slotLate, total: 250 }])
+  assert.deepEqual(ledger.activeSlotsBefore(slotLate, combined), [slotMid])
+})
+
+

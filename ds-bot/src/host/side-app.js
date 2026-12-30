@@ -778,7 +778,61 @@ export function install(rt) {
     })
   }
 
-  const canvasRouteHandler = async (req, res) => {
+  const parseHostAuthority = (rawHost) => {
+    if (typeof rawHost !== 'string') return undefined
+    const trimmed = rawHost.trim()
+    if (trimmed === '' || /[\s/@\\]/.test(trimmed)) return undefined
+    try {
+      const parsed = new URL(`http://${trimmed}`)
+      if (parsed.username !== '' || parsed.password !== '' || parsed.pathname !== '/' || parsed.search !== '' || parsed.hash !== '') {
+        return undefined
+      }
+      return parsed
+    } catch {
+      return undefined
+    }
+  }
+
+  const isLoopbackCanvasHost = (hostname) => (
+    hostname === 'localhost'
+    || hostname === '::1'
+    || hostname === '[::1]'
+    || /^127(?:\.\d{1,3}){3}$/.test(hostname)
+  )
+
+  const isAllowedCanvasOrigin = (rawOrigin, hostUrl) => {
+    if (rawOrigin === undefined) return true
+    if (typeof rawOrigin !== 'string') return false
+    const trimmed = rawOrigin.trim()
+    if (trimmed === 'null') return true
+    try {
+      const originUrl = new URL(trimmed)
+      return (originUrl.protocol === 'http:' || originUrl.protocol === 'https:')
+        && originUrl.host.toLowerCase() === hostUrl.host.toLowerCase()
+    } catch {
+      return false
+    }
+  }
+
+  const isAllowedCanvasHost = (hostUrl, webServer, ticket) => {
+    const hostname = hostUrl.hostname.toLowerCase()
+    if (isLoopbackCanvasHost(hostname)) return true
+    try {
+      const serverOrigin = typeof webServer?.getOrigin === 'function' ? webServer.getOrigin() : ''
+      if (serverOrigin) {
+        const serverUrl = new URL(serverOrigin)
+        if (serverUrl.host.toLowerCase() === hostUrl.host.toLowerCase()) return true
+      }
+    } catch { /* ignore */ }
+    if (typeof webServer?.host === 'string' && webServer.host !== '') {
+      const bare = webServer.host.split('%')[0]
+      const bindHost = bare.includes(':') && !bare.startsWith('[') ? `[${bare}]` : bare
+      if (bindHost.toLowerCase() === hostname) return true
+    }
+    return ticket.trustedHosts?.has(hostUrl.host.toLowerCase()) === true
+  }
+
+  const canvasRouteHandler = async (req, res, { recordTrustedHost = true } = {}) => {
     const method = String(req.method ?? 'GET').toUpperCase()
     const write = async (response) => {
       res.writeHead(response.status, Object.fromEntries(response.headers.entries()))
@@ -801,6 +855,13 @@ export function install(rt) {
         await write(errorPage(404, 'This preview is no longer available; refresh it from the Canvas tab.'))
         return
       }
+      if (recordTrustedHost) {
+        const hostUrl = parseHostAuthority(req?.headers?.host)
+        if (hostUrl !== undefined) {
+          ticket.trustedHosts ??= new Set()
+          ticket.trustedHosts.add(hostUrl.host.toLowerCase())
+        }
+      }
       // The ticket itself is the authorization: this route answers any browser
       // that presents it, never a cookie, and it only ever serves files inside
       // the entry document's own directory.
@@ -814,7 +875,14 @@ export function install(rt) {
   /** @type {Map<string, {openId:string, app:string, sessionId:string, descriptor:object, at:number, claimedBy?:string}>} */
   const pendingOpens = new Map()
   const sweepOpens = (now = Date.now()) => {
-    for (const [id, open] of pendingOpens) if (now - open.at > OPEN_KEEP_MS) pendingOpens.delete(id)
+    let removed = false
+    for (const [id, open] of pendingOpens) {
+      if (now - open.at > OPEN_KEEP_MS) {
+        pendingOpens.delete(id)
+        removed = true
+      }
+    }
+    if (removed) rt.bumpLive?.('sideAppOpens')
   }
 
   // The webServer service can load after ds-bot (Web composition ordering), and an
@@ -826,16 +894,66 @@ export function install(rt) {
   const attach = (sub) => {
     const webServer = sub.webServer ?? sub.get?.('webServer')
     if (typeof webServer?.register !== 'function') return
+    if (typeof sub.on === 'function') {
+      sub.on('webserver/request', async (req, res, next) => {
+        const method = String(req?.method ?? '').toUpperCase()
+        if (method !== 'GET' && method !== 'HEAD') {
+          await next()
+          return
+        }
+        const rawSecFetchSite = req?.headers?.['sec-fetch-site']
+        const rawOrigin = req?.headers?.origin
+        if ((rawSecFetchSite !== undefined && typeof rawSecFetchSite !== 'string')
+          || (rawOrigin !== undefined && typeof rawOrigin !== 'string')) {
+          await next()
+          return
+        }
+        const secFetchSite = typeof rawSecFetchSite === 'string' ? rawSecFetchSite.trim().toLowerCase() : ''
+        const trimmedOrigin = typeof rawOrigin === 'string' ? rawOrigin.trim() : undefined
+        // Sandboxed canvas iframes run in an opaque `null` origin, so their nested `/doc/`
+        // iframe and subresource fetches carry `Origin: null` and/or `Sec-Fetch-Site: cross-site`.
+        // DSH 0.3+/0.4 `webserver/authorize` source fence refuses those headers even on anonymous
+        // routes; admit them here only for live tickets on allowed hosts with absent/null/same Origin.
+        if (secFetchSite !== 'cross-site' && trimmedOrigin !== 'null') {
+          await next()
+          return
+        }
+        let url
+        try {
+          url = new URL(req?.url ?? '/', 'http://canvas.invalid')
+        } catch {
+          await next()
+          return
+        }
+        const route = parseCanvasRoute(url.pathname)
+        const ticket = route === undefined ? undefined : tickets.get(route.ticketId)
+        if (ticket === undefined || ticket.expiresAt <= Date.now()) {
+          await next()
+          return
+        }
+        const hostUrl = parseHostAuthority(req?.headers?.host)
+        if (hostUrl === undefined || !isAllowedCanvasHost(hostUrl, webServer, ticket) || !isAllowedCanvasOrigin(trimmedOrigin, hostUrl)) {
+          await next()
+          return
+        }
+        await canvasRouteHandler(req, res, { recordTrustedHost: false })
+      })
+    }
     sub.effect(() => webServer.register({
       kind: 'prefix',
       path: CANVAS_ROUTE,
+      auth: 'anonymous',
       handler: canvasRouteHandler,
     }), 'ds-bot: canvas route')
   }
   if (typeof ctx.inject === 'function') {
     ctx.inject(['webServer'], attach)
   } else if (ctx.get?.('webServer') !== undefined) {
-    attach({ webServer: ctx.get('webServer'), effect: (execute, label) => ctx.effect(execute, label) })
+    attach({
+      webServer: ctx.get('webServer'),
+      effect: (execute, label) => ctx.effect(execute, label),
+      on: typeof ctx.on === 'function' ? (event, listener) => ctx.on(event, listener) : undefined,
+    })
   }
 
   const frameUrl = (ticket) => {
@@ -1050,6 +1168,7 @@ export function install(rt) {
     }
     if (claimant !== undefined) open.claimedBy = claimant
     else pendingOpens.delete(openId)
+    rt.bumpLive?.('sideAppOpens')
     return { consumed: true }
   }
 
@@ -1102,6 +1221,7 @@ export function install(rt) {
     sweepOpens()
     const openId = randomUUID()
     pendingOpens.set(openId, { openId, app, sessionId: id, descriptor, at: Date.now() })
+    rt.bumpLive?.('sideAppOpens')
     const name = app === 'canvas' ? 'Canvas' : 'Reader'
     return [
       JSON.stringify(descriptor),
@@ -1159,11 +1279,17 @@ export function install(rt) {
 
   ctx.effect(() => () => {
     tickets.clear()
-    pendingOpens.clear()
+    if (pendingOpens.size > 0) {
+      pendingOpens.clear()
+      rt.bumpLive?.('sideAppOpens')
+    }
     diffBases.clear()
   }, 'ds-bot: side apps')
 
-  Object.assign(rt, { sideAppEndpoint, sideAppOpensView })
+  const sweepSideAppOpens = () => {
+    if (pendingOpens.size > 0) sweepOpens()
+  }
+  Object.assign(rt, { sideAppEndpoint, sideAppOpensView, sweepSideAppOpens })
   // Internals the tests probe without going through a window.
   Object.assign(rt, {
     sideAppInternals: {

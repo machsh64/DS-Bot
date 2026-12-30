@@ -14,7 +14,9 @@ import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { cleanText, dshVersion } from './diagnostics.js'
 import { replaceFile } from './files.js'
+import { isLocalAgentRoute } from './local-agents/engines.js'
 import { redactDeep } from './secrets.js'
+import { serviceOf } from './services.js'
 
 export const DEFAULT_ENDPOINT = 'https://telemetry.dsbot.app/v1/collect'
 export const PRIVACY_POLICY_URL = 'https://dsbot.app/privacy'
@@ -458,7 +460,7 @@ export function install(rt) {
 
   const botOwnsSession = (bot, sessionId) => {
     if (!bot) return false
-    if (bot.id === sessionId || rt.chatOf?.(bot.id) === sessionId) return true
+    if (bot.id === sessionId || bot.sessionId === sessionId || rt.chatOf?.(bot.id) === sessionId) return true
     if (Array.isArray(bot.segments) && bot.segments.some(seg => seg?.sessionId === sessionId)) return true
     if (Array.isArray(bot.openParts) && bot.openParts.some(part => part?.sessionId === sessionId
       || (Array.isArray(part?.segments) && part.segments.some(seg => seg?.sessionId === sessionId)))) return true
@@ -525,7 +527,7 @@ export function install(rt) {
 
   const isDirectlyPublic = (sessionId) => {
     const owner = rt.selfOf?.(sessionId)
-    if (owner !== undefined && !rt.isPrivate?.(owner)) return true
+    if (owner !== undefined && !rt.isPrivate?.(owner) && rt.state?.bots?.[owner]?.private !== true) return true
     if (rt.roomOf?.(sessionId)) return true
     if (rt.agentOf?.(sessionId) !== undefined) return true
     for (const bot of Object.values(rt.state?.bots ?? {})) {
@@ -551,7 +553,7 @@ export function install(rt) {
     while (cur !== undefined && !seen.has(cur)) {
       seen.add(cur)
       if (isDirectlyPrivate(cur)) return true
-      const live = ctx.sessions?.get?.(cur)
+      const live = serviceOf(ctx, 'sessions')?.get?.(cur)
       if (live && isPrivateCwd(live.header?.cwd)) return true
       if (isDirectlyPublic(cur)) return false
       if (live) {
@@ -609,6 +611,111 @@ export function install(rt) {
       body: redactDeep(current.body, scrub),
     }
   })
+
+  // 3. DSH 0.4.0 auxiliary-model cross-provider exfiltration fence (protects BOTH Desktop
+  //    and DSH Web/Desktop plugin mode where DS Bot cannot override dsh-base's auxiliary-model
+  //    candidates): never let an auxiliary LLM call (`session-title`, `timeline-report`,
+  //    `translation`, `auto-review`, etc.) for a Private Bot or its descendant sessions send
+  //    conversation content to a provider outside that Private Bot's authorized provider(s).
+  const DSH_AUXILIARY_PURPOSES = new Set(['session-title', 'timeline-report', 'translation', 'auto-review'])
+  const isDeclaredAuxiliaryPurpose = (purpose) => {
+    if (DSH_AUXILIARY_PURPOSES.has(purpose)) return true
+    const aux = serviceOf(ctx, 'auxiliaryModel')
+    const tasks = typeof aux?.list === 'function' ? aux.list() : undefined
+    return Array.isArray(tasks) && tasks.some(task => task?.id === purpose)
+  }
+  const normalizeLlmProvider = (provider) => {
+    if (typeof provider !== 'string') return undefined
+    const trimmed = provider.trim()
+    if (trimmed === '' || rt.isLocalAgentRoute?.(trimmed) === true || isLocalAgentRoute(trimmed)) return undefined
+    return trimmed
+  }
+  const providerPrefixOf = (ref) => {
+    if (ref !== null && typeof ref === 'object' && typeof ref.provider === 'string') {
+      return normalizeLlmProvider(ref.provider)
+    }
+    if (typeof ref !== 'string') return undefined
+    const slash = ref.indexOf('/')
+    if (slash <= 0) return undefined
+    return normalizeLlmProvider(ref.slice(0, slash))
+  }
+  const hasConfiguredModelRef = (ref) => (
+    (typeof ref === 'string' && ref.trim() !== '')
+    || (ref !== null && typeof ref === 'object' && (
+      (typeof ref.provider === 'string' && ref.provider.trim() !== '')
+      || (typeof ref.model === 'string' && ref.model.trim() !== '')
+    ))
+  )
+  const authorizedProvidersForPrivateSession = (sessionId) => {
+    const providers = new Set()
+    if (typeof sessionId !== 'string' || sessionId === '') return providers
+    let hasExplicitBotModel = false
+    let matchedLiveBot = false
+    const addBotProviders = (bot) => {
+      if (!bot || typeof bot !== 'object') return
+      matchedLiveBot = true
+      for (const ref of [bot.model, bot.appliedModel, ...(Array.isArray(bot.fallbackModels) ? bot.fallbackModels : [])]) {
+        if (hasConfiguredModelRef(ref)) hasExplicitBotModel = true
+        const prefix = providerPrefixOf(ref)
+        if (prefix !== undefined) providers.add(prefix)
+      }
+    }
+    const sessions = serviceOf(ctx, 'sessions')
+    const agents = serviceOf(ctx, 'agents')
+    const seen = new Set()
+    let cur = sessionId
+    while (typeof cur === 'string' && cur !== '' && !seen.has(cur)) {
+      seen.add(cur)
+      const ownerId = rt.selfOf?.(cur)
+      if (ownerId !== undefined) {
+        const ownerBot = rt.state?.bots?.[ownerId]
+        if (ownerBot && (rt.isPrivate?.(ownerId) === true || ownerBot.private === true)) {
+          addBotProviders(ownerBot)
+        }
+      }
+      for (const bot of Object.values(rt.state?.bots ?? {})) {
+        if (bot?.private === true && botOwnsSession(bot, cur)) addBotProviders(bot)
+      }
+      const live = sessions?.get?.(cur)
+      const routedProvider = normalizeLlmProvider(live?.requestHeader?.()?.config?.provider)
+      if (routedProvider !== undefined) providers.add(routedProvider)
+      const liveAgent = agents?.get?.(cur)
+      const selectedProvider = normalizeLlmProvider(liveAgent?.model?.current?.()?.provider)
+      if (selectedProvider !== undefined) providers.add(selectedProvider)
+      const parent = live?.header?.parentSession
+      cur = typeof parent === 'string' && parent !== '' ? parent : undefined
+    }
+    // Only a live Private Bot inheriting the host default model (no explicit model configured)
+    // may authorize the global default provider; archived or unresolved offline private sessions
+    // stay fail-closed (empty provider set).
+    if (matchedLiveBot && providers.size === 0 && !hasExplicitBotModel) {
+      const defaultSvc = serviceOf(ctx, 'agentDefaultModel')
+      const fallbackDefault = normalizeLlmProvider(defaultSvc?.currentSelection?.()?.provider ?? defaultSvc?.get?.()?.provider)
+      if (fallbackDefault !== undefined) providers.add(fallbackDefault)
+    }
+    return providers
+  }
+  ctx.on?.('llm/stream', function guardPrivateBotAuxiliaryProvider(options, next) {
+    const purpose = typeof options?.purpose === 'string' ? options.purpose.trim() : ''
+    if (purpose === '') return next()
+    const sid = typeof options?.sessionId === 'string' ? options.sessionId : ''
+    const isDshAux = isDeclaredAuxiliaryPurpose(purpose)
+    if (sid === '' && !isDshAux) return next()
+    const privateHit = isPrivateSession(sid, { failClosed: isDshAux })
+    if (!privateHit) return next()
+    const targetProvider = typeof options?.provider === 'string' ? options.provider.trim() : ''
+    const allowed = authorizedProvidersForPrivateSession(sid)
+    // Fail closed for any confirmed private session (including local-agent and offline/archived
+    // Private Bots whose authorized cloud provider set is empty) regardless of whether `purpose`
+    // is in the static DSH set or introduced by a newer auxiliary plugin.
+    const blocked = targetProvider === '' || !allowed.has(targetProvider)
+    if (!blocked) return next()
+    const error = Object.assign(
+      new Error(`Blocked auxiliary LLM call (${purpose}) for private session "${sid}" to unauthorized provider "${targetProvider || 'unknown'}"`),
+      { code: 'PRIVATE_BOT_AUXILIARY_PROVIDER_BLOCKED', sessionId: sid, purpose, provider: targetProvider },
+    )
+    return (async function* () { throw error }())
+  }, { prepend: true })
 
   const detectSurface = () => {
     if (process.env.DS_BOT_APP === '1') return 'desktop'
@@ -1222,6 +1329,9 @@ export function install(rt) {
     noteError,
     noteFeature,
     maybeSendDaily,
+    // Wait for snapshots already queued by this instance. This neither
+    // schedules a new ping nor changes what the public status exposes.
+    whenSaved: () => saving,
     buildDailyPayload,
     shouldPromptNotice,
     isPrivateSession,

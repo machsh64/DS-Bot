@@ -33,8 +33,8 @@ test('corner radii stay on the steps', () => {
   check('radii', `Round corners with one of ${RADII.join(' ')}, or with a variable.`)
 })
 
-test('springs come from motion.js', () => {
-  check('springs', 'Use a spring that motion.js exports, or add the new one there.')
+test('springs come from springs.js', () => {
+  check('springs', 'Use a spring that springs.js exports, or add the new one there.')
 })
 
 test('stylesheet curves stay frozen', () => {
@@ -65,7 +65,7 @@ test('the checks catch what they look for and pass what they allow', () => {
   assert.deepEqual(checks.radii('x.js', "node.style.borderRadius = '3px'; node.style.setProperty('border-radius', '5px')"), ['3px', '5px'])
   assert.deepEqual(checks.radii('x.js', '.a{border-radius:var(--r, 3px) 50%}'), [])
   assert.deepEqual(checks.springs('x.js', 'const GLIDE = springEasing(\n  1000,\n  63,\n)'), ['springEasing(1000,63,)'])
-  assert.deepEqual(checks.springs('motion.js', 'export const SPRING = springEasing(400, 31.2)'), [])
+  assert.deepEqual(checks.springs('springs.js', 'export const SPRING = springEasing(400, 31.2)'), [])
   assert.deepEqual(checks.curves('app/ui/src/app.css', '.a{transition:transform .2s cubic-bezier(.2,0,0,1)}'), ['cubic-bezier(.2,0,0,1)'])
   assert.deepEqual(checks.curves('x.js', 'const s = "cubic-bezier(.2,0,0,1)"'), [])
   assert.deepEqual(checks.importants('x.js', '.a{color:red!important;top:0 !important}'), ['!important', '!important'])

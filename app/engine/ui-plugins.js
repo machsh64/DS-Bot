@@ -57,11 +57,13 @@ const BUILTIN_DSH_SEED_PACKAGES = new Set([
   '@deepseek-ai/dsh-client-ui-primitives',
   '@deepseek-ai/dsh-client-ui-slots',
 ])
+// DSH 0.3+/0.4 browser bundles live in `lib/` next to `client.js`, `client.*.js` chunks,
+// and `assets/` (KaTeX fonts). The file route serves that directory under the package name.
 const engineRequire = createRequire(import.meta.url)
 
 /**
  * Resolve the static `lib/` directory of a built-in DSH client runtime seed package
- * so DSH 0.3.0 split language chunks (`client.<lang>.js`) and KaTeX font assets under
+ * so DSH split language chunks (`client.<lang>.js`) and KaTeX font assets under
  * `lib/assets/**` can be served over `/api/ui-plugins/files/<encodedPkg>/...` without
  * exposing `package.json`, `src/`, or `.map` files.
  */
@@ -70,7 +72,7 @@ export function resolveBuiltinSeedLibDir(pkgName, resolvePkg = (spec) => engineR
   try {
     const pkgJson = resolvePkg(`${pkgName}/package.json`)
     const libDir = join(dirname(pkgJson), 'lib')
-    return existsSync(libDir) ? libDir : null
+    return statSync(libDir, { throwIfNoEntry: false })?.isDirectory() ? libDir : null
   } catch {
     return null
   }
@@ -278,7 +280,7 @@ export function inspectPackageUiMeta(pkgDir) {
     return { hasDshClient: false, dsBotUi: null, pkg: null }
   }
   const dshClient = Boolean(pkg.dsh && typeof pkg.dsh === 'object' && pkg.dsh.client && typeof pkg.dsh.client === 'object')
-  const clientExport = Boolean(pkg.exports && typeof pkg.exports === 'object' && Object.prototype.hasOwnProperty.call(pkg.exports, './client'))
+  const clientExport = Boolean(pkg.exports && typeof pkg.exports === 'object' && Object.hasOwn(pkg.exports, './client'))
   const depNames = [
     ...Object.keys(pkg.dependencies ?? {}),
     ...Object.keys(pkg.peerDependencies ?? {}),
@@ -512,6 +514,7 @@ export async function discoverUiPlugins({
   plugins: profilePlugins = [],
   profileDir = null,
   resolveBundleDir = null,
+  resolveSeedPackage,
 } = {}) {
   const plugins = []
   const roots = new Map()
@@ -862,6 +865,13 @@ export async function discoverUiPlugins({
     }
   }
 
+  for (const name of BUILTIN_DSH_SEED_PACKAGES) {
+    if (roots.has(name)) continue
+    const rootDir = resolveBuiltinSeedLibDir(name, resolveSeedPackage)
+    if (!rootDir) continue
+    roots.set(name, { rootDir, expectedHash: null, gated: false })
+  }
+
   return {
     uiPluginsDir: uiPluginsDir ? resolve(uiPluginsDir) : null,
     plugins,
@@ -1034,15 +1044,15 @@ export function createUiPluginsResource({ getSnapshot, authorizeRequest, grantCo
       return new Response(null, { status: 405, headers: { ...SECURITY_HEADERS, allow: 'GET, HEAD' } })
     }
 
+    // Never accept launch-token redirects on API endpoints; require an admitted owner request.
+    if (url.searchParams.has('token')) {
+      return new Response('unauthorized', { status: 401, headers: SECURITY_HEADERS })
+    }
     if (peer !== undefined) {
       if (peer.principal?.kind !== 'owner') {
         return new Response('forbidden', { status: 403, headers: SECURITY_HEADERS })
       }
     } else {
-      // Never accept launch-token redirects on API endpoints; require an admitted owner request.
-      if (url.searchParams.has('token')) {
-        return new Response('unauthorized', { status: 401, headers: SECURITY_HEADERS })
-      }
       const refusal = authorizeRequest(request, peer)
       if (refusal !== undefined) return refusal
     }

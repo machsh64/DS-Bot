@@ -14,6 +14,9 @@ const { outputFiles } = await build({
       "export { stackReplies } from './src/shared/group-replies.js'",
       "export { QuestionTail, SettledQuestion } from './src/client/questions.js'",
       "export { SecretTail } from './src/client/secret-card.js'",
+      "export { ConnectorTail, MailTail } from './src/client/connectors.js'",
+      "export { HandoffTail } from './src/client/handoff-card.js'",
+      "export { AppAccessTail, ComputerHandoffTail } from './src/client/computer.js'",
       "export { countCards } from './src/client/sources.js'",
       "export { DetailsDrawer } from './src/client/details-drawer.js'",
       "export { installLocale } from './src/client/i18n.js'",
@@ -58,7 +61,7 @@ class ClipboardItem {
 const module = { exports: {} }
 runInNewContext(outputFiles[0].text, {
   module, exports: module.exports,
-  document: { hidden: false }, TextEncoder, MutationObserver: FakeObserver,
+  document: { hidden: false, addEventListener() {}, removeEventListener() {} }, TextEncoder, MutationObserver: FakeObserver,
   navigator: { clipboard }, ClipboardItem, Blob,
   setTimeout: (fn) => { const timer = { fn }; timers.add(timer); return timer },
   clearTimeout: timer => timers.delete(timer),
@@ -75,7 +78,7 @@ runInNewContext(outputFiles[0].text, {
   },
 })
 const { ToolCell, TriggerCell, ProfileUpdateCell, ChatRows, callTree, stackReplies, CellEmpty, Bubbles, QuestionTail, SettledQuestion, SecretTail, countCards, ViewMenuList, WidgetView, ViewTail, SettledView, AnsweredView, ClosedView, makeTailContext } = module.exports
-const { DetailsDrawer, installLocale } = module.exports
+const { DetailsDrawer, installLocale, ConnectorTail, MailTail, HandoffTail, AppAccessTail, ComputerHandoffTail } = module.exports
 
 // Runs the effects collected since the last render; returns the cleanups.
 const mount = () => {
@@ -195,7 +198,7 @@ const findAll = (node, match) => {
   return found
 }
 
-test('a group reply shows its time, and how long its turn ran', () => {
+test('a group reply hides its clock, carries the exact time as a title, and still shows how long its turn ran', () => {
   const today = at(0, 14, 5)
   const yesterday = at(1, 9, 3)
   const replies = [
@@ -203,25 +206,47 @@ test('a group reply shows its time, and how long its turn ran', () => {
     { botId: 'chief', text: 'Looks good.', time: yesterday, duration: 2_000 },
   ]
   const out = show(call('group_relay', 'direct', { content: { replies } }), { sessionId: 'room' })
-  const times = findAll(out, node => node.props?.className === 'bt-group-time')
+  assert.equal(findAll(out, node => node.props?.className === 'bt-group-time').length, 0)
+  const messages = findAll(out, node => node.props?.className === 'bt-group-msg')
+  assert.equal(messages.length, 2)
+  assert.equal(messages.some(node => node.props.title !== undefined), false)
+  const names = findAll(out, node => node.props?.className === 'bt-group-name')
+  assert.deepEqual(names.map(node => node.props.title), [`Today ${clockOf(today)}`, `Yesterday ${clockOf(yesterday)}`])
+  const bubbles = findAll(out, node => node.props?.className === 'bt-bubble')
+  assert.deepEqual(bubbles.map(node => node.props.title), [`Today ${clockOf(today)}`, `Yesterday ${clockOf(yesterday)}`])
   const tooks = findAll(out, node => node.props?.className === 'bt-group-took')
-  assert.deepEqual(times.map(text), [clockOf(today), `Yesterday ${clockOf(yesterday)}`])
-  assert.deepEqual(times.map(node => node.props.title), [`Today ${clockOf(today)}`, `Yesterday ${clockOf(yesterday)}`])
   assert.deepEqual(tooks.map(text), ['1m 8s', '2s'])
   assert.deepEqual(tooks.map(node => node.props.title), ['Ran for 1m 8s', 'Ran for 2s'])
 })
 
-// A user text sent while a relay runs joins the round's replies with its time.
-test('a user message inside a group relay shows its time', () => {
+test('a Bot\'s stacked group replies keep each bubble\'s own hover time', () => {
+  const first = at(0, 14, 5)
+  const second = at(0, 14, 6)
+  const replies = [
+    { botId: 'writer', text: 'First message.', time: first, duration: 1000 },
+    { botId: 'writer', text: 'Second message.', time: second, duration: 2000 },
+  ]
+  const out = show(call('group_relay', 'direct', { content: { replies } }), { sessionId: 'room' })
+  const bubbles = findAll(out, node => node.props?.className === 'bt-bubble')
+  assert.deepEqual(bubbles.map(node => node.props.title), [`Today ${clockOf(first)}`, `Today ${clockOf(second)}`])
+  const names = findAll(out, node => node.props?.className === 'bt-group-name')
+  assert.deepEqual(names.map(node => node.props.title), [`Today ${clockOf(second)}`])
+})
+
+// A user text sent while a relay runs joins the round's replies; its exact time
+// rides the row as a title instead of a visible clock.
+test('a user message inside a group relay hides its clock and carries it as a title', () => {
   const today = at(0, 14, 5)
   const replies = [
     { kind: 'user', text: 'hold on', time: today },
     { botId: 'writer', text: 'Draft is up.', time: at(0, 14, 6), duration: 1000 },
   ]
   const out = show(call('group_relay', 'direct', { content: { replies } }), { sessionId: 'room' })
-  const times = findAll(out, node => node.props?.className === 'bt-utime')
-  assert.deepEqual(times.map(text), [clockOf(today)])
-  assert.deepEqual(times.map(node => node.props.title), [`Today ${clockOf(today)}`])
+  const rows = findAll(out, node => node.props?.className === 'bt-urow')
+  assert.equal(rows.length, 1)
+  assert.equal(rows[0].props.title, `Today ${clockOf(today)}`)
+  const strip = findAll(rows[0], node => node.props?.className === 'bt-utime')
+  assert.equal(strip.length, 0)
 })
 
 // LEGACY: a round from when groups paused at a relay limit still shows the pause,
@@ -264,16 +289,18 @@ test('a group post drawn from its trigger shows the time it came in', () => {
     useRoster: select => select(team()), useSessions: select => select({ byId: {} }),
     useTurnClock: select => select({}), useUi: select => select({ visits: {}, reactions: {} }),
   }))
-  const stamps = findAll(out, entry => entry.props?.className === 'bt-group-time')
-  assert.equal(stamps.length, 1)
-  assert.equal(text(stamps[0]), clockOf(time))
+  assert.equal(findAll(out, entry => entry.props?.className === 'bt-group-time').length, 0)
+  const posts = findAll(out, entry => entry.props?.className === 'bt-group-msg')
+  assert.equal(posts.length, 1)
+  const [postName] = findAll(posts[0], entry => entry.props?.className === 'bt-group-name')
+  assert.equal(postName.props.title, `Today ${clockOf(time)}`)
   effects = []
 })
 
-const props = (root, { sessionId = chief.id, roster = team(), actions = {}, turn = 1, held = {}, openFile } = {}) => ({
+const props = (root, { sessionId = chief.id, roster = team(), actions = {}, turn = 1, held = {}, openFile, holds = {}, computer = {} } = {}) => ({
   node: { key: 'node', data: { root }, location: { turn: { turn } } }, sessionId, openFile,
   useRoster: select => select(roster), useUi: select => select({ reactions: {}, visits: {} }), actions,
-  useHeldCards: select => select(held),
+  useHeldCards: select => select(held), useBrowserHolds: select => select(holds), useComputer: select => select(computer),
 })
 const show = (root, options) => {
   const out = expand(ToolCell(props(root, options)))
@@ -635,29 +662,30 @@ const cardStore = () => {
 }
 const draw = (root, store, options = {}) => {
   effects = []
-  ToolCell(props(root, { ...options, actions: { noteCards: store.noteCards } }))
+  expand(ToolCell(props(root, { ...options, actions: { noteLive() {}, ...options.actions, noteCards: store.noteCards } })))
   const unmount = mount()
   return { out: show(root, options), unmount }
 }
 
-test('a cell tells the docks which card calls it draws, until it unmounts', () => {
+test('a cell tells the docks which waiting cards it draws, until it unmounts', () => {
   const store = cardStore()
   const root = program([call('ask_user', 'program:ptc:1'), call('request_secret', 'program:ptc:2'), call('message_bot', 'program:ptc:3')])
-  ToolCell(props(root, { actions: { noteCards: store.noteCards } }))
+  const waiting = { questions: { chief: question('program:ptc:1') }, secretRequests: { chief: [request('program:ptc:2')] } }
+  ToolCell(props(root, { actions: { noteCards: store.noteCards }, roster: team(waiting) }))
   const unmount = mount()
-  assert.deepEqual(JSON.parse(JSON.stringify(store.state)), { chief: { 'program:ptc:1': 1, 'program:ptc:2': 1 } })
-  ToolCell(props(root, { actions: { noteCards: store.noteCards } }))
+  assert.deepEqual(JSON.parse(JSON.stringify(store.state)), { chief: { question: 1, request: 1 } })
+  ToolCell(props(root, { actions: { noteCards: store.noteCards }, roster: team(waiting) }))
   const second = mount()
-  assert.equal(store.state.chief['program:ptc:1'], 2)
+  assert.equal(store.state.chief.question, 2)
   second()
   unmount()
   assert.deepEqual(JSON.parse(JSON.stringify(store.state)), { chief: {} })
-  ToolCell(props(root, { actions: { noteCards: store.noteCards }, roster: team({ exchangeTurns: { chief: [1] } }) }))
+  ToolCell(props(root, { actions: { noteCards: store.noteCards }, roster: team({ ...waiting, exchangeTurns: { chief: [1] } }) }))
   mount()
   assert.deepEqual(JSON.parse(JSON.stringify(store.state)), { chief: {} })
 })
 
-const dockProps = (store, roster, { sessionId = chief.id, openState = 'open', actions = {}, held = {} } = {}) => ({
+const dockProps = (store, roster, { sessionId = chief.id, openState = 'open', actions = {}, held = {}, holds = {}, computer = {} } = {}) => ({
   ctx: makeTailContext({
     sessionId,
     actions,
@@ -666,6 +694,8 @@ const dockProps = (store, roster, { sessionId = chief.id, openState = 'open', ac
       useCards: select => select(store.state),
       useHeldCards: select => select(held),
       useSession: select => select({ openState }),
+      useBrowserHolds: select => select(holds),
+      useComputer: select => select(computer),
     },
   }),
 })
@@ -754,7 +784,7 @@ test('the question tail calls the same hooks whether its card shows or not', () 
   assert.notEqual(waiting.out, null)
   assert.equal(waiting.calls, empty.calls)
   // The transcript drew the call: the dock steps back, still on the same hooks.
-  store.state = { chief: { 'program:ptc:1': 1 } }
+  store.state = { chief: { [roster.questions.chief.id]: 1 } }
   const drawn = render(roster)
   assert.equal(drawn.out, null)
   assert.equal(drawn.calls, empty.calls)
@@ -1165,6 +1195,178 @@ test('a hidden-turn card floats in the dock while pending, then leaves the dock 
   assert.ok(find(show(call('show_view', 'same-call', { args: pick }), { roster: carriedRoster }), each => each.props?.className === 'bt-q-gone') !== undefined)
 })
 
+test("on DSH's own page a waiting card goes to the dock while an earlier call with its id is on screen", () => {
+  const pick = { title: 'Pick a lane', view: { type: 'options', id: 'lane', options: [{ label: 'Ship now' }] } }
+  const waiting = { callId: 'call_0', callSeq: 9, callTime: 2000 }
+  for (const [roster, Tail, wanted] of [
+    [team({ questions: { [chief.id]: { id: 'q', question: 'Which draft?', options: [{ label: 'Short' }], ...waiting } } }), QuestionTail, /Which draft\?/],
+    [team({ views: { [chief.id]: { id: 'v', ...pick, ...waiting } } }), ViewTail, /Pick a lane/],
+  ]) {
+    for (const earlier of [call('show_view', 'call_0', { args: { view: { type: 'text', text: 'Done' } } }), call('ask_user', 'call_0', { args: { question: 'First?', options: [] } })]) {
+      const store = cardStore()
+      const cell = draw({ ...earlier, callTime: 1000 }, store, { roster })
+      assert.match(text(expand(Tail(dockProps(store, roster)))), wanted)
+      cell.unmount()
+    }
+    // The call that asked shows it, so the dock does not.
+    const store = cardStore()
+    const own = draw({ ...call(Tail === QuestionTail ? 'ask_user' : 'show_view', 'call_0', { args: pick }), callTime: 2000 }, store, { roster })
+    assert.match(text(own.out), wanted)
+    assert.equal(expand(Tail(dockProps(store, roster))), null)
+    own.unmount()
+  }
+})
+
+// Every form that waits for the user, and how it looks while it waits and once it is settled.
+const askedAt = { callId: 'call_0', callSeq: 9, callTime: 2000 }
+const form = (over = {}) => ({ ...askedAt, id: 'form', sessionId: chief.id, status: 'pending', askedAt: 2001, ...over })
+const FORMS = [
+  { tool: 'request_secret', Tail: SecretTail, waits: /Chief needs a key/, put: over => ({ roster: team({ secretRequests: { chief: [form({ name: 'DEMO_TOKEN', kind: 'fill', ...over })] } }) }), settled: [{ status: 'filled', scope: 'all' }, /Saved DEMO_TOKEN/] },
+  { tool: 'request_connector', Tail: ConnectorTail, waits: /Chief needs Notion/, put: over => ({ roster: team({ connectorRequests: { chief: [form({ connectorId: 'notion', name: 'Notion', ...over })] } }) }), settled: [{ status: 'connected' }, /Chief needs Notion.*Connected/] },
+  { tool: 'mail_send', Tail: MailTail, waits: /Discard.*Send/, put: over => ({ roster: team({ connectors: { mail: { accounts: [] } }, mailRequests: { chief: [form({ to: 'team@example.com', subject: 'Weekly', body: 'Hi', ...over })] } }) }), settled: [{ status: 'sent' }, /Sent.*Weekly|Weekly.*Sent/] },
+  { tool: 'browser_handoff', Tail: HandoffTail, waits: /Sign-in needed/, put: over => ({ roster: team(), holds: { chief: { ...form(over), by: 'bot', reason: 'login', note: '' } } }) },
+  { tool: 'computer_handoff', Tail: ComputerHandoffTail, waits: /Sign-in needed/, put: over => ({ roster: team(), computer: { holds: { chief: { ...form(over), by: 'bot', reason: 'login', note: '' } } } }) },
+  { tool: 'cua', Tail: AppAccessTail, waits: /Notes/, put: over => ({ roster: team(), computer: { asks: { form: { ...form(over), botId: 'chief', appName: 'Notes' } } } }) },
+]
+const formActions = { browserGiveBack() {}, computerHoldAnswer() {}, computerAppAnswer() {} }
+// The calls of a chat as one page has them, each in its own row, and the dock below.
+const page = (calls, Tail, options) => {
+  const store = cardStore()
+  const cells = calls.map(root => draw(root, store, { ...options, actions: formActions }))
+  const rows = calls.map(root => shown(root, { ...options, actions: formActions }))
+  const dock = text(expand(Tail(dockProps(store, options.roster, { ...options, actions: formActions }))))
+  effects = []
+  for (const cell of cells) cell.unmount()
+  return { rows, dock }
+}
+
+test('a waiting form shows once, at its own call, when a later call has the same id', () => {
+  const view = { ...call('show_view', 'call_0', { args: { title: 'Test runs', view: { type: 'metric', label: 'Runs', value: 12 } } }), callSeq: 20, callTime: 3000 }
+  for (const { tool, Tail, waits, put } of FORMS) {
+    const options = put()
+    const asked = { ...call(tool, 'call_0'), callSeq: 9, callTime: 2000 }
+    // DS Bot's own page keeps a row for each call: the earlier one takes an id of its own.
+    const own = page([{ ...asked, callId: 'call_0@1.1', modelCallId: 'call_0' }, view], Tail, options)
+    assert.match(own.rows[0], waits, tool)
+    assert.doesNotMatch(own.rows[1], waits, tool)
+    assert.equal(own.dock, '', tool)
+    // DSH's page has one row for an id, which is the later call now.
+    const { callSeq: _seq, ...later } = view
+    const merged = page([later], Tail, options)
+    assert.match(merged.rows[0], /Test runs/, tool)
+    assert.match(merged.dock, waits, tool)
+    // A later call of the same tool does not take the form either.
+    const again = page([{ ...asked, callSeq: 20, callTime: 3000 }], Tail, options)
+    assert.doesNotMatch(again.rows[0], waits, tool)
+    assert.match(again.dock, waits, tool)
+    // Nor does a call with the id in another part of the chat.
+    const elsewhere = put({ sessionId: 'chief-old' })
+    assert.doesNotMatch(page([asked], Tail, elsewhere).rows[0], waits, tool)
+  }
+})
+
+test('a settled form stays at the call that asked, whatever the later calls are', () => {
+  for (const { tool, Tail, waits, put, settled } of FORMS.filter(each => each.settled)) {
+    const [over, done] = settled
+    const asked = { ...call(tool, 'call_0@1.1'), modelCallId: 'call_0', callSeq: 9, callTime: 2000 }
+    const { roster } = put(over)
+    const list = Object.values(roster).find(value => Array.isArray(value?.chief)).chief
+    const next = { ...call(tool, 'call_0'), callSeq: 20, callTime: 3000 }
+    const alone = page([asked, next], Tail, { roster })
+    assert.match(alone.rows[0], done, tool)
+    assert.equal(alone.rows[1], '', tool)
+    assert.equal(alone.dock, '', tool)
+    // The next form with that id waits at the next call.
+    list.push({ ...list[0], id: 'next', status: 'pending', callSeq: 20, callTime: 3000 })
+    const both = page([asked, next], Tail, { roster })
+    assert.match(both.rows[0], done, tool)
+    assert.match(both.rows[1], waits, tool)
+    assert.equal(both.dock, '', tool)
+  }
+})
+
+test('a waiting card whose call cannot be told is in the dock, not at another call with its id', () => {
+  const ask = { question: 'Which draft?', options: [{ label: 'Short' }] }
+  for (const [known, seen] of [[{ callSeq: 3 }, { callTime: 1009 }], [{ callTime: 1003 }, { callSeq: 9 }], [{ callSeq: 3 }, {}]]) {
+    const roster = team({ questions: { [chief.id]: { id: 'q', ...ask, callId: 'call_0', ...known } } })
+    const store = cardStore()
+    const cell = draw({ ...call('ask_user', 'call_0', { args: { question: 'First?', options: [] } }), ...seen }, store, { roster })
+    assert.doesNotMatch(text(cell.out), /Which draft/)
+    assert.match(text(expand(QuestionTail(dockProps(store, roster)))), /Which draft\?/)
+    cell.unmount()
+  }
+})
+
+test('a card that still waits stays at its call when a later call takes its id', () => {
+  const pick = { title: 'Pick a lane', view: { type: 'options', id: 'lane', options: [{ label: 'Ship now' }] } }
+  const ask = { question: 'Which draft?', options: [{ label: 'Short' }] }
+  const later = [
+    { ...call('show_view', 'call_0', { args: { view: { type: 'text', text: 'All done' } } }), callSeq: 9, callTime: 1009 },
+    { ...call('ask_user', 'call_0', { args: { question: 'Second?', options: [{ label: 'No' }] } }), callSeq: 9, callTime: 1009 },
+    { ...call('request_secret', 'call_0', { args: { name: 'KEY' } }), callSeq: 9, callTime: 1009 },
+    // Still being written, so the log does not have it.
+    { phase: 'args', name: 'show_view', callId: 'call_0', argsRaw: '', subCalls: [] },
+  ]
+  for (const [tool, args, records, Tail, wanted] of [
+    ['show_view', pick, record => ({ views: { [chief.id]: { ...pick, ...record } } }), ViewTail, /Pick a lane/],
+    ['ask_user', ask, record => ({ questions: { [chief.id]: { ...ask, ...record } } }), QuestionTail, /Which draft\?/],
+  ]) {
+    const roster = team(records({ id: 'card', callId: 'call_0', callSeq: 3, callTime: 1003 }))
+    const first = { ...call(tool, 'call_0@1.1', { args }), modelCallId: 'call_0', callSeq: 3, callTime: 1003 }
+    for (const next of later) {
+      const store = cardStore()
+      const newest = draw(next, store, { roster })
+      assert.doesNotMatch(text(newest.out), wanted, `${tool} then ${next.name}`)
+      // The first call is outside the loaded window: the dock has the card.
+      assert.match(text(expand(Tail(dockProps(store, roster)))), wanted)
+      const own = draw(first, store, { roster })
+      assert.match(text(own.out), wanted)
+      assert.equal(expand(Tail(dockProps(store, roster))), null)
+      own.unmount()
+      newest.unmount()
+    }
+  }
+  // A question and a view that wait at once under one id do not hide each other.
+  const both = team({
+    questions: { [chief.id]: { id: 'q', ...ask, callId: 'call_0', callSeq: 9, callTime: 1009 } },
+    views: { [chief.id]: { id: 'v', ...pick, callId: 'call_0', callSeq: 3, callTime: 1003 } },
+  })
+  const store = cardStore()
+  draw({ ...call('ask_user', 'call_0', { args: ask }), callSeq: 9, callTime: 1009 }, store, { roster: both })
+  assert.equal(expand(QuestionTail(dockProps(store, both))), null)
+  assert.match(text(expand(ViewTail(dockProps(store, both)))), /Pick a lane/)
+  const shownText = show(later[0], { roster: team({ views: { [chief.id]: { id: 'card', ...pick, callId: 'call_0', callSeq: 3, callTime: 1003 } } }) })
+  assert.match(text(shownText), /All done/)
+})
+
+test('cards that share a call id each keep their own outcome, and stay mounted', () => {
+  const ask = (question, ids) => ({ ...call('ask_user', 'call_0', { args: { question, options: [{ label: 'Yes' }] } }), ...ids })
+  const roster = team({
+    questions: { [chief.id]: { id: 'q-3', callId: 'call_0', callSeq: 9, question: 'Third?', options: [{ label: 'Yes' }] } },
+    views: {},
+    closedCards: { [chief.id]: { call_0: 'replied' } },
+    closedCardSeqs: { [chief.id]: { 'call_0@3': 'dismissed', 'call_0@6': 'replied' } },
+  })
+  // The chat hands the id to the newest call; the others are found by their place in the log.
+  const first = ask('First?', { callId: 'call_0@1.1', modelCallId: 'call_0', callSeq: 3 })
+  const second = ask('Second?', { callId: 'call_0@2.1', modelCallId: 'call_0', callSeq: 6 })
+  assert.equal(text(show(first, { roster })), 'First?Dismissed')
+  assert.equal(text(show(second, { roster })), 'Second?Answered by message')
+  const answeredOnCard = ask('Fourth?', { callId: 'call_0@4.1', modelCallId: 'call_0', callSeq: 8 })
+  assert.doesNotMatch(text(show(answeredOnCard, { roster })), /Answered by message|Third/)
+  // Cards closed before the exact outcome was saved go by the bare id, which the newest call has.
+  const older = team({ questions: {}, views: {}, closedCards: { [chief.id]: { call_0: 'dismissed' } } })
+  assert.equal(text(show(first, { roster: older })), '')
+  assert.equal(text(show(ask('Fifth?', { callSeq: 11 }), { roster: older })), 'Fifth?Dismissed')
+  const keyOf = (node) => {
+    const [card] = [ToolCell(props(node, { roster })).props.children].flat(Infinity)
+    effects = []
+    return card.props.key
+  }
+  assert.equal(keyOf(first), 'call_0', 'the key from before the id moved on')
+  assert.equal(keyOf(ask('First?', { callSeq: 3 })), 'call_0')
+})
+
 test('an answered question card keeps only the chosen rows, each under its card letter, and the own answer after them', () => {
   const question = { id: 'q', question: 'Which draft?', options: [{ label: 'Short' }, { label: 'Long' }, { label: 'None' }] }
   const out = expand(SettledQuestion({ question, answer: { selected: ['Long'], custom: 'Both, really' } }))
@@ -1284,7 +1486,9 @@ test('a view works its formulas out, draws a chart, and keeps html in a sandboxe
   const frame = find(cell({ type: 'html', html: '<b>hi</b>', summary: 'A greeting' }), item => item.type === 'iframe')
   assert.equal(frame.props.sandbox, 'allow-scripts')
   assert.match(frame.props.srcDoc, /Content-Security-Policy" content="default-src 'none'/)
-  assert.ok(frame.props.srcDoc.indexOf('Content-Security-Policy') < frame.props.srcDoc.indexOf('<b>hi</b>'), 'the policy comes before the markup')
+  const written = frame.props.srcDoc.indexOf('b>hi')
+  assert.ok(written > frame.props.srcDoc.lastIndexOf('Content-Security-Policy'), 'both policies come before the markup')
+  assert.doesNotMatch(frame.props.srcDoc, /<b>hi/, 'the markup is text to the shell')
   assert.equal(frame.props.title, 'A greeting')
 })
 
@@ -1461,6 +1665,13 @@ test('settled and answered views summarize every outcome cleanly and derive fall
   const mdPrompt = expandCard(ClosedView, { title: '', view: { type: 'stack', children: [{ type: 'text', text: '# **Review plan**\nMore lines' }, confirmView] }, closed: 'replied' })
   assert.equal(text(find(mdPrompt, node => node.props?.className === 'bt-q-title')), 'Review plan')
   assert.equal(text(find(mdPrompt, node => node.props?.className === 'bt-q-badge')), 'Answered by message')
+  const numbersCard = expandCard(SettledView, {
+    title: 'Rates',
+    view: { type: 'stack', children: [{ type: 'number', id: 'rate', label: 'Rate' }, { type: 'slider', id: 'req', label: 'Requests', min: 0, max: 5000 }, { type: 'submit', id: 'go', label: 'Go' }] },
+    answer: { action: 'go', values: { inputs: { rate: 0.0000001234, req: 1500 } } },
+  })
+  assert.match(JSON.stringify(numbersCard), /1\.234e-7/, 'a number field repeats what was typed')
+  assert.match(JSON.stringify(numbersCard), /1,500/, 'a slider repeats the number it showed')
   const calloutPrompt = expandCard(SettledView, { title: '', view: { type: 'callout', text: '`heads up` details' }, closed: 'dismissed' })
   assert.equal(text(find(calloutPrompt, node => node.props?.className === 'bt-q-title')), 'heads up details')
   const formPrompt = expandCard(SettledView, { title: '', view: formView, closed: 'dismissed' })
@@ -1596,4 +1807,52 @@ test('#3204: only a profile update gets a visible event in the passive context c
   assert.doesNotMatch(text(render('update')), /Private instructions/)
   assert.ok(emptied(render('note')))
   assert.ok(emptied(expand(ProfileUpdateCell({ node: {} }))))
+})
+
+test('TriggerCell hides internal code-mode soft reminders while keeping background script notices visible', () => {
+  const renderCodeMode = (key, content, source = { kind: 'code-mode', internal: true }) => {
+    const out = expand(TriggerCell({
+      node: {
+        key,
+        kind: 'turn-trigger',
+        location: { turn: { turn: 2 } },
+        data: { seq: 12, content: text$(content), source },
+      },
+      sessionId: 'writer',
+      actions: {},
+      useRoster: select => select(team()),
+      useSessions: select => select({ byId: {} }),
+      useTurnClock: select => select({}),
+      useUi: select => select({ visits: {}, reactions: {} }),
+    }))
+    effects = []
+    return out
+  }
+
+  const scriptReminder = renderCodeMode(
+    'cm-reminder-script',
+    '[code-mode] Note: "bot_search" is bound inside run_code as tools.bot.search(args). Next time, call it inside run_code to batch related steps in one turn.',
+  )
+  assert.ok(emptied(scriptReminder), 'script-mode [code-mode] Note reminder must render CellEmpty')
+  assert.equal(text(scriptReminder), '', 'raw [code-mode] Note reminder text must not leak into chat stream')
+
+  const layeredReminder = renderCodeMode(
+    'cm-reminder-layered',
+    '[code-mode] "bot_search" is available inside run_code as tools.bot.search(args). Next time batch it in run_code to save turns.',
+  )
+  assert.ok(emptied(layeredReminder), 'layered-mode [code-mode] soft reminder must render CellEmpty')
+
+  const bgComplete = renderCodeMode(
+    'cm-bg-complete',
+    '[Background script rc-bg-1 completed]\nall green\n[Script completed · 1.0 s · 1 call]',
+  )
+  assert.ok(!emptied(bgComplete), 'background script completion trigger must remain visible')
+  assert.match(text(bgComplete), /\[Background script rc-bg-1 completed\]/, 'background script completion summary stays visible')
+
+  const scriptNotify = renderCodeMode(
+    'cm-script-notify',
+    '[Script notify (rc-bg-1)]\nBuild 50% complete',
+  )
+  assert.ok(!emptied(scriptNotify), 'background script notify trigger must remain visible')
+  assert.match(text(scriptNotify), /\[Script notify \(rc-bg-1\)\]/, 'script notify summary stays visible')
 })

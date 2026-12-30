@@ -67,7 +67,7 @@ export const SIDE_APP_CSS = `
 .bt-sapp-outline-item[data-depth="2"]{padding-left:28px}
 .bt-sapp-outline-item[aria-current]{color:var(--bt-accent);font-weight:500}
 .bt-sapp-scroll{flex:1;min-width:0;overflow:auto;padding:20px 22px 48px;outline:none}
-.bt-sapp-article{max-width:680px;margin:0 auto;font-size:14.5px;line-height:1.7;color:var(--bt-ink);overflow-wrap:anywhere}
+.bt-sapp-article{max-width:680px;margin:0 auto;font-size:15px;line-height:1.7;color:var(--bt-ink);overflow-wrap:anywhere}
 .bt-sapp-article :is(h1,h2,h3,h4){line-height:1.35;margin:1.5em 0 .5em}
 .bt-sapp-article :is(p,ul,ol,blockquote,pre,table){margin:0 0 1em}
 .bt-sapp-article img{max-width:100%;height:auto;display:block;margin:0 auto;border-radius:6px}
@@ -83,7 +83,7 @@ export const SIDE_APP_CSS = `
 .bt-sapp-menu button[aria-current]{color:var(--bt-accent);font-weight:500}
 .bt-sapp-pill{position:fixed;z-index:var(--bt-z-float);height:28px;padding:0 12px;border:.5px solid var(--bt-line-2);border-radius:999px;background:var(--bt-main);color:var(--bt-ink);font:inherit;font-size:12px;cursor:pointer;box-shadow:0 4px 14px rgba(0,0,0,.12);animation:bt-pop-drop ${SPRING_TAP.duration}ms ${SPRING_TAP.easing}}
 .bt-sapp-pill:hover{background:var(--bt-hover)}
-.bt-sapp-ask{position:fixed;z-index:var(--bt-z-float);width:min(320px,calc(100vw - 16px));display:flex;flex-direction:column;gap:8px;padding:10px;border:.5px solid var(--bt-line-2);border-radius:12px;background:var(--bt-main);color:var(--bt-ink);box-shadow:0 8px 28px rgba(0,0,0,.18);animation:bt-pop-drop ${SPRING_TAP.duration}ms ${SPRING_TAP.easing}}
+.bt-sapp-ask{position:fixed;z-index:var(--bt-z-float);box-sizing:border-box;width:min(320px,calc(100vw - 16px));display:flex;flex-direction:column;gap:8px;padding:10px;border:.5px solid var(--bt-line-2);border-radius:12px;background:var(--bt-main);color:var(--bt-ink);box-shadow:0 8px 28px rgba(0,0,0,.18);animation:bt-pop-drop ${SPRING_TAP.duration}ms ${SPRING_TAP.easing}}
 .bt-sapp-ask[data-leaving]{opacity:0;transition:opacity .12s ease}
 .bt-sapp-ask-quote{margin:0;padding:2px 0 2px 8px;border-left:2px solid var(--bt-line-2);color:var(--bt-ink-2);font-size:12px;line-height:17px;max-height:72px;overflow:auto}
 .bt-sapp-ask-input{box-sizing:border-box;width:100%;resize:none;border:1px solid var(--bt-line);border-radius:8px;background:var(--bt-card);color:var(--bt-ink);font:inherit;font-size:13px;line-height:19px;padding:6px 8px}

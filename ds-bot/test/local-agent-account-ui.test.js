@@ -3,7 +3,7 @@
 // fetch transport; no host, real CLI, account, network or credential is used.
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { loadClientBundle, makeStatefulReact } from './stateful-react.js'
+import { attachMenus, chooseMenu, confirmDialog, loadClientBundle, makeStatefulReact, menuDocument, menuTrigger, menuWindow, openMenu } from './stateful-react.js'
 
 async function load() {
   const code = await loadClientBundle(`
@@ -54,6 +54,22 @@ function textOf(node) {
   if (Array.isArray(node)) return node.map(textOf).join('')
   return (node.children ?? []).map(textOf).join('')
 }
+// A document that takes key listeners, so Escape goes through the page's own Escape layers.
+function keyDocument(t) {
+  const before = globalThis.document
+  const listeners = new Set()
+  globalThis.document = {
+    ...menuDocument(),
+    addEventListener: (type, listener) => { if (type === 'keydown') listeners.add(listener) },
+    removeEventListener: (type, listener) => { listeners.delete(listener) },
+  }
+  t.after(() => { globalThis.document = before })
+  return () => {
+    const event = { key: 'Escape', defaultPrevented: false, preventDefault() { event.defaultPrevented = true }, stopPropagation() {} }
+    for (const listener of [...listeners]) listener(event)
+    return event.defaultPrevented
+  }
+}
 const buttonByText = (tree, label) => find(tree, node => node.type === 'button' && textOf(node).includes(label))
 
 function installFetch(t, handler) {
@@ -75,6 +91,10 @@ function installFetch(t, handler) {
 const flush = async (rounds = 4) => {
   for (let i = 0; i < rounds; i += 1) await Promise.resolve()
 }
+
+// The row menus read the window when they open.
+globalThis.window = menuWindow()
+globalThis.document = menuDocument()
 
 test('safeAuthUrl accepts https and loopback http, rejects credentials and dangerous schemes', async () => {
   const { safeAuthUrl } = await load()
@@ -613,6 +633,7 @@ test('review: an explicit cancel that fails keeps the panel open with the error,
 
 test('review: Esc behaves like an explicit cancel — failure keeps the panel, the panel itself is focusable', async (t) => {
   const { harness, AccountRow } = await load()
+  const pressEscape = keyDocument(t)
   const calls = installControllableFetch(t, async (endpoint) => {
     if (endpoint === 'local-agent-login-begin') {
       return { flow: 'device', url: 'https://auth.openai.com/codex/device', userCode: 'FCOD-E42A', expiresAt: Date.now() + 60_000, acceptsCode: false, state: 'waiting' }
@@ -636,9 +657,8 @@ test('review: Esc behaves like an explicit cancel — failure keeps the panel, t
   const panel = find(tree, node => node.props?.className?.includes?.('bt-la-login'))
   assert.ok(panel, 'panel open')
   assert.equal(panel.props.tabIndex, -1, 'the panel is focusable so Esc reaches it without clicking inside first')
-  assert.equal(typeof panel.props.onKeyDown, 'function', 'the panel carries the keyboard handler itself')
 
-  panel.props.onKeyDown({ key: 'Escape', stopPropagation: () => {} })
+  assert.ok(pressEscape(), 'the dialog takes Escape')
   await flush(10)
   tree = render()
   assert.equal(calls.filter(call => call.endpoint === 'local-agent-login-cancel').length, 1, 'Esc triggers the host cancel')
@@ -661,10 +681,12 @@ test('review: signing in again over a live account warns that existing CLI sessi
     route: 'local-codex-cli', isGlobal: true, title: 'Global', name: 'Codex CLI', version: '0.80.0',
     signIn: 'codex login', signedIn: true, available: true, canLogin: true, canLogout: true,
   }
-  const render = acct => harness.render(harness.React.createElement(AccountRow, { account: acct, grouped: true, readOnly: false }))
+  const render = acct => harness.render(harness.React.createElement(AccountRow, { account: acct, readOnly: false }), attachMenus)
   let tree = render(signedInAccount)
-  assert.ok(buttonByText(tree, 'Sign in again'), 'a signed-in account offers Sign in again')
-  buttonByText(tree, 'Sign in again').props.onClick()
+  assert.equal(buttonByText(tree, 'Sign in'), undefined, 'a signed-in row has no Sign in button')
+  const again = openMenu(() => render(signedInAccount), 'Global').find(item => item.label === 'Sign in again')
+  assert.ok(again, 'a signed-in account offers Sign in again')
+  again.choose()
   tree = render(signedInAccount)
   await flush()
   tree = render(signedInAccount)
@@ -745,15 +767,12 @@ test('r3-5: the Local agents page renders no Add account control for a CLI whose
   const render = () => harness.render(harness.React.createElement(LocalAgentsPage, {
     run: promise => promise.then(() => true, () => false),
     readOnly: false,
-  }))
+  }), attachMenus)
   let tree = render()
   await flush(8)
   tree = render()
-  assert.equal(buttonByText(tree, 'Add account'), undefined, 'no Add account control renders while the installation cannot isolate named accounts')
-  assert.equal(find(tree, node => node.props?.['aria-label'] === 'Add account'), undefined, 'no icon-only Add account either')
-  assert.ok(buttonByText(tree, 'Edit'), 'the pre-existing named account keeps its Edit control')
-  const remove = find(tree, node => node.props?.['aria-label'] === 'Remove')
-  assert.ok(remove !== undefined, 'the pre-existing named account keeps its Remove control')
+  assert.equal(menuTrigger(tree, 'Grok CLI'), undefined, 'no Add account entry while the installation cannot isolate named accounts')
+  assert.deepEqual(openMenu(render, 'Work').map(item => item.label), ['Edit', 'Delete'], 'the pre-existing named account stays editable and removable')
   harness.unmount()
 })
 
@@ -764,6 +783,7 @@ test('r3-5: the Local agents page renders no Add account control for a CLI whose
 
 test('r3-5: a failed cancel offers no Close bypass — only retrying the stop until the host confirms', async (t) => {
   const { harness, AccountRow } = await load()
+  const pressEscape = keyDocument(t)
   let cancelFails = true
   const calls = installControllableFetch(t, async (endpoint) => {
     if (endpoint === 'local-agent-login-begin') {
@@ -804,7 +824,7 @@ test('r3-5: a failed cancel offers no Close bypass — only retrying the stop un
 
   // Esc shares the same semantics: it retries the stop, never closes around it.
   const cancelsBeforeEsc = calls.filter(call => call.endpoint === 'local-agent-login-cancel').length
-  panel.props.onKeyDown({ key: 'Escape', stopPropagation: () => {} })
+  assert.ok(pressEscape(), 'the dialog takes Escape')
   await flush(10)
   tree = render()
   assert.ok(find(tree, node => node.props?.className?.includes?.('bt-la-login')), 'Esc while the stop is unconfirmed keeps the panel too')
@@ -879,7 +899,7 @@ test('browser flow with acceptsCode shows the paste-back hint, not the generic b
   harness.unmount()
 })
 
-test('opening LoginPanel disables Sign out, Edit and Remove on the same row', async (t) => {
+test('opening LoginPanel locks the menu that holds Sign out, Edit and Delete on the same row', async (t) => {
   const { harness, AccountRow } = await load()
   installFetch(t, async (endpoint) => {
     if (endpoint === 'local-agent-login-begin') {
@@ -899,28 +919,20 @@ test('opening LoginPanel disables Sign out, Edit and Remove on the same row', as
     onEdit: () => {},
     onRemove: () => {},
     onLogout: () => {},
-  }))
-  let tree = render()
-  const before = {
-    signOut: buttonByText(tree, 'Sign out'),
-    edit: buttonByText(tree, 'Edit'),
-    remove: find(tree, node => node.type === 'button' && node.props?.['aria-label'] === 'Remove'),
-  }
-  assert.equal(before.signOut.props.disabled, false)
-  assert.equal(before.edit.props.disabled, false)
-  assert.equal(before.remove.props.disabled, false)
-  buttonByText(tree, 'Sign in again').props.onClick()
-  tree = render()
+  }), attachMenus)
+  assert.equal(menuTrigger(render(), 'Work').props.disabled, false)
+  const items = openMenu(render, 'Work')
+  assert.deepEqual(items.map(item => item.label), ['Edit', 'Sign in again', 'Sign out', 'Delete'])
+  items[1].choose()
+  render()
   await flush()
-  tree = render()
+  const tree = render()
   assert.ok(find(tree, node => node.props?.className?.includes?.('bt-la-login')), 'login panel is open')
-  assert.equal(buttonByText(tree, 'Sign out').props.disabled, true, 'Sign out is locked while the panel is open')
-  assert.equal(buttonByText(tree, 'Edit').props.disabled, true, 'Edit is locked while the panel is open')
-  assert.equal(find(tree, node => node.type === 'button' && node.props?.['aria-label'] === 'Remove').props.disabled, true, 'Remove is locked while the panel is open')
+  assert.equal(menuTrigger(tree, 'Work').props.disabled, true, 'the menu is locked while the panel is open')
   harness.unmount()
 })
 
-test('Local agents page renders flat peer account rows with a single header Add account button, untouched Custom agents, and one unified hover card', async (t) => {
+test('Local agents page lists each CLI once with its accounts below, custom agents in the same list, and one unified hover card', async (t) => {
   const { harness, LocalAgentsPage } = await loadPage()
   installControllableFetch(t, async (endpoint) => {
     if (endpoint === 'local-agents') {
@@ -928,7 +940,7 @@ test('Local agents page renders flat peer account rows with a single header Add 
         available: true,
         detected: [{ route: 'local-codex-cli', name: 'Codex CLI', version: '0.80.0', path: 'C:\\codex.cmd', signIn: 'codex login', signedIn: true, supportsProfiles: true }],
         profiles: [{ id: 'work', baseRoute: 'local-codex-cli', route: 'local-codex-cli@work', name: 'Work laptop', version: '0.80.0', signIn: 'codex login', signedIn: false, available: true, configDir: 'work-dir' }],
-        custom: [],
+        custom: [{ id: 'mine', route: 'local-acp-mine', name: 'My agent', command: 'my-agent', args: ['acp'] }],
       }
     }
     if (endpoint === 'local-agent-accounts') {
@@ -945,29 +957,31 @@ test('Local agents page renders flat peer account rows with a single header Add 
   const render = () => harness.render(harness.React.createElement(LocalAgentsPage, {
     run: promise => promise.then(() => true, () => false),
     readOnly: false,
-  }))
+  }), attachMenus)
   let tree = render()
   await flush(8)
   tree = render()
   const pageText = textOf(tree)
-  assert.match(pageText, /Detected agents/)
-  assert.match(pageText, /Custom agents/)
-  assert.match(pageText, /Codex CLI/)
-  assert.match(pageText, /Work laptop/)
+  assert.doesNotMatch(pageText, /Detected agents|Custom agents/, 'no heading repeats what the list shows')
+  assert.match(pageText, /my-agent acp/, 'a custom agent is a row of the same list')
   assert.equal(pageText.includes('Global'), false, 'the nested Global row name is gone')
-  assert.equal(find(tree, node => String(node.props?.className ?? '').includes('bt-la-account')), undefined, 'no indented nested account row')
-  const addAccountBtns = findAll(tree, node => node.type === 'button' && node.props?.['aria-label'] === 'Add account')
-  assert.equal(addAccountBtns.length, 1, 'a single Add account button sits in the section header rather than repeating on every row')
   const names = findAll(tree, node => node.props?.className === 'bt-la-name').map(textOf)
-  assert.deepEqual(names, ['Codex CLI', 'Work laptop'])
+  assert.deepEqual(names, ['Codex CLI', 'Work laptop', 'My agent'])
   const logos = findAll(tree, node => node.type === 'img' && String(node.props?.className ?? '').includes('bt-la-logo'))
-  assert.equal(logos.length, 2, 'each account is a full peer row with its own logo')
+  assert.equal(logos.length, 2, 'one logo for the CLI and one for the custom agent; the account below the CLI has none')
+  const items = openMenu(render, 'Codex CLI')
+  assert.deepEqual(items.map(item => item.label), ['Add account', 'Sign in again', 'Sign out'])
+  items[0].choose()
+  tree = render()
+  assert.match(textOf(tree), /Account name/, 'Add account opens its form under that CLI')
+  buttonByText(tree, 'Cancel').props.onClick()
+  tree = render()
   assert.equal(pageText.includes('C:\\codex.cmd'), false, 'binary path is hidden by default for a clean layout')
   assert.equal(pageText.includes('work-dir'), false, 'config folder is hidden by default for a clean layout')
 
   // Hovering an account row opens ONE unified detail popover showing its path, and leaving closes immediately for path-only cards.
   const hoverRows = findAll(tree, node => String(node.props?.className ?? '').includes('bt-la-item'))
-  assert.equal(hoverRows.length, 2)
+  assert.equal(hoverRows.length, 3)
   hoverRows[1].props.onMouseEnter({ target: { closest: () => null } })
   await new Promise(resolve => setTimeout(resolve, 500))
   tree = render()
@@ -979,9 +993,421 @@ test('Local agents page renders flat peer account rows with a single header Add 
   tree = render()
   assert.equal(findAll(tree, node => String(node.props?.className ?? '').includes('bt-la-q-pop')).length, 0, 'leaving immediately hides a path-only hover card')
 
-  // Custom agents "+ Add agent" stays dedicated to custom ACP agents.
+  // "Add agent" at the end of the list is for custom ACP agents.
   buttonByText(tree, 'Add agent').props.onClick()
   tree = render()
-  assert.match(textOf(tree), /Command/, 'Add agent directly opens the Custom agents command form')
+  assert.match(textOf(tree), /Command/, 'Add agent opens the command form')
+  harness.unmount()
+})
+
+test('accounts of a CLI that is gone stay side by side, and each says it is not installed', async (t) => {
+  const { harness, LocalAgentsPage } = await loadPage()
+  installFetch(t, async (endpoint) => {
+    if (endpoint === 'local-agents') {
+      return {
+        detected: [], custom: [],
+        profiles: ['Work', 'Home'].map(name => ({ id: name, baseRoute: 'local-codex-cli', route: `local-codex-cli@${name}`, name, displayName: `Codex CLI (${name})`, available: false })),
+      }
+    }
+    return { accounts: ['Work', 'Home'].map(name => ({ baseRoute: 'local-codex-cli', profileId: name, loginState: 'signed-in', accountLabel: `${name}@example.invalid`, refs: {}, capabilities: {} })) }
+  })
+  const draw = () => harness.render(harness.React.createElement(LocalAgentsPage, { run: task => task.then(() => true) }), attachMenus)
+  draw(); await flush(20); draw(); await flush(20)
+  const rows = findAll(draw(), node => String(node.props?.className).includes('bt-la-row'))
+  assert.equal(rows.length, 2)
+  for (const row of rows) {
+    assert.equal(row.props['data-nested'], undefined, 'no account is shown as part of another')
+    assert.match(textOf(row), /Codex CLI · .*@example\.invalid · Not installed/)
+  }
+})
+
+test('a custom agent shows its whole command on click, and a failed delete keeps its error', async (t) => {
+  const { harness, LocalAgentsPage } = await loadPage()
+  const agent = { id: 'mine', route: 'local-custom-mine', name: 'Mine', command: '/opt/tools/bin/mine', args: ['acp', '--stdio'] }
+  const calls = installFetch(t, async (endpoint) => {
+    if (endpoint === 'local-agents') return { detected: [], profiles: [], custom: [agent] }
+    if (endpoint === 'local-agent-accounts') return { accounts: [] }
+    if (endpoint === 'local-agent-remove') throw new Error('still in use')
+    throw new Error(`unexpected endpoint ${endpoint}`)
+  })
+  let readOnly = false
+  const run = task => task.then(() => true, () => false)
+  const draw = () => harness.render(harness.React.createElement(LocalAgentsPage, { run, readOnly }), attachMenus)
+  draw(); await flush(20); draw(); await flush(20)
+  const loads = () => calls.filter(call => call.endpoint === 'local-agents').length
+
+  const before = loads()
+  chooseMenu(draw, 'Mine', 'Delete')
+  confirmDialog(draw)
+  await flush(20)
+  assert.equal(calls.filter(call => call.endpoint === 'local-agent-remove').length, 1)
+  assert.equal(loads(), before, 'a reload would clear the error that was just shown')
+
+  chooseMenu(draw, 'Mine', 'Delete')
+  assert.ok(find(draw(), node => node.props?.['data-confirm'] !== undefined))
+  readOnly = true
+  assert.equal(find(draw(), node => node.props?.['data-confirm'] !== undefined), undefined, 'read-only closes the question')
+  draw()
+  readOnly = false
+  assert.equal(find(draw(), node => node.props?.['data-confirm'] !== undefined), undefined, 'and it stays closed')
+
+  const hover = () => find(draw(), node => String(node.props?.className).includes('bt-la-hover-detail'))
+  hover().props.onClick({ target: { closest: () => null } })
+  assert.match(textOf(find(draw(), node => String(node.props?.className).includes('bt-la-pop-paths'))), /\/opt\/tools\/bin\/mine acp --stdio/)
+  harness.unmount()
+})
+
+test('a row menu that loses its last item closes instead of opening again later', async (t) => {
+  const code = await loadClientBundle("export { RowMenu } from './src/client/local-agent-accounts.js'")
+  const harness = makeStatefulReact()
+  const mod = { exports: {} }
+  new Function('module', 'exports', 'require', code)(mod, mod.exports, id => (id === 'react-dom' ? { createPortal: el => el } : harness.React))
+  t.after(() => harness.unmount())
+  let items = [{ label: 'Edit', onSelect() {} }]
+  const draw = () => harness.render(harness.React.createElement(mod.exports.RowMenu, { label: 'Mine actions', items }), attachMenus)
+  assert.equal(openMenu(draw, 'Mine').length, 1)
+  const kept = items
+  items = []
+  draw(); draw()
+  items = kept
+  assert.equal(menuTrigger(draw(), 'Mine').props['aria-expanded'], false)
+})
+
+test('after a first sign-in, focus moves to the row menu once the menu exists', async (t) => {
+  const { harness, AccountRow } = await load()
+  installFetch(t, async (endpoint) => {
+    if (endpoint === 'local-agent-login-begin') return { flow: 'code', url: 'https://claude.ai/oauth/authorize', expiresAt: Date.now() + 60_000, acceptsCode: true, state: 'waiting' }
+    if (endpoint === 'local-agent-login-submit') return { flow: 'code', url: 'https://claude.ai/oauth/authorize', acceptsCode: true, state: 'complete' }
+    throw new Error(`unexpected endpoint ${endpoint}`)
+  })
+  const beforeDocument = globalThis.document
+  globalThis.document = menuDocument()
+  t.after(() => { globalThis.document = beforeDocument; harness.unmount() })
+  let account = {
+    route: 'local-claude-code', isGlobal: true, title: 'Global', name: 'Claude Code', version: '2.0.0',
+    signIn: 'claude', signedIn: false, available: true, canLogin: true, canLogout: true,
+  }
+  const focused = []
+  const attach = (tree) => {
+    const row = find(tree, node => node.props?.className?.includes?.('bt-la-actions'))
+    if (!row) return
+    const menu = find(row, node => node.type === 'button' && node.props.className?.includes('bt-la-more'))
+    const pick = (node, name) => (node ? { focus: () => focused.push(name) } : null)
+    row.props.ref.current = { querySelector: sel => (sel === 'button.bt-la-more' ? pick(menu, 'menu') : pick(find(row, node => node.type === 'button'), 'button')) }
+  }
+  const render = () => harness.render(harness.React.createElement(AccountRow, { account, onChanged() {} }), attach)
+  buttonByText(render(), 'Sign in').props.onClick()
+  render()
+  await flush()
+  find(render(), node => node.type === 'input').props.onChange({ target: { value: 'code' } })
+  buttonByText(render(), 'Submit code').props.onClick()
+  await flush(8)
+  render(); render()
+  assert.deepEqual(focused, ['button'], 'no menu yet, so Sign in holds the focus')
+  account = { ...account, signedIn: true }
+  render()
+  assert.deepEqual(focused, ['button', 'menu'])
+  account = { ...account, signedIn: false }
+  render()
+  account = { ...account, signedIn: true }
+  render()
+  assert.equal(focused.length, 2, 'a later refresh leaves the focus alone')
+})
+
+test('a form left open does not come back after the page was read-only or its CLI lost named accounts', async (t) => {
+  const { harness, LocalAgentsPage } = await loadPage()
+  const before = [globalThis.window, globalThis.document]
+  globalThis.window = menuWindow()
+  globalThis.document = menuDocument()
+  t.after(() => { [globalThis.window, globalThis.document] = before; harness.unmount() })
+  let namedAccounts = true
+  installControllableFetch(t, async (endpoint) => {
+    if (endpoint === 'local-agent-accounts') return { accounts: [{ route: 'local-grok-cli', baseRoute: 'local-grok-cli', loginState: 'signed-out', capabilities: { loginFlows: ['device'], logout: true, namedAccounts } }] }
+    return { available: true, detected: [{ route: 'local-grok-cli', name: 'Grok CLI', version: '1.0.0', path: '/bin/grok', signIn: 'grok login', signedIn: false, supportsProfiles: true }], profiles: [], custom: [] }
+  })
+  let readOnly = false
+  const draw = () => harness.render(harness.React.createElement(LocalAgentsPage, { run: promise => promise.then(() => true, () => false), readOnly }), attachMenus)
+  const forms = () => findAll(draw(), node => node.props?.className?.includes?.('bt-la-form')).length
+  draw()
+  await flush(8)
+
+  buttonByText(draw(), 'Add agent').props.onClick()
+  assert.equal(forms(), 1)
+  readOnly = true
+  draw(); draw()
+  readOnly = false
+  assert.equal(forms(), 0)
+
+  chooseMenu(draw, 'Grok CLI', 'Add account')
+  assert.equal(forms(), 1)
+  const refresh = async () => { find(draw(), node => node.props?.['aria-label'] === 'Refresh').props.onClick(); await flush(8); draw(); draw() }
+  namedAccounts = false
+  await refresh()
+  namedAccounts = true
+  await refresh()
+  assert.equal(forms(), 0)
+})
+
+test('entering readOnly clears an open login panel so it does not restart login when editable again', async (t) => {
+  const { harness, AccountRow } = await load()
+  const calls = installFetch(t, async (endpoint) => {
+    if (endpoint === 'local-agent-login-begin') {
+      return { flow: 'device', url: 'https://auth.openai.com/codex/device', userCode: 'RO-0001', expiresAt: Date.now() + 60_000, acceptsCode: false, state: 'waiting' }
+    }
+    if (endpoint === 'local-agent-login-cancel') return { state: 'cancelled' }
+    if (endpoint === 'local-agent-login-status') {
+      return { flow: 'device', url: 'https://auth.openai.com/codex/device', userCode: 'RO-0001', expiresAt: Date.now() + 60_000, acceptsCode: false, state: 'waiting' }
+    }
+    throw new Error(`unexpected endpoint ${endpoint}`)
+  })
+  const account = {
+    route: 'local-codex-cli', isGlobal: true, title: 'Codex CLI', name: 'Codex CLI', version: '0.80.0',
+    signIn: 'codex login', signedIn: false, available: true, canLogin: true, canLogout: false,
+  }
+  const openStates = []
+  let readOnly = false
+  const render = () => harness.render(harness.React.createElement(AccountRow, {
+    account, readOnly, onLoginOpenChange: isOpen => openStates.push(isOpen),
+  }))
+  t.after(() => harness.unmount())
+
+  let tree = render()
+  buttonByText(tree, 'Sign in').props.onClick()
+  tree = render()
+  await flush()
+  tree = render()
+  assert.ok(find(tree, node => node.props?.className?.includes?.('bt-la-login')), 'login panel opened')
+  assert.equal(calls.filter(call => call.endpoint === 'local-agent-login-begin').length, 1)
+
+  readOnly = true
+  tree = render()
+  assert.equal(find(tree, node => node.props?.className?.includes?.('bt-la-login')), undefined, 'readOnly unmounts login panel')
+  await flush()
+  tree = render()
+  assert.equal(calls.filter(call => call.endpoint === 'local-agent-login-cancel').length, 1, 'unmounting cancels host login once')
+
+  readOnly = false
+  tree = render()
+  await flush()
+  tree = render()
+  assert.equal(find(tree, node => node.props?.className?.includes?.('bt-la-login')), undefined, 'panel stays closed after leaving readOnly')
+  assert.equal(calls.filter(call => call.endpoint === 'local-agent-login-begin').length, 1, 'login does not restart automatically')
+  assert.equal(buttonByText(tree, 'Sign in').props.disabled, false, 'Sign in button is re-enabled once editable')
+  assert.deepEqual(openStates, [true, false])
+})
+
+test('an account just added is listed and goes straight to its sign-in', async (t) => {
+  const { harness, LocalAgentsPage } = await loadPage()
+  const before = [globalThis.window, globalThis.document]
+  globalThis.window = menuWindow()
+  globalThis.document = menuDocument()
+  t.after(() => { [globalThis.window, globalThis.document] = before; harness.unmount() })
+  const profiles = []
+  const capabilities = { loginFlows: ['device'], logout: true, namedAccounts: true }
+  const calls = installControllableFetch(t, async (endpoint, payload) => {
+    if (endpoint === 'local-agent-accounts') return { accounts: ['local-codex-cli', ...profiles.map(p => p.route)].map(route => ({ route, baseRoute: 'local-codex-cli', loginState: route === 'local-codex-cli' ? 'signed-in' : 'signed-out', capabilities })) }
+    if (endpoint === 'local-agent-profile-add') {
+      const added = { id: 'work', baseRoute: payload.baseRoute, route: 'local-codex-cli@work', name: payload.name, signIn: 'codex login', signedIn: false, available: true }
+      profiles.push(added)
+      return added
+    }
+    if (endpoint === 'local-agent-login-begin') return { flow: 'device', url: 'https://auth.openai.com/codex/device', userCode: 'FCOD-E42A', expiresAt: Date.now() + 60_000, state: 'waiting' }
+    if (endpoint === 'local-agent-login-cancel') return { state: 'cancelled' }
+    return { available: true, detected: [{ route: 'local-codex-cli', name: 'Codex CLI', version: '1.0.0', path: '/bin/codex', signIn: 'codex login', signedIn: true, supportsProfiles: true }], profiles: [...profiles], custom: [] }
+  })
+  const draw = () => harness.render(harness.React.createElement(LocalAgentsPage, { run: promise => promise.then(() => true, () => false) }), attachMenus)
+  const settle = async () => { for (let i = 0; i < 4; i++) { draw(); await flush(6) } return draw() }
+  await settle()
+  chooseMenu(draw, 'Codex CLI', 'Add account')
+  find(draw(), node => node.type === 'input').props.onChange({ target: { value: 'Work' } })
+  buttonByText(draw(), 'Save').props.onClick()
+  const panel = find(await settle(), node => node.props?.className?.includes?.('bt-la-login'))
+  assert.match(textOf(panel), /Sign in to Codex CLI · Work.*FCOD-E42A/s)
+  assert.deepEqual(calls.filter(call => call.endpoint === 'local-agent-login-begin').map(call => call.payload.route), ['local-codex-cli@work'])
+  buttonByText(panel, 'Cancel').props.onClick()
+  const closed = await settle()
+  assert.equal(find(closed, node => node.props?.className?.includes?.('bt-la-login')), undefined, 'cancelling does not open it again')
+  assert.ok(menuTrigger(closed, 'Work'))
+})
+
+test('adding an account whose list then fails to load opens no sign-in, not even after a later refresh', async (t) => {
+  const { harness, LocalAgentsPage } = await loadPage()
+  const before = [globalThis.window, globalThis.document]
+  globalThis.window = menuWindow()
+  globalThis.document = menuDocument()
+  t.after(() => { [globalThis.window, globalThis.document] = before; harness.unmount() })
+  const profiles = []
+  let broken = false
+  const capabilities = { loginFlows: ['device'], logout: true, namedAccounts: true }
+  const calls = installControllableFetch(t, async (endpoint, payload) => {
+    if (endpoint === 'local-agent-accounts') return { accounts: ['local-codex-cli', ...profiles.map(p => p.route)].map(route => ({ route, baseRoute: 'local-codex-cli', loginState: 'signed-out', capabilities })) }
+    if (endpoint === 'local-agent-profile-add') {
+      const added = { id: 'work', baseRoute: payload.baseRoute, route: 'local-codex-cli@work', name: payload.name, signIn: 'codex login', signedIn: false, available: true }
+      profiles.push(added)
+      broken = true
+      return added
+    }
+    if (broken) return { error: { message: 'down' } }
+    return { available: true, detected: [{ route: 'local-codex-cli', name: 'Codex CLI', version: '1.0.0', path: '/bin/codex', signIn: 'codex login', signedIn: false, supportsProfiles: true }], profiles: [...profiles], custom: [] }
+  })
+  const draw = () => harness.render(harness.React.createElement(LocalAgentsPage, { run: promise => promise.then(() => true, () => false) }), attachMenus)
+  const settle = async () => { for (let i = 0; i < 4; i++) { draw(); await flush(6) } return draw() }
+  await settle()
+  chooseMenu(draw, 'Codex CLI', 'Add account')
+  find(draw(), node => node.type === 'input').props.onChange({ target: { value: 'Work' } })
+  buttonByText(draw(), 'Save').props.onClick()
+  await settle()
+  broken = false
+  find(draw(), node => node.props?.['aria-label'] === 'Refresh').props.onClick()
+  assert.ok(menuTrigger(await settle(), 'Work'), 'the refresh lists the new account')
+  assert.equal(calls.filter(call => call.endpoint === 'local-agent-login-begin').length, 0)
+})
+
+test('a sign-in waiting for a new account gives way to whatever was opened meanwhile', async (t) => {
+  for (const step of ['confirm', 'edit', 'sign in', 'read-only', 'nothing']) {
+    const { harness, LocalAgentsPage } = await loadPage()
+    const profiles = [{ id: 'old', baseRoute: 'local-codex-cli', route: 'local-codex-cli@old', name: 'Old', signIn: 'codex login', signedIn: false, available: true }]
+    const capabilities = { loginFlows: ['device'], logout: true, namedAccounts: true }
+    const accounts = () => ({ accounts: ['local-codex-cli', ...profiles.map(p => p.route)].map(route => ({ route, baseRoute: 'local-codex-cli', loginState: 'signed-out', capabilities })) })
+    let held = null
+    let hold = false
+    const calls = installControllableFetch(t, async (endpoint, payload) => {
+      if (endpoint === 'local-agent-accounts') return hold ? new Promise((resolve) => { held = () => resolve(accounts()) }) : accounts()
+      if (endpoint === 'local-agent-profile-add') {
+        const added = { id: 'work', baseRoute: payload.baseRoute, route: 'local-codex-cli@work', name: payload.name, signIn: 'codex login', signedIn: false, available: true }
+        profiles.push(added)
+        hold = true
+        return added
+      }
+      if (endpoint === 'local-agent-login-begin') return { flow: 'device', url: 'https://auth.openai.com/codex/device', userCode: 'FCOD-E42A', expiresAt: Date.now() + 60_000, state: 'waiting' }
+      if (endpoint === 'local-agent-login-cancel') return { state: 'cancelled' }
+      return { available: true, detected: [{ route: 'local-codex-cli', name: 'Codex CLI', version: '1.0.0', path: '/bin/codex', signIn: 'codex login', signedIn: false, supportsProfiles: true }], profiles: [...profiles], custom: [] }
+    })
+    let readOnly = false
+    const draw = () => harness.render(harness.React.createElement(LocalAgentsPage, { readOnly, run: promise => promise.then(() => true, () => false) }), attachMenus)
+    const settle = async () => { for (let i = 0; i < 4; i++) { draw(); await flush(6) } return draw() }
+    const begun = () => calls.filter(call => call.endpoint === 'local-agent-login-begin').map(call => call.payload.route)
+    await settle()
+    chooseMenu(draw, 'Codex CLI', 'Add account')
+    find(draw(), node => node.type === 'input').props.onChange({ target: { value: 'Work' } })
+    buttonByText(draw(), 'Save').props.onClick()
+    const listed = await settle()
+    assert.ok(menuTrigger(listed, 'Work'), `${step}: the account is listed before its details are in`)
+    assert.deepEqual(begun(), [], step)
+    if (step === 'confirm') chooseMenu(draw, 'Old', 'Delete')
+    if (step === 'edit') chooseMenu(draw, 'Work', 'Edit')
+    if (step === 'sign in') buttonByText(listed, 'Sign in').props.onClick()
+    if (step === 'read-only') { readOnly = true; await settle(); readOnly = false }
+    await settle()
+    const before = begun()
+    held()
+    await settle()
+    if (step === 'edit') { buttonByText(draw(), 'Cancel').props.onClick(); await settle() }
+    assert.deepEqual(begun(), step === 'nothing' ? ['local-codex-cli@work'] : before, step)
+    assert.equal(before.length, step === 'sign in' ? 1 : 0, step)
+    harness.unmount()
+  }
+})
+
+test('a code that cannot be copied says so and is left selected; a later copy clears the notice', async (t) => {
+  const { harness, AccountRow } = await load()
+  const before = [globalThis.window, globalThis.getSelection]
+  let ok = false
+  const selected = []
+  globalThis.window = { ...menuWindow(), dsBotApp: { copyText: async () => ({ ok }) } }
+  globalThis.getSelection = () => ({ selectAllChildren: node => selected.push(node) })
+  t.after(() => { [globalThis.window, globalThis.getSelection] = before; harness.unmount() })
+  installFetch(t, async () => ({ flow: 'device', url: 'https://auth.openai.com/codex/device', userCode: 'COPY-FAIL', expiresAt: Date.now() + 60_000, state: 'waiting' }))
+  const account = { route: 'local-codex-cli', isGlobal: true, title: 'Global', name: 'Codex CLI', version: '0.80.0', signIn: 'codex login', signedIn: false, available: true, canLogin: true }
+  const codeNode = { id: 'code' }
+  const render = () => harness.render(harness.React.createElement(AccountRow, { account }), (tree) => {
+    const code = find(tree, node => node.type === 'code')
+    if (code?.props.ref) code.props.ref.current = codeNode
+  })
+  const box = tree => find(tree, node => node.props?.className === 'bt-la-usercode')
+  buttonByText(render(), 'Sign in').props.onClick()
+  render()
+  await flush()
+  box(render()).props.onClick()
+  await flush(10)
+  assert.match(textOf(render()), /Copy failed/)
+  assert.deepEqual(selected, [codeNode])
+  assert.equal(find(render(), node => node.props?.['data-copied'] !== undefined), undefined)
+  assert.equal(box(render()).props.onClick, undefined, 'selecting the code by hand does not copy again')
+  ok = true
+  find(render(), node => node.props?.className?.includes?.('bt-la-usercode-copy')).props.onClick()
+  await flush(10)
+  assert.doesNotMatch(textOf(render()), /Copy failed/)
+  assert.ok(find(render(), node => node.props?.['data-copied'] !== undefined))
+})
+
+test('a code the CLI is still checking keeps Submit code, disabled', async (t) => {
+  const { harness, AccountRow } = await load()
+  const answer = state => ({ flow: 'code', url: 'https://claude.ai/oauth/authorize', expiresAt: Date.now() + 60_000, acceptsCode: true, state })
+  installFetch(t, async endpoint => answer(endpoint === 'local-agent-login-submit' ? 'submitting' : 'waiting'))
+  const account = { route: 'local-claude-code', isGlobal: true, title: 'Global', name: 'Claude Code', version: '2.0.0', signIn: 'claude', signedIn: false, available: true, canLogin: true }
+  const render = () => harness.render(harness.React.createElement(AccountRow, { account }))
+  buttonByText(render(), 'Sign in').props.onClick()
+  render()
+  await flush()
+  find(render(), node => node.type === 'input').props.onChange({ target: { value: 'code' } })
+  buttonByText(render(), 'Submit code').props.onClick()
+  await flush(8)
+  assert.equal(buttonByText(render(), 'Submit code').props.disabled, true)
+  assert.equal(find(render(), node => node.type === 'input').props.disabled, true)
+  harness.unmount()
+})
+
+test('an add whose list then comes from a failed refresh leaves no sign-in behind', async (t) => {
+  const { harness, LocalAgentsPage } = await loadPage()
+  const profiles = []
+  const capabilities = { loginFlows: ['device'], logout: true, namedAccounts: true }
+  const list = () => ({ available: true, detected: [{ route: 'local-codex-cli', name: 'Codex CLI', version: '1.0.0', path: '/bin/codex', signIn: 'codex login', signedIn: false, supportsProfiles: true }], profiles: [...profiles], custom: [] })
+  let release = null
+  let down = false
+  const calls = installControllableFetch(t, async (endpoint, payload) => {
+    if (endpoint === 'local-agent-accounts') return { accounts: ['local-codex-cli', ...profiles.map(p => p.route)].map(route => ({ route, baseRoute: 'local-codex-cli', loginState: 'signed-out', capabilities })) }
+    if (endpoint === 'local-agent-profile-add') {
+      const added = { id: 'work', baseRoute: payload.baseRoute, route: 'local-codex-cli@work', name: payload.name, signIn: 'codex login', signedIn: false, available: true }
+      profiles.push(added)
+      down = true
+      return added
+    }
+    if (endpoint === 'local-agent-refresh' && down) throw new Error('down')
+    if (down) return new Promise((resolve) => { release = () => resolve(list()) })
+    return list()
+  })
+  const draw = () => harness.render(harness.React.createElement(LocalAgentsPage, { run: promise => promise.then(() => true, () => false) }), attachMenus)
+  const settle = async () => { for (let i = 0; i < 4; i++) { draw(); await flush(6) } return draw() }
+  const refresh = () => find(draw(), node => node.props?.['aria-label'] === 'Refresh').props.onClick()
+  await settle()
+  chooseMenu(draw, 'Codex CLI', 'Add account')
+  find(draw(), node => node.type === 'input').props.onChange({ target: { value: 'Work' } })
+  buttonByText(draw(), 'Save').props.onClick()
+  await settle()
+  refresh()
+  await settle()
+  release()
+  await settle()
+  down = false
+  refresh()
+  assert.ok(menuTrigger(await settle(), 'Work'))
+  assert.equal(calls.filter(call => call.endpoint === 'local-agent-login-begin').length, 0)
+  harness.unmount()
+})
+
+test('pressing a confirmation twice acts once', async (t) => {
+  const { harness, LocalAgentsPage } = await loadPage()
+  const calls = installFetch(t, async endpoint => (endpoint === 'local-agents'
+    ? { available: true, detected: [], profiles: [], custom: [{ id: 'mine', route: 'acp-mine', name: 'Mine', command: 'mine', args: [] }] }
+    : endpoint === 'local-agent-accounts' ? { accounts: [] } : {}))
+  const draw = () => harness.render(harness.React.createElement(LocalAgentsPage, { run: promise => promise.then(() => true, () => false) }), attachMenus)
+  for (let i = 0; i < 3; i++) { draw(); await flush(6) }
+  chooseMenu(draw, 'Mine', 'Delete')
+  const yes = find(draw(), node => node.props?.['data-confirm'] !== undefined)
+  yes.props.onClick()
+  yes.props.onClick()
+  await flush(6)
+  assert.equal(calls.filter(call => call.endpoint === 'local-agent-remove').length, 1)
   harness.unmount()
 })

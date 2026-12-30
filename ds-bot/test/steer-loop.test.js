@@ -7,7 +7,7 @@ import { setTimeout as realDelay } from 'node:timers/promises'
 import { Context, Service, symbols as cordisSymbols } from '@deepseek-ai/cordis'
 import { createUserMessage, LlmAdapter } from '@deepseek-ai/dsh-llm'
 import { SessionId } from '@deepseek-ai/dsh-session'
-import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { createTestAgent, mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { createRuntime } from '../index.js'
 import { install as installSteer } from '../src/host/steer.js'
 import { SOURCE_KIND } from '../src/host/constants.js'
@@ -184,7 +184,7 @@ async function createSteerLoopRig(t, {
 
   root.llm.registerAdapter(['steer-test'], new SteerTestAdapter())
   await mountAgentLoopTestHarness(root)
-  const agent = await root.agentLoop.create(SessionId('dm-a'), { provider: 'steer-test', model: 'test', cwd: workDir })
+  const agent = await createTestAgent(root, SessionId('dm-a'), { provider: 'steer-test', model: 'test', cwd: workDir })
 
   // Minimal real-contract sessionController exposing prompt() and updateQueue()
   // with the exact same agent.steer() / agent.followup() semantics as DSH.
@@ -646,4 +646,311 @@ test('real DSH ReactLoopAgent: native controller steers demote to queue during h
   assert.equal(rig.seenPrompts.length, 2, 'delegation and queued user question must execute as two separate turns')
   assert.deepEqual(rig.seenPrompts[0].users, ['DELEGATED_WORK'])
   assert.deepEqual(rig.seenPrompts[1].users, ['DELEGATED_WORK', 'USER_QUESTION'])
+})
+
+test('real DSH ReactLoopAgent: sendUser(mode=steer) on a running session does not block behind slow ensureCapabilities', async (t) => {
+  const rig = await createSteerLoopRig(t, { holdCallNumbers: new Set([1]) })
+  let capCalls = 0
+  const origEnsure = rig.rt.ensureCapabilities
+  rig.rt.ensureCapabilities = () => {
+    capCalls += 1
+    return new Promise(() => {})
+  }
+  t.after(() => { rig.rt.ensureCapabilities = origEnsure })
+
+  rig.agent.followup(createUserMessage({ content: [{ type: 'text', text: 'SLOW_FIRST' }], source: { kind: 'user' } }))
+  await rig.callStarted.get(1).promise
+
+  // Sending a mid-turn steer must admit immediately even if ensureCapabilities hangs.
+  const startedAt = Date.now()
+  const res = await rig.rt.sendUser({
+    sessionId: 'dm-a',
+    content: [{ type: 'text', text: 'URGENT_STEER' }],
+    requestId: 'req-fast-steer-1',
+    mode: 'steer',
+  })
+  const admitMs = Date.now() - startedAt
+  assert.equal(res.sessionId, 'dm-a')
+  assert.ok(admitMs < 2_000, `steer sendUser should not stall behind ensureCapabilities, took ${admitMs}ms`)
+  assert.equal(capCalls, 1, 'ensureCapabilities still kicked in background')
+
+  rig.callGates.get(1).resolve()
+  await rig.agent.whenIdle()
+  assert.deepEqual(committedUserTexts(rig.agent), ['SLOW_FIRST', 'URGENT_STEER'])
+})
+
+test('real DSH ReactLoopAgent: step/end clears unpaired PTC sub-calls so STEER_CUT still fires on step 2', async (t) => {
+  const rig = await createSteerLoopRig(t, { toolOnFirstCall: true, holdCallNumbers: new Set([2]) })
+
+  rig.agent.followup(createUserMessage({ content: [{ type: 'text', text: 'STEP_ONE' }], source: { kind: 'user' } }))
+  await rig.toolStarted.promise
+
+  // Simulate an unpaired PTC sub-call that never emitted `tool/ptc-dispatch` before `step/end`.
+  rig.agent.session.append('tool/ptc-dispatch-start', {
+    rootCallId: 'call_1',
+    parentCallId: 'call_1',
+    subCallId: 'leaked-ptc-sub-1',
+    name: 'bash',
+    arguments: { command: 'sleep 10' },
+  })
+  assert.equal(rig.rt.live.get('dm-a')?.calls?.has('leaked-ptc-sub-1'), true)
+
+  rig.toolGate.resolve()
+  await rig.callStarted.get(2).promise
+  assert.equal(rig.rt.live.get('dm-a')?.calls?.size ?? 0, 0, 'step/end must clear unpaired step calls before step 2 model phase')
+
+  // Steering during step 2's model call must cut immediately instead of waiting behind leaked calls.
+  rig.agent.steer(createUserMessage({ content: [{ type: 'text', text: 'CUT_STEP_TWO' }], source: { kind: 'user' } }))
+  await Promise.race([
+    rig.agent.whenIdle(),
+    new Promise((_, reject) => setTimeout(() => reject(new Error('STEER_CUT blocked by leaked entry.calls after step/end')), 3_000)),
+  ])
+
+  assert.deepEqual(committedUserTexts(rig.agent), ['STEP_ONE', 'CUT_STEP_TWO'])
+})
+
+test('real DSH ReactLoopAgent: sendUser(mode=steer) during hidden peer turn awaits ensureCapabilities({ visible: true })', async (t) => {
+  const rig = await createSteerLoopRig(t, { holdCallNumbers: new Set([1]) })
+  const origHidden = rig.rt.isHiddenBotWorkTurn
+  const origEnsure = rig.rt.ensureCapabilities
+  let hidden = true
+  let releaseCap
+  const capCalled = Promise.withResolvers()
+  const capArgs = []
+  rig.rt.isHiddenBotWorkTurn = () => hidden
+  rig.rt.ensureCapabilities = (sid, opts) => {
+    capArgs.push([sid, opts])
+    capCalled.resolve()
+    return new Promise(resolve => { releaseCap = resolve })
+  }
+  t.after(() => {
+    rig.rt.isHiddenBotWorkTurn = origHidden
+    rig.rt.ensureCapabilities = origEnsure
+  })
+
+  rig.agent.followup(createUserMessage({ content: [{ type: 'text', text: 'DELEGATED_HIDDEN' }], source: { kind: 'user' } }))
+  await rig.callStarted.get(1).promise
+
+  let sendSettled = false
+  const sendPromise = rig.rt.sendUser({
+    sessionId: 'dm-a',
+    content: [{ type: 'text', text: 'QUEUED_USER_QUESTION' }],
+    requestId: 'req-hidden-steer-downgrade',
+    mode: 'steer',
+  }).then(res => { sendSettled = true; return res })
+
+  await capCalled.promise
+  await new Promise(r => setTimeout(r, 40))
+  assert.equal(sendSettled, false, 'sendUser downgraded to queue by hidden peer turn must await ensureCapabilities')
+  assert.deepEqual(capArgs, [['dm-a', { visible: true }]])
+
+  releaseCap()
+  const res = await sendPromise
+  assert.equal(res.sessionId, 'dm-a')
+  assert.equal(rig.agent.inbox.nextStep.length, 0, 'must degrade to queue rather than entering hidden delegation nextStep')
+  assert.equal(rig.agent.inbox.nextTurn.length, 1)
+
+  hidden = false
+  rig.callGates.get(1).resolve()
+  await rig.agent.whenIdle()
+  assert.equal(rig.seenPrompts.length, 2)
+  assert.deepEqual(rig.seenPrompts[0].users, ['DELEGATED_HIDDEN'])
+  assert.deepEqual(rig.seenPrompts[1].users, ['DELEGATED_HIDDEN', 'QUEUED_USER_QUESTION'])
+})
+
+test('real DSH ReactLoopAgent: background run_code tool/ptc-dispatch-start after step/end does not block Steer #2 STEER_CUT', async (t) => {
+  const rig = await createSteerLoopRig(t, { toolOnFirstCall: true, holdCallNumbers: new Set([2]) })
+
+  rig.agent.followup(createUserMessage({ content: [{ type: 'text', text: 'STEP_ONE' }], source: { kind: 'user' } }))
+  await rig.toolStarted.promise
+
+  // While owning `call_1` is active in step 1, its nested PTC sub-call IS tracked.
+  rig.agent.session.append('tool/ptc-dispatch-start', {
+    rootCallId: 'call_1',
+    parentCallId: 'call_1',
+    subCallId: 'call_1:ptc:1',
+    name: 'bash',
+    arguments: { command: 'echo fg' },
+  })
+  assert.equal(rig.rt.live.get('dm-a')?.calls?.has('call_1:ptc:1'), true, 'active foreground PTC sub-call must still be tracked')
+
+  // Yield step 1 (`step/end` clears `entry.calls`) and enter step 2 model phase.
+  rig.toolGate.resolve()
+  await rig.callStarted.get(2).promise
+  assert.equal(rig.rt.live.get('dm-a')?.calls?.size ?? 0, 0)
+
+  // Background `run_code` script dispatches a second nested tool call during step 2 model streaming.
+  rig.agent.session.append('tool/ptc-dispatch-start', {
+    rootCallId: 'call_1',
+    parentCallId: 'call_1',
+    subCallId: 'call_1:ptc:2',
+    name: 'bash',
+    arguments: { command: 'echo bg' },
+  })
+  assert.equal(rig.rt.live.get('dm-a')?.calls?.size ?? 0, 0, 'background PTC sub-call must not repopulate entry.calls during model phase')
+
+  // Steer #2 during step 2 model phase must still trigger STEER_CUT immediately.
+  rig.agent.steer(createUserMessage({ content: [{ type: 'text', text: 'STEER_TWO_AFTER_BG_PTC' }], source: { kind: 'user' } }))
+  await Promise.race([
+    rig.agent.whenIdle(),
+    new Promise((_, reject) => setTimeout(() => reject(new Error('STEER_CUT blocked by background tool/ptc-dispatch-start')), 3_000)),
+  ])
+
+  // Settling the background PTC dispatch afterwards must be a safe no-op.
+  rig.agent.session.append('tool/ptc-dispatch', {
+    rootCallId: 'call_1',
+    parentCallId: 'call_1',
+    subCallId: 'call_1:ptc:2',
+    name: 'bash',
+    isError: false,
+    content: [{ type: 'text', text: 'bg done' }],
+  })
+  assert.equal(rig.rt.live.get('dm-a')?.calls?.size ?? 0, 0)
+  assert.deepEqual(committedUserTexts(rig.agent), ['STEP_ONE', 'STEER_TWO_AFTER_BG_PTC'])
+})
+
+test('real DSH ReactLoopAgent: hidden peer turn in rt.live.pending downgrades controller steers and blocks STEER_CUT', async (t) => {
+  const rig = await createSteerLoopRig(t, { holdCallNumbers: new Set([1]) })
+  const origHidden = rig.rt.isHiddenBotWorkTurn
+  rig.rt.isHiddenBotWorkTurn = (_botId, info) => info?.hiddenPeer === true
+  t.after(() => { rig.rt.isHiddenBotWorkTurn = origHidden })
+
+  rig.agent.followup(createUserMessage({ content: [{ type: 'text', text: 'DELEGATED_PENDING' }], source: { kind: 'user' } }))
+  await rig.callStarted.get(1).promise
+
+  // Populate ONLY `entry.pending` (with `info` and `claimed` unset/empty) to match the pre-commit window.
+  const entry = rig.rt.live.get('dm-a')
+  assert.ok(entry !== undefined)
+  entry.info = undefined
+  entry.claimed = []
+  entry.pending = { hiddenPeer: true }
+
+  // Native controller prompt(mode='steer') must downgrade to 'queue'.
+  await rig.sessionController.prompt({
+    sessionId: 'dm-a',
+    requestId: 'steer-while-pending-hidden',
+    mode: 'steer',
+    content: [{ type: 'text', text: 'USER_WAIT' }],
+  })
+  assert.equal(rig.agent.inbox.nextStep.length, 0, 'steer during hidden entry.pending must not enter nextStep')
+  assert.equal(rig.agent.inbox.nextTurn.length, 1, 'steer during hidden entry.pending must queue in nextTurn')
+
+  // Native updateQueue steer must reject with session/steer-unavailable.
+  const queuedId = rig.agent.inbox.nextTurn[0].id
+  await assert.rejects(
+    () => rig.sessionController.updateQueue({ sessionId: 'dm-a', itemId: queuedId, action: { kind: 'steer' } }),
+    err => err?.code === 'session/steer-unavailable',
+  )
+
+  // Direct inbox steer must NOT trigger STEER_CUT while `entry.pending` is hidden.
+  rig.agent.steer(createUserMessage({ content: [{ type: 'text', text: 'DIRECT_WAIT' }], source: { kind: 'user' } }))
+  await new Promise(r => setTimeout(r, 40))
+  assert.equal(rig.seenPrompts.length, 1, 'STEER_CUT must not fire while entry.pending holds a hidden peer turn')
+
+  entry.pending = undefined
+  rig.callGates.get(1).resolve()
+  await rig.agent.whenIdle()
+  assert.deepEqual(rig.seenPrompts[0].users, ['DELEGATED_PENDING'])
+})
+
+test('real DSH ReactLoopAgent: sendUser(mode=steer) awaits ensureCapabilities({ visible: true }) when capabilitiesReady is false', async (t) => {
+  const rig = await createSteerLoopRig(t, { holdCallNumbers: new Set([1]) })
+  const origReady = rig.rt.capabilitiesReady
+  const origEnsure = rig.rt.ensureCapabilities
+  let ready = false
+  let releaseCap
+  const capCalled = Promise.withResolvers()
+  const capCalls = []
+  rig.rt.capabilitiesReady = () => ready
+  rig.rt.ensureCapabilities = (sid, opts) => {
+    capCalls.push([sid, opts])
+    capCalled.resolve()
+    return new Promise(resolve => { releaseCap = () => { ready = true; resolve() } })
+  }
+  t.after(() => {
+    rig.rt.capabilitiesReady = origReady
+    rig.rt.ensureCapabilities = origEnsure
+  })
+
+  rig.agent.followup(createUserMessage({ content: [{ type: 'text', text: 'FIRST_RUNNING' }], source: { kind: 'user' } }))
+  await rig.callStarted.get(1).promise
+
+  let settled = false
+  const sendPromise = rig.rt.sendUser({
+    sessionId: 'dm-a',
+    content: [{ type: 'text', text: 'STEER_UNREADY_CAP' }],
+    requestId: 'req-steer-unready-cap',
+    mode: 'steer',
+  }).then(res => { settled = true; return res })
+
+  await capCalled.promise
+  await new Promise(r => setTimeout(r, 40))
+  assert.equal(settled, false, 'live steer must await ensureCapabilities when capabilitiesReady is false')
+  assert.deepEqual(capCalls, [['dm-a', { visible: true }]])
+
+  releaseCap()
+  const res = await sendPromise
+  assert.equal(res.sessionId, 'dm-a')
+  rig.callGates.get(1).resolve()
+  await rig.agent.whenIdle()
+  assert.deepEqual(committedUserTexts(rig.agent), ['FIRST_RUNNING', 'STEER_UNREADY_CAP'])
+})
+
+test('real DSH ReactLoopAgent: liveRunningSteer awaits ensureCapabilities({ visible: true }) before falling back to queue on session/steer-unavailable', async (t) => {
+  const rig = await createSteerLoopRig(t, { holdCallNumbers: new Set([1]) })
+  const origReady = rig.rt.capabilitiesReady
+  const origEnsure = rig.rt.ensureCapabilities
+  const origPrompt = rig.sessionController.prompt.bind(rig.sessionController)
+  const capCalls = []
+  let releaseFallbackCap
+  const fallbackCapStarted = Promise.withResolvers()
+  const promptModes = []
+
+  rig.rt.capabilitiesReady = () => true
+  rig.rt.ensureCapabilities = (sid, opts) => {
+    capCalls.push([sid, opts])
+    if (opts?.visible === true) {
+      fallbackCapStarted.resolve()
+      return new Promise(resolve => { releaseFallbackCap = resolve })
+    }
+    return new Promise(() => {})
+  }
+  rig.sessionController.prompt = async (request, signal) => {
+    promptModes.push(request.mode)
+    if (request.mode === 'steer') {
+      throw Object.assign(new Error('steer unavailable'), { code: 'session/steer-unavailable' })
+    }
+    return origPrompt(request, signal)
+  }
+  t.after(() => {
+    rig.rt.capabilitiesReady = origReady
+    rig.rt.ensureCapabilities = origEnsure
+    rig.sessionController.prompt = origPrompt
+  })
+
+  rig.agent.followup(createUserMessage({ content: [{ type: 'text', text: 'TURN_ONE' }], source: { kind: 'user' } }))
+  await rig.callStarted.get(1).promise
+
+  let queuePromptCalled = false
+  const sendPromise = rig.rt.sendUser({
+    sessionId: 'dm-a',
+    content: [{ type: 'text', text: 'FALLBACK_QUEUE' }],
+    requestId: 'req-steer-fallback-queue',
+    mode: 'steer',
+  }).then(res => { queuePromptCalled = true; return res })
+
+  await fallbackCapStarted.promise
+  await new Promise(r => setTimeout(r, 40))
+  assert.deepEqual(capCalls, [['dm-a', undefined], ['dm-a', { visible: true }]])
+  assert.deepEqual(promptModes, ['steer'], 'queue fallback prompt must wait for awaited ensureCapabilities({ visible: true })')
+  assert.equal(queuePromptCalled, false)
+
+  releaseFallbackCap()
+  const res = await sendPromise
+  assert.equal(res.sessionId, 'dm-a')
+  assert.deepEqual(promptModes, ['steer', 'queue'])
+
+  rig.callGates.get(1).resolve()
+  await rig.agent.whenIdle()
+  assert.deepEqual(committedUserTexts(rig.agent), ['TURN_ONE', 'FALLBACK_QUEUE'])
 })

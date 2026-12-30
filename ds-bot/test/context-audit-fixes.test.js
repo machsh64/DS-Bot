@@ -151,7 +151,7 @@ function makeHarness({
     await sleep(60)
   }
   const preStep = (step, extra = {}) => {
-    const listener = ctx.listeners.get('agent/pre-step').at(-1)
+    const listener = ctx.listeners.get('agent/pre-step').find(fn => /guardTaskInputPreStep/.test(String(fn)))
     return listener({ agent, step, messages: [], signal: AbortSignal.timeout(5_000), ...extra }, async () => ({ kind: 'enter', messages: [] }))
   }
   return {
@@ -273,7 +273,7 @@ test('deferred pruning receives the pre-step abort signal', async () => {
   const originalGet = h.ctx.get
   h.ctx.get = name => (name === 'toolResultPruner' ? pruner : originalGet(name))
   h.rt.contextRuntime.setDeferredPrune('s1', true)
-  const listener = h.ctx.listeners.get('agent/pre-step').at(-1)
+  const listener = h.ctx.listeners.get('agent/pre-step').find(fn => /guardTaskInputPreStep/.test(String(fn)))
   const aborted = AbortSignal.abort()
   await listener({ agent: h.agent, step: 1, messages: [], signal: aborted }, async () => ({ kind: 'enter', messages: [] }))
   assert.equal(pruneCalls, 0, 'an aborted pre-step signal must reach deferred pruning before it mutates the log')

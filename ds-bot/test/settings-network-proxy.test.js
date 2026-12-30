@@ -131,7 +131,7 @@ const baseRoster = {
 
 test('GeneralPage hides Network proxy section outside desktop app and supports System / Custom / No proxy in desktop app', async () => {
   const code = await loadBundle(`
-    export { SettingsDialog } from './src/client/settings.js'
+    export { SettingsPages as SettingsDialog } from './src/client/settings.js'
     export { searchHits } from './src/client/settings-palette.js'
   `)
   const prevApp = globalThis.dsBotApp
@@ -160,7 +160,7 @@ test('GeneralPage hides Network proxy section outside desktop app and supports S
       folders: () => Promise.resolve({ team: '/work', data: '/data' }),
       setPrefs: () => Promise.resolve(),
     }
-    const treeNoApp = hNoApp.render(hNoApp.React.createElement(modNoApp.exports.SettingsDialog, {
+    const treeNoApp = hNoApp.render(hNoApp.React.createElement(modNoApp.exports.SettingsDialog, { frameRef: { current: null },
       page: 'general', id: null, roster: baseRoster, actions, dsh: null, useUpdate: sel => sel({}),
     }))
     assert.equal(findAll(treeNoApp, n => n.props?.className?.includes('bt-set-network')).length, 0)
@@ -189,7 +189,7 @@ test('GeneralPage hides Network proxy section outside desktop app and supports S
     const hApp = makeStatefulReact()
     const modApp = { exports: {} }
     new Function('module', 'exports', 'require', code)(modApp, modApp.exports, () => hApp.React)
-    const draw = () => hApp.render(hApp.React.createElement(modApp.exports.SettingsDialog, {
+    const draw = () => hApp.render(hApp.React.createElement(modApp.exports.SettingsDialog, { frameRef: { current: null },
       page: 'general', id: null, roster: baseRoster, actions, dsh: null, useUpdate: sel => sel({}),
     }))
     draw()

@@ -1,5 +1,5 @@
 import { STORAGE } from './storage.js'
-import { lruGet, lruSet } from './lru.js'
+import { lruGet, lruSet } from '../shared/lru.js'
 import { currentPart } from './text.js'
 
 // -------------------------------------------------------------------------
@@ -489,11 +489,11 @@ const mergeIncoming = (entry, raw, storage, { fromEvent = false } = {}) => {
         continue
       }
     }
-    if (Object.prototype.hasOwnProperty.call(entry.texts, key)) merged[key] = entry.texts[key]
+    if (Object.hasOwn(entry.texts, key)) merged[key] = entry.texts[key]
     else delete merged[key]
   }
   for (const key of entry.dirtyKeys) {
-    if (Object.prototype.hasOwnProperty.call(entry.texts, key)) merged[key] = entry.texts[key]
+    if (Object.hasOwn(entry.texts, key)) merged[key] = entry.texts[key]
     else delete merged[key]
   }
   entry.raw = raw

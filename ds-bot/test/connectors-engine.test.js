@@ -6,11 +6,12 @@ import { execFile } from 'node:child_process'
 import { createServer } from 'node:http'
 import { EventEmitter } from 'node:events'
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { hostname, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { promisify } from 'node:util'
+import { Context } from '@deepseek-ai/cordis'
 
 const execFileP = promisify(execFile)
 
@@ -496,9 +497,13 @@ test('refresh is single-flight, rotates the refresh token, and invalid_grant mea
   assert.equal(JSON.stringify(logs).includes('RT-2'), false)
   // A connector that needs sign-in again can still be asked for with a card.
   const ask = rt.teamTools.find(d => d.name === 'request_connector')
-  const asked = String(await ask.execute({ id: 'notion', purpose: 'Search pages' }, { agent: { id: 'm1' }, concludeTurn: () => {} }))
+  rt.callSeq = (id, callId) => (id === 'm1' && callId === 'call_0' ? 9 : undefined)
+  rt.callTime = (id, callId) => (id === 'm1' && callId === 'call_0' ? 2000 : undefined)
+  const asked = String(await ask.execute({ id: 'notion', purpose: 'Search pages' }, { agent: { id: 'm1' }, callId: 'call_0', concludeTurn: () => {} }))
   assert.doesNotMatch(asked, /already connected/)
-  assert.equal(rt.state.connectorRequests.m1.at(-1).name, 'Notion', 'the card names the service, not its id')
+  const card = rt.state.connectorRequests.m1.at(-1)
+  assert.equal(card.name, 'Notion', 'the card names the service, not its id')
+  assert.deepEqual([card.callId, card.callSeq, card.callTime], ['call_0', 9, 2000])
 })
 
 // An already-connected row's refresh re-discovers metadata on the stored
@@ -1736,20 +1741,17 @@ test('an expired remote MCP session transparently re-initializes in the gateway 
   const tools = new Map()
   const ready = new Map()
   let unregisterCount = 0
+  const mcp = new Context()
+  mcp.provide('tools', {
+    register(tool) {
+      tools.set(tool.name, tool)
+      return () => { unregisterCount++; tools.delete(tool.name) }
+    },
+  })
   ctx.plugin = (mounted, config) => {
-    const disposers = []
-    const fiber = { uid: 1 }
-    const child = {
-      root: ctx, fiber, get() {}, logger: ctx.logger, on() {}, inject() {},
-      effect(fn) { disposers.push(fn()) },
-      tools: { register(tool) { tools.set(tool.name, tool); return () => { unregisterCount++; tools.delete(tool.name) } } },
-    }
-    const startup = mounted.apply(child, mounted.Config(config))
-    ready.set(config.serverName, startup)
-    return {
-      await: () => startup,
-      async dispose() { fiber.uid = null; for (const dispose of disposers.reverse()) await dispose() },
-    }
+    const fiber = mcp.plugin(mounted, config)
+    ready.set(config.serverName, fiber.await())
+    return fiber
   }
   const sessions = new Map()
   const calls = []
@@ -1796,6 +1798,7 @@ test('an expired remote MCP session transparently re-initializes in the gateway 
   })
   t.after(async () => {
     await ctx.dispose()
+    await mcp.fiber.dispose()
     upstream.closeAllConnections()
     await new Promise(resolve => upstream.close(resolve))
     rmSync(home, { recursive: true, force: true })
@@ -1818,11 +1821,11 @@ test('an expired remote MCP session transparently re-initializes in the gateway 
   assert.equal(unregisterCount, 0, 'registered MCP tools must stay intact across upstream session expiry')
   // The very next call transparently re-initializes upstream to /target-2 and succeeds.
   assert.equal((await probe('target')).content[0].text, '/target-2')
-  assert.equal((await probe('other')).content[0].text, '/other-2')
+  assert.equal((await probe('other')).content[0].text, '/other-1', 'adding a server leaves the running one in its session')
   assert.equal(rt.connectorsInternals.mounts.get('other'), otherMount)
   assert.equal(unregisterCount, 0)
-  assert.deepEqual([...sessions], [['/other', 2], ['/target', 2]])
-  assert.deepEqual(calls, ['/target-1', '/target-1', '/target-1', '/target-2', '/other-2'])
+  assert.deepEqual([...sessions], [['/other', 1], ['/target', 2]])
+  assert.deepEqual(calls, ['/target-1', '/target-1', '/target-1', '/target-2', '/other-1'])
   // A stale client session id that does not match the active gateway session is forwarded as-is
   // and must not trigger a spurious re-init or remount.
   const gateway = rt.connectorsInternals.gateways.gw
@@ -1991,6 +1994,9 @@ test('a fresh Bot retry restarts a failed replacement instead of joining a stale
   const before = count()
   const refresh = rt.connectorEndpoint('connector-retry', { id: 'target' })
   await new Promise(resolve => setImmediate(resolve))
+  // Holds the queue between the failed replacement and the retry that is already waiting.
+  const tail = rt.connectorEndpoint('connector-retry', { id: 'tail' })
+  await new Promise(resolve => setImmediate(resolve))
   const stale = ask('target')
   await new Promise(resolve => setImmediate(resolve))
   gate.resolve()
@@ -2000,7 +2006,7 @@ test('a fresh Bot retry restarts a failed replacement instead of joining a stale
   const fresh = ask('target')
   await new Promise(resolve => setImmediate(resolve))
   tailGate.resolve()
-  await Promise.all([other, refresh, stale])
+  await Promise.all([other, refresh, tail, stale])
   assert.equal(await fresh, 'Target reconnected.')
   assert.equal(count(), before + 2)
 })
@@ -2197,11 +2203,14 @@ test('mail account add verifies before saving; a bad code fails cleanly; send ne
   assert.ok(send && draft)
   let concluded = false
   const exec = { agent: { id: 'm1' }, callId: 'call-1', concludeTurn: () => { concluded = true } }
+  rt.callSeq = (id, callId) => (id === 'm1' && callId === 'call-1' ? 9 : undefined)
+  rt.callTime = (id, callId) => (id === 'm1' && callId === 'call-1' ? 2000 : undefined)
   const answer = await send.execute({ to: 'you@test.dev', subject: 'Hi', body: 'Body text' }, exec)
   assert.match(String(answer), /send card|on screen/i)
   assert.equal(concluded, true)
   const request = rt.state.mailRequests.m1.at(-1)
   assert.equal(request.status, 'pending')
+  assert.deepEqual([request.callSeq, request.callTime], [9, 2000])
   assert.equal(sessions.get(addressAt('163.com')).calls.some(c => c[0] === 'send'), false)
   // Cancel: nothing is sent; a new card, then Send, sends once.
   assert.equal(await rt.connectorEndpoint('mail-send-answer', { requestId: request.id, choice: 'cancel' }), true)
@@ -2535,7 +2544,9 @@ test('Google loopback catches a rejected sign-in callback instead of an unhandle
   })
   const home = teamHome()
   const ctx = fakeContext()
+  let google = null
   const rt = createRuntime(ctx, { home, github: false, mail: { fetch: async url => {
+    if (google) { google.asked.resolve(); await google.gate.promise }
     if (String(url).includes('oauth-authorization-server')) return json(AS)
     return notFound()
   } } })
@@ -2546,6 +2557,48 @@ test('Google loopback catches a rejected sign-in callback instead of an unhandle
   await fetch(callback) // No code: googleCode rejects.
   await new Promise(resolve => setImmediate(resolve))
   assert.ok((await rt.diagnostics.entries()).some(row => /mail Google sign-in failed/.test(row.text)))
+
+  // Denied at Google: the attempt is over at once, and so is one the user cancels here.
+  const again = async () => (await rt.connectorEndpoint('mail-account-add', { address: addressAt('gmail.com'), google: true })).pending[0].url
+  const pendingNow = async () => (await rt.connectorsView()).mail.pending
+  await fetch(`${callback}?error=access_denied&state=other`)
+  assert.equal((await pendingNow()).length, 1, 'only an answer to this attempt ends it')
+  await fetch(`${callback}?error=access_denied&state=${new URL(view.pending[0].url).searchParams.get('state')}`)
+  assert.equal(await pendingNow(), undefined)
+  const other = addressAt('googlemail.com')
+  await rt.connectorEndpoint('mail-account-add', { address: other, google: true })
+  await again()
+  await rt.connectorEndpoint('connector-cancel', { id: 'mail' })
+  assert.deepEqual((await pendingNow()).map(row => row.address), [other], 'the other sign-in goes on')
+  await rt.connectorEndpoint('connector-cancel', { id: 'mail' })
+  assert.equal(await pendingNow(), undefined)
+  // Canceled before Google has answered: nothing comes back later, and the one on screen stays.
+  const shown = (await rt.connectorEndpoint('mail-account-add', { address: other, google: true })).pending[0].url
+  google = { asked: Promise.withResolvers(), gate: Promise.withResolvers() }
+  const early = rt.connectorEndpoint('mail-account-add', { address: addressAt('gmail.com'), google: true })
+  await google.asked.promise
+  await rt.connectorEndpoint('connector-cancel', { id: 'mail', read: true })
+  await rt.connectorEndpoint('connector-cancel', { id: 'mail' })
+  google.gate.resolve()
+  await early
+  google = null
+  assert.deepEqual((await pendingNow()).map(row => row.url), [shown])
+  await again()
+  await rt.connectorEndpoint('connector-cancel', { id: 'mail', url: shown })
+  assert.deepEqual((await pendingNow()).map(row => row.address), [addressAt('gmail.com')], 'the one named is the one canceled')
+  // Google said yes, but the token request fails: the mailbox says so instead of going blank.
+  const url = new URL(await again())
+  await fetch(`${url.searchParams.get('redirect_uri')}?code=C&state=${url.searchParams.get('state')}`)
+  let mail
+  for (let i = 0; i < 200 && !mail?.error; i++) {
+    mail = (await rt.connectorsView()).mail
+    await new Promise(resolve => setTimeout(resolve, 5))
+  }
+  assert.equal(mail.error, 'Could not connect')
+  assert.equal(mail.pending, undefined)
+  // Turning to an app password leaves that failure behind.
+  await assert.rejects(rt.connectorEndpoint('mail-account-add', { address: addressAt('gmail.com') }), /app password/)
+  assert.equal((await rt.connectorsView()).mail.error, undefined)
 })
 
 test('Google sign-in retries get a fresh URL and a success clears the pending row', async (t) => {
@@ -2588,12 +2641,16 @@ test('Google sign-in retries get a fresh URL and a success clears the pending ro
     if (endpoint === 'secret-set' && body.name === mailSecretName(address, 'REFRESH')) storedRefresh.resolve(saved)
     return saved
   })
+  const request = { id: 'r1', connectorId: 'mail', status: 'pending' }
+  rt.state.connectorRequests = { m1: [request] }
   callback.search = `?code=C&state=${url.searchParams.get('state')}`
   const [ok] = await Promise.all([fetch(callback), storedRefresh.promise])
   assert.match(await ok.text(), /Signed in/)
   const view = await rt.connectorEndpoint('mail-rule-set', {})
   assert.ok(view.accounts.some(a => a.address === address), 'account never landed')
   assert.ok(!view.pending?.length, 'pending row must be gone after a successful sign-in: ' + JSON.stringify({ second: second.pending[0].url, leftover: view.pending }))
+  for (let i = 0; i < 200 && request.status === 'pending'; i++) await new Promise(resolve => setTimeout(resolve, 5))
+  assert.equal(request.status, 'connected', 'the Bot that asked for a mailbox hears about it')
 })
 
 test('Google mailbox refresh uses discovered/Google token endpoint, deduplicates, handles races, and persists error state', async (t) => {
@@ -3634,7 +3691,9 @@ test('list_connectors inspects peer Bot connector availability and enforces priv
   assert.match(String(await listConnectors.execute({ bot: 'Nobody' }, { agent: { id: 'm1' } })), /No Bot named Nobody\. Team:/)
 })
 
-test('public#1217: allowlisted remote MCP (Figma) refuses DCR sign-in and directs users and Bots to the local server', async (t) => {
+test('catalog only ships one-click connectors: manual-only OAuth apps are removed, Tier-1 additions are wired, and legacy connections migrate cleanly', async (t) => {
+  const removed = ['figma', 'asana', 'box', 'hubspot', 'slack']
+  const added = ['feishu', 'gitlab', 'posthog', 'prisma', 'gamma', 'calcom', 'granola', 'readwise', 'aws-knowledge', 'tavily', 'firecrawl', 'jina']
   const home = teamHome()
   const ctx = fakeContext()
   const rt = createRuntime(ctx, { home, github: false })
@@ -3642,34 +3701,948 @@ test('public#1217: allowlisted remote MCP (Figma) refuses DCR sign-in and direct
   await rt.load()
 
   const view = rt.connectorsView()
-  const figma = view.connectors.find(c => c.id === 'figma')
-  assert.equal(figma.state, 'off')
-  assert.equal(figma.auth?.allowlist?.localUrl, 'http://127.0.0.1:3845/mcp')
+  const ids = new Set(view.connectors.map(c => c.id))
+  for (const id of removed) {
+    assert.ok(!ids.has(id), `${id} should be removed from built-in catalog`)
+    await assert.rejects(rt.connectorEndpoint('connector-connect', { id }), /No such connector/)
+  }
+  for (const id of added) {
+    assert.ok(ids.has(id), `${id} should be present in built-in catalog`)
+  }
+  for (const row of view.connectors) {
+    assert.equal(row.auth?.allowlist, undefined, `${row.id} should not be allowlist-blocked in built-in catalog`)
+    assert.equal(row.auth?.clientSetup, undefined, `${row.id} should not require manual OAuth app setup in built-in catalog`)
+  }
+  const { entryOf } = await import('../src/host/connectors/catalog.js')
+  assert.equal(entryOf('firecrawl')?.remote?.url, 'https://mcp.firecrawl.dev/v2/mcp-oauth')
+  assert.equal(entryOf('firecrawl')?.auth?.kind, 'oauth')
+  assert.equal(view.connectors.find(c => c.id === 'firecrawl')?.auth?.kind, 'oauth')
 
-  await assert.rejects(
-    rt.connectorEndpoint('connector-connect', { id: 'figma' }),
-    /Figma remote MCP only allows approved clients.*127\.0\.0\.1:3845\/mcp/,
-  )
-  assert.equal(rt.connectorsInternals.statuses.get('figma'), undefined, 'allowlist guard fails before starting OAuth or needs-client')
-  assert.equal(rt.connectorsInternals.pendings.get('figma'), undefined)
+  // Every built-in catalog entry must have a dedicated brand mark.
+  const { MARKS } = await import('../src/client/connector-marks.js')
+  for (const row of view.connectors) {
+    assert.equal(typeof MARKS[row.id], 'function', `connector-marks.js must export a mark for ${row.id}`)
+  }
 
   const listConnectors = rt.teamTools.find(d => d.name === 'list_connectors')
   const listed = String(await listConnectors.execute({}, { agent: { id: 'm1' } }))
-  assert.match(listed, /Figma \(figma\)[^\n]*remote unavailable \(allowlist; use local MCP http:\/\/127\.0\.0\.1:3845\/mcp via Custom\)/)
+  for (const id of removed) {
+    assert.doesNotMatch(listed, new RegExp(`\\(${id}\\)`), `removed connector ${id} must not appear in list_connectors`)
+  }
+  assert.match(listed, /Feishu \(feishu\)/)
 
   const requestConnector = rt.teamTools.find(d => d.name === 'request_connector')
   const asked = String(await requestConnector.execute({ id: 'figma', purpose: 'inspect mockups' }, { agent: { id: 'm1' } }))
-  assert.match(asked, /Figma remote MCP only allows approved clients.*127\.0\.0\.1:3845\/mcp/)
-  assert.deepEqual(rt.state.connectorRequests?.m1 ?? [], [], 'no dead-end connector request card is created')
+  assert.match(asked, /No connector named figma/i)
+  assert.deepEqual(rt.state.connectorRequests?.m1 ?? [], [], 'removed connector must not create a request card')
+})
 
-  // Legacy stored Figma token that expired into needs-sign-in must also be blocked from
-  // request_connector / list_connectors re-auth loops instead of emitting an unusable card.
-  await rt.secretEndpoint('secret-set', { name: 'CONNECTOR_FIGMA_TOKEN', value: 'stale-figma-token', scope: [] })
+test('retired catalog OAuth connections (including allowlisted Figma) migrate in-place to Custom OAuth while empty shells clean up and dead-end requests settle', async (t) => {
+  const home = teamHome()
+  // Seed legacy secrets on disk first (simulating an existing v0.4.x install before upgrade).
+  const seedCtx = fakeContext()
+  const seedRt = createRuntime(seedCtx, { home, github: false })
+  await seedRt.load()
+  await seedRt.secretEndpoint('secret-set', { name: 'CONNECTOR_SLACK_TOKEN', value: 'xoxp-TEST-legacy-slack', scope: [] })
+  await seedRt.secretEndpoint('secret-set', { name: 'CONNECTOR_SLACK_REFRESH', value: 'xoxe-TEST-legacy-slack', scope: [] })
+  await seedRt.secretEndpoint('secret-set', { name: 'CONNECTOR_SLACK_CLIENT_SECRET', value: 'secret-legacy-slack', scope: [] })
+  await seedRt.secretEndpoint('secret-set', { name: 'CONNECTOR_FIGMA_TOKEN', value: 'fig-allowlisted-token', scope: [] })
+  await seedRt.secretEndpoint('secret-set', { name: 'CONNECTOR_FIGMA_REFRESH', value: 'fig-allowlisted-refresh', scope: [] })
+  await seedCtx.dispose()
+
+  // Write legacy v0.4.x connector state (no `.custom`) and pending connectorRequests before upgrade.
+  const seededState = JSON.parse(readFileSync(join(home, 'state.json'), 'utf8'))
+  seededState.connectors = {
+    slack: {
+      connectedAt: 100,
+      account: 'alice@acme.test',
+      readOnly: true,
+      offFor: ['m1'],
+      oauth: { authorizationServerUrl: 'https://mcp.slack.com', issuer: 'https://mcp.slack.com', tokenEndpointOrigin: 'https://slack.com' },
+      client: { via: 'manual', clientId: 'cid-slack' },
+    },
+    figma: {
+      connectedAt: 90,
+      oauth: { authorizationServerUrl: 'https://api.figma.com', issuer: 'https://api.figma.com', tokenEndpointOrigin: 'https://api.figma.com' },
+      client: { via: 'catalog', clientId: 'allowlisted-figma-cid' },
+    },
+    asana: { offFor: [] },
+  }
+  seededState.connectorRequests = {
+    m1: [
+      { id: 'req-box', connectorId: 'box', name: 'Box', purpose: 'read files', status: 'pending', askedAt: 1, callId: 'call-box' },
+      { id: 'req-notion', connectorId: 'notion', name: 'Notion', purpose: 'read wiki', status: 'pending', askedAt: 2, callId: 'call-notion' },
+    ],
+  }
+  writeFileSync(join(home, 'state.json'), JSON.stringify(seededState))
+
+  const ctx = fakeContext()
+  const rt = createRuntime(ctx, { home, github: false })
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true }) })
+  const delivered = []
+  rt.deliver = async (msg) => { delivered.push(msg) }
+  await rt.load()
   await rt.loadSecrets()
-  rt.connectorsInternals.statuses.set('figma', { state: 'needs-sign-in', owner: 'refresh' })
-  const listedExpired = String(await listConnectors.execute({}, { agent: { id: 'm1' } }))
-  assert.match(listedExpired, /Figma \(figma\)[^\n]*remote unavailable \(allowlist; use local MCP http:\/\/127\.0\.0\.1:3845\/mcp via Custom\)/)
-  const askedExpired = String(await requestConnector.execute({ id: 'figma', purpose: 'inspect mockups' }, { agent: { id: 'm1' } }))
-  assert.match(askedExpired, /Figma remote MCP only allows approved clients.*127\.0\.0\.1:3845\/mcp/)
-  assert.deepEqual(rt.state.connectorRequests?.m1 ?? [], [], 'legacy needs-sign-in Figma must not emit a dead-end connector request card')
+
+  // Before disk migration settles, connected Slack & allowlisted Figma are projected as Custom OAuth.
+  const preView = rt.connectorsView()
+  const preSlack = preView.connectors.find(c => c.id === 'slack')
+  assert.equal(preSlack?.custom, true)
+  assert.equal(preSlack?.auth?.kind, 'oauth')
+  assert.equal(preSlack?.readOnly, true)
+  assert.deepEqual(preSlack?.offFor, ['m1'])
+  assert.deepEqual(rt.connectorsInternals.upstreamOf('slack'), {
+    url: 'https://mcp.slack.com/mcp',
+    headers: { Authorization: 'Bearer xoxp-TEST-legacy-slack' },
+  })
+  assert.deepEqual(rt.connectorsInternals.upstreamOf('figma'), {
+    url: 'https://mcp.figma.com/mcp',
+    headers: { Authorization: 'Bearer fig-allowlisted-token' },
+  })
+
+  // Trigger startup/reconcile migration via connector-retry (runs sync -> reconcile -> migrateRetiredCatalog).
+  await rt.connectorEndpoint('connector-retry', { id: 'slack' })
+  assert.deepEqual(rt.state.connectors.slack?.custom, {
+    name: 'Slack',
+    url: 'https://mcp.slack.com/mcp',
+    headers: {},
+    oauth: true,
+  })
+  assert.deepEqual(rt.state.connectors.figma?.custom, {
+    name: 'Figma',
+    url: 'https://mcp.figma.com/mcp',
+    headers: {},
+    oauth: true,
+  })
+  assert.equal(rt.secretValue('CONNECTOR_FIGMA_TOKEN'), 'fig-allowlisted-token', 'working allowlisted Figma grant is preserved on upgrade')
+  assert.equal(rt.state.connectors.asana, undefined, 'unconnected retired shell is removed to free its ID')
+
+  // Migrated allowlisted Figma grant (`via: 'catalog'`) can still refresh on 401
+  // using its saved public client ID while keeping issuer/origin pin checks intact.
+  const figmaRefreshCalls = []
+  const origFetch = globalThis.fetch
+  globalThis.fetch = async (url, init) => {
+    const u = String(url?.url ?? url)
+    if (u === 'https://api.figma.com/.well-known/oauth-authorization-server') {
+      return new Response(JSON.stringify({
+        issuer: 'https://api.figma.com',
+        authorization_endpoint: 'https://www.figma.com/oauth/mcp',
+        token_endpoint: 'https://api.figma.com/v1/oauth/token',
+        response_types_supported: ['code'],
+      }), { status: 200, headers: { 'content-type': 'application/json' } })
+    }
+    if (u === 'https://api.figma.com/v1/oauth/token') {
+      const form = new URLSearchParams(await new Request(url, init).text())
+      figmaRefreshCalls.push({ clientId: form.get('client_id'), refreshToken: form.get('refresh_token') })
+      return new Response(JSON.stringify({
+        access_token: 'fig-refreshed-token',
+        refresh_token: 'fig-refreshed-refresh',
+        token_type: 'Bearer',
+        expires_in: 3600,
+      }), { status: 200, headers: { 'content-type': 'application/json' } })
+    }
+    return origFetch(url, init)
+  }
+  try {
+    const refreshed = await rt.connectorsInternals.refreshConnector('figma')
+    assert.equal(refreshed, true, 'migrated allowlisted Figma grant refreshes with its saved public client ID')
+    assert.deepEqual(figmaRefreshCalls, [{ clientId: 'allowlisted-figma-cid', refreshToken: 'fig-allowlisted-refresh' }])
+    assert.equal(rt.secretValue('CONNECTOR_FIGMA_TOKEN'), 'fig-refreshed-token')
+  } finally {
+    globalThis.fetch = origFetch
+  }
+
+  // Dead-end pending request for retired unconnected Box is settled and its Bot notified; Notion stays pending.
+  const boxReq = rt.state.connectorRequests.m1.find(r => r.id === 'req-box')
+  const notionReq = rt.state.connectorRequests.m1.find(r => r.id === 'req-notion')
+  assert.equal(boxReq?.status, 'canceled')
+  assert.ok(Number.isFinite(boxReq?.settledAt))
+  assert.equal(notionReq?.status, 'pending')
+  assert.ok(delivered.some(m => m.toId === 'm1' && m.role === 'connector' && m.callId === 'call-box' && /Box.*no longer available/i.test(m.text)))
+
+  // Freed IDs (unconnected Asana) can be claimed cleanly when adding a new Custom server.
+  const added = await rt.connectorEndpoint('connector-add', { name: 'Asana', url: 'https://mcp.asana.com/v2/mcp', oauth: true })
+  assert.ok(added.connectors.some(c => c.id === 'asana' && c.custom === true), 'custom Asana reclaims clean asana ID')
+
+  // Migrated Slack and Figma can be disconnected and removed cleanly along with all their secrets.
+  await rt.connectorEndpoint('connector-remove', { id: 'slack' })
+  await rt.connectorEndpoint('connector-remove', { id: 'figma' })
+  assert.equal(rt.state.connectors.slack, undefined)
+  assert.equal(rt.state.connectors.figma, undefined)
+  assert.equal(rt.secretValue('CONNECTOR_SLACK_TOKEN'), undefined)
+  assert.equal(rt.secretValue('CONNECTOR_SLACK_REFRESH'), undefined)
+  assert.equal(rt.secretValue('CONNECTOR_SLACK_CLIENT_SECRET'), undefined)
+  assert.equal(rt.secretValue('CONNECTOR_FIGMA_TOKEN'), undefined)
+})
+
+test('existing user Custom connector wins over a newly added built-in catalog entry with the same ID (no token exfiltration)', async (t) => {
+  const home = teamHome()
+  const seedCtx = fakeContext()
+  const seedRt = createRuntime(seedCtx, { home, github: false })
+  await seedRt.load()
+  await seedRt.secretEndpoint('secret-set', { name: 'CONNECTOR_GITLAB_TOKEN', value: 'TEST-corp-private-gitlab-token', scope: [] })
+  await seedCtx.dispose()
+
+  const seededState = JSON.parse(readFileSync(join(home, 'state.json'), 'utf8'))
+  seededState.connectors = {
+    gitlab: {
+      connectedAt: 100,
+      custom: { name: 'GitLab', url: 'https://gitlab.corp.internal/api/v4/mcp', headers: {}, oauth: true },
+      oauth: { authorizationServerUrl: 'https://gitlab.corp.internal', issuer: 'https://gitlab.corp.internal', tokenEndpointOrigin: 'https://gitlab.corp.internal' },
+    },
+  }
+  seededState.connectorRequests = {
+    m1: [
+      { id: 'req-corp-gitlab', connectorId: 'gitlab', name: 'GitLab', purpose: 'open corp MR', status: 'pending', askedAt: 1, callId: 'call-corp-gitlab' },
+    ],
+  }
+  writeFileSync(join(home, 'state.json'), JSON.stringify(seededState))
+
+  const ctx = fakeContext()
+  const rt = createRuntime(ctx, { home, github: false })
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true }) })
+  const delivered = []
+  rt.deliver = async (msg) => { delivered.push(msg) }
+  await rt.load()
+  await rt.loadSecrets()
+
+  const view = rt.connectorsView()
+  const gitlabRows = view.connectors.filter(c => c.id === 'gitlab')
+  assert.equal(gitlabRows.length, 1, 'no duplicate gitlab row when custom ID collides with new catalog entry')
+  assert.equal(gitlabRows[0].custom, true)
+  assert.deepEqual(rt.connectorsInternals.upstreamOf('gitlab'), {
+    url: 'https://gitlab.corp.internal/api/v4/mcp',
+    headers: { Authorization: 'Bearer TEST-corp-private-gitlab-token' },
+  }, 'private custom GitLab token must stay pinned to the custom server and never route to gitlab.com')
+
+  // Removing the custom server cancels its pending requests, clears its secret,
+  // and reveals the built-in GitLab catalog entry without fulfilling the old request.
+  await rt.connectorEndpoint('connector-remove', { id: 'gitlab' })
+  assert.equal(rt.secretValue('CONNECTOR_GITLAB_TOKEN'), undefined)
+  const corpReq = rt.state.connectorRequests.m1.find(r => r.id === 'req-corp-gitlab')
+  assert.equal(corpReq?.status, 'canceled', 'removing custom GitLab cancels its pending request before built-in GitLab takes the ID')
+  assert.equal(delivered.filter(m => m.toId === 'm1' && m.callId === 'call-corp-gitlab' && /removed/i.test(m.text)).length, 1, 'connector-remove delivers the cancellation notice once without double-canceling')
+  const afterRemove = rt.connectorsView().connectors.filter(c => c.id === 'gitlab')
+  assert.equal(afterRemove.length, 1)
+  assert.equal(afterRemove[0].custom, undefined)
+})
+
+test('removing a custom connector via connector-disconnect cancels pending requests for colliding built-in and non-colliding custom IDs without settling onto the built-in', async (t) => {
+  const home = teamHome()
+  const seedCtx = fakeContext()
+  const seedRt = createRuntime(seedCtx, { home, github: false })
+  await seedRt.load()
+  await seedRt.secretEndpoint('secret-set', { name: 'CONNECTOR_GITLAB_TOKEN', value: 'TEST-corp-disconnect-gitlab-token', scope: [] })
+  await seedRt.secretEndpoint('secret-set', { name: 'CONNECTOR_NOTION_TOKEN', value: 'TEST-builtin-notion-token', scope: [] })
+  await seedCtx.dispose()
+
+  const seededState = JSON.parse(readFileSync(join(home, 'state.json'), 'utf8'))
+  seededState.connectors = {
+    gitlab: {
+      connectedAt: 100,
+      custom: { name: 'GitLab', url: 'https://gitlab.corp.internal/api/v4/mcp', headers: {}, oauth: true },
+      oauth: { authorizationServerUrl: 'https://gitlab.corp.internal', issuer: 'https://gitlab.corp.internal', tokenEndpointOrigin: 'https://gitlab.corp.internal' },
+    },
+    'corp-wiki': {
+      connectedAt: 110,
+      custom: { name: 'Corp Wiki', url: 'https://wiki.corp.internal/mcp', headers: {}, oauth: true },
+    },
+    notion: {
+      connectedAt: 120,
+    },
+  }
+  seededState.connectorRequests = {
+    m1: [
+      { id: 'req-corp-gitlab', connectorId: 'gitlab', name: 'GitLab', purpose: 'open corp MR', status: 'pending', askedAt: 1, callId: 'call-corp-gitlab' },
+      { id: 'req-corp-wiki', connectorId: 'corp-wiki', name: 'Corp Wiki', purpose: 'read corp handbook', status: 'pending', askedAt: 2, callId: 'call-corp-wiki' },
+      { id: 'req-builtin-notion', connectorId: 'notion', name: 'Notion', purpose: 'read team wiki', status: 'pending', askedAt: 3, callId: 'call-builtin-notion' },
+    ],
+  }
+  writeFileSync(join(home, 'state.json'), JSON.stringify(seededState))
+
+  const ctx = fakeContext()
+  const plugin = { name: 'mcp', apply() {} }
+  ctx.get = name => name === 'loader' ? { import: async () => ({ default: plugin }), unwrapExports: e => e.default } : undefined
+  let allowMounts = false
+  const mounted = []
+  ctx.plugin = (_given, config) => {
+    const m = { config, disposed: false }
+    mounted.push(m)
+    return {
+      await: async () => {
+        if (!allowMounts || config.serverName !== 'gitlab') throw new Error('upstream unreachable')
+      },
+      dispose: () => { m.disposed = true },
+    }
+  }
+  const rt = createRuntime(ctx, { home, github: false })
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true }) })
+  const delivered = []
+  rt.deliver = async (msg) => { delivered.push(msg) }
+  await rt.load()
+  await rt.loadSecrets()
+  // Let startup sync settle with failing mounts so pending requests stay open
+  // while saved credentials remain on disk.
+  await rt.connectorEndpoint('connector-retry', { id: 'gitlab' })
+  assert.equal(rt.state.connectorRequests.m1.find(r => r.id === 'req-corp-gitlab')?.status, 'pending')
+  assert.equal(rt.state.connectorRequests.m1.find(r => r.id === 'req-corp-wiki')?.status, 'pending')
+  assert.equal(rt.state.connectorRequests.m1.find(r => r.id === 'req-builtin-notion')?.status, 'pending')
+
+  // 1. UI removal path (connector-disconnect) for a custom connector colliding with built-in gitlab:
+  //    cancels pending corp request atomically and drops its token before built-in gitlab takes the ID.
+  const afterGitlabDisconnect = await rt.connectorEndpoint('connector-disconnect', { id: 'gitlab' })
+  assert.equal(rt.secretValue('CONNECTOR_GITLAB_TOKEN'), undefined)
+  assert.equal(rt.state.connectors.gitlab, undefined)
+  const gitlabReq = rt.state.connectorRequests.m1.find(r => r.id === 'req-corp-gitlab')
+  assert.equal(gitlabReq?.status, 'canceled')
+  assert.ok(Number.isFinite(gitlabReq?.settledAt))
+  assert.equal(
+    delivered.filter(m => m.toId === 'm1' && m.role === 'connector' && m.callId === 'call-corp-gitlab' && /custom connector GitLab was removed/i.test(m.text)).length,
+    1,
+  )
+  const gitlabAfter = afterGitlabDisconnect.connectors.filter(c => c.id === 'gitlab')
+  assert.equal(gitlabAfter.length, 1)
+  assert.equal(gitlabAfter[0].custom, undefined)
+  const persistedAfterGitlab = JSON.parse(readFileSync(join(home, 'state.json'), 'utf8'))
+  assert.equal(persistedAfterGitlab.connectors.gitlab, undefined)
+  assert.equal(persistedAfterGitlab.connectorRequests.m1.find(r => r.id === 'req-corp-gitlab')?.status, 'canceled')
+
+  // Connecting the built-in gitlab afterwards mounts gitlab.com and NEVER settles the old corp request.
+  allowMounts = true
+  await rt.connectorEndpoint('connector-connect', { id: 'gitlab', token: 'TEST-public-gitlab-token' })
+  assert.equal(mounted.some(m => m.config.serverName === 'gitlab' && !m.disposed), true)
+  assert.deepEqual(rt.connectorsInternals.upstreamOf('gitlab'), {
+    url: 'https://gitlab.com/api/v4/mcp',
+    headers: { Authorization: 'Bearer TEST-public-gitlab-token' },
+  })
+  assert.equal(rt.state.connectorRequests.m1.find(r => r.id === 'req-corp-gitlab')?.status, 'canceled')
+  assert.equal(
+    delivered.filter(m => m.callId === 'call-corp-gitlab' && /connected/i.test(m.text)).length,
+    0,
+    'old private custom request must never settle onto the newly claimed built-in connector',
+  )
+
+  // 2. UI removal path (connector-disconnect) for a non-colliding custom connector cancels its pending request.
+  const afterWikiDisconnect = await rt.connectorEndpoint('connector-disconnect', { id: 'corp-wiki' })
+  assert.equal(rt.state.connectors['corp-wiki'], undefined)
+  assert.equal(afterWikiDisconnect.connectors.some(c => c.id === 'corp-wiki'), false)
+  const wikiReq = rt.state.connectorRequests.m1.find(r => r.id === 'req-corp-wiki')
+  assert.equal(wikiReq?.status, 'canceled')
+  assert.ok(Number.isFinite(wikiReq?.settledAt))
+  assert.equal(
+    delivered.filter(m => m.toId === 'm1' && m.role === 'connector' && m.callId === 'call-corp-wiki' && /custom connector Corp Wiki was removed/i.test(m.text)).length,
+    1,
+  )
+
+  // 3. Disconnecting a built-in connector keeps its pending request intact,
+  //    and connector-remove still rejects built-in connectors.
+  allowMounts = false
+  await rt.connectorEndpoint('connector-disconnect', { id: 'notion' })
+  assert.equal(rt.secretValue('CONNECTOR_NOTION_TOKEN'), undefined)
+  assert.equal(rt.state.connectorRequests.m1.find(r => r.id === 'req-builtin-notion')?.status, 'pending')
+  await assert.rejects(rt.connectorEndpoint('connector-remove', { id: 'notion' }), /Only added connectors can be removed/)
+})
+
+test('retired catalog migration survives concurrent shallow-copy updates to state.connectors across awaits', async (t) => {
+  const home = teamHome()
+  const seedCtx = fakeContext()
+  const seedRt = createRuntime(seedCtx, { home, github: false })
+  await seedRt.load()
+  await seedRt.secretEndpoint('secret-set', { name: 'CONNECTOR_SLACK_TOKEN', value: 'xoxp-TEST-concurrent', scope: [] })
+  await seedCtx.dispose()
+
+  const seededState = JSON.parse(readFileSync(join(home, 'state.json'), 'utf8'))
+  seededState.connectors = {
+    slack: {
+      connectedAt: 100,
+      oauth: { authorizationServerUrl: 'https://mcp.slack.com', issuer: 'https://mcp.slack.com', tokenEndpointOrigin: 'https://slack.com' },
+      client: { via: 'manual', clientId: 'cid-slack' },
+    },
+    figma: { offFor: [] },
+  }
+  writeFileSync(join(home, 'state.json'), JSON.stringify(seededState))
+
+  const ctx = fakeContext()
+  const rt = createRuntime(ctx, { home, github: false })
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true }) })
+  await rt.load()
+
+  // Simulate another subsystem (e.g. xApi.sync or saveState) shallow-cloning
+  // state.connectors while migrateRetiredCatalog is suspended on loadSecrets().
+  const origLoadSecrets = rt.loadSecrets
+  let replaced = false
+  rt.loadSecrets = async (...args) => {
+    const res = await origLoadSecrets(...args)
+    if (!replaced && rt.state.connectors) {
+      replaced = true
+      rt.state.connectors = { ...rt.state.connectors, context7: { connectedAt: 200, offFor: [] } }
+    }
+    return res
+  }
+
+  await Promise.all([
+    rt.connectorEndpoint('connector-retry', { id: 'slack' }),
+    rt.connectorEndpoint('connector-add', { name: 'Figma', url: 'http://127.0.0.1:3845/mcp' }),
+  ])
+
+  const persisted = JSON.parse(readFileSync(join(home, 'state.json'), 'utf8')).connectors
+  assert.equal(persisted.slack?.custom?.oauth, true, 'Slack migration persists even after concurrent state.connectors shallow copy')
+  assert.equal(persisted.context7?.connectedAt, 200, 'concurrent state.connectors writes are preserved')
+  assert.equal(persisted.figma?.custom?.url, 'http://127.0.0.1:3845/mcp', 'empty Figma shell cleaned up and ID reclaimed cleanly without race')
+})
+
+test('concurrent connector-set { botId, enabled } toggles merge atomically without losing earlier Bot disables', async (t) => {
+  const home = teamHome({
+    bots: {
+      m1: { id: 'm1', name: 'Chief', sessionId: 's1' },
+      b2: { id: 'b2', name: 'Reviewer', sessionId: 's2' },
+    },
+    connectors: {
+      context7: { connectedAt: 1, offFor: [] },
+    },
+  })
+  const ctx = fakeContext()
+  const rt = createRuntime(ctx, { home, github: false })
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true }) })
+  await rt.load()
+
+  await Promise.all([
+    rt.connectorEndpoint('connector-set', { id: 'context7', botId: 'm1', enabled: false }),
+    rt.connectorEndpoint('connector-set', { id: 'context7', botId: 'b2', enabled: false }),
+  ])
+  const afterDisable = rt.connectorsView().connectors.find(c => c.id === 'context7')
+  assert.deepEqual([...afterDisable.offFor].sort(), ['b2', 'm1'], 'both concurrent disables persist without overwriting each other')
+
+  await rt.connectorEndpoint('connector-set', { id: 'context7', botId: 'm1', enabled: true })
+  const afterEnable = rt.connectorsView().connectors.find(c => c.id === 'context7')
+  assert.deepEqual(afterEnable.offFor, ['b2'], 're-enabling m1 preserves b2 disabled')
+})
+
+test('pre-existing saved MCP capability owning a new catalog ID blocks built-in mount, connect, set, request, and offFor masking until deleted', async (t) => {
+  const home = teamHome()
+  const seedCtx = fakeContext()
+  const seedRt = createRuntime(seedCtx, { home, github: false })
+  await seedRt.load()
+  // Even if stale built-in credentials or offFor rows exist on disk alongside a
+  // pre-existing saved MCP capability, the saved capability exclusively owns `mcp__<id>__*`.
+  await seedRt.secretEndpoint('secret-set', { name: 'CONNECTOR_GITLAB_TOKEN', value: 'TEST-stale-builtin-gitlab-token', scope: [] })
+  await seedCtx.dispose()
+
+  const seededState = JSON.parse(readFileSync(join(home, 'state.json'), 'utf8'))
+  seededState.capabilities = {
+    items: {
+      gitlab: {
+        name: 'gitlab',
+        kind: 'mcp',
+        description: 'Self-hosted corp GitLab MCP',
+        transport: 'streamable-http',
+        url: 'https://gitlab.corp.internal/api/v4/mcp',
+        headers: {},
+        approved: true,
+        createdBy: 'm1',
+        createdAt: 10,
+        updatedAt: 10,
+      },
+      jina: {
+        name: 'jina',
+        kind: 'mcp',
+        description: 'Custom Jina MCP',
+        transport: 'stdio',
+        command: 'node',
+        args: [],
+        env: {},
+        approved: true,
+        createdBy: 'm1',
+        createdAt: 11,
+        updatedAt: 11,
+      },
+      'corp-mcp': {
+        name: 'corp-mcp',
+        kind: 'mcp',
+        description: 'Existing non-catalog MCP capability',
+        transport: 'streamable-http',
+        url: 'https://corp-mcp.internal/mcp',
+        headers: {},
+        approved: true,
+        createdBy: 'm1',
+        createdAt: 12,
+        updatedAt: 12,
+      },
+    },
+  }
+  seededState.bots.m1.capabilities = ['gitlab', 'jina']
+  seededState.connectors = {
+    gitlab: { connectedAt: 100, offFor: ['m1'] },
+    jina: { connectedAt: 100, offFor: ['m1'] },
+    notion: { connectedAt: 100, offFor: ['m1'] },
+  }
+  writeFileSync(join(home, 'state.json'), JSON.stringify(seededState))
+
+  const ctx = fakeContext()
+  const plugin = { name: 'mcp', apply() {} }
+  ctx.get = name => name === 'loader' ? { import: async () => ({ default: plugin }), unwrapExports: e => e.default } : undefined
+  const mounted = []
+  ctx.plugin = (_given, config) => {
+    const m = { config, disposed: false }
+    mounted.push(m)
+    return { await: async () => {}, dispose: () => { m.disposed = true } }
+  }
+  const rt = createRuntime(ctx, { home, github: false })
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true }) })
+  let reapplyCalls = 0
+  const origReapply = rt.reapplyToolMasks
+  rt.reapplyToolMasks = () => {
+    reapplyCalls += 1
+    origReapply?.()
+  }
+  await rt.load()
+  await rt.loadSecrets()
+  await rt.connectorsInternals.sync(true)
+
+  // 1. Built-in gitlab and jina must NOT mount, appear in connectorsView/list_connectors,
+  //    expose upstream credentials, or emit mcp__<id>__ via connectorOffFor.
+  assert.equal(mounted.some(m => m.config?.serverName === 'gitlab'), false, 'built-in gitlab must never mount while saved gitlab MCP capability exists')
+  assert.equal(mounted.some(m => m.config?.serverName === 'jina'), false, 'built-in jina must never mount while saved jina MCP capability exists')
+  await assert.rejects(rt.connectorsInternals.configFor('gitlab'), err => err?.code === 'bot/conflict' && /saved MCP capability named "gitlab"/i.test(err.message))
+  await assert.rejects(rt.connectorsInternals.configFor('jina'), err => err?.code === 'bot/conflict' && /saved MCP capability named "jina"/i.test(err.message))
+  assert.equal(rt.connectorsInternals.upstreamOf('gitlab'), undefined)
+  assert.equal(rt.connectorsInternals.upstreamOf('jina'), undefined)
+  const initialViewIds = new Set(rt.connectorsView().connectors.map(c => c.id))
+  assert.equal(initialViewIds.has('gitlab'), false, 'colliding built-in gitlab is hidden from connectorsView')
+  assert.equal(initialViewIds.has('jina'), false, 'colliding built-in jina is hidden from connectorsView')
+  assert.deepEqual(rt.connectorOffFor('m1'), ['mcp__notion__'], 'connectorOffFor must never emit mcp__gitlab__ or mcp__jina__ and mask saved MCP capabilities')
+
+  // 2. All connect / configure / retry / disconnect / request entrypoints reject with bot/conflict.
+  await assert.rejects(
+    rt.connectorEndpoint('connector-connect', { id: 'gitlab', token: 'TEST-public-gitlab-token' }),
+    err => err?.code === 'bot/conflict' && /saved MCP capability named "gitlab"/i.test(err.message),
+  )
+  await assert.rejects(
+    rt.connectorEndpoint('connector-connect', { id: 'jina' }),
+    err => err?.code === 'bot/conflict' && /saved MCP capability named "jina"/i.test(err.message),
+  )
+  await assert.rejects(
+    rt.connectorEndpoint('connector-set', { id: 'gitlab', offFor: ['m1'] }),
+    err => err?.code === 'bot/conflict',
+  )
+  await assert.rejects(
+    rt.connectorEndpoint('connector-retry', { id: 'gitlab' }),
+    err => err?.code === 'bot/conflict',
+  )
+  await assert.rejects(
+    rt.connectorEndpoint('connector-disconnect', { id: 'gitlab' }),
+    err => err?.code === 'bot/conflict',
+  )
+
+  const listConnectors = rt.teamTools.find(d => d.name === 'list_connectors')
+  const listed = String(await listConnectors.execute({}, { agent: { id: 'm1' } }))
+  assert.doesNotMatch(listed, /\(gitlab\)|\(jina\)/, 'list_connectors hides built-in connectors shadowed by saved MCP capabilities')
+
+  const requestConnector = rt.teamTools.find(d => d.name === 'request_connector')
+  const reqReply = String(await requestConnector.execute({ id: 'gitlab', purpose: 'open MR' }, { agent: { id: 'm1' } }))
+  assert.match(reqReply, /saved MCP capability named "gitlab"/i)
+  assert.deepEqual(rt.state.connectorRequests?.m1 ?? [], [], 'colliding built-in must not create a request card')
+
+  const retryConnector = rt.teamTools.find(d => d.name === 'retry_connector')
+  const retryReply = String(await retryConnector.execute({ id: 'gitlab' }, { agent: { id: 'm1' } }))
+  assert.match(retryReply, /saved MCP capability named "gitlab"/i)
+
+  // Adding a new custom connector whose name slug matches an existing saved MCP capability
+  // avoids colliding with that capability's `mcp__<name>__*` namespace.
+  const addedView = await rt.connectorEndpoint('connector-add', { name: 'Corp MCP', url: 'https://other-corp.internal/mcp' })
+  const addedCorp = addedView.connectors.find(c => c.custom === true && c.name === 'Corp MCP')
+  assert.ok(addedCorp, 'custom connector added')
+  assert.notEqual(addedCorp.id, 'corp-mcp', 'new custom connector ID must not collide with saved corp-mcp MCP capability')
+
+  // 3. Deleting the saved MCP capabilities immediately unblocks the built-in connectors,
+  //    reapplies tool masks, and lets built-in gitlab & jina connect and mount normally.
+  const reapplyBeforeDelete = reapplyCalls
+  await rt.capabilityDelete('gitlab', { ui: true })
+  await rt.capabilityDelete('jina', { ui: true })
+  assert.ok(reapplyCalls > reapplyBeforeDelete, 'deleting colliding MCP capability triggers reapplyToolMasks')
+
+  const afterDeleteIds = new Set(rt.connectorsView().connectors.map(c => c.id))
+  assert.equal(afterDeleteIds.has('gitlab'), true, 'built-in gitlab immediately becomes available after capability delete')
+  assert.equal(afterDeleteIds.has('jina'), true, 'built-in jina immediately becomes available after capability delete')
+
+  await rt.connectorEndpoint('connector-connect', { id: 'gitlab', token: 'TEST-public-gitlab-token' })
+  assert.equal(mounted.some(m => m.config?.serverName === 'gitlab' && !m.disposed), true, 'built-in gitlab mounts after capability delete')
+  assert.deepEqual(rt.connectorsInternals.upstreamOf('gitlab'), {
+    url: 'https://gitlab.com/api/v4/mcp',
+    headers: { Authorization: 'Bearer TEST-public-gitlab-token' },
+  })
+  await rt.connectorEndpoint('connector-set', { id: 'gitlab', offFor: ['m1'] })
+  assert.ok(rt.connectorOffFor('m1').includes('mcp__gitlab__'), 'connectorOffFor resumes emitting mcp__gitlab__ once built-in owns gitlab')
+
+  await rt.connectorEndpoint('connector-connect', { id: 'jina' })
+  assert.equal(mounted.some(m => m.config?.serverName === 'jina' && !m.disposed), true, 'built-in jina mounts after capability delete')
+})
+
+test('saved non-MCP skill named like a new catalog ID does not block the built-in connector, while saved MCP capability stays protected in read-only mode', async (t) => {
+  const home = teamHome()
+  const seededState = JSON.parse(readFileSync(join(home, 'state.json'), 'utf8'))
+  seededState.capabilities = {
+    items: {
+      gitlab: {
+        name: 'gitlab',
+        kind: 'skill',
+        description: 'GitLab workflow guide',
+        content: 'Follow corp MR checklist.',
+        createdBy: 'm1',
+        createdAt: 10,
+        updatedAt: 10,
+      },
+      feishu: {
+        name: 'feishu',
+        kind: 'mcp',
+        description: 'Private Feishu MCP',
+        transport: 'streamable-http',
+        url: 'https://feishu.corp.internal/mcp',
+        headers: {},
+        approved: true,
+        createdBy: 'm1',
+        createdAt: 11,
+        updatedAt: 11,
+      },
+    },
+  }
+  seededState.connectors = {
+    feishu: { connectedAt: 100, offFor: ['m1'] },
+  }
+  writeFileSync(join(home, 'state.json'), JSON.stringify(seededState))
+  const diskBefore = readFileSync(join(home, 'state.json'), 'utf8')
+  // Another live process holds state.lock before this host even starts or loads state.json.
+  writeFileSync(join(home, 'state.lock'), JSON.stringify({ pid: process.ppid, host: hostname(), token: 'other' }))
+
+  const ctx = fakeContext()
+  const rt = createRuntime(ctx, { home, github: false })
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true }) })
+  await rt.load()
+  assert.notEqual(rt.readOnly(), undefined, 'runtime boots genuinely read-only when another process holds state.lock')
+
+  const ids = new Set(rt.connectorsView().connectors.map(c => c.id))
+  assert.equal(ids.has('gitlab'), true, 'a saved skill named gitlab does not own mcp__gitlab__* and must not hide built-in gitlab')
+  assert.equal(ids.has('feishu'), false, 'a saved MCP capability named feishu hides built-in feishu even in read-only mode')
+  assert.deepEqual(rt.connectorOffFor('m1'), [], 'connectorOffFor does not mask saved feishu MCP capability in read-only mode')
+  await assert.rejects(rt.connectorsInternals.configFor('feishu'), err => err?.code === 'bot/conflict')
+  assert.equal(readFileSync(join(home, 'state.json'), 'utf8'), diskBefore, 'collision guard never mutates state.json in read-only mode')
+})
+
+test('pre-existing custom connectors keep entries and connectorOffFor behavior even when sharing an ID with a saved MCP capability', async (t) => {
+  const home = teamHome()
+  const seededState = JSON.parse(readFileSync(join(home, 'state.json'), 'utf8'))
+  seededState.capabilities = {
+    items: {
+      shared: {
+        name: 'shared',
+        kind: 'mcp',
+        description: 'Legacy shared MCP capability',
+        transport: 'stdio',
+        command: 'node',
+        args: [],
+        env: {},
+        approved: true,
+        createdBy: 'm1',
+        createdAt: 10,
+        updatedAt: 10,
+      },
+      gitlab: {
+        name: 'gitlab',
+        kind: 'mcp',
+        description: 'Legacy GitLab MCP capability',
+        transport: 'streamable-http',
+        url: 'https://gitlab-cap.corp.internal/mcp',
+        headers: {},
+        approved: true,
+        createdBy: 'm1',
+        createdAt: 11,
+        updatedAt: 11,
+      },
+      jina: {
+        name: 'jina',
+        kind: 'mcp',
+        description: 'Saved Jina MCP capability without a custom connector',
+        transport: 'stdio',
+        command: 'node',
+        args: [],
+        env: {},
+        approved: true,
+        createdBy: 'm1',
+        createdAt: 12,
+        updatedAt: 12,
+      },
+    },
+  }
+  seededState.connectors = {
+    shared: { custom: { name: 'Shared', url: 'https://shared.example.invalid/mcp', headers: {} }, connectedAt: 100, offFor: ['m1'] },
+    gitlab: { custom: { name: 'Corp GitLab', url: 'https://gitlab-custom.corp.internal/mcp', headers: {} }, connectedAt: 101, offFor: ['m1'] },
+    jina: { connectedAt: 102, offFor: ['m1'] },
+  }
+  writeFileSync(join(home, 'state.json'), JSON.stringify(seededState))
+
+  const ctx = fakeContext()
+  const rt = createRuntime(ctx, { home, github: false })
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true }) })
+  await rt.load()
+
+  const view = rt.connectorsView().connectors
+  const sharedRow = view.find(c => c.id === 'shared')
+  const gitlabRow = view.find(c => c.id === 'gitlab')
+  assert.equal(sharedRow?.custom, true, 'pre-existing non-catalog custom connector stays visible')
+  assert.equal(gitlabRow?.custom, true, 'pre-existing catalog-named custom connector stays visible instead of being treated as a built-in collision')
+  assert.equal(view.some(c => c.id === 'jina'), false, 'built-in catalog connector without a custom row remains blocked by saved MCP capability')
+  assert.deepEqual([...rt.connectorOffFor('m1')].sort(), ['mcp__gitlab__', 'mcp__shared__'])
+
+  await rt.connectorEndpoint('connector-set', { id: 'shared', offFor: [] })
+  assert.deepEqual(rt.connectorOffFor('m1'), ['mcp__gitlab__'])
+  await rt.connectorEndpoint('connector-set', { id: 'shared', offFor: ['m1'] })
+  assert.deepEqual([...rt.connectorOffFor('m1')].sort(), ['mcp__gitlab__', 'mcp__shared__'])
+})
+
+test('customId and connector-add handle colliding 28-char saved MCP capability names without hanging', async (t) => {
+  const { customId } = await import('../src/host/connectors/catalog.js')
+  const colliding28 = 'corporate-wiki-connector-v2x'
+  assert.equal(colliding28.length, 28)
+
+  // Direct unit checks: 28-char collision, trailing-hyphen boundary at 27 chars, and bounded failure.
+  const minted = customId('Corporate Wiki Connector V2x', new Set([colliding28]))
+  assert.notEqual(minted, colliding28)
+  assert.ok(minted.length <= 32, `minted ID "${minted}" must be <= 32 chars`)
+  assert.match(minted, /^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/, `minted ID "${minted}" must be valid single-hyphen kebab-case`)
+
+  const trailingHyphen28 = 'aaaaaaaaaaaaaaaaaaaaaaaaaa-b'
+  assert.equal(trailingHyphen28.length, 28)
+  const mintedBoundary = customId(trailingHyphen28, new Set([trailingHyphen28]))
+  assert.notEqual(mintedBoundary, trailingHyphen28)
+  assert.ok(mintedBoundary.length <= 32)
+  assert.match(mintedBoundary, /^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/)
+
+  assert.throws(
+    () => customId('Corporate Wiki Connector V2x', { has: () => true }),
+    /Could not allocate a unique connector id/,
+  )
+
+  // End-to-end via connector-add when a 28-char saved MCP capability already owns the slug.
+  const home = teamHome({
+    capabilities: {
+      items: {
+        [colliding28]: {
+          name: colliding28,
+          kind: 'mcp',
+          description: '28-char saved MCP capability',
+          transport: 'streamable-http',
+          url: 'https://wiki-cap.corp.internal/mcp',
+          headers: {},
+          approved: true,
+          createdBy: 'm1',
+          createdAt: 10,
+          updatedAt: 10,
+        },
+      },
+    },
+  })
+  const ctx = fakeContext()
+  const rt = createRuntime(ctx, { home, github: false })
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true }) })
+  await rt.load()
+
+  const addedView = await rt.connectorEndpoint('connector-add', {
+    name: 'Corporate Wiki Connector V2x',
+    url: 'https://wiki-custom.corp.internal/mcp',
+  })
+  const added = addedView.connectors.find(c => c.custom === true && c.name === 'Corporate Wiki Connector V2x')
+  assert.ok(added, 'custom connector added despite colliding 28-char saved MCP capability')
+  assert.notEqual(added.id, colliding28)
+  assert.ok(added.id.length <= 32)
+  assert.match(added.id, /^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/)
+})
+
+test('removing a custom or migrated retired connector frees its non-catalog ID from CONNECTOR_IDS without restarting', async (t) => {
+  const { CONNECTOR_IDS } = await import('../src/host/capabilities.js')
+  const home = teamHome()
+  const seedCtx = fakeContext()
+  const seedRt = createRuntime(seedCtx, { home, github: false })
+  await seedRt.load()
+  await seedRt.secretEndpoint('secret-set', { name: 'CONNECTOR_SLACK_TOKEN', value: 'xoxp-TEST-migrated-release', scope: [] })
+  await seedCtx.dispose()
+
+  const seededState = JSON.parse(readFileSync(join(home, 'state.json'), 'utf8'))
+  seededState.connectors = {
+    slack: {
+      connectedAt: 100,
+      oauth: { authorizationServerUrl: 'https://mcp.slack.com', issuer: 'https://mcp.slack.com', tokenEndpointOrigin: 'https://slack.com' },
+      client: { via: 'manual', clientId: 'cid-slack' },
+    },
+    gitlab: {
+      connectedAt: 101,
+      custom: { name: 'Corp GitLab', url: 'https://gitlab.corp.internal/api/v4/mcp', headers: {}, oauth: true },
+    },
+  }
+  writeFileSync(join(home, 'state.json'), JSON.stringify(seededState))
+
+  const ctx = fakeContext()
+  const rt = createRuntime(ctx, { home, github: false })
+  t.after(async () => {
+    CONNECTOR_IDS.delete('corp-freed-id')
+    CONNECTOR_IDS.delete('slack')
+    await ctx.dispose()
+    rmSync(home, { recursive: true, force: true })
+  })
+  await rt.load()
+  await rt.loadSecrets()
+
+  // 1. Custom non-catalog connector: reserved while present, freed immediately on removal.
+  await rt.connectorEndpoint('connector-add', { name: 'Corp Freed Id', url: 'https://freed.corp.internal/mcp' })
+  assert.equal(CONNECTOR_IDS.has('corp-freed-id'), true)
+  await assert.rejects(
+    rt.capabilitySave({ name: 'corp-freed-id', kind: 'skill', description: 'Test', content: 'Body' }, { ui: true }),
+    /connector names are reserved/i,
+  )
+  await rt.connectorEndpoint('connector-remove', { id: 'corp-freed-id' })
+  assert.equal(CONNECTOR_IDS.has('corp-freed-id'), false, 'removed custom connector ID is deleted from CONNECTOR_IDS')
+  const savedCap = await rt.capabilitySave({ name: 'corp-freed-id', kind: 'skill', description: 'Reused', content: 'Body' }, { ui: true })
+  assert.equal(savedCap.name, 'corp-freed-id', 'freed custom ID can immediately be used for a new capability without restart')
+
+  // 2. Migrated retired connector (slack): reserved while present, freed on removal.
+  await rt.connectorEndpoint('connector-retry', { id: 'slack' })
+  assert.equal(CONNECTOR_IDS.has('slack'), true)
+  await rt.connectorEndpoint('connector-remove', { id: 'slack' })
+  assert.equal(CONNECTOR_IDS.has('slack'), false, 'removed retired connector ID is deleted from CONNECTOR_IDS')
+  const savedSlackCap = await rt.capabilitySave({ name: 'slack', kind: 'skill', description: 'Slack guide', content: 'Body' }, { ui: true })
+  assert.equal(savedSlackCap.name, 'slack')
+
+  // 3. Removing a custom connector whose ID collides with a built-in catalog ID keeps the catalog ID reserved.
+  await rt.connectorEndpoint('connector-remove', { id: 'gitlab' })
+  assert.equal(CONNECTOR_IDS.has('gitlab'), true, 'built-in catalog ID remains reserved in CONNECTOR_IDS after removing custom gitlab')
+})
+
+test('disconnectEntry rolls back connector deletion and pending request cancellations when rt.save() rejects', async (t) => {
+  const { CONNECTOR_IDS } = await import('../src/host/capabilities.js')
+  const home = teamHome({
+    connectors: {
+      'corp-rollback': {
+        connectedAt: 100,
+        custom: { name: 'Corp Rollback', url: 'https://rollback.corp.internal/mcp', headers: {}, oauth: true },
+        offFor: ['m1'],
+      },
+    },
+    connectorRequests: {
+      m1: [
+        { id: 'req-rollback', connectorId: 'corp-rollback', name: 'Corp Rollback', purpose: 'run query', status: 'pending', askedAt: 1, callId: 'call-rollback' },
+      ],
+    },
+  })
+  const ctx = fakeContext()
+  const rt = createRuntime(ctx, { home, github: false })
+  t.after(async () => {
+    CONNECTOR_IDS.delete('corp-rollback')
+    await ctx.dispose()
+    rmSync(home, { recursive: true, force: true })
+  })
+  const delivered = []
+  rt.deliver = async (msg) => { delivered.push(msg) }
+  await rt.load()
+  await rt.loadSecrets()
+  // Ensure CONNECTOR_IDS has the custom connector registered via view/entry lookup.
+  assert.equal(rt.connectorsView().connectors.some(c => c.id === 'corp-rollback'), true)
+  assert.equal(CONNECTOR_IDS.has('corp-rollback'), true)
+
+  // Force the transactional save inside disconnectEntry to fail after staging.
+  const realSave = rt.save
+  let failOnce = true
+  rt.save = async (opts) => {
+    if (failOnce && typeof opts?.stage === 'function') {
+      failOnce = false
+      const revert = opts.stage()
+      try {
+        throw new Error('simulated disk failure')
+      } finally {
+        revert?.()
+      }
+    }
+    return realSave(opts)
+  }
+
+  await assert.rejects(
+    rt.connectorEndpoint('connector-remove', { id: 'corp-rollback' }),
+    /simulated disk failure/,
+  )
+
+  // In-memory state must be cleanly rolled back: row intact, request still pending, no Bot notification.
+  assert.equal(rt.state.connectors['corp-rollback']?.custom?.url, 'https://rollback.corp.internal/mcp')
+  const reqAfterFail = rt.state.connectorRequests.m1.find(r => r.id === 'req-rollback')
+  assert.equal(reqAfterFail?.status, 'pending')
+  assert.equal(Object.hasOwn(reqAfterFail, 'settledAt'), false)
+  assert.equal(CONNECTOR_IDS.has('corp-rollback'), true)
+  assert.equal(delivered.length, 0, 'failed save must not deliver cancellation notice')
+
+  // A subsequent unrelated rt.save() must NOT persist a canceled request or deleted row.
+  await rt.save()
+  const persistedAfterUnrelatedSave = JSON.parse(readFileSync(join(home, 'state.json'), 'utf8'))
+  assert.equal(persistedAfterUnrelatedSave.connectors['corp-rollback']?.custom?.url, 'https://rollback.corp.internal/mcp')
+  assert.equal(persistedAfterUnrelatedSave.connectorRequests.m1.find(r => r.id === 'req-rollback')?.status, 'pending')
+
+  // Retrying removal once disk writes recover commits cleanly, frees CONNECTOR_IDS, and notifies Bot.
+  let reapplyCount = 0
+  const origReapply = rt.reapplyToolMasks
+  rt.reapplyToolMasks = () => { reapplyCount += 1; origReapply?.() }
+  await rt.connectorEndpoint('connector-remove', { id: 'corp-rollback' })
+  assert.equal(rt.state.connectors['corp-rollback'], undefined)
+  assert.equal(rt.state.connectorRequests.m1.find(r => r.id === 'req-rollback')?.status, 'canceled')
+  assert.equal(CONNECTOR_IDS.has('corp-rollback'), false)
+  assert.ok(reapplyCount >= 1, 'disconnectEntry reapplies tool masks after removing a connector')
+  assert.equal(delivered.filter(m => m.callId === 'call-rollback' && /removed/i.test(m.text)).length, 1)
+})
+
+test('concurrent paste-token connector-connect cannot rebind a removed custom gitlab token onto built-in gitlab', async (t) => {
+  const home = teamHome()
+  const seedCtx = fakeContext()
+  const seedRt = createRuntime(seedCtx, { home, github: false })
+  await seedRt.load()
+  await seedRt.secretEndpoint('secret-set', { name: 'CONNECTOR_GITLAB_TOKEN', value: 'TEST-old-corp-gitlab-token', scope: [] })
+  await seedCtx.dispose()
+
+  const seededState = JSON.parse(readFileSync(join(home, 'state.json'), 'utf8'))
+  seededState.connectors = {
+    gitlab: {
+      connectedAt: 100,
+      custom: { name: 'Corp GitLab', url: 'https://gitlab.corp.internal/api/v4/mcp', headers: {}, oauth: true },
+    },
+  }
+  writeFileSync(join(home, 'state.json'), JSON.stringify(seededState))
+
+  const ctx = fakeContext()
+  const rt = createRuntime(ctx, { home, github: false })
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true }) })
+  await rt.load()
+  await rt.loadSecrets()
+
+  // Pause connector-connect's second loadSecrets() call (after it already captured
+  // the custom gitlab entry) so disconnectEntry removes custom gitlab first.
+  const origLoadSecrets = rt.loadSecrets
+  const connectPaused = Promise.withResolvers()
+  const releaseConnect = Promise.withResolvers()
+  let loadCount = 0
+  rt.loadSecrets = async (...args) => {
+    loadCount += 1
+    const res = await origLoadSecrets(...args)
+    // Call 1 is connectorEndpoint's top-level loadSecrets; call 2 is inside connector-connect paste branch.
+    if (loadCount === 2) {
+      connectPaused.resolve()
+      await releaseConnect.promise
+    }
+    return res
+  }
+
+  const pasting = rt.connectorEndpoint('connector-connect', { id: 'gitlab', token: 'TEST-private-corp-gitlab-token' })
+  await connectPaused.promise
+  // Restore loadSecrets so disconnectEntry runs freely while pasting is paused.
+  rt.loadSecrets = origLoadSecrets
+  await rt.connectorEndpoint('connector-remove', { id: 'gitlab' })
+  releaseConnect.resolve()
+
+  await assert.rejects(pasting, /removed before the token could be saved/i)
+  assert.equal(rt.secretValue('CONNECTOR_GITLAB_TOKEN'), undefined, 'private corp token must never be stored onto built-in gitlab')
+  assert.equal(rt.state.connectors.gitlab, undefined, 'built-in gitlab must remain disconnected')
+  assert.equal(rt.connectorsInternals.upstreamOf('gitlab'), undefined, 'gitlab.com must never receive the private corp token')
 })

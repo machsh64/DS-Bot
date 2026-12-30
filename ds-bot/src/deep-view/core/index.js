@@ -1,5 +1,5 @@
 export {
-  CHART_KINDS, VIEW_BYTE_LIMIT, answersSummary, asText, checkShownView, choiceValue, hasInputs,
+  CHART_KINDS, VIEW_BYTE_LIMIT, answersSummary, asText, groupedText, checkShownView, choiceValue, hasInputs,
   inputDefault, inputsSummary, isFormula, mathDefaults, normalizeView, resolve, setDagre, validateView,
   validateViewAnswer, viewBindings, viewBytes, viewInputs, viewScope, viewSummary,
 } from './views.js'

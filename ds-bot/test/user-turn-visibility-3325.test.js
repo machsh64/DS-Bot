@@ -426,6 +426,23 @@ test('#3325 review: in-turn human input AFTER internal Bot work hides only the p
   assert.equal(stepsRow, undefined, 'the only tool call ran before the human input, so no steps row folds into the visible transcript')
 })
 
+test('a settled Worker or batch adds no sender row, while a reply from another Bot keeps its row', async (t) => {
+  const { home, ctx } = mockCtx()
+  const rt = createRuntime(ctx, { home })
+  t.after(async () => {
+    try { await ctx.dispose() } finally { rmSync(home, { recursive: true, force: true, maxRetries: 5 }) }
+  })
+  await rt.load?.()
+  const rows = source => rt.displayItems('dm-chief', [
+    { type: 'turn/start', seq: 1, time: 1, data: { turn: 1 } },
+    { type: 'user/message', seq: 2, time: 2, data: { turn: 1, content: [{ type: 'text', text: 'done' }], source: { kind: SOURCE_KIND, role: 'reply', ...source } } },
+    { type: 'assistant/message', seq: 3, time: 3, data: { turn: 1, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: 'It is installed.' }] } } },
+    { type: 'turn/end', seq: 4, time: 4, data: { turn: 1, reason: { kind: 'completed' } } },
+  ]).map(item => item.kind)
+  assert.deepEqual(rows({ senderName: 'Check agy', workRef: 'ws_1' }), ['bot'])
+  assert.deepEqual(rows({ senderName: 'Researcher', senderSessionId: 'b', workRef: 'W13' }), ['event', 'bot'])
+})
+
 test('#3690 review (Devin #2): a foreground reply turn the user steers mid-turn keeps every earlier public row visible', async (t) => {
   const { home, ctx } = mockCtx()
   const rt = createRuntime(ctx, { home })

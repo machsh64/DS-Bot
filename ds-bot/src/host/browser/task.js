@@ -46,6 +46,7 @@ export const toolDefs = [
   {
     name: 'browser_task',
     needsBrowser: true,
+    needsComplete: true,
     description: 'Run a whole web task in this Bot\'s browser: open pages, read them, click, and type. Returns the answer and the steps. Login, payment, and captcha are handed to the user.',
     parameters: {
       goal: { type: 'string', required: true, description: 'What to do on the web, including the address when you know it' },

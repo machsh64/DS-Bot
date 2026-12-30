@@ -2,6 +2,7 @@
 // folder when the CLI pins shell commands to its process cwd), ACP over stdio.
 // A process multiplexes sessions: each DS Bot Session maps to one ACP session,
 // created or resumed with our loopback MCP server attached.
+import { randomBytes } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -9,7 +10,7 @@ import { stripVTControlCharacters } from 'node:util'
 import { redactSecretsForLog } from '../../shared/secret-mask.js'
 import { JsonRpcPeer, wireProcess, EventQueue } from './jsonrpc.js'
 import { PROBE_FORCE_KILL_AFTER_MS, cleanEnv, findEngineExecutable, launchOf, probeEnv, runProbeCommand, spawnAgent, terminateChild } from './discover.js'
-import { EFFORT_ORDER, acpMode, ensureSecureSocketDir, isMetaToolCall, sortEfforts } from './engines.js'
+import { EFFORT_ORDER, LOCAL_TEAM_TOOL, acpMode, ensureSecureSocketDir, isMetaToolCall, sortEfforts } from './engines.js'
 import { stdioBridgePath } from './mcp-bridge.js'
 
 const CLIENT = { name: 'ds-bot', version: '1' }
@@ -113,10 +114,11 @@ const modeRefused = (name, preset) => Object.assign(new Error(`${name} did not s
 const openingClosed = name => Object.assign(new Error(`${name} session closed while opening`), { code: 'LOCAL_AGENT_EXIT' })
 
 export class AcpEngine {
-  constructor(route, engine, { findExecutable, defaultEfforts = new Map(), sessionEfforts, cancelAckTimeoutMs = CANCEL_ACK_TIMEOUT_MS, closeTimeoutMs = 15_000, unloadWaitTimeoutMs = 30_000, catalogRetryDelayMs, catalogRetryDelaysMs, onListedUpdate, catalog, secretEnv, secretIsolated = false } = {}) {
+  constructor(route, engine, { findExecutable, defaultEfforts = new Map(), sessionEfforts, cancelAckTimeoutMs = CANCEL_ACK_TIMEOUT_MS, closeTimeoutMs = 15_000, unloadWaitTimeoutMs = 30_000, catalogRetryDelayMs, catalogRetryDelaysMs, onListedUpdate, catalog, secretEnv, secretIsolated = false, mcpServerNameForSession } = {}) {
     this.route = route
     this.engine = engine
     this.findExecutable = findExecutable
+    this.mcpServerNameForSession = mcpServerNameForSession
     this.defaultEfforts = defaultEfforts
     this.ownsSessionEfforts = sessionEfforts === undefined
     this.sessionEfforts = sessionEfforts ?? new Map()
@@ -184,6 +186,7 @@ export class AcpEngine {
   }
 
   activeWorker() {
+    if (this.engine?.sessionPerProcess) return undefined
     let fallback
     for (const worker of this.workers.values()) {
       if (worker.retired || worker.secretIsolated || worker.peer === undefined) continue
@@ -668,8 +671,15 @@ export class AcpEngine {
         ...(isolated ? {} : { catalog: catalog ?? this.catalog }),
         ...(secretEnv !== undefined ? { secretEnv } : {}),
         ...(secretIsolated ? { secretIsolated: true } : {}),
+        ...(this.mcpServerNameForSession !== undefined ? { mcpServerNameForSession: this.mcpServerNameForSession } : {}),
       },
     )
+  }
+
+  nextMcpServerName() {
+    const custom = this.mcpServerNameForSession?.()
+    if (typeof custom === 'string' && isFingerprintedServer(custom)) return custom
+    return generateMcpServerName()
   }
 
   catalogEpoch() {
@@ -950,9 +960,12 @@ export class AcpEngine {
             }
           }
         }
-        if (call.status !== 'pending' && !['read', 'search', 'think'].includes(call.kind)) session.cwd = undefined
-        const team = ownToolCall(call)
-        const asyncSubagent = !team && isAsyncSubagentCall(call)
+        if (call.status !== 'pending') this.invalidateCwd(session, call)
+        const ownOpts = this.ownToolOptions(session)
+        const team = ownToolCall(call, ownOpts)
+        const nonTeamMarked = !team && hasExplicitExternalServer(call, ownOpts)
+        const teamTag = team ? { team: true } : nonTeamMarked ? { team: false } : {}
+        const asyncSubagent = !team && isAsyncSubagentCall(call, ownOpts)
         if (!team && session.promptTurn !== undefined) {
           if (asyncSubagent && id !== undefined) {
             if (update.status === 'failed') {
@@ -965,7 +978,7 @@ export class AcpEngine {
             session.promptTurn.asyncSubagents.clear()
           }
         }
-        const described = describeCall(call)
+        const described = describeCall(call, ownOpts)
         const reported = id !== undefined && session.reportedToolCalls.has(id)
         const markReported = () => {
           if (id === undefined) return
@@ -982,21 +995,21 @@ export class AcpEngine {
         if (!reported) {
           if (update.status === 'failed' && !alreadyFailed) {
             markReported()
-            session.push({ type: 'activity', text: `▸ ${described} — failed`, failed: true, ...(team ? { team: true } : {}) })
-          } else if (id === undefined || !isAnonymousMcpPlaceholder(call)) {
+            session.push({ type: 'activity', text: `▸ ${described} — failed`, failed: true, ...teamTag })
+          } else if (id === undefined || !isAnonymousMcpPlaceholder(call, ownOpts)) {
             markReported()
             // A demoted meta call gets a generic transient: its described line still
             // names the query and target, which is exactly the leak this demotion
             // exists to hide. Failures above keep the real line as the diagnostic.
-            session.push({ type: meta ? 'status' : 'activity', text: meta ? 'Working…' : `▸ ${described}`, ...(team ? { team: true } : {}) })
+            session.push({ type: meta ? 'status' : 'activity', text: meta ? 'Working…' : `▸ ${described}`, ...teamTag })
           }
         } else if (update.status === 'failed' && !alreadyFailed) {
-          session.push({ type: 'activity', text: `▸ ${described} — failed`, failed: true, ...(team ? { team: true } : {}) })
-        } else if (update.status !== 'completed' && known !== undefined && described !== describeCall(known)) {
+          session.push({ type: 'activity', text: `▸ ${described} — failed`, failed: true, ...teamTag })
+        } else if (update.status !== 'completed' && known !== undefined && described !== describeCall(known, ownOpts)) {
           // A follow-up update can complete the call's input (the query arrives
           // with the second in_progress, not the first). A meta call's refresh
           // stays generic for the same reason its first line is.
-          session.push({ type: 'status', text: meta ? 'Working…' : described, ...(team ? { team: true } : {}) })
+          session.push({ type: 'status', text: meta ? 'Working…' : described, ...teamTag })
         }
         // The CLI can resume thinking without another activity event; once the
         // last tracked call ends, the live indicator must stop naming that call.
@@ -1101,6 +1114,21 @@ export class AcpEngine {
     }
   }
 
+  invalidateCwd(session, call) {
+    if (this.engine?.fixedCommandCwd !== true && !['read', 'search', 'think'].includes(call.kind)) session.cwd = undefined
+  }
+
+  ownToolOptions(session) {
+    if (this.engine?.fingerprintedMcpAlias !== true) return undefined
+    const base = { rejectLiteralDsbot: true }
+    if (session?.mcpAttached !== true || session?._mcp === undefined) return base
+    const expectedAliases = normalizeExpectedAliases(session._mcpAliases)
+    if (expectedAliases === undefined) return base
+    const allowedTools = session._mcp.exposedToolNames?.()
+    if (allowedTools === undefined || allowedTools.size === 0) return base
+    return { ...base, expectedAliases, allowedTools }
+  }
+
   // Agent → client requests: permission prompts bridge to the approval tool;
   // the rest are refused — we hold no editor or terminal of our own.
   onRequest(method, params, peer = this.peer) {
@@ -1111,20 +1139,20 @@ export class AcpEngine {
       if (session.running) session.promptTurn?.onProgress?.()
       const options = (params?.options ?? []).map(option => ({ optionId: option.optionId, name: option.name, kind: option.kind }))
       const call = callOf(session, params?.toolCall)
+      const ownOpts = this.ownToolOptions(session)
       // Cursor, Devin and Antigravity ask before MCP tool calls. A call to DS Bot's
       // own server is approved once here: toolsFor() already narrowed what the Bot
       // may call. Other tools, and an agent that offers no one-time allow, still ask.
-      const once = ownToolCall(call) ? options.find(option => option.kind === 'allow_once') : undefined
+      const once = ownToolCall(call, ownOpts) ? options.find(option => option.kind === 'allow_once') : undefined
       if (once !== undefined) return Promise.resolve({ outcome: { outcome: 'selected', optionId: once.optionId } })
-      const action = describeCall(call)
+      const action = describeCall(call, ownOpts)
       const evidence = JSON.stringify(call)
       return new Promise((resolve) => {
         const id = `perm-${Math.random().toString(36).slice(2)}`
         const reply = (optionId) => {
           if (optionId === null) resolve({ outcome: { outcome: 'cancelled' } })
           else {
-            if (options.some(option => option.optionId === optionId && option.kind?.startsWith('allow'))
-              && !['read', 'search', 'think'].includes(call.kind)) session.cwd = undefined
+            if (options.some(option => option.optionId === optionId && option.kind?.startsWith('allow'))) this.invalidateCwd(session, call)
             resolve({ outcome: { outcome: 'selected', optionId } })
           }
         }
@@ -1281,13 +1309,13 @@ export class AcpEngine {
 
   // Starts an ACP session using Streamable HTTP MCP when supported, falling back
   // to the stdio MCP bridge and finally to a plain session (#1073, #1463).
-  async newSession(peer, { cwd, mcp }) {
+  async newSession(peer, { cwd, mcp, mcpServerName = MCP_SERVER }) {
     const modes = this.mcpModes(mcp)
     let lastError
     for (let i = 0; i < modes.length; i++) {
       const mode = modes[i]
       try {
-        const reply = await peer.request('session/new', { cwd, mcpServers: serversFor(mcp, mode) }, { timeout: 60_000 })
+        const reply = await peer.request('session/new', { cwd, mcpServers: serversFor(mcp, mode, mcpServerName) }, { timeout: 60_000 })
         if (mcp !== undefined) this.caps.mcpMode = mode
         this.recordDefaultEffort(reply, '')
         if (reply !== null && typeof reply === 'object') replyMcpAttached.set(reply, mcp !== undefined && mode !== 'none')
@@ -1302,7 +1330,7 @@ export class AcpEngine {
   }
 
   // Resumes an ACP session across the same MCP transport fallback ladder as newSession.
-  async loadSession(peer, { cwd, mcp, resumeId, resumeOnly = false, checkPinned }) {
+  async loadSession(peer, { cwd, mcp, resumeId, resumeOnly = false, checkPinned, mcpServerName = MCP_SERVER }) {
     const modes = this.mcpModes(mcp)
     let index = 0
     let busyRetries = 0
@@ -1310,7 +1338,7 @@ export class AcpEngine {
       const mode = modes[index]
       checkPinned?.()
       try {
-        const reply = await peer.request('session/load', { cwd, mcpServers: serversFor(mcp, mode), sessionId: resumeId }, { timeout: 30_000 })
+        const reply = await peer.request('session/load', { cwd, mcpServers: serversFor(mcp, mode, mcpServerName), sessionId: resumeId }, { timeout: 30_000 })
         if (mcp !== undefined) this.caps.mcpMode = mode
         return { reply, loaded: true, mcpAttached: mcp !== undefined && mode !== 'none' }
       } catch (error) {
@@ -1327,7 +1355,7 @@ export class AcpEngine {
         if (peer.closeError !== undefined || error?.code === 'LOCAL_AGENT_EXIT' || AUTH_ERROR.test(text) || TIMEOUT_ERROR.test(text)) throw error
         if (++index === modes.length) {
           if (resumeOnly) throw Object.assign(new Error('the saved local agent session could not be resumed'), { code: 'LOCAL_AGENT_SESSION_LOST' })
-          const reply = await this.newSession(peer, { cwd, mcp })
+          const reply = await this.newSession(peer, { cwd, mcp, mcpServerName })
           const mcpAttached = reply !== null && typeof reply === 'object' && replyMcpAttached.has(reply)
             ? replyMcpAttached.get(reply)
             : (mcp !== undefined && this.caps.mcpMode !== 'none')
@@ -1400,6 +1428,11 @@ export class AcpEngine {
       session = this.sessionFor(dshSessionId)
       this.sessionOwner.delete(session)
       session._peer = peer
+      session.mcpAttached = false
+      session._mcp = undefined
+      session._mcpAliases = undefined
+      const useUniqueMcpAlias = this.engine?.fingerprintedMcpAlias === true
+      const mcpServerName = useUniqueMcpAlias && mcp !== undefined ? this.nextMcpServerName() : MCP_SERVER
       const readConfigOrder = captureConfigOrder(session)
       let reply
       let loaded = false
@@ -1417,7 +1450,7 @@ export class AcpEngine {
         }
         let res
         try {
-          res = await this.loadSession(peer, { cwd, mcp, resumeId, resumeOnly, checkPinned })
+          res = await this.loadSession(peer, { cwd, mcp, resumeId, resumeOnly, checkPinned, mcpServerName })
         } catch (error) {
           if (mcp !== undefined && !TIMEOUT_ERROR.test(String(error?.message ?? error))) {
             onAttach?.(undefined)
@@ -1428,13 +1461,18 @@ export class AcpEngine {
         loaded = res?.loaded === true
         mcpAttached = res?.mcpAttached === true
       } else {
-        reply = await this.newSession(peer, { cwd, mcp })
+        reply = await this.newSession(peer, { cwd, mcp, mcpServerName })
         mcpAttached = reply !== null && typeof reply === 'object' && replyMcpAttached.has(reply)
           ? replyMcpAttached.get(reply)
           : (mcp !== undefined && this.caps.mcpMode !== 'none')
       }
       session.acpSessionId = reply?.sessionId ?? resumeId
       session.mcpAttached = mcpAttached === true
+      session._mcp = session.mcpAttached ? mcp : undefined
+      // Bind only the unguessable per-session alias we registered in
+      // session/new or session/load; literal `dsbot` and any other alias fail
+      // closed on fingerprintedMcpAlias engines (#2786).
+      session._mcpAliases = session.mcpAttached && useUniqueMcpAlias ? new Set([mcpServerName]) : undefined
       if (session.acpSessionId !== undefined && (resumeId === undefined || session.acpSessionId !== resumeId)) {
         session._generation = this.bumpSessionGeneration(peer, session.acpSessionId)
       }
@@ -1561,7 +1599,12 @@ export class AcpEngine {
       }
       return session
     } catch (error) {
-      if (session !== undefined && this.sessions.get(dshSessionId) === session) this.sessions.delete(dshSessionId)
+      if (session !== undefined) {
+        session.mcpAttached = false
+        session._mcp = undefined
+        session._mcpAliases = undefined
+        if (this.sessions.get(dshSessionId) === session) this.sessions.delete(dshSessionId)
+      }
       if (expectedPeer === undefined && expectedRetainedEntry === undefined && hadWarmPeer && this.peer === undefined && !this.retired && openArgs._retriedDeadPeer !== true && error?.code === 'LOCAL_AGENT_EXIT') {
         return this.open(dshSessionId, { ...openArgs, _retriedDeadPeer: true })
       }
@@ -1748,11 +1791,12 @@ export class AcpEngine {
     signal?.throwIfAborted()
   }
 
-  async prompt(session, blocks, { signal, effort, onProgress, onBeforeSend, onDispatch } = {}) {
+  async prompt(session, blocks, { signal, effort, onProgress, onBeforeSend, onDispatch, beforeDispatch } = {}) {
     const worker = this.workerOf(session)
-    if (worker !== undefined && worker !== this) return worker.prompt(session, blocks, { signal, effort, onProgress, onBeforeSend, onDispatch })
+    if (worker !== undefined && worker !== this) return worker.prompt(session, blocks, { signal, effort, onProgress, onBeforeSend, onDispatch, beforeDispatch })
     const checkSessionActive = (expectedPeer) => {
       signal?.throwIfAborted()
+      beforeDispatch?.()
       if (this.retired) {
         throw Object.assign(new Error(`${this.engine.name} worker is closed`), { code: 'LOCAL_AGENT_EXIT' })
       }
@@ -1766,6 +1810,7 @@ export class AcpEngine {
     }
     // ACP notices have no turn id. Give cancellation a bounded grace period
     // before accepting notices for another prompt on the same session.
+    checkSessionActive()
     await this.waitForPrompt(session, signal)
     checkSessionActive()
     const peer = await this.ensure()
@@ -1793,6 +1838,7 @@ export class AcpEngine {
     if (!this.modeHeld(session)) throw modeRefused(this.engine.name, session.requiredPreset())
     if (peer.closeError !== undefined) throw peer.closeError
     signal?.throwIfAborted()
+    beforeDispatch?.(true)
     const turn = session.promptTurn = {
       cancelled: false,
       controller: new AbortController(),
@@ -1876,13 +1922,15 @@ export class AcpEngine {
 
   // The agent's own compaction, through the command it lists for it. False when it
   // lists none: it then condenses only on its own.
-  compact(session, { signal } = {}) {
+  compact(session, { signal, beforeDispatch, onDispatch } = {}) {
     const worker = this.workerOf(session)
-    if (worker !== undefined && worker !== this) return worker.compact(session, { signal })
+    if (worker !== undefined && worker !== this) return worker.compact(session, { signal, beforeDispatch, onDispatch })
     // A loaded session may list nothing again: what this CLI listed last stands in.
     const listed = this.commands.get(session.acpSessionId) ?? [...this.commands.values()].at(-1) ?? this.catalog.commands ?? []
     if (!listed.includes('compact')) return false
-    this.prompt(session, [{ type: 'text', text: '/compact' }], { signal }).catch(() => {})
+    this.prompt(session, [{ type: 'text', text: '/compact' }], { signal, beforeDispatch, onDispatch }).catch((error) => {
+      session.push({ type: 'error', error })
+    })
     return true
   }
 
@@ -1938,7 +1986,11 @@ export class AcpEngine {
   abortSession(session) {
     const worker = this.workerOf(session)
     if (worker !== undefined && worker !== this) { worker.abortSession(session); return }
-    if (session !== undefined) session._aborted = true
+    if (session !== undefined) {
+      session._aborted = true
+      session._mcp = undefined
+      session._mcpAliases = undefined
+    }
     const turn = session?.promptTurn
     if (turn !== undefined) {
       turn.cancelled = true
@@ -2024,7 +2076,11 @@ export class AcpEngine {
     if (expectedSession !== undefined && session !== expectedSession) {
       return closing.length > 0 ? Promise.all(closing).then(() => {}) : undefined
     }
-    if (session !== undefined) session._aborted = true
+    if (session !== undefined) {
+      session._aborted = true
+      session._mcp = undefined
+      session._mcpAliases = undefined
+    }
     const turn = session?.promptTurn
     if (turn !== undefined) {
       turn.cancelled = true
@@ -3387,11 +3443,11 @@ export function modelsFromProbe(probe, { modelScopedThoughtLevels, modelThoughtO
   })
 }
 
-function serversFor(mcp, mode = 'http') {
+function serversFor(mcp, mode = 'http', serverName = MCP_SERVER) {
   if (mcp === undefined || mode === 'none') return []
   if (mode === 'stdio') {
     return [{
-      name: MCP_SERVER,
+      name: serverName,
       command: process.execPath,
       args: [stdioBridgePath()],
       env: [
@@ -3401,34 +3457,188 @@ function serversFor(mcp, mode = 'http') {
       ],
     }]
   }
-  return [{ type: 'http', name: MCP_SERVER, url: mcp.url, headers: [{ name: 'Authorization', value: `Bearer ${mcp.token}` }] }]
+  return [{ type: 'http', name: serverName, url: mcp.url, headers: [{ name: 'Authorization', value: `Bearer ${mcp.token}` }] }]
 }
 
 // ACP has no standard field for the MCP server of a call, so each CLI marks it
 // differently: provider/server fields in input/_meta, permissionRule, or name prefixes.
-const ownToolCall = (call) => {
+// Antigravity reserves user/project MCP server names before per-session MCP
+// servers and suffixes collisions to `<name>_<8hex>`. To prevent colliding with
+// a user-configured `dsbot` server — and to close any literal `dsbot` approval
+// bypass — `fingerprintedMcpAlias` engines register each session's loopback MCP
+// server under a fresh per-session cryptographic alias (`dsbot_<12hex>`), bind
+// only that exact alias + live LoopbackMcp exposed tools, and reject literal
+// `dsbot` (failing closed) (#2786).
+const LITERAL_COGNITION_PREFIX_RE = new RegExp(`^mcp__${MCP_SERVER}__[^\\r\\n]+$`)
+const LITERAL_TOOL_PREFIX_RE = new RegExp(`^(?:mcp__${MCP_SERVER}__|mcp_${MCP_SERVER}_(?![0-9a-fA-F]{8,}_)|${MCP_SERVER}(?:__|:|/))[^\\r\\n]+$`)
+const FINGERPRINTED_SERVER_PATTERN = `${MCP_SERVER}_(?:[0-9a-f]{12}|[0-9a-f]{8})`
+const FINGERPRINTED_SERVER_RE = new RegExp(`^${FINGERPRINTED_SERVER_PATTERN}$`)
+const FINGERPRINTED_TOOL_PREFIX_RE = new RegExp(`^(?:mcp__(${FINGERPRINTED_SERVER_PATTERN})__|mcp_(${FINGERPRINTED_SERVER_PATTERN})_|(${FINGERPRINTED_SERVER_PATTERN})(?:__|:|/))([^\\r\\n]+)$`)
+const isFingerprintedServer = value => typeof value === 'string' && FINGERPRINTED_SERVER_RE.test(value)
+const generateMcpServerName = () => `${MCP_SERVER}_${randomBytes(6).toString('hex')}`
+const nonEmptyStrings = (...values) => values.filter(value => typeof value === 'string' && value !== '')
+const uniqueNonEmpty = (...values) => {
+  const found = nonEmptyStrings(...values)
+  if (found.length === 0) return undefined
+  const first = found[0]
+  return found.every(value => value === first) ? first : null
+}
+const normalizeExpectedAliases = (expectedAliases) => {
+  if (expectedAliases === undefined || expectedAliases === null) return undefined
+  const items = expectedAliases instanceof Set ? expectedAliases : Array.isArray(expectedAliases) ? expectedAliases : undefined
+  if (items === undefined) return undefined
+  const exact = new Set()
+  for (const alias of items) {
+    if (isFingerprintedServer(alias)) exact.add(alias)
+  }
+  return exact.size > 0 ? exact : undefined
+}
+const hasAllowedTool = (allowedTools, toolName) => {
+  if (typeof toolName !== 'string' || toolName === '') return false
+  if (allowedTools instanceof Set) return allowedTools.has(toolName)
+  if (Array.isArray(allowedTools)) return allowedTools.includes(toolName)
+  return false
+}
+// ACP tool kinds that change files or run something.
+const CHANGE_KINDS = new Set(['edit', 'delete', 'move', 'execute'])
+const metaServerNames = call => nonEmptyStrings(
+  call?._meta?.mcpServer,
+  call?._meta?.serverName,
+)
+const secondaryServerNames = (call, input) => nonEmptyStrings(
+  input.providerIdentifier,
+  input.serverName,
+  input.mcpServer,
+  call?._meta?.mcpServer,
+  call?._meta?.serverName,
+)
+const callMcpServerNames = (call, input, args) => nonEmptyStrings(
+  input.ServerName,
+  args.ServerName,
+  input.providerIdentifier,
+  input.serverName,
+  input.mcpServer,
+  args.providerIdentifier,
+  args.serverName,
+  args.mcpServer,
+  call?._meta?.mcpServer,
+  call?._meta?.serverName,
+)
+const callMcpToolNames = (input, args) => nonEmptyStrings(
+  input.ToolName,
+  input.toolName,
+  args.ToolName,
+  args.toolName,
+)
+
+const isLiteralOwnCall = (call, input, args, name) => {
+  if (name === 'call_mcp_tool') {
+    const serverNames = callMcpServerNames(call, input, args)
+    return serverNames.length > 0 && serverNames.every(value => value === MCP_SERVER)
+  }
+  const secondary = secondaryServerNames(call, input)
+  if (secondary.some(value => value !== MCP_SERVER)) return false
+  return secondary.includes(MCP_SERVER)
+    || LITERAL_COGNITION_PREFIX_RE.test(String(call?._meta?.['cognition.ai/toolName'] ?? ''))
+    || LITERAL_COGNITION_PREFIX_RE.test(String(call?._meta?.['cognition.ai/permissionRule'] ?? ''))
+    || LITERAL_TOOL_PREFIX_RE.test(name)
+}
+
+const isFingerprintedOwnCall = (call, input, args, name, expectedAliases, allowedTools) => {
+  if (CHANGE_KINDS.has(call?.kind)) return false
+  const isExpectedAlias = value => typeof value === 'string' && expectedAliases.has(value)
+  const prefixed = FINGERPRINTED_TOOL_PREFIX_RE.exec(name)
+  if (prefixed !== null) {
+    const serverName = prefixed[1] ?? prefixed[2] ?? prefixed[3]
+    const target = prefixed[4]
+    if (!isExpectedAlias(serverName)) return false
+    const serverNames = callMcpServerNames(call, input, args)
+    if (serverNames.some(value => value !== serverName)) return false
+    return hasAllowedTool(allowedTools, target)
+  }
+  if (name === 'call_mcp_tool') {
+    const serverName = uniqueNonEmpty(...callMcpServerNames(call, input, args))
+    if (!isExpectedAlias(serverName)) return false
+    const target = uniqueNonEmpty(...callMcpToolNames(input, args))
+    return hasAllowedTool(allowedTools, target)
+  }
+  // Unprefixed fallback: never derive server or tool identity from untrusted
+  // call.rawInput / call.args. Require transport metadata (_meta), a structured
+  // tool name, a non-change kind, and zero conflicting server/tool fields.
+  if (name === '') return false
+  const serverName = uniqueNonEmpty(...metaServerNames(call))
+  if (!isExpectedAlias(serverName)) return false
+  if (callMcpServerNames(call, input, args).some(value => value !== serverName)) return false
+  if (callMcpToolNames(input, args).some(value => value !== name)) return false
+  return hasAllowedTool(allowedTools, name)
+}
+
+// A non-team call carrying an explicit server identity (e.g. a third-party MCP
+// server named `dsbot_deadbeef`, `dsbot_evil`, or literal `dsbot` on an engine
+// using per-session unique aliases) must emit `team: false` so adapter.js and
+// turns.js never hide its activity via the text-based `localTeamCall()` fallback.
+const EXPLICIT_SERVER_PREFIX_RE = new RegExp(`^(?:mcp__[^\\s:/]+__|mcp_${MCP_SERVER}_[0-9a-fA-F]{8,}_|[^\\s:/]+(?:__|:|/))`)
+const BARE_DSBOT_META_TOKEN_RE = /^(dsbot_list_tools|dsbot_call_tool)(?:$|\(|:$)/i
+const NON_LITERAL_DSBOT_TOKEN_RE = new RegExp(
+  `^(?:mcp__${MCP_SERVER}_[^_\\s:/]|mcp_${MCP_SERVER}_(?:[0-9a-fA-F]{8,}(?:_|$)|[^_\\s:/][^\\s:/]*(?:__|:|/))|${MCP_SERVER}_[^_\\s:/])`,
+  'i',
+)
+const isBoundAliasTitle = (token, ownOpts) => {
+  const exactAliases = normalizeExpectedAliases(ownOpts?.expectedAliases)
+  if (exactAliases === undefined) return false
+  const prefixed = FINGERPRINTED_TOOL_PREFIX_RE.exec(token)
+  if (prefixed === null) return false
+  const serverName = prefixed[1] ?? prefixed[2] ?? prefixed[3]
+  const target = prefixed[4].split(/[(\s]/, 1)[0]
+  return exactAliases.has(serverName) && hasAllowedTool(ownOpts?.allowedTools, target)
+}
+const isExternalDsbotToken = (token, ownOpts, { allowBoundTitle = false, changeKind = false } = {}) => {
+  if (typeof token !== 'string' || token === '') return false
+  const rejectLiteral = ownOpts?.rejectLiteralDsbot === true || ownOpts?.expectedAliases !== undefined
+  const bareMeta = BARE_DSBOT_META_TOKEN_RE.exec(token)
+  if (bareMeta !== null) {
+    if (changeKind) return true
+    if (!rejectLiteral) return false
+    return !(allowBoundTitle
+      && normalizeExpectedAliases(ownOpts?.expectedAliases) !== undefined
+      && hasAllowedTool(ownOpts?.allowedTools, bareMeta[1]))
+  }
+  if (allowBoundTitle && isBoundAliasTitle(token, ownOpts)) return false
+  if (NON_LITERAL_DSBOT_TOKEN_RE.test(token)) return true
+  return rejectLiteral && LOCAL_TEAM_TOOL.test(token)
+}
+export const hasExplicitExternalServer = (call, ownOpts) => {
   const input = inputOf(call)
   const args = call?.args !== null && typeof call?.args === 'object' ? call.args : {}
   const name = String(call?.name ?? call?.toolName ?? '')
-  return input.providerIdentifier === MCP_SERVER
-    || input.serverName === MCP_SERVER
-    || input.mcpServer === MCP_SERVER
-    || call?._meta?.mcpServer === MCP_SERVER
-    || call?._meta?.serverName === MCP_SERVER
-    || String(call?._meta?.['cognition.ai/toolName'] ?? '').startsWith(`mcp__${MCP_SERVER}__`)
-    || String(call?._meta?.['cognition.ai/permissionRule'] ?? '').startsWith(`mcp__${MCP_SERVER}__`)
-    || name.startsWith(`mcp__${MCP_SERVER}__`)
-    || name.startsWith(`mcp_${MCP_SERVER}_`)
-    || name.startsWith(`${MCP_SERVER}__`)
-    || name.startsWith(`${MCP_SERVER}:`)
-    || name.startsWith(`${MCP_SERVER}/`)
-    || (name === 'call_mcp_tool' && (input.ServerName === MCP_SERVER || args.ServerName === MCP_SERVER))
+  const nameHead = name.trim().split(/\s+/)[0] ?? ''
+  const titleHead = String(call?.title ?? '').trim().split(/\s+/)[0] ?? ''
+  const hasServerMeta = callMcpServerNames(call, input, args).length > 0
+  const hasStructuredIdentity = name !== '' || hasServerMeta
+  const changeKind = CHANGE_KINDS.has(call?.kind)
+  return EXPLICIT_SERVER_PREFIX_RE.test(name)
+    || isExternalDsbotToken(nameHead, ownOpts, { changeKind })
+    || isExternalDsbotToken(titleHead, ownOpts, { allowBoundTitle: !hasStructuredIdentity && !changeKind, changeKind })
+    || hasServerMeta
+}
+
+export const ownToolCall = (call, { expectedAliases, allowedTools, rejectLiteralDsbot } = {}) => {
+  const resolvedName = uniqueNonEmpty(call?.name, call?.toolName)
+  if (resolvedName === null) return false
+  const name = resolvedName ?? ''
+  const input = inputOf(call)
+  const args = call?.args !== null && typeof call?.args === 'object' ? call.args : {}
+  const blockLiteral = rejectLiteralDsbot === true || expectedAliases !== undefined
+  if (!blockLiteral && isLiteralOwnCall(call, input, args, name)) return true
+  const exactAliases = normalizeExpectedAliases(expectedAliases)
+  if (exactAliases === undefined) return false
+  return isFingerprintedOwnCall(call, input, args, name, exactAliases, allowedTools)
 }
 const ANONYMOUS_MCP_TITLE = /^mcp(?:\s*:\s*tool)?$/i
 // Cursor opens an MCP call as an empty placeholder (`MCP: tool`) and names the
 // provider only in a follow-up tool_call_update; defer activity until identity arrives.
-const isAnonymousMcpPlaceholder = (call) => {
-  if (ownToolCall(call)) return false
+const isAnonymousMcpPlaceholder = (call, ownOpts) => {
+  if (ownToolCall(call, ownOpts)) return false
   const title = typeof call?.title === 'string' ? call.title.trim() : ''
   if (!ANONYMOUS_MCP_TITLE.test(title)) return false
   if (call?.name !== undefined || call?.toolName !== undefined) return false
@@ -3618,8 +3828,6 @@ const mergeCall = (known, update) => ({
     : {}),
 })
 const callOf = (session, toolCall) => mergeCall(toolCall?.toolCallId === undefined ? undefined : session.toolCalls.get(toolCall.toolCallId), toolCall ?? {})
-// ACP tool kinds that change files or run something.
-const CHANGE_KINDS = new Set(['edit', 'delete', 'move', 'execute'])
 const VERBS = { read: 'Read', edit: 'Edit', delete: 'Delete', move: 'Move', search: 'Search', execute: 'Run', think: 'Think', fetch: 'Fetch' }
 const inputOf = call => (call?.rawInput !== null && typeof call?.rawInput === 'object' ? call.rawInput : {})
 const callInputOf = (call) => {
@@ -3638,8 +3846,8 @@ const GENERIC_SUBAGENT_TOOL = /^(?:agent|task)$/i
 const ASYNC_SUBAGENT_TOOL = /^invoke_subagent$/i
 const isSwarmSpawn = (name, input) => /^swarm$/i.test(name) && String(input.action ?? '').toLowerCase() === 'add'
 const hasSubagentInput = (input) => firstText(input.Role, input.role, input.TypeName, input.type_name, input.subagent_type, input.subagentType, input.Prompt, input.prompt) !== undefined
-const isSubagentCall = (call) => {
-  if (ownToolCall(call)) return false
+const isSubagentCall = (call, ownOpts) => {
+  if (ownToolCall(call, ownOpts)) return false
   const name = toolNameOf(call)
   const input = callInputOf(call)
   if (EXPLICIT_SUBAGENT_TOOL.test(name)) return true
@@ -3647,8 +3855,8 @@ const isSubagentCall = (call) => {
   if (/^run_workflow$/i.test(name)) return firstText(input.Description, input.description, input.ScriptPath, input.Script) !== undefined
   return isSwarmSpawn(name, input)
 }
-const isAsyncSubagentCall = (call) => {
-  if (ownToolCall(call)) return false
+const isAsyncSubagentCall = (call, ownOpts) => {
+  if (ownToolCall(call, ownOpts)) return false
   const name = toolNameOf(call)
   if (ASYNC_SUBAGENT_TOOL.test(name)) return true
   return isSwarmSpawn(name, callInputOf(call))
@@ -3694,8 +3902,8 @@ const waitingSubagentStatus = (turn) => {
   return label ? `Waiting on subagent · ${label}` : 'Waiting on subagent'
 }
 // One line a person can act on: what kind of action, on what.
-export const describeCall = (call) => {
-  if (isSubagentCall(call)) return describeSubagentCall(call)
+export const describeCall = (call, ownOpts) => {
+  if (isSubagentCall(call, ownOpts)) return describeSubagentCall(call)
   const input = inputOf(call)
   const command = input.command ?? input.cmd ?? input.CommandLine
   const target = typeof command === 'string' ? `\`${command.length > 160 ? `${command.slice(0, 157)}…` : command}\``

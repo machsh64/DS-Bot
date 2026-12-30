@@ -7,7 +7,15 @@ import { existsSync } from 'node:fs'
 import { request as httpRequest } from 'node:http'
 import { request as httpsRequest } from 'node:https'
 import { isIP } from 'node:net'
+import { win32 } from 'node:path'
 import { promisify } from 'node:util'
+
+function resolveWindowsPowerShell(env = process.env) {
+  const root = env?.SystemRoot || env?.SYSTEMROOT || env?.windir || env?.WINDIR
+  return typeof root === 'string' && root.trim() !== ''
+    ? win32.join(root.trim(), 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+    : 'powershell.exe'
+}
 
 const runFile = promisify(execFile)
 
@@ -541,28 +549,39 @@ async function extractMacAppIcon(name, knownPath, run = runFile) {
   }
 }
 
-async function extractWinAppIcon(knownPath, run = runFile) {
-  if (typeof knownPath !== 'string' || knownPath === '' || !existsSync(knownPath)) return null
-  try {
-    const { stdout } = await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', WIN_ICON_PS], {
-      timeout: APP_EXTRACT_TIMEOUT_MS,
-      maxBuffer: 256 * 1024,
-      env: { ...process.env, DSB_ICON_PATH: knownPath },
-    })
-    const b64 = String(stdout ?? '').trim()
-    if (!b64 || b64.length > MAX_ICON_BYTES * 2) return null
-    const buf = Buffer.from(b64, 'base64')
-    if (buf.length < 16 || buf.length > MAX_ICON_BYTES || sniffImageMime(buf, 'image/png') !== 'image/png') return null
-    return { dataUrl: `data:image/png;base64,${b64}` }
-  } catch {
-    return null
+async function extractWinAppIcon(knownPath, run = runFile, { env = process.env, exists = existsSync } = {}) {
+  if (typeof knownPath !== 'string' || knownPath === '' || !exists(knownPath)) return null
+  const shell = resolveWindowsPowerShell(env)
+  const candidates = shell === 'powershell.exe' ? [shell] : [shell, 'powershell.exe']
+  const args = ['-NoProfile', '-NonInteractive', '-Command', WIN_ICON_PS]
+  const options = {
+    timeout: APP_EXTRACT_TIMEOUT_MS,
+    maxBuffer: 256 * 1024,
+    windowsHide: true,
+    env: { ...env, DSB_ICON_PATH: knownPath },
   }
+  for (const candidate of candidates) {
+    try {
+      const { stdout } = await run(candidate, args, options)
+      const b64 = String(stdout ?? '').trim()
+      if (!b64 || b64.length > MAX_ICON_BYTES * 2) return null
+      const buf = Buffer.from(b64, 'base64')
+      if (buf.length < 16 || buf.length > MAX_ICON_BYTES || sniffImageMime(buf, 'image/png') !== 'image/png') return null
+      return { dataUrl: `data:image/png;base64,${b64}` }
+    } catch (error) {
+      if (error?.code === 'ENOENT' && candidate !== 'powershell.exe') continue
+      return null
+    }
+  }
+  return null
 }
 
 export function createTargetIconResolver({
   platform = process.platform,
   lookupKnownApp = null,
   run = runFile,
+  env = process.env,
+  exists = existsSync,
   fetchImpl = null,
   requestImpl = null,
   lookup = dnsLookup,
@@ -660,7 +679,7 @@ export function createTargetIconResolver({
           }
           const knownPath = typeof known?.path === 'string' && known.path.trim() !== '' ? known.path.trim() : ''
           if (platform === 'darwin') return extractMacAppIcon(name, knownPath, run)
-          if (platform === 'win32') return extractWinAppIcon(knownPath, run)
+          if (platform === 'win32') return extractWinAppIcon(knownPath, run, { env, exists })
           return null
         })
       }

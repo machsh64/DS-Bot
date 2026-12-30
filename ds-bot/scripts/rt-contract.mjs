@@ -35,6 +35,27 @@ function findHarnessRoot(pluginDir = PLUGIN_ROOT) {
   return candidates.find(dir => dir && existsSync(join(dir, 'node_modules', 'acorn', 'package.json')))
 }
 
+function walkAncestor(root, visitors) {
+  const ancestors = []
+  const visit = (node) => {
+    if (!node || typeof node !== 'object' || typeof node.type !== 'string') return
+    ancestors.push(node)
+    const fn = visitors[node.type]
+    if (typeof fn === 'function') fn(node, ancestors)
+    for (const key of Object.keys(node)) {
+      if (key === 'loc' || key === 'start' || key === 'end' || key === 'range') continue
+      const val = node[key]
+      if (Array.isArray(val)) {
+        for (const item of val) visit(item)
+      } else if (val && typeof val === 'object' && typeof val.type === 'string') {
+        visit(val)
+      }
+    }
+    ancestors.pop()
+  }
+  visit(root)
+}
+
 function loadParsers(pluginDir = PLUGIN_ROOT) {
   if (cachedParsers !== null) return cachedParsers
   const harness = findHarnessRoot(pluginDir)
@@ -42,7 +63,7 @@ function loadParsers(pluginDir = PLUGIN_ROOT) {
     throw new Error('rt-contract: could not locate acorn in DSH_HARNESS or dev/harness; run `npm run harness` first')
   }
   const req = createRequire(join(harness, 'package.json'))
-  cachedParsers = { acorn: req('acorn'), walk: req('acorn-walk') }
+  cachedParsers = { acorn: req('acorn'), walk: { ancestor: walkAncestor } }
   return cachedParsers
 }
 

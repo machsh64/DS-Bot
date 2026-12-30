@@ -5,7 +5,7 @@
 
 import { isIP } from 'node:net'
 import { serviceOf } from './services.js'
-import { CHATGPT_PROVIDER } from './chatgpt.js'
+import { CHATGPT_PROVIDER, isPiAiProviderForContext } from './chatgpt.js'
 import { XAI_PLAN_PROVIDER, fallbackXaiReasoningEfforts } from './xai-plan.js'
 import {
   builtinPresets,
@@ -515,6 +515,34 @@ function cleanField(field, value, { family, declared, protocols, contextWindowFo
 
 export function providerRoutes(rt) {
   return {
+    providers: {
+      readOnly: true,
+      handler: async () => await rt.providersView(),
+    },
+    'provider-key': {
+      handler: async ({ body }) => {
+        if (body.value === null) await rt.clearProviderKey(String(body.provider ?? ''))
+        else await rt.setProviderKey(String(body.provider ?? ''), body.value)
+        return await rt.providersView()
+      },
+    },
+    'provider-add': {
+      handler: async ({ body }) => await rt.addProvider(body),
+    },
+    'provider-models': {
+      readOnly: true,
+      handler: async ({ body }) => await rt.discoverModels(body),
+    },
+    'provider-detail': {
+      readOnly: true,
+      handler: async ({ body }) => await rt.providerDetail(String(body.provider ?? ''), { custom: body.custom === true }),
+    },
+    'provider-save': {
+      handler: async ({ body }) => await rt.saveProvider(body),
+    },
+    'provider-remove': {
+      handler: async ({ body }) => await rt.removeProvider(String(body.provider ?? '')),
+    },
     'provider-test': {
       readOnly: true,
       handler: async ({ body }) => await rt.testProvider(body),
@@ -566,10 +594,13 @@ export function install(rt, { fetchImpl = globalThis.fetch } = {}) {
     return map
   }
 
-  async function installedContextWindows(provider) {
+  async function installedContextWindows(provider, { onError } = {}) {
     const windows = new Map()
     let installed = []
-    try { installed = await ctx.llm.discoverModels(PI_AI, { provider }) } catch { installed = [] }
+    try { installed = await ctx.llm.discoverModels(PI_AI, { provider }) } catch {
+      onError?.()
+      installed = []
+    }
     for (const model of installed) {
       if (typeof model?.id === 'string' && whole(model.contextWindow) !== undefined) {
         windows.set(model.id, model.contextWindow)
@@ -585,42 +616,49 @@ export function install(rt, { fetchImpl = globalThis.fetch } = {}) {
   // backfill. `configEditor` is the one seam that exposes the raw inherited configuration
   // before expansion; when it is unavailable there is no way to distinguish provenance, so
   // the schema-expanded base must stand as the conservative fallback.
-  const rawPiAiInherited = () => {
-    if (typeof ctx?.get !== 'function') return undefined
+  const readRawPiAiInherited = () => {
+    if (typeof ctx?.get !== 'function') return { inherited: undefined, ok: true }
     try {
-      const rows = ctx.get('configEditor')?.configuration?.()
-      const row = Array.isArray(rows) ? rows.find(item => item?.entry?.options?.id === PI_AI) : undefined
-      const inherited = row?.inherited
+      const editor = ctx.get('configEditor')
+      if (typeof editor?.configuration !== 'function') return { inherited: undefined, ok: true }
+      const rows = editor.configuration()
+      if (!Array.isArray(rows)) return { inherited: undefined, ok: false }
+      const row = rows.find(item => item?.entry?.options?.id === PI_AI)
+      if (row === undefined || row.inherited === undefined) return { inherited: undefined, ok: true }
+      const inherited = row.inherited
       // Anything structurally abnormal cannot prove provenance: an array
       // `inherited`, a non-object `providers`, or a non-object provider entry
       // all mean the raw layer is unreadable. Falling through to `undefined`
       // is the conservative choice — the schema-expanded base then stands in,
       // so a hand-set budget visible there is never overwritten by a machine
-      // 4 MiB merely because this seam returned garbage.
-      if (!isRecord(inherited)) return undefined
+      // 4 MiB merely because this seam returned garbage. Returning `ok: false`
+      // keeps `repairedSnapshot` from caching a skipped backfill on transient
+      // malformed output.
+      if (!isRecord(inherited)) return { inherited: undefined, ok: false }
       const providers = inherited.providers
-      if (providers !== undefined && !isRecord(providers)) return undefined
+      if (providers !== undefined && !isRecord(providers)) return { inherited: undefined, ok: false }
       if (isRecord(providers)) {
         for (const entry of Object.values(providers)) {
-          if (entry !== undefined && !isRecord(entry)) return undefined
+          if (entry !== undefined && !isRecord(entry)) return { inherited: undefined, ok: false }
         }
       }
-      return inherited
+      return { inherited, ok: true }
     } catch {
-      return undefined
+      return { inherited: undefined, ok: false }
     }
   }
+  const rawPiAiInherited = () => readRawPiAiInherited().inherited
 
   // Effective route data and explicit provenance layers for pi-ai image-budget decisions.
   // `baseForEffective`/`userForEffective` may carry schema-expanded endpoint/protocol values;
   // `baseExplicit`/`userExplicit` are the raw layers used solely to decide whether a human
   // already chose `requestImageMaxBytes`.
-  const piAiRouteLayers = (id, { userProfile = {}, baseProfile } = {}) => {
+  const piAiRouteLayers = (id, { userProfile = {}, baseProfile, rawInherited, hasRawInherited = false } = {}) => {
     const user = isRecord(userProfile) ? userProfile : {}
     const expandedBase = isRecord(baseProfile) ? baseProfile : {}
-    const rawInherited = rawPiAiInherited()
-    const rawBase = rawInherited?.providers?.[id]
-    const explicitBase = rawInherited !== undefined ? (isRecord(rawBase) ? rawBase : {}) : expandedBase
+    const inherited = hasRawInherited ? rawInherited : rawPiAiInherited()
+    const rawBase = inherited?.providers?.[id]
+    const explicitBase = inherited !== undefined ? (isRecord(rawBase) ? rawBase : {}) : expandedBase
     return {
       baseForEffective: expandedBase,
       userForEffective: user,
@@ -629,19 +667,98 @@ export function install(rt, { fetchImpl = globalThis.fetch } = {}) {
     }
   }
 
-  let repairing = Promise.resolve()
+  let repairDirty = true
+  let repairEpoch = 0
+  let repairInFlight
+  let repairRerun = false
+  let repairedSnapshot = null
+  const markRepairDirty = () => {
+    repairDirty = true
+    repairEpoch += 1
+    repairedSnapshot = null
+    if (repairInFlight !== undefined) repairRerun = true
+  }
+  ctx.effect?.(() => {
+    const offSettings = ctx.on?.('settings/document-updated', (ns) => {
+      if (ns === undefined || ns === PI_AI || ns === DEEPSEEK) markRepairDirty()
+    })
+    const offAdapters = ctx.on?.('llm/adapters-updated', () => {
+      markRepairDirty()
+    })
+    return () => {
+      offSettings?.()
+      offAdapters?.()
+    }
+  }, 'ds-bot: provider route repair invalidation')
+
+  // Intentionally excludes `configEditor.configuration()`, which synchronously reloads
+  // the profile directory and overlays from disk (#4771); DSH config edits reconcile
+  // through Loader and emit `settings/document-updated` / `llm/adapters-updated`.
+  const repairInputFingerprint = (section, dsSection, llmService, configEditor) => {
+    try {
+      const configurable = typeof llmService?.listConfigurableProviders === 'function'
+        ? llmService.listConfigurableProviders().map(entry => [entry?.provider ?? null, entry?.declared ?? null])
+        : null
+      const piValueDefaults = isRecord(section?.value?.providers)
+        ? Object.entries(section.value.providers).map(([id, p]) => [id, p?.defaultContextWindow ?? null])
+        : null
+      return JSON.stringify([
+        section?.revision ?? null,
+        section?.user?.providers ?? null,
+        section?.base?.providers ?? null,
+        piValueDefaults,
+        dsSection?.revision ?? null,
+        dsSection?.user?.models ?? null,
+        dsSection?.base?.models ?? null,
+        dsSection?.value?.defaultContextWindow ?? null,
+        dsSection?.user?.defaultContextWindow ?? null,
+        dsSection?.base?.defaultContextWindow ?? null,
+        configurable,
+        configEditor?.documentPath ?? null,
+      ])
+    } catch {
+      return null
+    }
+  }
+
   async function repairStoredRoutes() {
     const found = seams()
     if (found === undefined || found.settings.writable === false) return
+    const startEpoch = repairEpoch
     const map = sections(found.settings)
     const section = map.get(PI_AI)
+    const dsSection = map.get(DEEPSEEK)
+    const configEditor = typeof ctx?.get === 'function' ? ctx.get('configEditor') : undefined
+    const llmService = serviceOf(ctx, 'llm')
+    const inputKey = repairInputFingerprint(section, dsSection, llmService, configEditor)
+    if (
+      !repairDirty
+      && inputKey !== null
+      && repairedSnapshot !== null
+      && repairedSnapshot.key === inputKey
+      && repairedSnapshot.settings === found.settings
+      && repairedSnapshot.configEditor === configEditor
+      && repairedSnapshot.llm === llmService
+    ) {
+      return
+    }
     const userProviders = section?.user?.providers
     let changed = false
+    let lookupUncertain = false
     try {
       if (isRecord(userProviders)) {
         const baseProviders = section?.base?.providers && typeof section.base.providers === 'object' ? section.base.providers : {}
+        const userEntries = Object.entries(userProviders)
+        // Read `configEditor.configuration()` at most once per repair pass instead of once
+        // per provider so multi-provider profiles do not reload profile overlays O(N) times.
+        let rawInherited
+        if (userEntries.some(([, profile]) => isRecord(profile))) {
+          const inheritedRead = readRawPiAiInherited()
+          rawInherited = inheritedRead.inherited
+          if (!inheritedRead.ok) lookupUncertain = true
+        }
         const ops = []
-        for (const [id, profile] of Object.entries(userProviders)) {
+        for (const [id, profile] of userEntries) {
           if (!isRecord(profile)) continue
           const nextCompat = compatForRoute(id, profile)
           if (nextCompat !== undefined) ops.push({ op: 'set', path: ['providers', id, 'compat'], value: nextCompat })
@@ -651,7 +768,7 @@ export function install(rt, { fetchImpl = globalThis.fetch } = {}) {
           // must never silently overwrite it. The explicit side reads the raw
           // inherited config before PiAiConfig expands schema defaults, so the
           // schema's own 1 MiB is never mistaken for a hand-set value.
-          const layers = piAiRouteLayers(id, { userProfile: profile, baseProfile: baseProviders[id] })
+          const layers = piAiRouteLayers(id, { userProfile: profile, baseProfile: baseProviders[id], rawInherited, hasRawInherited: true })
           const effective = { ...layers.baseForEffective, ...layers.userForEffective }
           const budget = imageBudgetForRoute(id, effective, [layers.explicitBase, layers.explicitUser])
           if (budget !== undefined) {
@@ -670,7 +787,9 @@ export function install(rt, { fetchImpl = globalThis.fetch } = {}) {
           const entry = entryOf(id)
           const needsInstalled = entry?.declared === false
             && ((hasModels && needsCatalogWindowLookup(profile.models)) || (hasOverrides && needsCatalogWindowLookup(profile.modelOverrides)))
-          const installedWindows = needsInstalled ? await installedContextWindows(id) : undefined
+          const installedWindows = needsInstalled
+            ? await installedContextWindows(id, { onError: () => { lookupUncertain = true } })
+            : undefined
           const effectiveWindowOf = (modelId, explicitWindow) => (
             whole(explicitWindow) ?? installedWindows?.get(modelId) ?? baseWindows.get(modelId) ?? defaultWindow
           )
@@ -714,7 +833,6 @@ export function install(rt, { fetchImpl = globalThis.fetch } = {}) {
           changed = true
         }
       }
-      const dsSection = map.get(DEEPSEEK)
       if (Array.isArray(dsSection?.user?.models)) {
         const dsBaseWindows = modelWindowMap(Array.isArray(dsSection?.base?.models) ? dsSection.base.models : schemaDefault(dsSection, ['models']))
         const dsDefaultWindow = whole(dsSection?.value?.defaultContextWindow) ?? whole(dsSection?.user?.defaultContextWindow) ?? whole(dsSection?.base?.defaultContextWindow)
@@ -732,6 +850,18 @@ export function install(rt, { fetchImpl = globalThis.fetch } = {}) {
           changed = true
         }
       }
+      if (changed) {
+        repairDirty = true
+        repairedSnapshot = null
+      } else if (!lookupUncertain && repairEpoch === startEpoch && inputKey !== null) {
+        repairDirty = false
+        repairedSnapshot = {
+          key: inputKey,
+          settings: found.settings,
+          configEditor,
+          llm: llmService,
+        }
+      }
     } finally {
       if (changed) {
         rt.dropCatalog()
@@ -739,9 +869,27 @@ export function install(rt, { fetchImpl = globalThis.fetch } = {}) {
       }
     }
   }
+  const awaitRepairInFlight = () => repairInFlight ?? Promise.resolve()
   function repairRoutes() {
-    repairing = repairing.then(repairStoredRoutes, repairStoredRoutes).catch(() => {})
-    return repairing
+    if (repairInFlight !== undefined) {
+      return repairInFlight
+    }
+    // Start on the next microtask so plugins installing the host finish wiring seams
+    // before the initial scan, and coalesce concurrent callers into one single-flight pass.
+    const run = Promise.resolve().then(async () => {
+      try {
+        do {
+          repairRerun = false
+          try {
+            await repairStoredRoutes()
+          } catch {}
+        } while (repairRerun)
+      } finally {
+        if (repairInFlight === run) repairInFlight = undefined
+      }
+    })
+    repairInFlight = run
+    return run
   }
   repairRoutes()
 
@@ -915,7 +1063,7 @@ export function install(rt, { fetchImpl = globalThis.fetch } = {}) {
   // key, as DSH's own Models page does it: a failed key write leaves a provider that asks
   // for one.
   async function addProvider(body) {
-    await repairing
+    await awaitRepairInFlight()
     const { settings, credentials } = usable()
     const provider = String(body.provider ?? '').trim()
     if (provider === CHATGPT_PROVIDER) throw invalid('Use ChatGPT sign-in to add this connection.')
@@ -972,6 +1120,7 @@ export function install(rt, { fetchImpl = globalThis.fetch } = {}) {
     if (keyed) profile.apiKeyEnv = ref
     try {
       await settings.mutate(PI_AI, [{ op: 'set', path: entry?.settingsPath ?? ['providers', provider], value: profile }], map.get(PI_AI)?.revision)
+      markRepairDirty()
     } catch (error) {
       if (error?.code === 'SETTINGS_CONFLICT' || error?.code === 'settings/conflict') throw stale()
       throw error
@@ -1258,6 +1407,34 @@ export function install(rt, { fetchImpl = globalThis.fetch } = {}) {
       throw invalid('Use ChatGPT sign-in to refresh its models')
     }
 
+    if (entry !== undefined && family === undefined) {
+      if (keyRemoved) {
+        throw Object.assign(new Error('Missing API key'), { code: 'MISSING_CREDENTIAL' })
+      }
+      if (typeof ctx.llm.discoverModels !== 'function') {
+        throw Object.assign(new Error(`No model discovery is available for ${provider}`), { code: 'NO_DISCOVERY' })
+      }
+      const request = {
+        provider,
+        ...(typedKey !== undefined ? { apiKey: typedKey } : {}),
+      }
+      let models
+      try {
+        models = await ctx.llm.discoverModels(entry.settingsNs, request, signal)
+      } catch (error) {
+        const status = statusFromError(error)
+        if (signal.aborted && error?.code === 'ABORTED') {
+          throw Object.assign(new Error('Connection timed out'), { code: 'TIMEOUT' })
+        }
+        const secret = typedKey ?? await resolveStoredKey(entry, profileOf(entry, map), credentials).catch(() => undefined)
+        throw Object.assign(new Error(sanitizeProbeError(error?.message ?? String(error), secret)), {
+          ...(error?.code ? { code: error.code } : {}),
+          ...(status !== undefined ? { status } : {}),
+        })
+      }
+      return mapDiscovered(models)
+    }
+
     const profile = entry !== undefined && entry.settingsNs === PI_AI ? profileOf(entry, map) : undefined
     const stored = entry !== undefined && entry.settingsNs === PI_AI
       && (profile !== undefined || entry.declared === false)
@@ -1427,7 +1604,10 @@ export function install(rt, { fetchImpl = globalThis.fetch } = {}) {
         const catalog = await rt.catalog({ fresh: true })
         if (catalog.some(item => item.provider === provider && item.id === model)) {
           const secret = await resolveStoredKey(entry, profile, credentials).catch(() => undefined)
-          const result = await probeStreamModel({ llm: ctx.llm, provider, model, signal: controller.signal, secret })
+          const isPiAi = typeof rt.isPiAiProvider === 'function'
+            ? rt.isPiAiProvider(provider) === true
+            : (rt.isLocalAgentRoute?.(provider) !== true && isPiAiProviderForContext(ctx, provider))
+          const result = await probeStreamModel({ llm: ctx.llm, provider, model, signal: controller.signal, secret, isPiAi })
           return { ...result, mode: 'model', model, latencyMs: elapsed() }
         }
       }
@@ -1445,6 +1625,7 @@ export function install(rt, { fetchImpl = globalThis.fetch } = {}) {
       const storedKeySkipped = drafted && typedKey === undefined && !keyRemoved && entry !== undefined && await hasStoredKey(entry, profile, credentials)
       const extraHeaders = !drafted && !keyRemoved && isRecord(profile?.headers) ? profile.headers : undefined
       const result = await probeHttpModel({
+        provider,
         baseURL: targetURL,
         api: targetApi,
         apiKey,
@@ -1477,6 +1658,13 @@ export function install(rt, { fetchImpl = globalThis.fetch } = {}) {
       : ['baseURL', 'models', 'modelOverrides', 'retryPolicy']
   }
   const sectionPath = (entry, field) => [...entry.settingsPath, field]
+  // Removing a page-derived key on a catalog pi-ai route with native auth also needs
+  // to unset `apiKeyEnv` in user settings so the route falls back to native auth instead
+  // of failing with `MISSING_CREDENTIAL` on a dangling reference.
+  const unsetsDerivedKeyRef = (entry, map) => familyOf(entry) === 'pi-ai'
+    && entry.nativeAuth !== undefined
+    && profileOf(entry, map, 'user')?.apiKeyEnv === keyRefFor(entry.provider)
+    && refOf(profileOf(entry, map, 'base')) === undefined
   const credentialHints = (entry) => {
     const endpointEnv = new Set(entry.baseURLEnv ?? [])
     return (entry.nativeAuth?.env ?? []).filter(name => !endpointEnv.has(name))
@@ -1632,10 +1820,12 @@ export function install(rt, { fetchImpl = globalThis.fetch } = {}) {
     let key = null
     if (!isPlanAuth && ref !== undefined) {
       const info = await credentials.describe(ref).catch(() => undefined)
+      const removable = !(unsetsDerivedKeyRef(entry, map) && settings.writable === false)
       key = {
         ref,
         configured: info?.configured === true,
         writable: info?.writable !== false,
+        ...(!removable ? { removable: false } : {}),
         ...(typeof info?.source === 'string' ? { source: info.source } : {}),
         ...(typeof info?.masked === 'string' && info.masked !== '' ? { masked: info.masked } : {}),
       }
@@ -1645,7 +1835,9 @@ export function install(rt, { fetchImpl = globalThis.fetch } = {}) {
       const info = await credentials.describe(keyRefFor(entry.provider)).catch(() => undefined)
       const configured = isNew && info?.configured === true
       key = {
-        ref: keyRefFor(entry.provider), configured, writable: info?.writable !== false,
+        ref: keyRefFor(entry.provider),
+        configured,
+        writable: settings.writable !== false && info?.writable !== false,
         ...(configured && typeof info?.source === 'string' ? { source: info.source } : {}),
         ...(configured && typeof info?.masked === 'string' && info.masked !== '' ? { masked: info.masked } : {}),
       }
@@ -1851,7 +2043,7 @@ export function install(rt, { fetchImpl = globalThis.fetch } = {}) {
   // names fields the page edits; null puts a field back to what it inherits. `key` is a
   // new key, or null to remove the stored one. Nothing outside the named fields changes.
   async function saveProvider(body) {
-    await repairing
+    await awaitRepairInFlight()
     const { settings, credentials } = usable()
     const provider = String(body?.provider ?? '').trim()
     const entry = entryOf(provider)
@@ -2005,12 +2197,17 @@ export function install(rt, { fetchImpl = globalThis.fetch } = {}) {
         const info = await credentials.describe(named)
         // Only a key DS Bot stored can be removed here; one from the environment stays.
         if (info.writable === false || (info.source !== undefined && info.source !== 'file')) throw invalid(`The API key for ${provider} is set outside DS Bot and cannot be changed here`)
-        dropRef = named
         // A catalog route that authenticates natively goes back to it once the key this
         // page derived is gone; any other reference stays for its environment fallback.
-        if (family === 'pi-ai' && entry.nativeAuth !== undefined && user.apiKeyEnv === keyRefFor(provider) && profileOf(entry, map, 'base')?.apiKeyEnv === undefined) {
+        // Reject before touching credentials when settings are read-only so we never
+        // drop a secret while leaving a dangling `apiKeyEnv` ref.
+        if (unsetsDerivedKeyRef(entry, map)) {
+          if (settings.writable === false) {
+            throw invalid(`The API key for ${provider} cannot be removed while settings are read-only`)
+          }
           ops.push({ op: 'unset', path: sectionPath(entry, 'apiKeyEnv') })
         }
+        dropRef = named
       } else {
         const value = checkKey(body.key)
         const ref = named ?? keyRefFor(provider)
@@ -2018,6 +2215,9 @@ export function install(rt, { fetchImpl = globalThis.fetch } = {}) {
         if (info.writable === false) throw invalid(`The API key for ${provider} is set outside DS Bot and cannot be changed here`)
         if (named === undefined) {
           if (family !== 'pi-ai') throw invalid(`${provider} takes no API key here`)
+          if (settings.writable === false) {
+            throw invalid(`The API key for ${provider} cannot be set while settings are read-only`)
+          }
           ops.push({ op: 'set', path: sectionPath(entry, 'apiKeyEnv'), value: ref })
         }
         newKey = { ref, value }
@@ -2031,6 +2231,7 @@ export function install(rt, { fetchImpl = globalThis.fetch } = {}) {
       if (ops.length > 0) {
         try {
           await settings.mutate(entry.settingsNs, ops, section?.revision)
+          markRepairDirty()
         } catch (error) {
           if (error?.code === 'SETTINGS_CONFLICT' || error?.code === 'settings/conflict') throw stale()
           throw error
@@ -2053,7 +2254,7 @@ export function install(rt, { fetchImpl = globalThis.fetch } = {}) {
   // reference, headers and compatibility settings stay as they are; a Bot's model
   // choice is not touched here.
   async function saveProviderModels(body) {
-    await repairing
+    await awaitRepairInFlight()
     const { settings } = usable()
     const provider = String(body.provider ?? '').trim()
     if (provider === '') throw invalid('Choose a provider')
@@ -2087,7 +2288,7 @@ export function install(rt, { fetchImpl = globalThis.fetch } = {}) {
       const old = current.get(id)
       const saved = typeof old === 'string' ? { id: old } : old
       const incoming = typeof model === 'string' ? { id: model } : model
-      const incomingHasEfforts = Object.prototype.hasOwnProperty.call(incoming, 'reasoningEfforts') && incoming.reasoningEfforts !== undefined
+      const incomingHasEfforts = Object.hasOwn(incoming, 'reasoningEfforts') && incoming.reasoningEfforts !== undefined
       let fallbackEfforts
       if (provider === CHATGPT_PROVIDER && !incomingHasEfforts && saved?.reasoningEfforts === undefined && id) {
         if (hasOfficialOpenAI) {
@@ -2109,6 +2310,7 @@ export function install(rt, { fetchImpl = globalThis.fetch } = {}) {
     }))
     if (new Set(models.map(model => model.id)).size !== models.length) throw invalid('Two models have the same id')
     await settings.mutate(PI_AI, [{ op: 'set', path: [...entry.settingsPath, 'models'], value: models }], section?.revision)
+    markRepairDirty()
     rt.dropCatalog()
     rt.contextRuntime?.clearWindowCache?.()
     rt.contextRuntime?.clearLearnedCeiling?.(provider)
@@ -2120,7 +2322,7 @@ export function install(rt, { fetchImpl = globalThis.fetch } = {}) {
   async function removeProvider(provider) {
     if (provider === CHATGPT_PROVIDER) throw invalid('Use ChatGPT sign-out to disconnect this connection; its model route is retained.')
     if (provider === XAI_PLAN_PROVIDER) throw invalid('Use SpaceXSI plan sign-out to disconnect this connection; its model route is retained.')
-    await repairing
+    await awaitRepairInFlight()
     const { settings, credentials } = usable()
     const map = sections(settings)
     const entry = entryOf(provider)
@@ -2129,6 +2331,7 @@ export function install(rt, { fetchImpl = globalThis.fetch } = {}) {
     const ref = refOf(profileOf(entry, map))
     const shared = [...keyRefs()].some(([other, otherRef]) => other !== provider && otherRef === ref)
     await settings.mutate(PI_AI, [{ op: 'unset', path: entry.settingsPath }], map.get(PI_AI)?.revision)
+    markRepairDirty()
     if (ref === keyRefFor(provider) && !shared) {
       const info = await credentials.describe(ref)
       if (info.configured && info.writable) await credentials.unset(ref)
@@ -2184,6 +2387,7 @@ export function install(rt, { fetchImpl = globalThis.fetch } = {}) {
     const write = async (ops) => {
       try {
         await settings.mutate(PI_AI, ops, section.revision)
+        markRepairDirty()
       } catch (error) {
         if (error?.code === 'SETTINGS_CONFLICT' || error?.code === 'settings/conflict') throw stale()
         throw error

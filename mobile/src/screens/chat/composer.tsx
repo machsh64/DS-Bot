@@ -1,6 +1,6 @@
 import * as Haptics from 'expo-haptics'
 import { useCallback, useEffect, useMemo, useRef, useState, type ComponentRef } from 'react'
-import { ActivityIndicator, Alert, Image, Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native'
+import { ActivityIndicator, Image, Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
 import type { Bot, CapabilityItem, Room } from '../../connection.ts'
 import { pickFiles, pickImages, prepareWebFiles } from '../../team/attachment-picker'
@@ -10,7 +10,7 @@ import { noteInput } from '../../ui/avatar/host.ts'
 import { isZh, t } from '../../ui/i18n.ts'
 import { ArrowUpIcon, CloseIcon, FileIcon, ImageIcon, PeopleIcon, PlusIcon, StopIcon } from '../../ui/icons.tsx'
 import { Avatar } from '../../ui/marks.tsx'
-import { radius, shadow, type as typeScale, type Palette } from '../../ui/tokens.ts'
+import { floorOf, radius, shadow, type as typeScale, type Palette } from '../../ui/tokens.ts'
 import { enterHandler, submitProps } from './composer.enter'
 import {
   activeComposerTrigger,
@@ -143,7 +143,7 @@ export function Composer({
   const transferredIdsRef = useRef(new Set<string>())
 
   const insets = useSafeAreaInsets()
-  const bottom = Math.max(insets.bottom, 10)
+  const bottom = Math.max(floorOf(insets.bottom), 10)
   const canAttach = canAttachImages || canAttachFiles
   const draft = text.trim()
   const ready = (draft !== '' || attachments.length > 0) && !preparing
@@ -610,15 +610,6 @@ export function Composer({
 
   const onPressAttach = () => {
     if (canAttachImages && canAttachFiles) {
-      // Android documents arrive over the system picker dialog; web & iOS use the inline menu.
-      if (Platform.OS === 'android') {
-        Alert.alert(t('Add attachments'), undefined, [
-          { text: t('Cancel'), style: 'cancel' },
-          { text: t('Photos'), onPress: () => void runPick('images') },
-          { text: t('Files'), onPress: () => void runPick('files') },
-        ], { cancelable: true })
-        return
-      }
       setMenuOpen(open => !open)
     } else if (canAttachImages) {
       void runPick('images')
@@ -777,7 +768,7 @@ export function Composer({
               hitSlop={6}
               style={styles.attach}
             >
-              <PlusIcon size={20} color={menuOpen ? p.accent : p.ink2} />
+              <PlusIcon size={22} color={menuOpen ? p.accent : p.ink2} />
             </Pressable>
           ) : null}
           <TextInput
@@ -827,8 +818,8 @@ export function Composer({
                 <StopIcon size={14} />
               </Pressable>
             : <Pressable accessibilityRole="button" accessibilityLabel={t('Send')} disabled={!ready} onPress={send} hitSlop={6}
-                style={[styles.send, { backgroundColor: p.accent, opacity: ready ? 1 : 0.35 }]}>
-                <ArrowUpIcon size={18} />
+                style={[styles.send, { backgroundColor: ready ? p.accent : p.hover }]}>
+                <ArrowUpIcon size={18} color={ready ? undefined : p.ink3} />
               </Pressable>}
         </View>
       </View>

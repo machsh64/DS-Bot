@@ -331,3 +331,330 @@ test('visibleCharCount handles backslash escapes, CJK intraword underscores, and
   }
   assert.equal(visibleCharCount(deepNested, { markdown: true }), 1)
 })
+
+test('compactQuotes keeps long quotes and short replies unfolded while still folding huge quotes, fenced > blocks, and long bodies', () => {
+  const longQuote = Array.from({ length: 35 }, (_, i) => `> 引用第 ${i + 1} 行：${'这是一段较长的引用内容用于测试长引用折叠。'.repeat(3)}`).join('\n')
+  assert.ok(longQuote.length > 2000)
+
+  // Without compactQuotes (plain text / raw Markdown), a 2,000+ char quote still folds as before.
+  assert.ok(foldView(longQuote, FOLD_AT, false, { compactQuotes: false }) !== null)
+  assert.ok(foldView(longQuote, FOLD_AT, true, { compactQuotes: false }) !== null)
+
+  // With compactQuotes, a pure 2,300-char quote renders compactly (DSH chip / desktop 3-line clamp) and does not double-fold.
+  assert.equal(foldView(longQuote, FOLD_AT, false, { compactQuotes: true }), null)
+  fresh()
+  const pureRes = render(longQuote, { markdown: false, compactQuotes: true })
+  assert.equal(pureRes.folded, undefined)
+  assert.equal(pureRes.control, null)
+  assert.equal(pureRes.shown, longQuote)
+
+  // A long quote followed by a short reply stays unfolded so the user's reply is immediately visible.
+  const quoteAndReply = `${longQuote}\n\n我建议保留，你看看这段`
+  assert.equal(foldView(quoteAndReply, FOLD_AT, false, { compactQuotes: true }), null)
+
+  // Multiple long quotes + short annotations under the visual line budget stay unfolded.
+  const multiQuotes = [longQuote, '第一处意见', longQuote, '第二处意见'].join('\n\n')
+  assert.equal(foldView(multiQuotes, FOLD_AT, false, { compactQuotes: true }), null)
+
+  // A long quote + a long body (> 25 lines) still folds, keeping the entire quote intact and previewing the body start.
+  const longBody = Array.from({ length: 30 }, (_, i) => `正文第 ${i + 1} 行：讨论具体实现细节`).join('\n')
+  const quoteAndLongBody = `${longQuote}\n\n${longBody}`
+  const foldedBody = foldView(quoteAndLongBody, FOLD_AT, false, { compactQuotes: true })
+  assert.ok(foldedBody !== null)
+  assert.equal(foldedBody.start, 0)
+  assert.ok(foldedBody.head.startsWith(`${longQuote}\n\n正文第 1 行`), 'preview keeps the full quote and shows the body start')
+  assert.ok(quoteAndLongBody.startsWith(foldedBody.head), 'preview remains a strict contiguous prefix so offsets stay exact')
+
+  // A long quote + a single 2,000-char body paragraph without newlines previews the intact quote + start of the paragraph.
+  const singleLineBody = `${'a'.repeat(419)}😀${'b'.repeat(1600)}`
+  const quoteAndSingleLine = `${longQuote}\n\n${singleLineBody}`
+  const foldedSingle = foldView(quoteAndSingleLine, FOLD_AT, false, { compactQuotes: true })
+  assert.ok(foldedSingle !== null)
+  assert.ok(foldedSingle.head.startsWith(`${longQuote}\n\n${'a'.repeat(419)}`))
+  assert.equal(foldedSingle.head.endsWith('\ud83d'), false, 'never splits a surrogate pair')
+  assert.ok(quoteAndSingleLine.startsWith(foldedSingle.head))
+
+  // Mention refs after an intact quote keep exact offsets in the folded preview.
+  const bodyWithMention = '@Chief 请看这段\n' + longBody
+  const withMention = `${longQuote}\n\n${bodyWithMention}`
+  const mentionStart = longQuote.length + 2
+  fresh()
+  const mentionRes = render(withMention, {
+    markdown: false,
+    compactQuotes: true,
+    mentionRefs: [{ start: mentionStart, end: mentionStart + 6, botId: 'chief' }],
+  })
+  assert.equal(mentionRes.folded, true)
+  assert.deepEqual(JSON.parse(JSON.stringify(mentionRes.shownMentionRefs)), [{ start: mentionStart, end: mentionStart + 6, botId: 'chief' }])
+
+  // Body lines before a quote stop cleanly before the quote when the quote no longer fits.
+  const bodyBeforeQuote = `${Array.from({ length: 8 }, (_, i) => `前面第 ${i + 1} 行`).join('\n')}\n\n${longQuote}\n\n${longBody}`
+  const cutBeforeQuote = foldView(bodyBeforeQuote, FOLD_AT, false, { compactQuotes: true })
+  assert.ok(cutBeforeQuote !== null)
+  assert.equal(cutBeforeQuote.head.includes('> 引用'), false)
+
+  // Many separate quotes (> 25 visual lines) fold cleanly on whole-quote boundaries.
+  const manyQuotes = Array.from({ length: 12 }, (_, i) => `> Q${i + 1}a\n> Q${i + 1}b\n> Q${i + 1}c`).join('\n\n')
+  const foldedMany = foldView(manyQuotes, FOLD_AT, false, { compactQuotes: true })
+  assert.ok(foldedMany !== null)
+  assert.ok(foldedMany.head.includes('> Q2c'))
+  assert.equal(foldedMany.head.includes('> Q3a'), false)
+
+  // Quotes past FOLD_HUGE (> 20,000 chars) still fold to protect render performance.
+  const hugeQuote = `> ${'x'.repeat(20_500)}`
+  const foldedHuge = foldView(hugeQuote, FOLD_AT, false, { compactQuotes: true })
+  assert.ok(foldedHuge !== null)
+  assert.equal(foldedHuge.head.length, 600)
+
+  // `>` lines inside a fenced code block and blank-only `>` runs are not treated as compact quotes.
+  const fencedGreater = `\`\`\`\n${Array.from({ length: 30 }, (_, i) => `> code line ${i + 1}`).join('\n')}\n\`\`\``
+  assert.ok(foldView(fencedGreater, FOLD_AT, false, { compactQuotes: true }) !== null)
+  const blankQuotes = Array.from({ length: 30 }, () => '>').join('\n')
+  assert.ok(foldView(blankQuotes, FOLD_AT, false, { compactQuotes: true }) !== null)
+
+  // Attachment-backed cut messages (`whole.length > text.length`) always fold even when they start with a quote.
+  fresh()
+  const cutQuote = render(longQuote.slice(0, 400), {
+    markdown: false,
+    compactQuotes: true,
+    whole: { length: 30_000, load: async () => ({ text: longQuote, whole: true }) },
+  })
+  assert.equal(cutQuote.folded, true)
+
+  // Many leading blank lines still fold instead of rendering blank space unfolded.
+  const blankLead = `${'\n'.repeat(30)}> short quote\n\nhi`
+  const foldedLead = foldView(blankLead, FOLD_AT, false, { compactQuotes: true })
+  assert.ok(foldedLead !== null)
+  assert.equal(foldedLead.start, 30)
+  assert.equal(foldedLead.head, '> short quote\n\nhi')
+})
+
+test('compactQuotes honors CommonMark 0-3 leading spaces for DSH while keeping column-0 strict mode for desktop', () => {
+  for (const n of [0, 1, 2, 3, 4]) {
+    const line = `${' '.repeat(n)}> ${'文'.repeat(33 - n)}`
+    const text = `${Array(28).fill(line).join('\n')}\n\n好的`
+
+    // DSH CommonMark mode (boolean `true` and `{ compactQuotes: true }`): 0-3 spaces recognized, 4 spaces rejected.
+    const dshView = foldView(text, FOLD_AT, false, true)
+    const dshOptView = foldView(text, FOLD_AT, false, { compactQuotes: true })
+    const expectDshVisible = n <= 3
+    assert.equal((dshView?.head ?? text).endsWith('好的'), expectDshVisible, `DSH shorthand n=${n}`)
+    assert.equal((dshOptView?.head ?? text).endsWith('好的'), expectDshVisible, `DSH options n=${n}`)
+    if (expectDshVisible) assert.equal(dshView, null, `DSH n=${n} stays unfolded`)
+
+    // Desktop column-0 mode (`'column0'`): only column 0 is recognized so indented plain text still folds.
+    const desktopView = foldView(text, FOLD_AT, false, { compactQuotes: 'column0' })
+    const expectDesktopVisible = n === 0
+    assert.equal((desktopView?.head ?? text).endsWith('好的'), expectDesktopVisible, `desktop column0 n=${n}`)
+  }
+
+  // Leading tab before `>` is never a CommonMark blockquote.
+  const tabQuote = `${Array(28).fill(`\t> ${'文'.repeat(30)}`).join('\n')}\n\n好的`
+  const tabView = foldView(tabQuote, FOLD_AT, false, { compactQuotes: true })
+  assert.ok(tabView !== null)
+  assert.equal(tabView.head.endsWith('好的'), false)
+})
+
+test('trailing blank lines or spaces after a long quote never fall back to raw 600-char mid-quote truncation', () => {
+  const longQuote = Array.from({ length: 35 }, (_, i) => `> 引用第 ${i + 1} 行：${'这是一段较长的引用内容用于测试长引用折叠。'.repeat(3)}`).join('\n')
+  assert.ok(longQuote.length > 2000)
+
+  // A couple of trailing newlines stay completely unfolded.
+  assert.equal(foldView(`${longQuote}\n`, FOLD_AT, false, { compactQuotes: true }), null)
+  assert.equal(foldView(`${longQuote}\n\n`, FOLD_AT, false, { compactQuotes: true }), null)
+
+  // >= 23 trailing blank lines fold the blank tail while keeping the full quote intact (never 600-char raw cut).
+  const trailingBlanks = `${longQuote}${'\n'.repeat(23)}`
+  const foldedBlanks = foldView(trailingBlanks, FOLD_AT, false, { compactQuotes: true })
+  assert.ok(foldedBlanks !== null)
+  assert.equal(foldedBlanks.start, 0)
+  assert.equal(foldedBlanks.head, longQuote)
+
+  // Long quote + short reply + >= 23 trailing blank lines keeps both quote and reply intact.
+  const replyWithBlanks = `${longQuote}\n\n好的${'\n'.repeat(23)}`
+  const foldedReplyBlanks = foldView(replyWithBlanks, FOLD_AT, false, { compactQuotes: true })
+  assert.ok(foldedReplyBlanks !== null)
+  assert.equal(foldedReplyBlanks.start, 0)
+  assert.equal(foldedReplyBlanks.head, `${longQuote}\n\n好的`)
+
+  // Trailing whitespace-only line past 1,500 chars and internal 1,500-space blank line keep the quote intact.
+  const trailingSpaces = `${longQuote}\n${' '.repeat(1500)}`
+  assert.equal(foldView(trailingSpaces, FOLD_AT, false, { compactQuotes: true })?.head, longQuote)
+  const internalSpaces = `${longQuote}\n\n${' '.repeat(1500)}\n好的`
+  assert.equal(foldView(internalSpaces, FOLD_AT, false, { compactQuotes: true })?.head, longQuote)
+})
+
+test('complete Deep View fences with short prose stay unfolded under FOLD_AT while non-UI and nested fences still fold', () => {
+  const htmlBody = Array.from({ length: 35 }, (_, i) => `  <div class="row-${i}">Item ${i}</div>`).join('\n')
+  for (const fence of [
+    '```deepui-html',
+    '```DEEPUI-HTML width=640',
+    '~~~deepui-html',
+    '```deepui',
+    '```deep-ui',
+    '```deep_ui',
+    '```deepview',
+    '```deep-view',
+    '```deep_view',
+    '```deepui-lang',
+  ]) {
+    const close = fence.startsWith('~~~') ? '~~~' : '```'
+    const msg = `Summary below:\n\n${fence}\n${htmlBody}\n${close}`
+    fresh()
+    const res = render(msg, { limit: FOLD_AT, markdown: true })
+    assert.equal(res.folded, undefined, `${fence} should stay unfolded`)
+    assert.equal(res.control, null, `${fence} should have no fold button`)
+    assert.equal(res.shown, msg)
+  }
+
+  // CRLF endings also stay unfolded.
+  fresh()
+  const crlf = `Summary below:\r\n\r\n\`\`\`deepui-html\r\n${htmlBody.replace(/\n/g, '\r\n')}\r\n\`\`\``
+  assert.equal(render(crlf, { limit: FOLD_AT, markdown: true }).folded, undefined)
+
+  // Ordinary html fences, unregistered languages, and deepui-html nested inside markdown fences still fold.
+  for (const nonUi of [
+    `Example:\n\n\`\`\`html\n${htmlBody}\n\`\`\``,
+    `Example:\n\n\`\`\`deepview-lang\n${htmlBody}\n\`\`\``,
+    `Example:\n\n\`\`\`markdown\n\`\`\`deepui-html\n${htmlBody}\n\`\`\`\n\`\`\``,
+    `\`\`\`deepui-html\`inline\n${lines(30)}\n\`\`\``,
+  ]) {
+    fresh()
+    const res = render(nonUi, { limit: FOLD_AT, markdown: true })
+    assert.equal(res.folded, true, `non-UI fence should still fold: ${nonUi.slice(0, 32)}`)
+  }
+})
+
+test('long prose paired with a GenUI fence still folds cleanly before the fence instead of showing raw HTML', async () => {
+  const lead = 'Here is the breakdown with @Analyst:'
+  const htmlBlock = [
+    '```deepui-html',
+    '<style>.kpi { display: grid; }</style>',
+    ...Array.from({ length: 30 }, (_, i) => `<div class="kpi">Metric ${i}: ${i * 10}</div>`),
+    '```',
+  ].join('\n')
+  const trailingProse = Array.from({ length: 35 }, (_, i) => `Detailed note ${i + 1}: ` + 'analysis '.repeat(6)).join('\n')
+  const message = `${lead}\n\n${htmlBlock}\n\n${trailingProse}`
+
+  fresh()
+  const mentionRefs = [{ start: lead.indexOf('@Analyst'), end: lead.indexOf('@Analyst') + 8, botId: 'analyst' }]
+  const folded = render(message, { limit: FOLD_AT, markdown: true, mentionRefs })
+  assert.equal(folded.folded, true)
+  assert.equal(folded.fade, false)
+  assert.equal(folded.shown, lead)
+  assert.equal(folded.code, undefined)
+  assert.equal(folded.codeHead, undefined)
+  assert.equal(folded.shownMentionRefs.length, 1)
+  assert.equal(folded.shownMentionRefs[0].botId, 'analyst')
+  assert.doesNotMatch(folded.shown, /<style>|<div|```deepui-html/)
+
+  await buttons(folded.control)[0].props.onClick()
+  const expanded = render(message, { limit: FOLD_AT, markdown: true, mentionRefs })
+  assert.equal(expanded.folded, undefined)
+  assert.equal(expanded.shown, message)
+})
+
+test('message starting directly with a closed GenUI card followed by long prose keeps the card intact when folded', () => {
+  const card = [
+    '```deepui-html',
+    '<div class="card"><h1>Q4 Metrics</h1>',
+    ...Array.from({ length: 20 }, (_, i) => `<p>Row ${i}</p>`),
+    '</div>',
+    '```',
+  ].join('\n')
+  const trailing = Array.from({ length: 35 }, (_, i) => `Paragraph ${i + 1}: ` + 'details '.repeat(8)).join('\n')
+  const message = `${card}\n\n${trailing}`
+
+  fresh()
+  const folded = render(message, { limit: FOLD_AT, markdown: true })
+  assert.equal(folded.folded, true)
+  assert.equal(folded.fade, false)
+  assert.equal(folded.shown, card)
+  assert.equal(folded.code, undefined)
+  assert.equal(folded.codeHead, undefined)
+})
+
+test('oversized (>20k) and attachment-truncated GenUI messages never leak raw HTML source in collapsed preview', async () => {
+  // 1. Lead prose + >20k deepui-html card stops before the fence.
+  const lead = 'Monthly report overview:'
+  const hugeCard = `\`\`\`deepui-html\n<title>Monthly Report</title>\n<div>${'x'.repeat(21_000)}</div>\n\`\`\``
+  fresh()
+  const hugeWithLead = render(`${lead}\n\n${hugeCard}`, { limit: FOLD_AT, markdown: true })
+  assert.equal(hugeWithLead.folded, true)
+  assert.equal(hugeWithLead.shown, lead)
+  assert.equal(hugeWithLead.code, undefined)
+  assert.equal(hugeWithLead.codeHead, undefined)
+
+  // 2. Leading >20k closed deepui-html card (no lead prose) uses a clean UI placeholder with extracted title.
+  fresh()
+  const hugeLeading = render(hugeCard, { limit: FOLD_AT, markdown: true })
+  assert.equal(hugeLeading.folded, true)
+  assert.equal(hugeLeading.fade, false)
+  assert.equal(hugeLeading.shown, '')
+  assert.equal(hugeLeading.code, undefined)
+  assert.equal(hugeLeading.codeHead, undefined)
+  assert.equal(hugeLeading.uiPlaceholder?.title, 'Monthly Report')
+
+  // 3. Attachment-truncated (cut=true) lead prose + unclosed deepui-html head stops at prose, loads whole on expand.
+  const cutHeadWithProse = `${lead}\n\n\`\`\`deepui-html\n<style>body{color:red}</style>\n<div>truncated`
+  const fullLoaded = `${lead}\n\n\`\`\`deepui-html\n<div>full card</div>\n\`\`\``
+  fresh()
+  const cutWithProse = render(cutHeadWithProse, {
+    limit: FOLD_AT,
+    markdown: true,
+    whole: { length: 25_000, load: async () => ({ text: fullLoaded, whole: true }) },
+  })
+  assert.equal(cutWithProse.folded, true)
+  assert.equal(cutWithProse.shown, lead)
+  assert.equal(cutWithProse.code, undefined)
+  await buttons(cutWithProse.control)[0].props.onClick()
+  assert.equal(render(cutHeadWithProse, {
+    limit: FOLD_AT,
+    markdown: true,
+    whole: { length: 25_000, load: async () => ({ text: fullLoaded, whole: true }) },
+  }).shown, fullLoaded)
+
+  // 4. Attachment-truncated (cut=true) leading deepui-html with <h1> heading shows title placeholder, not raw HTML.
+  const cutLeadingHtml = '```deepui-html\n<section><h1><span>Sales</span> &amp; Growth</h1><p>truncated'
+  fresh()
+  const cutLeading = render(cutLeadingHtml, {
+    limit: FOLD_AT,
+    markdown: true,
+    whole: { length: 25_000, load: async () => ({ text: fullLoaded, whole: true }) },
+  })
+  assert.equal(cutLeading.folded, true)
+  assert.equal(cutLeading.fade, false)
+  assert.equal(cutLeading.shown, '')
+  assert.equal(cutLeading.code, undefined)
+  assert.equal(cutLeading.uiPlaceholder?.title, 'Sales & Growth')
+
+  // 5. Attachment-truncated leading deepui-lang extracts `title = "..."` placeholder.
+  const cutLeadingDsl = '```deepui\ntitle = "Release Readiness"\nroot = Stack([\n  Metric("Tests", 100)\n'
+  fresh()
+  const cutDsl = render(cutLeadingDsl, {
+    limit: FOLD_AT,
+    markdown: true,
+    whole: { length: 25_000, load: async () => ({ text: `${cutLeadingDsl}])\n\`\`\``, whole: true }) },
+  })
+  assert.equal(cutDsl.folded, true)
+  assert.equal(cutDsl.shown, '')
+  assert.equal(cutDsl.code, undefined)
+  assert.equal(cutDsl.uiPlaceholder?.title, 'Release Readiness')
+})
+
+test('expanding an empty non-UI fence on line 10 that crosses into a subsequent GenUI fence still stops before the UI fence', () => {
+  const lead = Array.from({ length: 9 }, (_, i) => `p${i + 1}`).join('\n')
+  const shortCode = '```js\nconst a = 1\n```'
+  const card = `\`\`\`deepui-html\n<style>.x{}</style>\n<div>${'raw html '.repeat(80)}</div>\n\`\`\``
+  const trailing = Array.from({ length: 25 }, (_, i) => `after ${i + 1}`).join('\n')
+  const message = `${lead}\n${shortCode}\n${card}\n${trailing}`
+
+  fresh()
+  const folded = render(message, { limit: FOLD_AT, markdown: true })
+  assert.equal(folded.folded, true)
+  assert.equal(folded.fade, false)
+  assert.equal(folded.shown, `${lead}\n${shortCode}`)
+  assert.equal(folded.code, undefined)
+  assert.equal(folded.codeHead, undefined)
+  assert.doesNotMatch(folded.shown, /<style>|raw html|deepui-html/)
+})

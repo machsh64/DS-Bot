@@ -1,7 +1,8 @@
 import { createElement as h, useId, useState } from 'react'
 import { GlobeIcon } from './icons.js'
 import { t } from './i18n.js'
-import { useDockHold } from './card-hold.js'
+import { useDockHold, useShownCards } from './card-hold.js'
+import { holdIdOf, isRequestOf } from '../shared/closed-cards.js'
 import { heldCardKey } from './sources.js'
 import { CellEmpty } from './cell-empty.js'
 import { DeepView } from './ui/deep-view.js'
@@ -42,7 +43,7 @@ function useSiteHost(hooks, botId) {
 export function PendingHandoff({ sessionId, bot, hold, hooks, actions, inline }) {
   const [closed, setClosed] = useState(false)
   const titleId = useId()
-  const keep = useDockHold(sessionId, 'handoff', hold.callId, actions, inline)
+  const keep = useDockHold(sessionId, 'handoff', holdIdOf(hold), actions, inline)
   const host = useSiteHost(hooks, bot.id)
   const taken = hold.by === 'user'
   const { busy, run } = useCardAction(
@@ -58,7 +59,7 @@ export function PendingHandoff({ sessionId, bot, hold, hooks, actions, inline })
       },
     },
   )
-  const answer = outcome => { void run(() => actions.browserGiveBack(bot.id, { callId: hold.callId, outcome }), true) }
+  const answer = outcome => { void run(() => actions.browserGiveBack(bot.id, { callId: hold.callId, holdId: hold.id, outcome }), true) }
   const takeOver = () => {
     void run(async () => {
       await actions.browserTakeover(bot.id)
@@ -90,13 +91,16 @@ export function PendingHandoff({ sessionId, bot, hold, hooks, actions, inline })
 
 // The browser_handoff call in the transcript. A component of its own so it can read
 // the browser sources: ToolCell hands it the hooks.
-export function HandoffCall({ sessionId, callId, roster, actions, heldCards, hooks }) {
+export function HandoffCall({ sessionId, callId, modelCallId, callSeq, callTime, roster, actions, heldCards, hooks }) {
   const bot = roster.byId[sessionId]
   const hold = hooks.useBrowserHolds?.(map => (bot ? map[bot.id] : undefined))
+  const isHere = Boolean(bot) && isRequestOf(hold, sessionId, { callId, modelCallId, callSeq, callTime }) && Boolean(actions.browserGiveBack)
+  const holdId = holdIdOf(hold)
+  useShownCards(actions, sessionId, isHere ? [holdId] : [])
   // Answered, taken back, or never raised on this machine: no card, and no gap where it was.
-  if (!bot || hold?.callId !== callId || !actions.browserGiveBack) return h(CellEmpty, { className: 'bt-q-gone' })
-  if (heldCards?.[heldCardKey('handoff', callId)] > 0) return h(CellEmpty)
-  return h('div', { className: 'bt-q-inline' }, h(PendingHandoff, { key: callId, sessionId, bot, hold, hooks, actions, inline: true }))
+  if (!isHere) return h(CellEmpty, { className: 'bt-q-gone' })
+  if (heldCards?.[heldCardKey('handoff', holdId)] > 0) return h(CellEmpty)
+  return h('div', { className: 'bt-q-inline' }, h(PendingHandoff, { key: holdId, sessionId, bot, hold, hooks, actions, inline: true }))
 }
 
 // A handoff whose call the transcript does not draw (a hidden turn, a history that is
@@ -106,11 +110,12 @@ export function HandoffTail({ ctx }) {
   const { sessionId, actions, use } = ctx
   const bot = use.roster(value => value.byId?.[sessionId])
   const hold = use.browserHolds(map => (bot ? map[bot.id] : undefined))
-  const drawn = ctx.useDrawn(hold?.callId)
-  const held = ctx.useHeld('handoff', hold?.callId)
+  const holdId = holdIdOf(hold)
+  const drawn = ctx.useDrawn(holdId)
+  const held = ctx.useHeld('handoff', holdId)
   if (!bot || hold?.callId === undefined || !actions.browserGiveBack || (drawn && !held)) return null
   return h('div', { className: 'bt-q-inline' }, h(PendingHandoff, {
-    key: JSON.stringify([sessionId, hold.callId]),
+    key: JSON.stringify([sessionId, holdId]),
     sessionId,
     bot,
     hold,

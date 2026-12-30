@@ -63,7 +63,7 @@ export function SubagentDetailForm({ entries, disabled, readOnly = false, writab
     setDraftRevisions(prev => (ns in prev ? prev : { ...prev, [ns]: rev }))
   }
 
-  const hasOv = key => Object.prototype.hasOwnProperty.call(overrides, key)
+  const hasOv = key => Object.hasOwn(overrides, key)
   const setField = (key, value) => {
     setSaved(false)
     captureRevision(key.split(':')[0])
@@ -79,7 +79,7 @@ export function SubagentDetailForm({ entries, disabled, readOnly = false, writab
     setSaved(false)
     captureRevision(key.split(':')[0])
     setOverrides((prev) => {
-      if (!Object.prototype.hasOwnProperty.call(prev, key)) return prev
+      if (!Object.hasOwn(prev, key)) return prev
       const next = { ...prev }
       delete next[key]
       return next
@@ -300,7 +300,7 @@ export function SubagentDetailForm({ entries, disabled, readOnly = false, writab
     captureRevision('subagent-model-selection-settings')
     retainUnavailableIfNeeded(key)
     setOverrides((prev) => {
-      const current = Object.prototype.hasOwnProperty.call(prev, 'subagent-model-selection-settings:selectedKeys')
+      const current = Object.hasOwn(prev, 'subagent-model-selection-settings:selectedKeys')
         ? prev['subagent-model-selection-settings:selectedKeys']
         : storedRouteKeys
       const next = new Set(current)
@@ -316,7 +316,7 @@ export function SubagentDetailForm({ entries, disabled, readOnly = false, writab
     captureRevision('subagent-model-selection-settings')
     const allSelected = group.rows.every(row => selectedKeys.has(row.key))
     setOverrides((prev) => {
-      const current = Object.prototype.hasOwnProperty.call(prev, 'subagent-model-selection-settings:selectedKeys')
+      const current = Object.hasOwn(prev, 'subagent-model-selection-settings:selectedKeys')
         ? prev['subagent-model-selection-settings:selectedKeys']
         : storedRouteKeys
       const next = new Set(current)

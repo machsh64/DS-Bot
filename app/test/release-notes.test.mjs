@@ -302,11 +302,52 @@ test('release.yml marks Latest after primary builds + publish, decouples macOS x
   assert.match(runs(x64Attach), /node scripts\/release-upload\.mjs /u)
   assert.doesNotMatch(runs(x64Attach), /--latest/u)
 
-  // Top-level permissions stay read-only; contents:write is scoped to publishing jobs only.
+  // Top-level permissions stay read-only; publish only needs OIDC id-token:write (contents:read),
+  // while contents:write and attestations:write are scoped to GitHub Release upload jobs only.
   assert.equal(workflow.permissions.contents, 'read')
-  assert.equal(workflow.jobs.publish.permissions?.contents, 'write')
-  assert.equal(workflow.jobs.downloads.permissions?.contents, 'write')
-  assert.equal(workflow.jobs['downloads-macos-x64'].permissions?.contents, 'write')
+  assert.equal(workflow.jobs['pack-plugin']?.permissions, undefined)
+  assert.equal(workflow.jobs.publish.permissions?.contents, 'read')
+  assert.equal(workflow.jobs.publish.permissions?.['id-token'], 'write')
+  assert.equal(workflow.jobs.publish.permissions?.attestations, undefined)
+  for (const pubJobName of ['downloads', 'downloads-macos-x64']) {
+    const pubJob = workflow.jobs[pubJobName]
+    assert.equal(pubJob.permissions?.contents, 'write', `${pubJobName} must grant contents: write`)
+    assert.equal(pubJob.permissions?.['id-token'], 'write', `${pubJobName} must grant id-token: write`)
+    assert.equal(pubJob.permissions?.attestations, 'write', `${pubJobName} must grant attestations: write`)
+    const attestStep = (pubJob.steps ?? []).find(step => String(step.uses || '').startsWith('actions/attest-build-provenance@v'))
+    assert.ok(attestStep, `${pubJobName} must call actions/attest-build-provenance`)
+    assert.match(String(attestStep.if || ''), /github\.event_name == 'release'/u, `${pubJobName} attestation must only run on release events`)
+  }
+  for (const buildJobName of ['pack-plugin', 'app-windows', 'app-macos-arm64', 'app-macos-x64', 'app-linux', 'app-android']) {
+    const buildJob = workflow.jobs[buildJobName]
+    assert.equal(buildJob.permissions?.attestations, undefined, `${buildJobName} must not grant attestations: write`)
+    assert.equal(buildJob.permissions?.['id-token'], undefined, `${buildJobName} must not grant id-token: write`)
+  }
+  const downloadsUploadIdx = job.steps.findIndex(step => String(step.run || '').includes('release-upload.mjs'))
+  const downloadsPluginUploadIdx = job.steps.findIndex(step => String(step.run || '').includes('gh release upload "$TAG" "$tgz"'))
+  const downloadsAttestIdx = job.steps.findIndex(step => String(step.uses || '').startsWith('actions/attest-build-provenance@v'))
+  const downloadsNotesEditIdx = job.steps.findIndex(step => String(step.run || '').includes('gh release edit "$TAG" --notes-file'))
+  const downloadsLatestIdx = job.steps.findIndex(step => String(step.run || '').includes('gh release edit "$TAG" --latest'))
+  assert.ok(
+    downloadsUploadIdx >= 0
+      && downloadsPluginUploadIdx > downloadsUploadIdx
+      && downloadsAttestIdx > downloadsPluginUploadIdx
+      && downloadsNotesEditIdx > downloadsAttestIdx
+      && downloadsLatestIdx > downloadsNotesEditIdx
+      && downloadsLatestIdx === job.steps.length - 1,
+    'downloads attestation must run after package/plugin uploads and before updating notes and marking Latest',
+  )
+  assert.match(String(job.steps[downloadsAttestIdx].with?.['subject-path'] || ''), /plugin\/ds-bot-\*\.tgz/u)
+  assert.match(String(job.steps[downloadsAttestIdx].with?.['subject-path'] || ''), /DS-Bot-\*\.exe/u)
+  assert.match(String(job.steps[downloadsAttestIdx].with?.['subject-path'] || ''), /DS-Bot-\*\.apk/u)
+  const x64UploadIdx = x64Attach.steps.findIndex(step => String(step.run || '').includes('release-upload.mjs'))
+  const x64AttestIdx = x64Attach.steps.findIndex(step => String(step.uses || '').startsWith('actions/attest-build-provenance@v'))
+  const x64EditIdx = x64Attach.steps.findIndex(step => String(step.run || '').includes('gh release edit "$TAG" --notes-file'))
+  assert.ok(
+    x64UploadIdx >= 0 && x64UploadIdx < x64AttestIdx && x64AttestIdx < x64EditIdx,
+    'downloads-macos-x64 must attest after upload and before gh release edit',
+  )
+  assert.match(String(x64Attach.steps[x64AttestIdx].with?.['subject-path'] || ''), /DS-Bot-\*-mac-x64\.zip/u)
 
   // validate checks Milestone (with hotfix trailer scoped to current release commits only, never HEAD^1),
   // streams filtered release JSON via stdin (avoiding Linux 128 KiB MAX_ARG_STRLEN), verifies ancestor tags,
@@ -324,9 +365,9 @@ test('release.yml marks Latest after primary builds + publish, decouples macOS x
   assert.match(String(workflow.jobs['app-android'].if || ''), /needs\.validate\.outputs\.build_android == 'true'/u)
   assert.ok(workflow.on.workflow_dispatch?.inputs?.force_android)
 
-  // No app build job may attach assets directly to the GitHub release before publish succeeds.
+  // No build or npm publish job may attach assets directly to the GitHub release before downloads runs.
   for (const [other, cfg] of Object.entries(workflow.jobs)) {
-    if (other === name || other === 'downloads-macos-x64' || other === 'publish') continue
+    if (other === name || other === 'downloads-macos-x64') continue
     assert.doesNotMatch(runs(cfg), /gh release upload|release-upload\.mjs/u, `${other} must not upload directly to the release before publish passes`)
   }
   assert.match(job.steps.at(-1).run, /^gh release edit "\$TAG" --latest$/u)

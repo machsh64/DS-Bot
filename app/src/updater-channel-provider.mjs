@@ -17,11 +17,15 @@
 
 import { load as parseYaml } from 'js-yaml'
 import {
+  cleanReleaseVersion,
   defaultUpdateChannel,
   isEligibleUpdate,
+  isMinimumSystemVersionSatisfied,
   isNewer,
+  isRollbackEligible,
   normalizeUpdateChannel,
   parseVersion,
+  summarizeReleaseNotes,
 } from './updates.mjs'
 
 const SAFE_TAG_RE = /^[A-Za-z0-9._+-]+$/u
@@ -256,19 +260,20 @@ function resolveNativeAvailabilityCheck(updater, explicitCheck) {
 }
 
 async function isCandidateNativelyAvailable(provider, info, isNativeUpdateAvailable) {
+  if (!isMinimumSystemVersionSatisfied(info)) return false
   const updater = provider?.updater
   const nativeCheck = resolveNativeAvailabilityCheck(updater, isNativeUpdateAvailable)
   if (nativeCheck !== null) {
     return Boolean(await Promise.resolve(nativeCheck(info)))
   }
   if (!updater || typeof updater !== 'object') return true
-  const supportedFn = typeof updater.isUpdateSupported === 'function'
-    ? updater.isUpdateSupported.bind(updater)
-    : typeof updater.checkIfUpdateSupported === 'function'
-      ? updater.checkIfUpdateSupported.bind(updater)
-      : null
-  if (supportedFn !== null && !(await Promise.resolve(supportedFn(info)))) {
-    return false
+  if (typeof updater.isUpdateSupported === 'function') {
+    if (!(await Promise.resolve(updater.isUpdateSupported(info)))) return false
+  } else if (typeof updater.checkIfUpdateSupported === 'function') {
+    const sanitized = info && typeof info === 'object' && 'minimumSystemVersion' in info
+      ? { ...info, minimumSystemVersion: undefined }
+      : info
+    if (!(await Promise.resolve(updater.checkIfUpdateSupported(sanitized)))) return false
   }
   const rolloutFn = typeof updater.isUserWithinRollout === 'function'
     ? updater.isUserWithinRollout.bind(updater)
@@ -711,6 +716,148 @@ async function resolveGenericLatestVersion(provider, { currentVersion, channel, 
   return noUpdateInfo(currentVersion)
 }
 
+const ROLLBACK_CACHE_TTL_MS = 10 * 60_000
+const MIN_STABLE_ROLLBACK_ENTRIES = 3
+
+function isHttpsUrl(value) {
+  if (typeof value !== 'string') return false
+  try {
+    return new URL(value).protocol === 'https:'
+  } catch {
+    return false
+  }
+}
+
+async function isPinnedUpdateSupported(provider, info) {
+  if (!isMinimumSystemVersionSatisfied(info)) return false
+  const updater = provider?.updater
+  if (!updater || typeof updater !== 'object') return true
+  if (typeof updater.isUpdateSupported === 'function') {
+    if (!(await Promise.resolve(updater.isUpdateSupported(info)))) return false
+  } else if (typeof updater.checkIfUpdateSupported === 'function') {
+    const sanitized = info && typeof info === 'object' && 'minimumSystemVersion' in info
+      ? { ...info, minimumSystemVersion: undefined }
+      : info
+    if (!(await Promise.resolve(updater.checkIfUpdateSupported(sanitized)))) return false
+  }
+  return true
+}
+
+/**
+ * Resolve an explicitly pinned historical GitHub release tag for user-initiated rollback.
+ * Strict tag/manifest version verification prevents cross-version substitution.
+ */
+export async function resolveGitHubPinnedVersion(provider, pinnedTarget, { currentVersion, log }) {
+  const targetVersion = cleanReleaseVersion(pinnedTarget?.version)
+  const tag = typeof pinnedTarget?.tag === 'string' && isSafeTag(pinnedTarget.tag.trim())
+    ? pinnedTarget.tag.trim()
+    : (targetVersion ? `v${targetVersion}` : '')
+  if (!targetVersion || !isSafeTag(tag) || !isRollbackEligible(targetVersion, currentVersion)) {
+    throw new Error(`Invalid rollback target: ${String(pinnedTarget?.version ?? '')}`)
+  }
+  const ymlNames = candidateYmlNamesForVersion(provider, targetVersion)
+  let last404 = null
+  for (const ymlName of ymlNames) {
+    try {
+      const info = await fetchGitHubYml(provider, tag, ymlName)
+      const parsedVer = cleanTagVersion(info.version)
+      if (!isSameVersion(parsedVer, targetVersion)) {
+        log?.error?.(`DS Bot: skipping ${tag} (${ymlName}): manifest version ${info.version} does not match ${targetVersion}`)
+        continue
+      }
+      if (!(await isPinnedUpdateSupported(provider, info))) {
+        throw new Error(`Version ${targetVersion} is not supported on this OS version`)
+      }
+      return info
+    } catch (error) {
+      if (isNotFoundError(error)) {
+        last404 = error
+        continue
+      }
+      throw error
+    }
+  }
+  throw last404 ?? new Error(`Cannot find release manifest for ${targetVersion}`)
+}
+
+/**
+ * List historical GitHub releases eligible for user-initiated rollback on this platform.
+ */
+export async function listGitHubRollbackVersions(provider, { currentVersion, locale }) {
+  if (!isGitHubProvider(provider)) {
+    return { supported: false, canInstall: false, versions: [], tags: new Map() }
+  }
+  const apiPath = githubApiReleasesPath(provider)
+  const headers = {
+    accept: 'application/vnd.github+json',
+    'User-Agent': `DS-Bot/${cleanTagVersion(currentVersion) || '0.0.0'}`,
+  }
+  const raw = await provider.httpRequest(githubApiUrl(provider, `${apiPath}?per_page=100`), headers)
+  const page1 = JSON.parse(raw)
+  if (!Array.isArray(page1)) {
+    throw new Error('GitHub releases API response is not an array')
+  }
+
+  const combined = [...page1]
+  if (page1.length >= 100) {
+    let stableOlderCount = 0
+    for (const release of page1) {
+      if (release === null || typeof release !== 'object' || release.draft === true) continue
+      const tag = typeof release.tag_name === 'string' ? release.tag_name.trim() : ''
+      if (!isSafeTag(tag)) continue
+      const ver = cleanReleaseVersion(tag)
+      if (!ver || release.prerelease === true || parseVersion(ver)?.pre !== null) continue
+      if (!isRollbackEligible(ver, currentVersion)) continue
+      const assets = Array.isArray(release.assets) ? release.assets : []
+      const assetNames = new Set(assets.map(entry => entry?.name).filter(name => typeof name === 'string'))
+      if (candidateYmlNamesForVersion(provider, ver).some(name => assetNames.has(name))) {
+        stableOlderCount += 1
+      }
+    }
+    if (stableOlderCount < MIN_STABLE_ROLLBACK_ENTRIES) {
+      const extras = await Promise.allSettled([
+        provider.httpRequest(githubApiUrl(provider, `${apiPath}/latest`), headers).then(text => JSON.parse(text)),
+        provider.httpRequest(githubApiUrl(provider, `${apiPath}?per_page=100&page=2`), headers).then(text => JSON.parse(text)),
+      ])
+      const latestItem = extras[0].status === 'fulfilled' ? extras[0].value : null
+      if (latestItem && typeof latestItem === 'object' && !Array.isArray(latestItem)) {
+        combined.push(latestItem)
+      }
+      const page2 = extras[1].status === 'fulfilled' ? extras[1].value : null
+      if (Array.isArray(page2)) combined.push(...page2)
+    }
+  }
+
+  const byVersion = new Map()
+  const tags = new Map()
+  for (const release of combined) {
+    if (release === null || typeof release !== 'object' || release.draft === true) continue
+    const tag = typeof release.tag_name === 'string' ? release.tag_name.trim() : ''
+    if (!isSafeTag(tag)) continue
+    const version = cleanTagVersion(tag)
+    if (!isRollbackEligible(version, currentVersion)) continue
+    const assets = Array.isArray(release.assets) ? release.assets : []
+    const assetNames = new Set(assets.map(entry => entry?.name).filter(name => typeof name === 'string'))
+    const ymlNames = candidateYmlNamesForVersion(provider, version).filter(name => assetNames.has(name))
+    if (ymlNames.length === 0) continue
+    if (byVersion.has(version)) continue
+    const summary = summarizeReleaseNotes(release.body, { maxItems: 1, maxChars: 140, locale })
+    tags.set(version, tag)
+    byVersion.set(version, {
+      version,
+      tag,
+      prerelease: release.prerelease === true || parseVersion(version)?.pre !== null,
+      publishedAt: typeof release.published_at === 'string' ? release.published_at : null,
+      page: isHttpsUrl(release.html_url) ? release.html_url : null,
+      ...(summary ? { summary } : {}),
+      canInstall: true,
+    })
+  }
+
+  const versions = [...byVersion.values()].sort((a, b) => compareVersionDesc(a.version, b.version))
+  return { supported: true, canInstall: true, versions, tags }
+}
+
 /**
  * Patch an electron-updater provider instance in place so `getLatestVersion()` evaluates
  * SemVer across Alpha and Stable releases consistently with DS Bot's channel policy.
@@ -718,6 +865,7 @@ async function resolveGenericLatestVersion(provider, { currentVersion, channel, 
 export function patchElectronUpdaterProvider(provider, {
   currentVersion,
   getChannel,
+  getPinnedTarget = null,
   isNativeUpdateAvailable = null,
   log = console,
   retryDelayMs = DEFAULT_GENERIC_RETRY_DELAY_MS,
@@ -725,7 +873,7 @@ export function patchElectronUpdaterProvider(provider, {
   if (!provider || provider.__dsbChannelPatched) return null
   if (typeof provider.getLatestVersion !== 'function') return null
 
-  const hadOwn = Object.prototype.hasOwnProperty.call(provider, 'getLatestVersion')
+  const hadOwn = Object.hasOwn(provider, 'getLatestVersion')
   const origGetLatestVersion = provider.getLatestVersion
   const nativeCheck = resolveNativeAvailabilityCheck(provider.updater, isNativeUpdateAvailable)
 
@@ -740,19 +888,34 @@ export function patchElectronUpdaterProvider(provider, {
   const resolveChannel = () => normalizeUpdateChannel(getChannel?.()) ?? defaultUpdateChannel(resolveCurrentVersion())
 
   if (isGitHubProvider(provider)) {
-    provider.getLatestVersion = () => resolveGitHubLatestVersion(provider, {
-      currentVersion: resolveCurrentVersion(),
-      channel: resolveChannel(),
-      log,
-      isNativeUpdateAvailable: nativeCheck,
-    })
+    provider.getLatestVersion = () => {
+      const pinned = typeof getPinnedTarget === 'function' ? getPinnedTarget() : null
+      if (pinned !== null && pinned !== undefined) {
+        return resolveGitHubPinnedVersion(provider, pinned, {
+          currentVersion: resolveCurrentVersion(),
+          log,
+        })
+      }
+      return resolveGitHubLatestVersion(provider, {
+        currentVersion: resolveCurrentVersion(),
+        channel: resolveChannel(),
+        log,
+        isNativeUpdateAvailable: nativeCheck,
+      })
+    }
   } else if (isGenericProvider(provider)) {
-    provider.getLatestVersion = () => resolveGenericLatestVersion(provider, {
-      currentVersion: resolveCurrentVersion(),
-      channel: resolveChannel(),
-      retryDelayMs,
-      isNativeUpdateAvailable: nativeCheck,
-    })
+    provider.getLatestVersion = () => {
+      const pinned = typeof getPinnedTarget === 'function' ? getPinnedTarget() : null
+      if (pinned !== null && pinned !== undefined) {
+        return Promise.reject(new Error('Targeted version rollback is not supported for generic update feeds'))
+      }
+      return resolveGenericLatestVersion(provider, {
+        currentVersion: resolveCurrentVersion(),
+        channel: resolveChannel(),
+        retryDelayMs,
+        isNativeUpdateAvailable: nativeCheck,
+      })
+    }
   } else {
     return null
   }
@@ -772,11 +935,13 @@ const activeProviderInstalls = new WeakMap()
  * No-ops on custom updaters (e.g. mac-updater) or test doubles that do not expose
  * `getUpdateInfoAndProvider` + `setFeedURL`.
  *
- * Returns a cleanup callback that restores the original methods.
+ * Returns a cleanup callback that restores the original methods (with `.listVersions` and
+ * `.resolveTag` attached for version rollback discovery).
  */
 export function installChannelAwareProvider(updater, {
   currentVersion,
   getChannel,
+  getPinnedTarget = null,
   isNativeUpdateAvailable = null,
   log = console,
   retryDelayMs = DEFAULT_GENERIC_RETRY_DELAY_MS,
@@ -788,10 +953,13 @@ export function installChannelAwareProvider(updater, {
     || updater.__dsbChannelProviderWrapped
     || activeProviderInstalls.has(updater)
   ) {
-    return () => {}
+    const noop = () => {}
+    noop.listVersions = async () => ({ supported: false, canInstall: false, versions: [] })
+    noop.resolveTag = () => null
+    return noop
   }
 
-  const hadOwn = Object.prototype.hasOwnProperty.call(updater, 'getUpdateInfoAndProvider')
+  const hadOwn = Object.hasOwn(updater, 'getUpdateInfoAndProvider')
   const origGetUpdateInfoAndProvider = updater.getUpdateInfoAndProvider
   const boundOrig = origGetUpdateInfoAndProvider.bind(updater)
   const nativeCheck = resolveNativeAvailabilityCheck(updater, isNativeUpdateAvailable)
@@ -799,18 +967,36 @@ export function installChannelAwareProvider(updater, {
   const installToken = Symbol('dsbChannelProviderInstall')
   let pendingConfigInit = null
   let disposed = false
+  const emptyRollbackCache = () => ({
+    at: 0,
+    client: null,
+    providerKey: '',
+    locale: '',
+    supported: false,
+    canInstall: false,
+    versions: [],
+    tags: new Map(),
+  })
+  const providerCacheKey = (client) => {
+    const opts = client?.options && typeof client.options === 'object' ? client.options : {}
+    return [
+      opts.provider ?? '',
+      opts.owner ?? '',
+      opts.repo ?? '',
+      opts.protocol ?? '',
+      opts.host ?? '',
+      opts.port ?? '',
+      client?.baseUrl?.href ?? '',
+    ].join('|')
+  }
+  let rollbackCache = emptyRollbackCache()
+  let rollbackInFlight = null
+  let rollbackListGen = 0
   const isActive = () => !disposed && activeProviderInstalls.get(updater) === installToken
 
-  const wrappedGetUpdateInfoAndProvider = async () => {
-    const callCurrentOrOrig = () => (
-      typeof updater.getUpdateInfoAndProvider === 'function'
-      && updater.getUpdateInfoAndProvider !== wrappedGetUpdateInfoAndProvider
-        ? updater.getUpdateInfoAndProvider()
-        : boundOrig()
-    )
-
+  const ensureClient = async () => {
     await updater.app?.whenReady?.()
-    if (!isActive()) return callCurrentOrOrig()
+    if (!isActive()) return null
     if (updater.clientPromise == null && updater.configOnDisk?.value != null) {
       if (pendingConfigInit === null) {
         pendingConfigInit = Promise.resolve(updater.configOnDisk.value)
@@ -822,29 +1008,47 @@ export function installChannelAwareProvider(updater, {
           .finally(() => { pendingConfigInit = null })
       }
       await pendingConfigInit
-      if (!isActive()) return callCurrentOrOrig()
+      if (!isActive()) return null
     }
-    if (updater.clientPromise != null) {
-      const client = await updater.clientPromise
-      if (!isActive()) return callCurrentOrOrig()
-      if (client && !client.__dsbChannelPatched) {
-        const unpatch = patchElectronUpdaterProvider(client, {
-          currentVersion,
-          getChannel,
-          isNativeUpdateAvailable: nativeCheck,
-          log,
-          retryDelayMs,
-        })
-        if (unpatch !== null) {
-          // Prune any previous client unpatcher if setFeedURL replaced the provider.
-          for (const [prevClient, prevUnpatch] of patchedClients) {
-            if (prevClient !== client) {
-              try { prevUnpatch() } catch { /* ignore */ }
-              patchedClients.delete(prevClient)
-            }
+    if (updater.clientPromise == null) return null
+    return await updater.clientPromise
+  }
+
+  const wrappedGetUpdateInfoAndProvider = async () => {
+    const callCurrentOrOrig = () => (
+      typeof updater.getUpdateInfoAndProvider === 'function'
+      && updater.getUpdateInfoAndProvider !== wrappedGetUpdateInfoAndProvider
+        ? updater.getUpdateInfoAndProvider()
+        : boundOrig()
+    )
+
+    const client = await ensureClient()
+    if (!isActive()) return callCurrentOrOrig()
+    if (client && !client.__dsbChannelPatched) {
+      const unpatch = patchElectronUpdaterProvider(client, {
+        currentVersion,
+        getChannel,
+        getPinnedTarget,
+        isNativeUpdateAvailable: nativeCheck,
+        log,
+        retryDelayMs,
+      })
+      if (unpatch !== null) {
+        // Prune any previous client unpatcher if setFeedURL replaced the provider.
+        let replaced = false
+        for (const [prevClient, prevUnpatch] of patchedClients) {
+          if (prevClient !== client) {
+            try { prevUnpatch() } catch { /* ignore */ }
+            patchedClients.delete(prevClient)
+            replaced = true
           }
-          patchedClients.set(client, unpatch)
         }
+        if (replaced) {
+          rollbackListGen += 1
+          rollbackCache = emptyRollbackCache()
+          rollbackInFlight = null
+        }
+        patchedClients.set(client, unpatch)
       }
     }
     if (!isActive()) return callCurrentOrOrig()
@@ -855,7 +1059,7 @@ export function installChannelAwareProvider(updater, {
   updater.__dsbChannelProviderWrapped = true
   activeProviderInstalls.set(updater, installToken)
 
-  return () => {
+  const cleanup = () => {
     if (disposed) return
     disposed = true
     if (activeProviderInstalls.get(updater) === installToken) {
@@ -868,5 +1072,70 @@ export function installChannelAwareProvider(updater, {
       try { unpatch() } catch { /* ignore */ }
     }
     patchedClients.clear()
+    rollbackListGen += 1
+    rollbackCache = emptyRollbackCache()
+    rollbackInFlight = null
   }
+
+  cleanup.listVersions = async ({ fresh = false, locale } = {}) => {
+    if (!isActive()) return { supported: false, canInstall: false, versions: [] }
+    const localeKey = typeof locale === 'string' ? locale : ''
+    const client = await ensureClient()
+    if (!isActive() || !client || !isGitHubProvider(client)) {
+      rollbackListGen += 1
+      rollbackCache = emptyRollbackCache()
+      return { supported: false, canInstall: false, versions: [] }
+    }
+    const key = providerCacheKey(client)
+    const cacheMatches = rollbackCache.at > 0
+      && rollbackCache.client === client
+      && rollbackCache.providerKey === key
+      && rollbackCache.locale === localeKey
+      && Date.now() - rollbackCache.at < ROLLBACK_CACHE_TTL_MS
+    if (!fresh && cacheMatches) {
+      return { supported: rollbackCache.supported, canInstall: rollbackCache.canInstall, versions: rollbackCache.versions }
+    }
+    if (!fresh
+      && rollbackInFlight !== null
+      && rollbackInFlight.client === client
+      && rollbackInFlight.providerKey === key
+      && rollbackInFlight.locale === localeKey) {
+      return rollbackInFlight.promise
+    }
+    const gen = ++rollbackListGen
+    const entry = { client, providerKey: key, locale: localeKey, promise: null }
+    const task = (async () => {
+      const cv = typeof currentVersion === 'string' && currentVersion.trim() !== ''
+        ? currentVersion
+        : (typeof updater.currentVersion === 'string'
+          ? updater.currentVersion
+          : (updater.currentVersion?.raw ?? updater.currentVersion?.version ?? ''))
+      const res = await listGitHubRollbackVersions(client, { currentVersion: cv, locale })
+      if (isActive() && gen === rollbackListGen) {
+        rollbackCache = {
+          at: Date.now(),
+          client,
+          providerKey: key,
+          locale: localeKey,
+          supported: res.supported,
+          canInstall: res.canInstall,
+          versions: res.versions,
+          tags: res.tags,
+        }
+      }
+      return { supported: res.supported, canInstall: res.canInstall, versions: res.versions }
+    })().finally(() => {
+      if (rollbackInFlight === entry) rollbackInFlight = null
+    })
+    entry.promise = task
+    rollbackInFlight = entry
+    return task
+  }
+
+  cleanup.resolveTag = (version) => {
+    const clean = cleanReleaseVersion(version)
+    return clean ? (rollbackCache.tags.get(clean) ?? null) : null
+  }
+
+  return cleanup
 }

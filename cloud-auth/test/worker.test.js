@@ -4,7 +4,8 @@ import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
 import { generateSigningJwk, sha256Base64Url, verifyAccessToken } from '../src/crypto.js'
 import { handleRequest, resetRateLimits } from '../src/index.js'
-import { htmlResponse, renderConsentPage, renderMobileHandoffPage, renderProviderChooserPage } from '../src/oauth-pages.js'
+import { DSBOT_FAVICON_SVG, escapeHtml, htmlResponse, preferredLang, renderConsentPage, renderDeviceStatusPage, renderMobileHandoffPage, renderProviderChooserPage } from '../src/oauth-pages.js'
+import * as sharedStage from '../../ds-bot/src/shared/oauth-stage.js'
 
 const SCHEMA = readFileSync(new URL('../schema.sql', import.meta.url), 'utf8')
 const ISSUER = 'https://auth.dsbot.app'
@@ -901,4 +902,38 @@ test('D1 runtime errors return 503 error page for browser routes and 503 JSON fo
     resetRateLimits()
     baseEnv.DB.close()
   }
+})
+
+test('cloud-auth oauth-pages maintains cross-package parity with ds-bot/src/shared/oauth-stage.js', () => {
+  assert.strictEqual(escapeHtml, sharedStage.escapeHtml)
+  assert.strictEqual(DSBOT_FAVICON_SVG, sharedStage.DSBOT_FAVICON_SVG)
+
+  for (const header of ['', 'zh-CN,zh;q=0.9,en;q=0.8', 'en-US,en;q=0.9,zh-CN;q=0.5', 'zh-CN;q=0,en;q=0.5', 'zho,enm']) {
+    assert.equal(
+      preferredLang(new Request('https://auth.dsbot.app/', { headers: header ? { 'accept-language': header } : {} })),
+      sharedStage.parseAcceptLanguage(header),
+    )
+  }
+
+  const validNonce = 'AbCdEfGhIjKlMnOpQrStUv'
+  assert.equal(sharedStage.sanitizeScriptNonce(validNonce), validNonce)
+  assert.equal(sharedStage.sanitizeScriptNonce('bad nonce!'), null)
+
+  const statusHtml = renderDeviceStatusPage({
+    ok: true,
+    title: 'Signed in',
+    message: 'All set',
+    lang: 'en',
+    scriptNonce: validNonce,
+  })
+  assert.ok(statusHtml.includes('href="/dsbot-icon.svg"'))
+  assert.ok(statusHtml.includes(`nonce="${validNonce}"`))
+  assert.ok(statusHtml.includes(sharedStage.WHALE_BODY_PATH))
+  assert.ok(statusHtml.includes('padding: 40px 24px 52px;'))
+  assert.ok(statusHtml.includes('max-width: 360px;'))
+
+  const res = htmlResponse(statusHtml, { scriptNonce: validNonce })
+  assert.equal(res.headers.get('referrer-policy'), 'same-origin')
+  assert.match(res.headers.get('content-security-policy') ?? '', /form-action 'self'/)
+  assert.match(res.headers.get('content-security-policy') ?? '', new RegExp(`script-src 'nonce-${validNonce}'`))
 })

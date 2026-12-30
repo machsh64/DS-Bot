@@ -130,6 +130,7 @@ test('the page that shows a folder picker lists, makes a folder and chooses it',
   assert.deepEqual(await call(PICKER_IPC.choose, page, id, made.path), { path: made.path })
   assert.equal(await answer, made.path)
   assert.equal(await call(PICKER_IPC.list, page, id, at), undefined, 'a closed picker lists nothing')
+  assert.equal(page.listenerCount('render-process-gone'), 0)
 })
 
 test('another page gets nothing from a picker it does not show', async () => {
@@ -166,6 +167,34 @@ test('a page that does not show the picker in time gets no answer to wait for', 
   assert.equal(await pickers.ask(page, { mode: 'folder', title: 'Pick', start: top, labels: {} }), undefined)
   const loading = Object.assign(new EventEmitter(), { isDestroyed: () => false, isLoading: () => true, send() {} })
   assert.equal(await pickers.ask(loading, { mode: 'folder', title: 'Pick', labels: {} }), undefined)
+})
+
+test('an acknowledged picker settles when the renderer exits without a reload', async () => {
+  const { pickers, page, call, request } = host()
+  const answer = pickers.ask(page, { mode: 'folder', title: 'Pick', start: top, labels: {} })
+  await opened(page)
+  const { id } = request()
+  call(PICKER_IPC.shown, page, id)
+  page.emit('render-process-gone', {}, { reason: 'crashed' })
+
+  const pending = Symbol('picker still pending')
+  assert.equal(await Promise.race([answer, tick().then(() => pending)]), undefined)
+  assert.equal(await call(PICKER_IPC.list, page, id, top), undefined)
+  for (const event of ['did-start-loading', 'destroyed', 'render-process-gone']) {
+    assert.equal(page.listenerCount(event), 0, event)
+  }
+})
+
+test('a picker is not sent if the renderer crashes while resolving its start folder', async () => {
+  const { pickers, page } = host()
+  let crashed = false
+  page.isCrashed = () => crashed
+  const answer = pickers.ask(page, { mode: 'folder', title: 'Pick', start: top, labels: {} })
+  crashed = true
+  page.emit('render-process-gone', {}, { reason: 'crashed' })
+
+  assert.equal(await answer, undefined)
+  assert.deepEqual(page.sent, [])
 })
 
 // A long drive or folder name in the side column ends in an ellipsis: the name is its own box,

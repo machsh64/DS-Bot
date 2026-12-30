@@ -6,6 +6,7 @@
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
 import { generateKeyPairSync, sign } from 'node:crypto'
+import { lookup as defaultDnsLookup } from 'node:dns/promises'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import http from 'node:http'
 import https from 'node:https'
@@ -26,6 +27,14 @@ const RELEASES_PATH = '/repos/Fei-Craft/DS-Bot/releases?per_page=100'
 const CURRENT = '0.4.2'
 const DEB = version => `DS-Bot-${version}-linux-amd64.deb`
 const NO_ENV_PROXY = () => ({ http: null, https: null, noProxy: '' })
+// Hermetic RFC 2606 `.invalid` NXDOMAIN resolver so tests remain deterministic even on
+// machines running fake-IP TUN DNS (e.g. Clash/Surge returning 198.18.0.0/15 for `.invalid`).
+const NO_LOCAL_INVALID_DNS = async (host, opts) => {
+  if (host === RELEASE_HOST || String(host).endsWith('.invalid')) {
+    throw Object.assign(new Error(`getaddrinfo ENOTFOUND ${String(host)}`), { code: 'ENOTFOUND' })
+  }
+  return defaultDnsLookup(host, opts)
+}
 
 function listen(server) {
   return new Promise((resolve, reject) => {
@@ -147,6 +156,7 @@ test('an update check that only the proxy can reach finds the release through th
     getPrefs: () => ({ mode: 'system', url: '', bypass: '' }),
     resolveSystemProxy: async (url) => { lookups.push(url); return `PROXY 127.0.0.1:${String(upstream.port)}` },
     getEnvProxy: NO_ENV_PROXY,
+    dnsLookup: NO_LOCAL_INVALID_DNS,
     log: bridgeLog,
   })
   const feed = `http://${RELEASE_HOST}${RELEASES_PATH}`
@@ -203,6 +213,7 @@ test('a refused, stalled or missing proxy fails the check cleanly, leaks no cred
     getPrefs: () => prefs,
     resolveSystemProxy: async () => `PROXY 127.0.0.1:${String(gonePort)}`,
     getEnvProxy: NO_ENV_PROXY,
+    dnsLookup: NO_LOCAL_INVALID_DNS,
     log: bridgeLog,
     timeoutMs: 400,
     badGatewayLogWindowMs: 0,
@@ -257,6 +268,7 @@ test('Electron sessions reach the bridge as a fixed proxy and answer only its ow
     getPrefs: () => ({ mode: 'system', url: '', bypass: '' }),
     resolveSystemProxy: async () => `PROXY 127.0.0.1:${String(upstream.port)}`,
     getEnvProxy: NO_ENV_PROXY,
+    dnsLookup: NO_LOCAL_INVALID_DNS,
   })
   try {
     const port = String(bridge.port)
@@ -292,8 +304,12 @@ test('Electron sessions reach the bridge as a fixed proxy and answer only its ow
 
     // Another proxy's challenge, a server's challenge, wrong scheme/realm, non-127.0.0.1 loopback
     // spellings, and a bracketed loopback form on another port get nothing from the bridge.
-    assert.equal(bridge.answerLogin({ ...authInfo, port: bridge.port + 1 }), null)
-    assert.equal(bridge.answerLogin({ ...authInfo, host: '[127.0.0.1]', port: bridge.port + 1 }), null)
+    // The dedicated guest listener gets its own distinct secret (never reusing the trusted secret).
+    const otherPort = Math.max(bridge.port, bridge.guestPort) + 1
+    const guestCreds = bridge.answerLogin({ ...authInfo, port: bridge.guestPort })
+    assert.ok(guestCreds && guestCreds.password !== creds.password)
+    assert.equal(bridge.answerLogin({ ...authInfo, port: otherPort }), null)
+    assert.equal(bridge.answerLogin({ ...authInfo, host: '[127.0.0.1]', port: otherPort }), null)
     assert.equal(bridge.answerLogin({ ...authInfo, host: 'localhost' }), null)
     assert.equal(bridge.answerLogin({ ...authInfo, host: '[::1]' }), null)
     assert.equal(bridge.answerLogin({ ...authInfo, host: '10.0.0.8' }), null)
@@ -366,12 +382,14 @@ test('the macOS updater reads the release API over HTTPS through the bridge and 
     writeFileSync(join(dir, 'ca.pem'), cert)
     const probe = join(dir, 'probe.mjs')
     writeFileSync(probe, [
+      `import { lookup as defaultDnsLookup } from 'node:dns/promises'`,
       `import { createProxyBridge } from ${JSON.stringify(new URL('../src/proxy-bridge.mjs', import.meta.url).href)}`,
       `import { createMacUpdater } from ${JSON.stringify(new URL('../src/mac-updater.mjs', import.meta.url).href)}`,
       'const bridge = await createProxyBridge({',
       "  getPrefs: () => ({ mode: 'system', url: '', bypass: '' }),",
       `  resolveSystemProxy: async () => 'PROXY 127.0.0.1:${String(upstream.port)}',`,
       "  getEnvProxy: () => ({ http: null, https: null, noProxy: '' }),",
+      `  dnsLookup: async (host, opts) => (host === ${JSON.stringify(RELEASE_HOST)} || String(host).endsWith('.invalid')) ? Promise.reject(Object.assign(new Error('ENOTFOUND'), { code: 'ENOTFOUND' })) : defaultDnsLookup(host, opts),`,
       '})',
       'try {',
       `  const updater = createMacUpdater({ current: ${JSON.stringify(CURRENT)}, arch: 'arm64', appPath: '/Applications/DS Bot.app', stagingRoot: ${JSON.stringify(join(dir, 'staging'))}, fetch: bridge.createFetch(), log: { info() {}, error() {} }, quit() {}, onWillQuit() {} })`,

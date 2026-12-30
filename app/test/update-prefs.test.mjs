@@ -4,7 +4,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, test } from 'node:test'
-import { defaultUpdateChannel, normalizeUpdateChannel, readAutoUpdate, readUpdatePrefs, writeAutoUpdate, writeUpdateChannel } from '../src/update-prefs.mjs'
+import { defaultUpdateChannel, normalizeUpdateChannel, readAutoUpdate, readUpdatePrefs, writeAutoUpdate, writeUpdateChannel, writeUpdatePrefs } from '../src/update-prefs.mjs'
 
 describe('update-prefs', () => {
   test('defaults to true when missing or unreadable, and persists false/true atomically', (t) => {
@@ -50,5 +50,11 @@ describe('update-prefs', () => {
     assert.deepEqual(readUpdatePrefs(file, '0.4.7-alpha.1'), { autoUpdate: false, channel: 'stable' })
 
     assert.throws(() => writeUpdateChannel(file, 'beta'), /stable.*alpha/u)
+
+    writeUpdatePrefs(file, { autoUpdate: false, channel: 'alpha' })
+    assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')), { autoUpdate: false, channel: 'alpha' })
+    writeUpdatePrefs(file, { autoUpdate: true, channel: 'stable' })
+    assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')), { autoUpdate: true, channel: 'stable' })
+    assert.throws(() => writeUpdatePrefs(file, { autoUpdate: false, channel: 'nightly' }), /stable.*alpha/u)
   })
 })

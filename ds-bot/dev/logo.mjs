@@ -6,8 +6,8 @@
 //   node dev/logo.mjs [out dir]        default: ../docs/images (logo.svg, logo-dark.svg)
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
-import { shapeOf, bodyOf, holes, maskBox } from '../src/client/characters.js'
-import { GRADIENTS, INKS } from '../src/client/inks.js'
+import { shapeOf, bodyOf, holes, maskBox } from '../src/shared/characters.js'
+import { GRADIENTS, INKS } from '../src/shared/inks.js'
 
 const BOX = 600
 const CENTER = BOX / 2

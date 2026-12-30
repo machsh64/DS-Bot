@@ -9,17 +9,21 @@ import { createPortal } from 'react-dom'
 import { BotMark } from './mark.js'
 import { STORAGE } from './storage.js'
 import { chatRoom } from './chat-room.js'
-import { SPRING_LEAD, SPRING_POP, SPRING_SHAPE, SPRING_TAP, SPRING_TRAIL, reducedMotion, spring, stepMenuFocus, useMorph } from './motion.js'
+import { SPRING_LEAD, SPRING_LIST, SPRING_POP, SPRING_SHAPE, SPRING_TAP, SPRING_TRAIL, glideHome, reducedMotion, spring, stopGlide, stepMenuFocus, useMorph } from './motion.js'
 import { FLIGHT_ENDS, INTENT_MS, createFlight, flightEnd, flightStart, planFlight, uniqueIds } from './mark-flight.js'
 import { DetailsDrawer } from './details-drawer.js'
 import { Favicon, GlobeIcon, PanelMenu, PlusTabIcon, menuItemFor, sideAppMenuItems } from './browser-menu.js'
 export { Favicon, GlobeIcon, PanelMenu, PlusTabIcon, menuItemFor, sideAppMenuItems }
 import { SideChatView } from './side-chat.js'
-import { panelHasStrip, sideChatsOf, stripMenuKeys } from './side-model.js'
-import { FileIcon, SideIcon } from './icons.js'
+import { WorkerMark, WorkerPane } from './worker-view.js'
+import { approvalOf, canStartWorker, workerState } from './worker-model.js'
+import { sideChatsOf, stripMenuKeys } from './side-model.js'
+import { RightPanelIcon } from './icons.js'
+import { usePanelTabDrag } from './panel-tab-drag.js'
+import { DETAILS_KEY, activeTabKey, arrange, forgetTab, listPanelTabs, mergeOrder, moveKey, noteUsed, orderOf, replaceTab, saveOrder, shortAddress, tabAfterClose, trailOf, visibleUrl } from './panel-tabs.js'
 import { CanvasIcon, ReaderIcon } from './side-app-icons.js'
 import { ImportCard, ImportMenu, PreviewCard, RemoteDebugCard, SafariPermissionCard, orderImportSources, siteMatchesHost, useCookieImportFlow } from './cookie-import-ui.js'
-import { attachSideAppView, defaultWidthOf, getSideApp, isFileApp, isSideAppAvailable, sideAppsVersion, subscribeSideApps, tabLabels, widthRangeOf } from './side-apps.js'
+import { attachSideAppView, defaultWidthOf, getSideApp, isFileApp, isSideAppAvailable, sideAppsVersion, subscribeSideApps, widthRangeOf } from './side-apps.js'
 import { focusTargetOnClose, openerBeforeOpen } from './panel-focus.js'
 import { CanvasView } from './canvas-app.js'
 import { ReaderView } from './reader-app.js'
@@ -74,7 +78,6 @@ const BackIcon = icon(['M12.5 4.5L7 10l5.5 5.5'])
 const ForwardIcon = icon(['M7.5 4.5L13 10l-5.5 5.5'])
 const ReloadIcon = icon(['M15.5 10a5.5 5.5 0 1 1-1.6-3.9', 'M15.5 3.5v3.5H12'])
 const StopIcon = icon(['M5.5 5.5l9 9M14.5 5.5l-9 9'])
-const CloseIcon = icon(['M5.5 5.5l9 9M14.5 5.5l-9 9'])
 const LockIcon = icon(['M6.5 9V7a3.5 3.5 0 0 1 7 0v2', 'M5.5 9h9v7h-9z'])
 const ImportIcon = icon(['M10 3.5v8', 'M6.75 8.5L10 11.75l3.25-3.25', 'M4.5 13.25v1.25A1.5 1.5 0 0 0 6 16h8a1.5 1.5 0 0 0 1.5-1.5v-1.25'])
 const OpenExternalIcon = icon(['M11 4h5v5', 'M16 4l-7 7', 'M15 11.5V15a1.5 1.5 0 0 1-1.5 1.5h-8A1.5 1.5 0 0 1 4 15V6.5A1.5 1.5 0 0 1 5.5 5H9'])
@@ -102,17 +105,6 @@ const savedWidth = () => {
 // MIN_CHAT px of it; below that it covers the conversation instead.
 const widthRange = (view, room) => widthRangeOf(view, room)
 const fitWidth = (width, [low, high]) => Math.round(Math.max(low, Math.min(width, high)))
-const attrValue = value => String(value ?? '').replace(/\\/g, '\\\\').replace(/"/g, '\\"')
-// The address as the bar shows it while not editing: no scheme, no trailing slash.
-const isBlankUrl = url => !url || url === 'about:blank' || String(url).startsWith('about:blank#')
-const visibleUrl = url => (isBlankUrl(url) ? '' : String(url))
-const shortAddress = url => visibleUrl(url).replace(/^https?:\/\//i, '').replace(/^www\./i, '').replace(/\/$/, '')
-
-const tabLabel = page => page.title || shortAddress(page.url) || t('New tab')
-
-// A side chat tab names itself after its first question.
-const sideTitle = chat => chat?.entries?.[0]?.question?.trim() || t('Side chat')
-
 // The strip across the panel's top: the Bot's own tab first (the details view,
 // collapsed), then browser pages, side chats, the task reader, workspace tabs and
 // file tabs, followed by browser-style `+` and right-pinned close.
@@ -130,13 +122,37 @@ const measureTabSpot = (box, node, isStickyBot) => {
   return { left, right: box.offsetWidth - left - node.offsetWidth, boxWidth: box.offsetWidth }
 }
 
-export function PanelStrip({ bot, roomSubject, subject, browserOwner, view, ids, active, sides, side, workspace, files = [], fileKey = null, customApp = undefined, pinnedApps = [], onCloseSideApp = null, hasSubjectDetails = true, canBrowse, reading, onView, actions, useBrowserPages }) {
+const EDGES = ['left', 'right']
+
+// Puts the active tab's capsule at `to`. With `glide` its edges spring there from `from`;
+// without, only a glide already under way goes on, now toward the new place.
+function moveCapsule(capsule, from, to, glide) {
+  capsule.style.left = `${to.left}px`
+  capsule.style.right = `${to.right}px`
+  const rests = EDGES.map(edge => stopGlide(capsule, edge))
+  if (from === null || reducedMotion()) return
+  const by = [from.left - to.left, from.right + (to.boxWidth - from.boxWidth) - to.right]
+  const moving = rests.some(rest => rest.offset !== 0)
+  if (!moving && (!glide || by.every(px => px === 0))) return
+  const ahead = by[0] + rests[0].offset < 0 ? 'right' : 'left'
+  EDGES.forEach((edge, index) => {
+    glideHome(capsule, by[index] + rests[index].offset, edge === ahead ? SPRING_LEAD : SPRING_TRAIL,
+      x => ({ [edge]: `${to[edge] + x}px` }), { velocity: rests[index].velocity, track: edge })
+  })
+}
+
+export function PanelStrip({ bot, roomSubject, subject, workers = [], worker = null, browserOwner, view, ids, active, sides, side, workspace, files = [], fileKey = null, customApp = undefined, pinnedApps = [], onCloseSideApp = null, closingRef = null, redirectedRef = null, hasSubjectDetails = true, canBrowse, canWorker, reading, leaving = false, onView, actions, useBrowserPages }) {
   const browserId = browserOwner ?? bot?.id ?? subject
   useSyncExternalStore(subscribeSideApps, sideAppsVersion, sideAppsVersion)
   const pages = useBrowserPages(map => map)
-  const labels = tabLabels(files)
-  const wsTabs = workspace?.tabs ?? []
-  const wsActive = workspace?.active ?? null
+  const owner = bot?.id ?? roomSubject?.id ?? subject
+  const apps = customApp && !pinnedApps.some(app => app.id === customApp.id) ? [...pinnedApps, customApp] : pinnedApps
+  const listed = listPanelTabs({ ids: canBrowse === false ? [] : ids, pages, browserId, sides, workers, workspace, files, apps, subject, view, onView, onCloseSideApp, actions })
+  const [, redraw] = useState(0)
+  const order = mergeOrder(orderOf(owner), listed.map(tab => tab.key))
+  const tabs = arrange(listed, order)
+  const activeKey = activeTabKey({ view, active, side, worker, workspace, fileKey })
+  const activeTab = tabs.find(tab => tab.key === activeKey)
   const [tabMenu, setTabMenu] = useState(null)
   const tabMenuRef = useRef(null)
   const wrap = useRef(null)
@@ -146,9 +162,128 @@ export function PanelStrip({ bot, roomSubject, subject, browserOwner, view, ids,
   const isStickyBot = useRef(false)
   const watcher = useRef(null)
   const observed = useRef(new Set())
-  useEscape(() => setTabMenu(null), Boolean(tabMenu), { priority: ESCAPE_PRIORITY.MENU })
+  // A closed tab leaves the order once it is really gone: some closes wait for the host.
+  // Scoped per owner so switching sessions mid-close never prunes the new owner's tabs.
+  const ownClosing = useRef(new Map())
+  const closing = closingRef ?? ownClosing
+  const markClosing = (tabOwner, key) => {
+    let set = closing.current.get(tabOwner)
+    if (!set) { set = new Set(); closing.current.set(tabOwner, set) }
+    set.add(key)
+  }
+
+  const show = (key) => {
+    if (key === DETAILS_KEY) onView('details')
+    else tabs.find(tab => tab.key === key)?.select()
+  }
+  // Another tab is shown before the active one goes, so no kind needs to know where to
+  // fall back to. A tab opened over a closed panel closes the panel instead.
+  const closeTab = (tab) => {
+    if (!tab?.closable) return
+    if (tab.key === activeKey && !tab.collapses) {
+      const next = tabAfterClose(tabs, trailOf(owner), tab.key, hasSubjectDetails)
+      if (next !== null) show(next)
+    }
+    markClosing(owner, tab.key)
+    tab.close()
+  }
+  const closeTabs = (keep, targets) => {
+    if (targets.some(tab => tab.key === activeKey)) keep.select()
+    for (const tab of targets) { markClosing(owner, tab.key); tab.close() }
+  }
+  // Check externally-vanished tabs BEFORE pruning `closing`, so synchronous closes
+  // initiated by `closeTab`/`closeTabs` are recognized as intentional rather than external.
+  const last = useRef({ owner, key: activeKey, listed: activeTab !== undefined, prevKeys: tabs.map(tab => tab.key) })
+  useLayoutEffect(() => {
+    const pruneClosed = (dropAll = false) => {
+      const liveClosing = closing.current.get(owner)
+      if (!liveClosing) return
+      for (const key of liveClosing) {
+        if (!dropAll && tabs.some(tab => tab.key === key)) continue
+        liveClosing.delete(key)
+        forgetTab(owner, key)
+      }
+      if (liveClosing.size === 0) closing.current.delete(owner)
+    }
+    if (leaving) {
+      pruneClosed(true)
+      last.current = { owner, key: activeKey, listed: false, prevKeys: [] }
+      if (redirectedRef) redirectedRef.current = false
+      return
+    }
+    const before = last.current
+    const currentKeys = tabs.map(tab => tab.key)
+    const ownerClosing = closing.current.get(owner)
+    const isShown = activeKey === DETAILS_KEY ? hasSubjectDetails : activeTab !== undefined
+    const gone = before.owner === owner && before.listed && !tabs.some(tab => tab.key === before.key)
+    let redirected = false
+    let promoted = false
+    if (gone && !ownerClosing?.has(before.key)) {
+      if (activeTab !== undefined && activeKey !== before.key && !before.prevKeys.includes(activeKey)) {
+        // In-place tab key replacement (e.g. startWorker promoting `worker:new` -> `worker:<id>`):
+        // transfer the slot in order/trail without yanking the user back to an older tab.
+        promoted = true
+        replaceTab(owner, before.key, activeKey)
+        redraw(count => count + 1)
+      } else {
+        const next = tabAfterClose(tabs, trailOf(owner), before.key, hasSubjectDetails, before.prevKeys)
+        markClosing(owner, before.key)
+        if (next !== null && next !== activeKey) {
+          show(next)
+          redirected = true
+        }
+      }
+    }
+    if (redirectedRef) redirectedRef.current = redirected
+    last.current = { owner, key: activeKey, listed: activeTab !== undefined, prevKeys: currentKeys }
+    if (!redirected && !promoted && isShown && trailOf(owner).at(-1) !== activeKey) noteUsed(owner, activeKey)
+    if (!promoted && order !== orderOf(owner)) saveOrder(owner, order)
+    pruneClosed(false)
+  })
+  const closeActive = useRef(null)
+  closeActive.current = (expectedKey) => {
+    if (!activeTab?.closable) return false
+    if (expectedKey !== undefined && activeTab.key !== expectedKey) return false
+    closeTab(activeTab)
+    return true
+  }
+  useLayoutEffect(() => {
+    const slot = workspace?.closeActiveRef
+    if (!slot) return undefined
+    const run = expectedKey => closeActive.current(expectedKey)
+    slot.current = run
+    return () => { if (slot.current === run) slot.current = null }
+  }, [workspace?.closeActiveRef])
+
+  const move = (key, target) => {
+    const next = moveKey(order, key, target)
+    if (next !== order) saveOrder(owner, next)
+    redraw(count => count + 1)
+  }
+  const drag = usePanelTabDrag({ box: wrap, capsule: ind, spot, order: tabs.map(tab => tab.key), activeKey, onMove: move })
+  // Left and Right walk the tabs; with Alt they carry the focused one along.
+  const onTabKey = (event) => {
+    if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return
+    const step = event.key === 'ArrowLeft' ? -1 : 1
+    if (event.altKey) {
+      const at = tabs.findIndex(tab => tab.key === event.currentTarget.dataset?.key)
+      if (at < 0 || !tabs[at + step]) return
+      event.preventDefault()
+      move(tabs[at].key, tabs[at + step].key)
+      return
+    }
+    const nodes = [...(wrap.current?.querySelectorAll('[role=tab]') ?? [])]
+    const next = nodes[nodes.indexOf(event.currentTarget) + step]
+    if (next) { event.preventDefault(); next.focus() }
+  }
+
+  const tabMenuOpen = Boolean(tabMenu && tabs.some(tab => tab.key === tabMenu.key))
+  useEscape(() => setTabMenu(null), tabMenuOpen, { priority: ESCAPE_PRIORITY.MENU })
   useEffect(() => {
-    if (!tabMenu) return undefined
+    if (tabMenu && !tabMenuOpen) setTabMenu(null)
+  }, [tabMenu, tabMenuOpen])
+  useEffect(() => {
+    if (!tabMenuOpen) return undefined
     const onDown = (event) => {
       if (tabMenuRef.current?.contains?.(event.target)) return
       setTabMenu(null)
@@ -162,14 +297,10 @@ export function PanelStrip({ bot, roomSubject, subject, browserOwner, view, ids,
       window.removeEventListener('mousedown', onDown)
       window.removeEventListener('keydown', onKey, true)
     }
-  }, [tabMenu])
+  }, [tabMenuOpen])
   const stripKey = [
     hasSubjectDetails ? (bot?.name ?? roomSubject?.name ?? '') : '',
-    ids.map(tabId => `${tabId}:${tabLabel(pages[tabId] ?? EMPTY_PAGE)}`).join('\0'),
-    sides.map(chat => `${chat.id}:${sideTitle(chat)}`).join('\0'),
-    wsTabs.map(tab => `${tab.id}:${tab.label}`).join('\0'),
-    files.map(file => `${file.key}:${file.displayPath}`).join('\0'),
-    [...new Set([...pinnedApps.map(app => app.id), ...(customApp ? [customApp.id] : [])])].join('\0'),
+    ...tabs.map(tab => `${tab.key}:${tab.label}`),
   ].join('\u0001')
   const syncObserved = () => {
     const observer = watcher.current
@@ -190,22 +321,18 @@ export function PanelStrip({ bot, roomSubject, subject, browserOwner, view, ids,
     if (!box || !capsule) return undefined
     const node = view === 'details'
       ? box.querySelector('.bt-ptab-bot')
-      : view === 'side'
-        ? box.querySelector(`[data-side="${attrValue(side)}"]`)
-        : view === 'workspace' && wsActive !== null
-          ? box.querySelector(`[data-ws-tab="${attrValue(wsActive)}"]`)
-          : isFileApp(view)
-            ? [...box.querySelectorAll('[data-file]')].find(node => node.dataset.file === fileKey) ?? null
-            : customApp && view === customApp.id
-              ? box.querySelector(`[data-side-app="${attrValue(customApp.id)}"]`)
-              : view === 'browser'
-                ? box.querySelector(`[data-tab="${attrValue(active)}"]`)
-                : null
+      : !activeTab ? null
+          : [...box.querySelectorAll('.bt-ptab-wrap')].find(item => item.dataset?.key === activeKey) ?? null
     const sticky = view === 'details' && node !== null
     under.current = node
     isStickyBot.current = sticky
     syncObserved()
     if (!node) {
+      // It fades where it is on screen, even when caught on its way.
+      for (const edge of EDGES) {
+        const { offset } = stopGlide(capsule, edge)
+        if (offset !== 0 && spot.current !== null) capsule.style[edge] = `${spot.current[edge] + offset}px`
+      }
       capsule.style.opacity = '0'
       spot.current = null
       syncStripOverflow(box)
@@ -217,21 +344,11 @@ export function PanelStrip({ bot, roomSubject, subject, browserOwner, view, ids,
     else node.scrollIntoView?.({ block: 'nearest', inline: 'nearest' })
     syncStripOverflow(box)
     const to = measureTabSpot(box, node, sticky)
-    const rawFrom = spot.current
-    const from = rawFrom === null
-      ? null
-      : { left: rawFrom.left, right: rawFrom.right + (to.boxWidth - rawFrom.boxWidth) }
-    spot.current = to
     capsule.style.opacity = sticky && (box.scrollLeft ?? 0) > 0 ? '0' : '1'
-    capsule.style.left = `${to.left}px`
-    capsule.style.right = `${to.right}px`
-    if (from === null || (from.left === to.left && from.right === to.right) || reducedMotion()) return undefined
-    const ahead = to.left > from.left ? 'right' : 'left'
-    const behind = ahead === 'right' ? 'left' : 'right'
-    const lead = capsule.animate([{ [ahead]: `${from[ahead]}px` }, { [ahead]: `${to[ahead]}px` }], { duration: SPRING_LEAD.duration, easing: SPRING_LEAD.easing })
-    const trail = capsule.animate([{ [behind]: `${from[behind]}px` }, { [behind]: `${to[behind]}px` }], { duration: SPRING_TRAIL.duration, easing: SPRING_TRAIL.easing })
-    return () => { lead.cancel(); trail.cancel() }
-  }, [view, active, side, wsActive, fileKey, stripKey])
+    moveCapsule(capsule, spot.current, to, true)
+    spot.current = to
+    return undefined
+  }, [view, activeKey, stripKey])
   // A drag resizes the strip without a render; sibling tab widths can change too
   // (e.g. a title or font loading), shifting the active tab's offsetLeft.
   // Vertical wheel input over an overflowing strip also scrolls it horizontally.
@@ -243,9 +360,9 @@ export function PanelStrip({ bot, roomSubject, subject, browserOwner, view, ids,
       const node = under.current
       const capsule = ind.current
       if (!node?.isConnected || !capsule || spot.current === null) return
-      spot.current = measureTabSpot(box, node, isStickyBot.current)
-      capsule.style.left = `${spot.current.left}px`
-      capsule.style.right = `${spot.current.right}px`
+      const to = measureTabSpot(box, node, isStickyBot.current)
+      moveCapsule(capsule, spot.current, to, false)
+      spot.current = to
       if (isStickyBot.current) capsule.style.opacity = (box.scrollLeft ?? 0) > 0 ? '0' : '1'
     })
     const onScroll = () => {
@@ -284,8 +401,10 @@ export function PanelStrip({ bot, roomSubject, subject, browserOwner, view, ids,
   const baseItems = stripMenuKeys({
     canBrowse,
     canSide: Boolean(bot),
+    canWorker,
     canTerminal: actions.canOpenTerminal?.() === true,
     canFiles: actions.canOpenFiles?.() === true,
+    canStart: actions.canOpenRightStart?.() === true,
   }).map(key => menuItemFor(key, actions, key === 'browser' || key === 'new-tab' ? browserId : subject))
   const extraItems = sideAppMenuItems(subject, actions, onView, workspace?.menuItems, { hasSubjectDetails })
   const items = extraItems.length > 0
@@ -298,152 +417,45 @@ export function PanelStrip({ bot, roomSubject, subject, browserOwner, view, ids,
     h('div', { className: 'bt-ptabs-in', ref: wrap },
       hasSubjectDetails ? h('button', {
         type: 'button', role: 'tab', 'aria-selected': view === 'details', className: 'bt-ptab bt-ptab-bot',
-        title: bot?.name ?? roomSubject?.name ?? t('Details'), onClick: () => onView('details'),
+        title: bot?.name ?? roomSubject?.name ?? t('Details'), onClick: () => onView('details'), onKeyDown: onTabKey,
       },
         bot ? h(BotMark, { bot, size: 20, state: reading ? 'searching' : 'idle' }) : null,
         view === 'details' || !bot ? h('span', { className: 'bt-ptab-name' }, bot?.name ?? roomSubject?.name ?? t('Details')) : null) : null,
-      ids.map((tabId) => {
-        const page = pages[tabId] ?? EMPTY_PAGE
-        const on = view === 'browser' && tabId === active
+      tabs.map((tab) => {
+        const on = tab.key === activeKey
         return h('div', {
-          key: tabId, role: 'presentation', 'data-tab': tabId, 'data-selected': on || undefined, className: 'bt-ptab-wrap',
+          key: tab.key, role: 'presentation', [tab.attr[0]]: tab.attr[1], 'data-key': tab.key, 'data-selected': on || undefined,
+          className: tab.closable ? 'bt-ptab-wrap' : 'bt-ptab-wrap bt-ptab-fixed', ...drag(tab.key),
         },
           h('button', {
-            type: 'button', role: 'tab', 'aria-selected': on, className: 'bt-ptab bt-ptab-btn',
-            title: visibleUrl(page.url) || t('New tab'),
-            onClick: () => { actions.browserActivate(browserId, tabId); onView('browser') },
-            onAuxClick: (event) => { if (event.button === 1) { event.preventDefault(); void actions.browserCloseTab(browserId, tabId) } },
-          },
-            h(Favicon, { src: page.favicon, className: 'bt-ptab-fav' }),
-            h('span', { className: 'bt-ptab-title' }, tabLabel(page))),
-          h('button', {
-            type: 'button', className: 'bt-ptab-x', 'aria-label': t('Close tab'), title: t('Close tab'),
-            onClick: () => { void actions.browserCloseTab(browserId, tabId) },
-          }, '×'))
-      }),
-      sides.map((chat) => {
-        const on = view === 'side' && chat.id === side
-        return h('div', {
-          key: chat.id, role: 'presentation', 'data-side': chat.id, 'data-selected': on || undefined, className: 'bt-ptab-wrap bt-ptab-side',
-        },
-          h('button', {
-            type: 'button', role: 'tab', 'aria-selected': on, className: 'bt-ptab bt-ptab-btn',
-            title: sideTitle(chat),
-            onClick: () => actions.openSideChat(subject, chat.id),
-            onAuxClick: (event) => { if (event.button === 1) { event.preventDefault(); void actions.closeSideChat(chat.id) } },
-          },
-            h('span', { className: 'bt-ptab-globe', 'aria-hidden': true }, h(SideIcon)),
-            h('span', { className: 'bt-ptab-title' }, sideTitle(chat))),
-          h('button', {
-            type: 'button', className: 'bt-ptab-x', 'aria-label': t('Close side chat'), title: t('Close side chat'),
-            onClick: () => { void actions.closeSideChat(chat.id) },
-          }, '×'))
-      }),
-      wsTabs.map((tab, tabIndex) => {
-        const on = view === 'workspace' && tab.id === wsActive
-        const closable = tab.closable !== false
-        return h('div', {
-          key: `ws:${tab.id}`, role: 'presentation', 'data-ws-tab': tab.id, 'data-selected': on || undefined,
-          className: closable ? 'bt-ptab-wrap bt-ptab-ws' : 'bt-ptab-wrap bt-ptab-ws bt-ptab-fixed',
-        },
-          h('button', {
-            type: 'button', role: 'tab', 'aria-selected': on, className: 'bt-ptab bt-ptab-btn',
-            title: tab.title ?? tab.label,
-            onClick: () => {
-              if (view !== 'workspace') onView('workspace')
-              workspace.onSelect?.(tab.id)
-            },
-            onAuxClick: closable
-              ? (event) => { if (event.button === 1) { event.preventDefault(); workspace.onCloseTab?.(tab.id) } }
-              : undefined,
+            type: 'button', role: 'tab', 'aria-selected': on, className: 'bt-ptab bt-ptab-btn', title: tab.title, 'data-key': tab.key,
+            onClick: tab.select,
+            onKeyDown: onTabKey,
+            onAuxClick: tab.closable ? (event) => { if (event.button === 1) { event.preventDefault(); closeTab(tab) } } : undefined,
             onContextMenu: (event) => {
               event.preventDefault()
               event.stopPropagation()
-              setTabMenu({ tabId: tab.id, index: tabIndex, closable, x: event.clientX, y: event.clientY })
+              setTabMenu({ key: tab.key, x: event.clientX, y: event.clientY })
             },
           },
-            tab.icon ? h('span', { className: 'bt-ptab-globe', 'aria-hidden': true }, h(tab.icon)) : null,
+            tab.favicon !== undefined
+              ? h(Favicon, { src: tab.favicon, className: 'bt-ptab-fav' })
+              : 'workerTone' in tab
+                ? h(WorkerMark, { tone: tab.workerTone })
+                : tab.icon ? h('span', { className: 'bt-ptab-globe', 'aria-hidden': true }, h(tab.icon)) : null,
             h('span', { className: 'bt-ptab-title' }, tab.label)),
-          closable
-            ? h('button', {
-                type: 'button', className: 'bt-ptab-x', 'aria-label': t('Close tab'), title: t('Close tab'),
-                onClick: () => { workspace.onCloseTab?.(tab.id) },
-              }, '×')
+          tab.closable
+            ? h('button', { type: 'button', className: 'bt-ptab-x', 'aria-label': tab.closeLabel, title: tab.closeLabel, onClick: () => closeTab(tab) }, '×')
             : null)
       }),
-      files.map((file) => {
-        const on = isFileApp(view) && file.key === fileKey
-        const Icon = getSideApp(file.app)?.icon ?? FileIcon
-        const label = labels.get(file.key) ?? file.displayPath
-        return h('div', {
-          key: file.key, role: 'presentation', 'data-file': file.key, 'data-selected': on || undefined, className: 'bt-ptab-wrap bt-ptab-side',
-        },
-          h('button', {
-            type: 'button', role: 'tab', 'aria-selected': on, className: 'bt-ptab bt-ptab-btn',
-            title: file.displayPath,
-            onClick: () => actions.activateSideApp(subject, file.key),
-            onAuxClick: (event) => { if (event.button === 1) { event.preventDefault(); actions.closeSideAppTab(subject, file.key) } },
-          },
-            h('span', { className: 'bt-ptab-globe', 'aria-hidden': true }, h(Icon)),
-            h('span', { className: 'bt-ptab-title' }, label)),
-          h('button', {
-            type: 'button', className: 'bt-ptab-x', 'aria-label': t('Close file tab'), title: t('Close file tab'),
-            onClick: () => { actions.closeSideAppTab(subject, file.key) },
-          }, '×'))
-      }),
-      (() => {
-        const shownApps = []
-        const seenIds = new Set()
-        for (const app of pinnedApps) {
-          if (!app || seenIds.has(app.id)) continue
-          seenIds.add(app.id)
-          shownApps.push(app)
-        }
-        if (customApp && !seenIds.has(customApp.id)) shownApps.push(customApp)
-        return shownApps.map((app) => {
-          const Icon = typeof app.icon === 'function' ? app.icon : FileIcon
-          const label = typeof app.label === 'function' ? app.label({ subject }) : (app.title ?? app.label ?? app.id)
-          const on = view === app.id
-          return h('div', {
-            key: `side-app:${app.id}`, role: 'presentation', 'data-side-app': app.id, 'data-selected': on || undefined, className: 'bt-ptab-wrap bt-ptab-side',
-          },
-            h('button', {
-              type: 'button', role: 'tab', 'aria-selected': on, className: 'bt-ptab bt-ptab-btn', title: label,
-              onClick: () => onView(app.id),
-              onAuxClick: (event) => {
-                if (event.button !== 1) return
-                event.preventDefault()
-                if (onCloseSideApp) onCloseSideApp(app.id)
-                else if (hasSubjectDetails) onView('details')
-                else actions.closePanel?.()
-              },
-            },
-              h('span', { className: 'bt-ptab-globe', 'aria-hidden': true }, h(Icon)),
-              h('span', { className: 'bt-ptab-title' }, label)),
-            h('button', {
-              type: 'button', className: 'bt-ptab-x', 'aria-label': t('Close tab'), title: t('Close tab'),
-              onClick: () => {
-                if (onCloseSideApp) onCloseSideApp(app.id)
-                else if (hasSubjectDetails) onView('details')
-                else actions.closePanel?.()
-              },
-            }, '×'))
-        })
-      })(),
       h('span', { ref: ind, className: 'bt-ptab-ind', 'aria-hidden': true })),
-    tabMenu ? (() => {
-      const otherClosable = wsTabs.filter(item => item.id !== tabMenu.tabId && item.closable !== false)
-      const rightClosable = wsTabs.slice(tabMenu.index + 1).filter(item => item.closable !== false)
-      const closeOthers = () => {
-        setTabMenu(null)
-        if (typeof workspace?.onCloseOtherTabs === 'function') workspace.onCloseOtherTabs(tabMenu.tabId)
-        else for (const item of otherClosable) workspace?.onCloseTab?.(item.id)
-      }
-      const closeToRight = () => {
-        setTabMenu(null)
-        if (typeof workspace?.onCloseTabsToRight === 'function') workspace.onCloseTabsToRight(tabMenu.tabId)
-        else for (const item of rightClosable) workspace?.onCloseTab?.(item.id)
-      }
+    tabMenu && tabs.some(tab => tab.key === tabMenu.key) ? (() => {
+      const at = tabs.findIndex(tab => tab.key === tabMenu.key)
+      const tab = tabs[at]
+      const inBulk = item => item.closable && item.bulk
+      const others = tabs.filter(item => item !== tab && inBulk(item))
+      const right = tabs.slice(at + 1).filter(inBulk)
+      const pick = run => () => { setTabMenu(null); run() }
       const left = typeof window !== 'undefined' ? Math.max(8, Math.min(tabMenu.x, window.innerWidth - 180)) : tabMenu.x
       const top = typeof window !== 'undefined' ? Math.max(8, Math.min(tabMenu.y, window.innerHeight - 130)) : tabMenu.y
       const menuNode = h('div', {
@@ -458,31 +470,31 @@ export function PanelStrip({ bot, roomSubject, subject, browserOwner, view, ids,
         role: 'menuitem',
         className: 'bt-menu-item',
         'data-tab-action': 'close',
-        disabled: !tabMenu.closable,
-        onClick: () => { setTabMenu(null); workspace?.onCloseTab?.(tabMenu.tabId) },
+        disabled: !tab.closable,
+        onClick: pick(() => closeTab(tab)),
       }, h('span', { className: 'bt-menu-label' }, t('Close'))),
       h('button', {
         type: 'button',
         role: 'menuitem',
         className: 'bt-menu-item',
         'data-tab-action': 'close-others',
-        disabled: otherClosable.length === 0,
-        onClick: closeOthers,
+        disabled: others.length === 0,
+        onClick: pick(() => closeTabs(tab, others)),
       }, h('span', { className: 'bt-menu-label' }, t('Close Others'))),
       h('button', {
         type: 'button',
         role: 'menuitem',
         className: 'bt-menu-item',
         'data-tab-action': 'close-right',
-        disabled: rightClosable.length === 0,
-        onClick: closeToRight,
+        disabled: right.length === 0,
+        onClick: pick(() => closeTabs(tab, right)),
       }, h('span', { className: 'bt-menu-label' }, t('Close to Right'))))
       const portalTarget = typeof document !== 'undefined' && document?.body ? document.body : null
       return portalTarget ? createPortal(menuNode, portalTarget) : menuNode
     })() : null,
     // `+` sits right after the tabs (and pins before Close on overflow); Close stays right-aligned.
     items.length > 0 ? h(PanelMenu, { items, className: 'bt-ptab-new', 'aria-label': t('New tab') }) : null,
-    h('button', { type: 'button', className: 'bt-icon-btn bt-ptab-close', 'aria-label': t('Close panel'), title: t('Close panel'), onClick: () => actions.closePanel() }, h(CloseIcon)))
+    h('button', { type: 'button', className: 'bt-icon-btn bt-ptab-close', 'aria-label': t('Close panel'), title: t('Close panel'), onClick: () => actions.closePanel() }, h(RightPanelIcon)))
 }
 
 const OVERLAY_SELECTOR = '[role="dialog"],[role="menu"],[role="listbox"]'
@@ -1105,7 +1117,7 @@ export function BrowserView({ bot, ownerId, sessionId, tabId, leaving, landed, a
  * `id` is the Session id the panel follows and `side` the open chat's id. Without the
  * Desktop bridge the browser view never shows; side chats need no bridge.
  */
-export function BotPanel({ pane, leaving, covered, room, overlay, roster, actions, useSessions, useSessionStatus, useActivity, useWork, useBrowserTabs, useBrowserPages, useBrowserHolds, useComputer, workspace, fileTabs = [] }) {
+export function BotPanel({ pane, leaving, covered, room, overlay, roster, actions, useSessions, useSessionStatus, useActivity, useWork, useBrowserTabs, useBrowserPages, useBrowserHolds, useComputer, workspace, fileTabs = [], workerTabs = [] }) {
   useSyncExternalStore(subscribeSideApps, sideAppsVersion, sideAppsVersion)
   const bot = roster.byId[pane.id]
   const roomSubject = roster.roomsById?.[pane.id]
@@ -1124,22 +1136,40 @@ export function BotPanel({ pane, leaving, covered, room, overlay, roster, action
     ? registeredView
     : undefined
   const [openAppIds, setOpenAppIds] = useState(() => (customSideApp ? [customSideApp.id] : []))
+  const [closingAppIds, setClosingAppIds] = useState([])
   useEffect(() => {
-    if (!customSideApp) return
+    if (!customSideApp || closingAppIds.includes(customSideApp.id)) return
     setOpenAppIds(prev => (prev.includes(customSideApp.id) ? prev : [...prev, customSideApp.id]))
-  }, [customSideApp?.id])
+  }, [customSideApp?.id, closingAppIds])
   const pinnedApps = openAppIds
     .map(id => getSideApp(id))
     .filter(app => app && (app.source === 'plugin' || app.menu === true) && !app.files && typeof app.render === 'function' && isSideAppAvailable(app, { hasSubjectDetails }))
+  // Defer fallback until after commit so PanelStrip's synchronous show(next)/keep.select()
+  // updates pane.view first and is never clobbered by a stale render-time view closure.
   const closeSideApp = (appId) => {
     setOpenAppIds(prev => prev.filter(id => id !== appId))
-    if (view === appId) {
-      if (hasSubjectDetails) switchView('details')
-      else if (hasWs) switchView('workspace')
-      else actions.closePanel?.()
-    }
+    setClosingAppIds(prev => (prev.includes(appId) ? prev : [...prev, appId]))
   }
+  const approvals = useWork?.(work => work?.approvals)
+  // Rows the roster no longer lists, and the older pages of the list, kept while the panel is up.
+  const [workerRows, setWorkerRows] = useState({})
+  const [workerPages, setWorkerPages] = useState({})
+  const stripClosing = useRef(new Map())
+  const stripRedirected = useRef(false)
+  const stripOwner = bot?.id ?? roomSubject?.id ?? pane.id
+  const markStripClosing = (key) => {
+    let set = stripClosing.current.get(stripOwner)
+    if (!set) { set = new Set(); stripClosing.current.set(stripOwner, set) }
+    set.add(key)
+  }
+  const workerOwner = bot ?? roomSubject
+  // A deleted Bot or group leaves its tabs behind while the panel closes.
+  const workers = (workerOwner ? workerTabs : []).map((tab) => {
+    const row = workerOwner.workers?.find(entry => entry.id === tab.id) ?? workerRows[tab.id]
+    return { id: tab.id, title: row?.title ?? tab.title, tone: row && workerState(row, approvalOf(approvals, row)).tone, row }
+  })
   const view = pane.view === 'browser' && canBrowse ? 'browser'
+    : pane.view === 'worker' && workers.some(tab => tab.id === pane.worker) ? 'worker'
     : pane.view === 'side' && sideChat !== undefined ? 'side'
       : fileTab !== undefined ? fileTab.app
         : customSideApp !== undefined ? customSideApp.id
@@ -1233,34 +1263,53 @@ export function BotPanel({ pane, leaving, covered, room, overlay, roster, action
   useEffect(() => { if (canBrowse && browserOwner) actions.browserEnsure(browserOwner) }, [browserOwner, canBrowse])
   // With the last tab closed the browser view folds back into workspace (if open), details, or closes.
   useEffect(() => {
+    if (stripRedirected.current) return
     if (view === 'browser' && (active === null || !tabState.ids.includes(active))) {
       if (workspace !== undefined && hasWs) actions.setPanelView('workspace')
       else if (hasSubjectDetails) actions.setPanelView('details')
+      else if (pinnedApps.length > 0) actions.setPanelView(pinnedApps[0].id)
       else actions.closePanel?.()
     }
-  }, [view, active, tabState.ids.length, workspace, hasWs, hasSubjectDetails])
+  }, [view, active, tabState.ids.length, workspace, hasWs, hasSubjectDetails, pinnedApps])
   // A side chat closed here or in another window folds back into details too.
   useEffect(() => {
-    if (pane.view === 'side' && sideChat === undefined) actions.setPanelView('details')
+    if (!stripRedirected.current && pane.view === 'side' && sideChat === undefined) actions.setPanelView('details')
   }, [pane.view, sideChat])
+  useEffect(() => {
+    if (!stripRedirected.current && pane.view === 'worker' && view !== 'worker') actions.setPanelView('details')
+  }, [pane.view, view])
+  // Fall back only if a closed side app is still the live pane view after commit
+  // (e.g. closing the sole remaining tab in Classic Agent mode).
+  useEffect(() => {
+    if (closingAppIds.length === 0) return
+    setClosingAppIds([])
+    if (stripRedirected.current || !closingAppIds.includes(pane.view)) return
+    const otherPinned = pinnedApps.find(app => !closingAppIds.includes(app.id))
+    if (hasSubjectDetails) actions.setPanelView('details')
+    else if (hasWs) actions.setPanelView('workspace')
+    else if (canBrowse && tabState.ids.length > 0) actions.setPanelView('browser')
+    else if (otherPinned) actions.setPanelView(otherPinned.id)
+    else actions.closePanel?.()
+  }, [closingAppIds, pane.view, pinnedApps, hasSubjectDetails, hasWs, canBrowse, tabState.ids.length])
   // A file tab closed in another window, or one the panel never knew, folds back too.
   useEffect(() => {
-    if (isFileApp(pane.view) && fileTab === undefined) actions.setPanelView('details')
+    if (!stripRedirected.current && isFileApp(pane.view) && fileTab === undefined) actions.setPanelView('details')
   }, [pane.view, fileTab])
   // In standalone desktop mode, close the panel if subject details, workspace tabs, and
   // browser tabs are all gone, or fold workspace back to details/browser when workspace tabs clear.
   useEffect(() => {
-    if (leaving) return
+    if (leaving || stripRedirected.current) return
     const hasBrowser = canBrowse && (pane.view === 'browser' || tabState.ids.length > 0)
-    if (workspace !== undefined && !hasSubjectDetails && !hasWs && !hasBrowser && customSideApp === undefined) {
+    if (workspace !== undefined && !hasSubjectDetails && !hasWs && !hasBrowser && customSideApp === undefined && pinnedApps.length === 0) {
       actions.closePanel?.()
       return
     }
     if (pane.view !== 'workspace' || hasWs) return
     if (canBrowse && tabState.ids.length > 0) actions.setPanelView('browser')
     else if (hasSubjectDetails) actions.setPanelView('details')
+    else if (pinnedApps.length > 0) actions.setPanelView(pinnedApps[0].id)
     else actions.closePanel?.()
-  }, [leaving, workspace, pane.view, hasWs, hasSubjectDetails, canBrowse, tabState.ids.length, customSideApp])
+  }, [leaving, workspace, pane.view, hasWs, hasSubjectDetails, canBrowse, tabState.ids.length, customSideApp, pinnedApps])
   // The guest leaves the screen while the details view is up, and on close.
   useEffect(() => {
     if (view !== 'browser' || leaving) void actions.browserShow?.(null)
@@ -1328,6 +1377,7 @@ export function BotPanel({ pane, leaving, covered, room, overlay, roster, action
     for (const name of ['openSideChat', 'newSideChat']) {
       if (actions[name]) next[name] = (...args) => { if (viewRef.current !== 'side') beginSwitchRef.current('side'); return actions[name](...args) }
     }
+    next.openWorker = (...args) => { if (viewRef.current !== 'worker') beginSwitchRef.current('worker'); return actions.openWorker(...args) }
     for (const name of ['openFiles', 'openFile', 'openChanges', 'newTerminal']) {
       if (actions[name]) next[name] = (...args) => { if (viewRef.current !== 'workspace') beginSwitchRef.current('workspace'); return actions[name](...args) }
     }
@@ -1397,10 +1447,6 @@ export function BotPanel({ pane, leaving, covered, room, overlay, roster, action
     for (const name of ends) grip.addEventListener(name, onEnd)
   }
 
-  const hasStrip = panelHasStrip(canBrowse, tabState.ids.length, sideChats.length, false, fileTabs.length, wsTabs.length)
-    || customSideApp !== undefined
-    || pinnedApps.length > 0
-    || (workspace !== undefined && (!hasSubjectDetails || (leaving && (pane.view === 'workspace' || pane.view === 'browser'))))
   const activeFileApp = fileTab ? getSideApp(fileTab.app) : undefined
   const activeFileLabel = activeFileApp && typeof activeFileApp.label === 'function'
     ? activeFileApp.label({ tab: fileTab })
@@ -1410,6 +1456,7 @@ export function BotPanel({ pane, leaving, covered, room, overlay, roster, action
     : null
   const viewLabel = view === 'browser' ? (bot ? t("{name}'s browser", { name: bot.name }) : t('Browser'))
     : view === 'side' ? t('Side chat')
+      : view === 'worker' ? workers.find(tab => tab.id === pane.worker).title
       : fileTab ? activeFileLabel
         : customSideApp ? customAppLabel
           : view === 'workspace' ? (activeWsTab?.label || t('Workspace'))
@@ -1418,6 +1465,7 @@ export function BotPanel({ pane, leaving, covered, room, overlay, roster, action
   const openFile = (path) => actions.openSideApp(pane.id, { v: 1, app: 'reader', workspaceTag: fileTab.workspaceTag, displayPath: path, sessionId: fileTab.sessionId })
   return h('aside', {
     ref: root, className: 'bt-panel', 'data-view': view,
+    'data-bt-subject': pane.id || undefined,
     'aria-label': viewLabel,
     'data-leaving': leaving || undefined, 'aria-hidden': leaving || covered || undefined, 'data-settling': settling || undefined,
     'data-instant': instant || undefined, 'data-dragging': dragging || undefined, 'data-overlay': overlay || undefined, style: { '--bt-panel-w': `${panelWidth}px` },
@@ -1427,16 +1475,25 @@ export function BotPanel({ pane, leaving, covered, room, overlay, roster, action
     // Over the whole window while dragging: the cursor stays a resize cursor and the
     // pages underneath (the chat, the guest) see no pointer.
     dragging ? createPortal(h('div', { className: 'bt-drag-shield', 'aria-hidden': true }), document.body) : null,
-    hasStrip ? h(PanelStrip, {
-      bot, roomSubject, subject: pane.id, browserOwner, view, ids: tabState.ids, active, sides: sideChats, side: pane.side,
-      workspace, files: fileTabs, fileKey: fileTab?.key ?? null, customApp: customSideApp, pinnedApps, onCloseSideApp: closeSideApp, hasSubjectDetails: hasSubjectDetails || workspace === undefined,
-      canBrowse, reading, onView: switchView, actions: panelActions, useBrowserPages,
-    }) : null,
+    h(PanelStrip, {
+      bot, roomSubject, subject: pane.id, workers, worker: pane.worker, browserOwner, view, ids: canBrowse ? tabState.ids : EMPTY_TABS.ids, active, sides: sideChats, side: pane.side,
+      workspace, files: fileTabs, fileKey: fileTab?.key ?? null, customApp: customSideApp, pinnedApps, onCloseSideApp: closeSideApp, closingRef: stripClosing, redirectedRef: stripRedirected, hasSubjectDetails: hasSubjectDetails || workspace === undefined,
+      canBrowse, canWorker: canStartWorker(bot, roster), reading, leaving, onView: switchView, actions: panelActions, useBrowserPages,
+    }),
     hasWs
       ? h('div', { key: 'workspace', className: 'bt-panel-view bt-panel-workspace', hidden: view !== 'workspace' },
           workspace.render(workspace.active, view === 'workspace'))
       : null,
-    view === 'workspace'
+    // Mounted while the tab is open: a file opened from it leaves its place and draft alone.
+    workers.map((tab) => {
+      const shown = view === 'worker' && tab.id === pane.worker
+      return h('div', { key: `worker:${subjectId}:${tab.id}`, className: 'bt-panel-view', hidden: !shown },
+        h(WorkerPane, {
+          tab, owner: workerOwner, roster, actions: panelActions, useWork, visible: shown,
+          onRow: row => setWorkerRows(rows => ({ ...rows, [row.id]: row })), onBack: () => { markStripClosing(`worker:${tab.id}`); beginSwitch('details'); actions.closeWorker(pane.id, tab.id) },
+        }))
+    }),
+    view === 'worker' ? null : view === 'workspace'
       ? (!hasWs ? h('div', { key: 'workspace-empty', className: 'bt-panel-view bt-panel-workspace' }) : null)
       : view === 'browser' && browserOwner
         ? h(BrowserView, { key: `browser:${active}`, bot, ownerId: browserOwner, sessionId: pane.id, tabId: active, leaving, landed: landed && !settling, actions, useBrowserPages, hold, browserSlot: roster.plugins?.slots?.browser })
@@ -1449,7 +1506,8 @@ export function BotPanel({ pane, leaving, covered, room, overlay, roster, action
               : (hasSubjectDetails || workspace === undefined)
                 ? h('div', { key: `details:${subjectId}:${pane.renaming ? 'rename' : ''}:${pane.tab ?? ''}`, className: 'bt-panel-view' },
                     h(DetailsDrawer, {
-                      sessionId: pane.id, startRenaming: pane.renaming, startTab: pane.tab, hasStrip,
+                      sessionId: pane.id, startRenaming: pane.renaming, startTab: pane.tab, hasStrip: true,
+                      workerPages: [workerPages[subjectId], page => setWorkerPages(pages => ({ ...pages, [subjectId]: page }))],
                       extraMenuItems: workspace?.menuItems, onSelectSideApp: switchView,
                       roster, actions: panelActions, useSessions, useSessionStatus, useActivity, useWork, useBrowserTabs, useBrowserPages, useBrowserHolds, useComputer,
                     }))
@@ -1458,18 +1516,20 @@ export function BotPanel({ pane, leaving, covered, room, overlay, roster, action
 
 export const BROWSER_CSS = `
 .bt-panel{--bt-panel-view-fade:${SPRING_SHAPE.duration}ms}
-.bt-ptabs{position:relative;display:flex;align-items:center;height:52px;box-sizing:border-box;flex:none;border-bottom:.5px solid var(--bt-line);padding:0 8px;gap:2px;animation:bt-strip-in ${SPRING_SHAPE.duration}ms ${SPRING_SHAPE.easing}}
-@keyframes bt-strip-in{from{height:0;opacity:0}}
+.bt-ptabs{position:relative;display:flex;align-items:center;height:52px;box-sizing:border-box;flex:none;border-bottom:.5px solid var(--bt-line);padding:0 8px;gap:2px}
 .bt-ptabs-in{position:relative;display:flex;align-items:center;gap:2px;flex:0 1 auto;min-width:0;height:100%;box-sizing:border-box;overflow-x:auto;overflow-y:hidden;scrollbar-width:none;padding:10px 2px 10px 0;scroll-padding-left:48px}
 .bt-ptabs-in[data-overflow-right]{mask-image:linear-gradient(to right,#000,#000 calc(100% - 14px),transparent)}
 .bt-ptabs-in>.bt-ptab-bot{position:sticky;left:0;z-index:2;background:var(--bt-main);box-shadow:-4px 0 0 6px var(--bt-main),6px 0 8px -2px var(--bt-main)}
 .bt-ptabs-in>.bt-ptab-bot[aria-selected=true]{background:color-mix(in srgb,var(--bt-ink) 6%,var(--bt-main));box-shadow:-4px 0 0 6px var(--bt-main),6px 0 8px -2px var(--bt-main)}
 .bt-ptabs-in::-webkit-scrollbar{display:none}
-.bt-ptab-wrap{position:relative;z-index:1;display:inline-flex;align-items:center;height:32px;max-width:180px;flex:none;border-radius:8px;padding-right:4px}
-.bt-ptab-fixed{padding-right:0}
+.bt-ptab-wrap{position:relative;z-index:1;display:inline-flex;align-items:center;height:32px;min-width:84px;min-width:calc-size(max-content,min(size,120px));max-width:180px;flex:0 1 auto;border-radius:8px}
+.bt-ptab-wrap[data-selected]{flex-shrink:0}
+.bt-ptabs-in[data-dragging] .bt-ptab-wrap{transition:${spring(SPRING_LIST, 'translate')}}
+.bt-ptabs-in[data-dragging] .bt-ptab-wrap[data-dragged]{z-index:3;transition:none}
+.bt-ptabs-in[data-dragging],.bt-ptabs-in[data-dragging] *{cursor:grabbing;user-select:none}
 .bt-ptab{position:relative;z-index:1;display:inline-flex;align-items:center;gap:6px;height:32px;max-width:180px;padding:0 8px;flex:none;border:0;border-radius:8px;background:none;color:var(--bt-ink-2);font:inherit;font-size:12px;cursor:pointer;white-space:nowrap;transition:color .12s ease}
-.bt-ptab-btn{max-width:none;min-width:0;flex:1 1 auto;padding:0 4px 0 8px}
-.bt-ptab-fixed .bt-ptab-btn{padding:0 8px}
+.bt-ptab-btn{max-width:none;min-width:0;flex:1 1 auto;padding:0 26px 0 8px}
+.bt-ptab-fixed .bt-ptab-btn{padding-right:8px}
 .bt-ptab:hover,.bt-ptab-wrap:hover .bt-ptab{color:var(--bt-ink)}
 .bt-ptab[aria-selected=true]{color:var(--bt-ink)}
 .bt-ptab:focus-visible,.bt-ptab-x:focus-visible,.bt-ptab-new:focus-visible{outline:2px solid var(--bt-accent);outline-offset:-2px}
@@ -1480,8 +1540,8 @@ export const BROWSER_CSS = `
 .bt-ptab-fav{width:14px;height:14px;flex:none;border-radius:3px;object-fit:cover;color:var(--bt-ink-3)}
 .bt-ptab-globe{display:inline-flex}
 .bt-ptab-globe svg{width:14px;height:14px}
-.bt-ptab-title{max-width:140px;overflow:hidden;text-overflow:ellipsis}
-.bt-ptab-x{position:relative;flex:none;width:22px;height:22px;padding:0;border:0;border-radius:6px;background:none;display:inline-flex;align-items:center;justify-content:center;font:inherit;font-size:14px;line-height:1;color:var(--bt-ink-3);cursor:pointer;opacity:0;pointer-events:none;transition:opacity .12s ease,background-color .12s ease,color .12s ease}
+.bt-ptab-title{min-width:0;max-width:140px;overflow:hidden;text-overflow:ellipsis}
+.bt-ptab-x{position:absolute;z-index:2;right:3px;top:5px;width:22px;height:22px;padding:0;border:0;border-radius:6px;background:none;display:inline-flex;align-items:center;justify-content:center;font:inherit;font-size:14px;line-height:1;color:var(--bt-ink-3);cursor:pointer;opacity:0;pointer-events:none;transition:opacity .12s ease,background-color .12s ease,color .12s ease}
 .bt-ptab-x::after{content:"";position:absolute;inset:-3px}
 .bt-ptab-wrap:hover .bt-ptab-x,.bt-ptab-wrap:focus-within .bt-ptab-x,.bt-ptab-wrap[data-selected] .bt-ptab-x{opacity:1;pointer-events:auto}
 .bt-ptab-x:hover{background:var(--bt-active);color:var(--bt-ink)}
@@ -1491,6 +1551,9 @@ export const BROWSER_CSS = `
 .bt-ptab-new svg{width:15px;height:15px}
 .bt-ptab-ind{position:absolute;top:50%;height:var(--bt-ptab-h,32px);transform:translateY(-50%);border-radius:8px;background:var(--bt-hover);opacity:0;pointer-events:none;z-index:0;transition:opacity .15s ease}
 .bt-ptab-close{flex:none;margin-left:auto}
+/* Under the strip only the settings button is left of this row: it shares the avatar's. */
+.bt-panel>.bt-panel-view>.bt-drawer-top{position:relative;z-index:1;margin-bottom:-36px;pointer-events:none}
+.bt-panel>.bt-panel-view>.bt-drawer-top>*{pointer-events:auto}
 .bt-panel-ghost{position:absolute;right:0;overflow:hidden;pointer-events:none;z-index:2}
 .bt-panel-ghost>.bt-panel-view{position:absolute;inset:0}
 .bt-panel-view{flex:1;min-height:0;display:flex;flex-direction:column;animation:bt-panel-view-in .22s cubic-bezier(.16,1,.3,1)}
@@ -1521,7 +1584,7 @@ export const BROWSER_CSS = `
 .bt-browser-address input{flex:1;min-width:0;border:0;background:none;outline:none;color:var(--bt-ink);font:inherit;font-size:13px;line-height:18px;padding:0;text-overflow:ellipsis}
 .bt-browser-address input::placeholder{color:var(--bt-ink-3)}
 .bt-browser-progress{position:absolute;left:0;right:0;bottom:-1px;height:2px;overflow:hidden;pointer-events:none}
-.bt-browser-progress::after{content:"";position:absolute;inset:0;width:40%;background:var(--bt-accent,#4D6BFE);border-radius:2px;animation:bt-browser-load 1.1s cubic-bezier(.4,0,.2,1) infinite}
+.bt-browser-progress::after{content:"";position:absolute;inset:0;width:40%;background:var(--bt-accent);border-radius:2px;animation:bt-browser-load 1.1s cubic-bezier(.4,0,.2,1) infinite}
 @keyframes bt-browser-load{from{transform:translateX(-100%)}to{transform:translateX(250%)}}
 .bt-browser-frame{position:relative;flex:1;min-height:0;background:var(--bt-main);display:flex;justify-content:center}
 .bt-browser-frame[data-guest]{background:#fff}
@@ -1590,7 +1653,7 @@ export const BROWSER_CSS = `
 .bt-bcards{display:flex;flex-direction:column;gap:12px}
 .bt-bcard{position:relative;border:.5px solid var(--bt-line-2);border-radius:12px;overflow:hidden;background:var(--bt-main);animation:bt-bcard-in .24s cubic-bezier(.16,1,.3,1) both;transition:border-color .12s ease,box-shadow .12s ease}
 @keyframes bt-bcard-in{from{opacity:0;filter:var(--bt-fx-blur-4,blur(4px));transform:translateY(4px)}}
-.bt-bcard[data-active]{border-color:var(--bt-accent,#4D6BFE);box-shadow:0 0 0 1px var(--bt-accent,#4D6BFE)}
+.bt-bcard[data-active]{border-color:var(--bt-accent);box-shadow:0 0 0 1px var(--bt-accent)}
 .bt-bcard-shot{position:relative;display:block;width:100%;aspect-ratio:16/10;border:0;border-radius:12px 12px 0 0;background:var(--bt-hover);padding:0;cursor:pointer}
 .bt-bcard-shot:focus-visible{outline:2px solid var(--bt-accent);outline-offset:-2px}
 .bt-bcard-blank{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;color:var(--bt-ink-3);font-size:12px}
@@ -1756,8 +1819,11 @@ export const BROWSER_CSS = `
   .bt-ptabs{height:52px;--bt-ptab-h:44px}
   .bt-ptab-wrap,.bt-ptab{height:44px}
   .bt-ptab-x,.bt-bcard-x{opacity:1;pointer-events:auto;width:44px;height:44px}
+  .bt-ptab-x{top:0;right:0}
+  .bt-ptab-wrap{min-width:96px}
+  .bt-ptab-wrap:not(.bt-ptab-fixed) .bt-ptab-btn{padding-right:44px}
   .bt-ptab-x::after{inset:0}
   .bt-ptab-close{width:44px;height:44px}
 }
-@media (prefers-reduced-motion:reduce){.bt-ptabs,.bt-panel-view,.bt-bcard,.bt-ptab-name,.bt-browser-progress::after{animation:none}}
+@media (prefers-reduced-motion:reduce){.bt-panel-view,.bt-bcard,.bt-ptab-name,.bt-browser-progress::after{animation:none}}
 `

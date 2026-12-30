@@ -1,7 +1,8 @@
 import { call } from '../../../../ds-bot/src/client/api.js'
 import { hostText, t } from '../../../../ds-bot/src/client/i18n.js'
-import { ChevronDownIcon, ChevronRightIcon, ChevronUpIcon, CloseIcon, CodeIcon, PuzzleIcon, SearchIcon } from '../../../../ds-bot/src/client/icons.js'
+import { ChevronDownIcon, ChevronRightIcon, CloseIcon, CodeIcon, PuzzleIcon, SearchIcon } from '../../../../ds-bot/src/client/icons.js'
 import { SelectMenu } from '../../../../ds-bot/src/client/select-menu.js'
+import { Collapse } from '../../../../ds-bot/src/client/ui/popover.js'
 import { SettingSection as EngineSection } from '../../../../ds-bot/src/client/ui/controls.js'
 import { createElement as h, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { BUILTIN_GROUP_BY_NS, DEDICATED_NAMESPACES, configGroupsForSurface, extractSchemaFields, formatSegment, isBannedNamespace, namespaceTitle, resolveLocalizedMetaText, safePluginIconUri, shortBundleName } from './schema.js'
@@ -52,7 +53,7 @@ const BUILTIN_PRESET_COPY = {
   },
 }
 
-export const isBuiltInPreset = preset => !preset?.name && Object.prototype.hasOwnProperty.call(BUILTIN_PRESET_COPY, preset?.id)
+export const isBuiltInPreset = preset => !preset?.name && Object.hasOwn(BUILTIN_PRESET_COPY, preset?.id)
 
 export function presetDisplayCopy(preset) {
   if (isBuiltInPreset(preset)) {
@@ -271,14 +272,14 @@ export function PluginInventorySection({ activeLang }) {
           statusTag ? h('span', { className: 'dsb-ui-plug-status', 'data-status': statusTag.status }, statusTag.label) : null),
         (description || row.entryId || row.moduleName) ? h('span', { className: 'dsb-plug-desc' }, description || row.entryId || row.moduleName) : null,
         metaError ? h('span', { className: 'dsb-plug-note', 'data-tone': 'error', role: 'alert' }, t('Metadata error: {error}', { error: metaError })) : null),
-      h('span', { className: 'dsb-plug-chev', 'aria-hidden': true }, open ? h(ChevronUpIcon) : h(ChevronDownIcon))),
-      open ? h('dl', { className: 'dsb-inv-facts' },
+      h('span', { className: 'dsb-plug-chev bt-collapse-chevron', 'data-open': open || undefined, 'aria-hidden': true }, h(ChevronDownIcon))),
+      h(Collapse, { open }, open ? h('dl', { className: 'dsb-inv-facts' },
         renderFact(t('Module'), row.moduleName, { mono: true }),
         renderFact(t('Entry ID'), row.entryId, { mono: true }),
         renderFact(t('From'), activePresetGroup?.displayName || ''),
         renderFact(t('Configuration'), configLabel),
         row.condition ? renderFact(t('Disabled when'), row.condition, { mono: true }) : null,
-        renderFact(t('Status'), inventoryFiberStatus(row.fiberPhase))) : null)
+        renderFact(t('Status'), inventoryFiberStatus(row.fiberPhase))) : null))
   }
 
   const renderGlobalRow = (prepared, index) => {
@@ -316,14 +317,14 @@ export function PluginInventorySection({ activeLang }) {
         (description || entry.entryId || entry.moduleName) ? h('span', { className: 'dsb-plug-desc' }, description || entry.entryId || entry.moduleName) : null,
         metaError ? h('span', { className: 'dsb-plug-note', 'data-tone': 'error', role: 'alert' }, t('Metadata error: {error}', { error: metaError })) : null,
         entry.diagnostic ? h('span', { className: 'dsb-plug-note', 'data-tone': 'error', role: 'alert' }, entry.diagnostic) : null),
-      h('span', { className: 'dsb-plug-chev', 'aria-hidden': true }, open ? h(ChevronUpIcon) : h(ChevronDownIcon))),
-      open ? h('dl', { className: 'dsb-inv-facts' },
+      h('span', { className: 'dsb-plug-chev bt-collapse-chevron', 'data-open': open || undefined, 'aria-hidden': true }, h(ChevronDownIcon))),
+      h(Collapse, { open }, open ? h('dl', { className: 'dsb-inv-facts' },
         renderFact(t('Module'), entry.moduleName, { mono: true }),
         renderFact(t('Entry ID'), entry.entryId, { mono: true }),
         renderFact(t('Configuration'), configLabel),
         viaPresets ? renderFact(t('Enabled in'), presetsUsing.join(', ')) : null,
         renderFact(t('Status'), inventoryFiberStatus(entry.fiberPhase)),
-        entry.diagnostic ? renderFact(t('Failed'), entry.diagnostic, { tone: 'error' }) : null) : null)
+        entry.diagnostic ? renderFact(t('Failed'), entry.diagnostic, { tone: 'error' }) : null) : null))
   }
 
   const countText = (shown, total) => (searching ? `${shown}/${total}` : String(total))
@@ -375,7 +376,7 @@ export function PluginInventorySection({ activeLang }) {
                 'aria-expanded': isSessionExpanded,
                 onClick: () => setSessionOpen(open => !open),
               },
-              isSessionExpanded ? h(ChevronDownIcon) : h(ChevronRightIcon),
+              h('span', { className: 'dsb-inv-group-chev', 'data-open': isSessionExpanded || undefined, 'aria-hidden': true }, h(ChevronRightIcon)),
               h('span', { className: 'dsb-inv-group-title' }, t('Session plugins')),
               h('span', { className: 'dsb-inv-group-count' }, countText(filteredPresetRows.length, activePresetRows.length))),
               presetOptions.length > 0 ? h('div', { className: 'dsb-inv-preset-picker' },
@@ -385,7 +386,7 @@ export function PluginInventorySection({ activeLang }) {
                   'aria-label': t('Choose the agent preset to inspect'),
                   onChange: next => setSelectedPresetId(next),
                 })) : null),
-            isSessionExpanded ? h('div', { className: 'dsb-inv-group-body' },
+            h(Collapse, { open: isSessionExpanded }, isSessionExpanded ? h('div', { className: 'dsb-inv-group-body' },
               activePreset?.broken ? h('div', { className: 'dsb-inv-broken', role: 'alert' }, activePreset.broken) : null,
               filteredPresetRows.length > 0
                 ? filteredPresetRows.map(renderPresetRow)
@@ -399,7 +400,7 @@ export function PluginInventorySection({ activeLang }) {
                     className: 'bt-soft bt-soft-sm',
                     'data-jump-preset': item.id,
                     onClick: () => setSelectedPresetId(item.id),
-                  }, `${item.label} (${item.count})`)))) : null) : null) : null,
+                  }, `${item.label} (${item.count})`)))) : null) : null)) : null,
           entries.length > 0 ? h('div', { className: 'dsb-inv-group', 'data-plugin-scope': 'global' },
             h('div', { className: 'dsb-inv-group-head' },
               h('button', {
@@ -408,13 +409,13 @@ export function PluginInventorySection({ activeLang }) {
                 'aria-expanded': isGlobalExpanded,
                 onClick: () => setGlobalOpen(open => !open),
               },
-              isGlobalExpanded ? h(ChevronDownIcon) : h(ChevronRightIcon),
+              h('span', { className: 'dsb-inv-group-chev', 'data-open': isGlobalExpanded || undefined, 'aria-hidden': true }, h(ChevronRightIcon)),
               h('span', { className: 'dsb-inv-group-title' }, t('Global plugins')),
               h('span', { className: 'dsb-inv-group-count' }, countText(filteredGlobal.length, entries.length)))),
-            isGlobalExpanded ? h('div', { className: 'dsb-inv-group-body' },
+            h(Collapse, { open: isGlobalExpanded }, isGlobalExpanded ? h('div', { className: 'dsb-inv-group-body' },
               filteredGlobal.length > 0
                 ? filteredGlobal.map(renderGlobalRow)
-                : h('div', { className: 'dsb-inv-empty' }, searching ? t('No matching plugins.') : t('No plugins are available.'))) : null) : null))
+                : h('div', { className: 'dsb-inv-empty' }, searching ? t('No matching plugins.') : t('No plugins are available.'))) : null)) : null))
 }
 
 export function buildDiagnosticConfigItems(settingsData, surfaceMode = 'bot') {

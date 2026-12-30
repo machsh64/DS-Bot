@@ -247,9 +247,7 @@ export function BrowserPage({ roster, actions, run, Section, Row }) {
             disabled: busy || !selectedBot || kinds.length === 0,
           }, busy ? t('Saving…') : t('Add'))))) : null,
     h(Section, { title: t('Allowed actions'), action: addBtn, settingId: 'browser-grants' },
-      grants.length === 0
-        ? h('div', { className: 'bt-set-row' }, h('span', { className: 'bt-set-hint' }, t('Nothing allowed yet.')))
-        : grants.map(({ bot, grant, index, expired }) => h('div', {
+      grants.map(({ bot, grant, index, expired }) => h('div', {
           key: `${bot.id}:${index}`,
           className: `bt-browser-grant${expired ? ' bt-browser-grant-expired' : ''}`,
         },

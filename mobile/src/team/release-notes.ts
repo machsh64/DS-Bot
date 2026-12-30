@@ -24,10 +24,41 @@ export interface MobileReleaseSponsorNote {
   setupLabel?: string
 }
 
+export interface MobileReleaseFeatureChoiceOption {
+  value: string
+  label: string
+  statusLabel?: string
+}
+
+export interface MobileReleaseFeatureChoiceAction {
+  type: 'choice'
+  key: string
+  options: MobileReleaseFeatureChoiceOption[]
+  defaultValue?: string
+}
+
+export interface MobileReleaseFeatureCard {
+  id: string
+  title: string
+  summary?: string
+  preview: string
+  platforms?: ('desktop' | 'plugin' | 'mobile')[]
+  action?: MobileReleaseFeatureChoiceAction
+}
+
 export interface MobileReleaseNotesEntry {
   version: string
   date?: string
-  notes: Record<string, { intro?: string; items: string[]; outro?: string; sponsor?: MobileReleaseSponsorNote } | string[] | undefined>
+  notes: Record<
+    string,
+    {
+      intro?: string
+      cards?: MobileReleaseFeatureCard[]
+      items: string[]
+      outro?: string
+      sponsor?: MobileReleaseSponsorNote
+    } | string[] | undefined
+  >
 }
 
 export interface MobileReleaseNotesCheckResult {

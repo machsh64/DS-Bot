@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { readdirSync, readFileSync } from 'node:fs'
 import { test } from 'node:test'
-import { CHARACTERS, DEFAULT_COLORS, DEFAULT_SHAPES, MAIN_LOOK, PICKER_SHAPES, SHAPE_ALIASES, SHAPES, characterMarkup, defaultColor, defaultShape, hasShape, lookOf, maskOf, resolveShape, shapeId } from '../src/client/characters.js'
+import { CHARACTERS, DEFAULT_COLORS, DEFAULT_SHAPES, MAIN_LOOK, PICKER_SHAPES, SHAPE_ALIASES, SHAPES, characterMarkup, defaultColor, defaultShape, hasShape, lookOf, maskOf, resolveShape, shapeId } from '../src/shared/characters.js'
 import { indexRoster } from '../src/client/sources.js'
 import { registerShape } from '../src/client/themes.js'
 

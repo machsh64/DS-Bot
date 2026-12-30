@@ -14,6 +14,7 @@ const stubs = {
     export const AgentActivityRow = ({ items }) => ({ type: 'agent-activity', props: { items, children: items ?? [] } })
     export const EarlierParts = () => null
     export const PartLine = () => null
+    export const ReadAloudButton = () => null
     export const NewDivider = () => ({ type: 'new-divider', props: { className: 'bt-new-sep', children: [] } })
     export const unseenSince = (visit, time) => typeof visit?.seen === 'number' && Number.isFinite(time) && time > visit.seen && time <= visit.entered
     export const ChatRows = (props) => ({ type: 'chat-rows', props: { ...props, children: [] } })

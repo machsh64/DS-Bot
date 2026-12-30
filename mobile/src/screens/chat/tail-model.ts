@@ -1,4 +1,5 @@
 import type { Approval, Bot, ConnectorRequest, MailRequest, Question, SecretRequest, ShownView } from '../../connection.ts'
+import type { ChatItem } from './items.tsx'
 import type { LearningProposal } from './learning.ts'
 
 // The pending-tail data model, pure and testable: what cards hang under the newest
@@ -110,6 +111,63 @@ export type ChatRow<T = unknown> =
   | { kind: 'tail'; key: string; focusKey: string; card: TailCardSpec }
   | { kind: 'streaming'; key: string }
   | { kind: 'message'; key: string; rawKey: string; item: T; stamp?: string }
+
+// The desktop breaks the stream at pauses of 30 minutes with a centered time
+// separator. Mobile has no hover title, so the same separators keep history
+// readable even inside a long single-part session.
+export const TIME_SEPARATOR_GAP_MS = 30 * 60 * 1000
+
+const RELAY_EVENT_VISIBLE = new Set(['failed', 'lookup', 'missed', 'admin-passed', 'resumed', 'cut', 'approval', 'working', 'stopped', 'done'])
+
+// Rows Item draws as null must not own a time separator; otherwise a divider
+// can hang above nothing (especially below the latest transcript row).
+function rendersInline(item: ChatItem, inlineView: boolean): boolean {
+  if (item.kind === 'view') return item.pending !== true || inlineView
+  if (item.kind === 'relay') {
+    const kind = item.reply?.kind ?? item.reply?.event
+    if (kind === 'paused') return true
+    if (kind === undefined) return false
+    if (kind === 'folder' || kind === 'schedule') return Boolean(item.reply?.text)
+    return RELAY_EVENT_VISIBLE.has(kind)
+  }
+  if (item.kind === 'bot' || item.kind === 'post') {
+    const hasText = item.texts !== undefined && item.texts.length > 0
+      ? item.texts.some(text => typeof text === 'string' && text.trim() !== '')
+      : typeof item.text === 'string' && item.text !== ''
+    const hasImages = (item.imageRefs?.length ?? 0) > 0
+    const hasChips = (item.fileRefs?.length ?? 0) > 0 || (item.files?.length ?? 0) > 0
+    const hasFullMessage = item.file?.attachmentId !== undefined || item.whole?.file?.attachmentId !== undefined
+    return hasText || hasImages || hasChips || hasFullMessage
+  }
+  return true
+}
+
+export function withTimeDividers(
+  items: readonly ChatItem[],
+  { gapMs = TIME_SEPARATOR_GAP_MS, inlineView = () => false }: { gapMs?: number; inlineView?: (item: ChatItem, index: number) => boolean } = {},
+): ChatItem[] {
+  const out: ChatItem[] = []
+  let before: number | undefined
+  for (const [index, item] of items.entries()) {
+    const visible = rendersInline(item, inlineView(item, index))
+    const time = visible && typeof item.time === 'number' && Number.isFinite(item.time) ? item.time : undefined
+    if (item.kind === 'divider') {
+      // Mobile's part divider renders clockLabel(time) itself (desktop PartLine shows
+      // only a day label and always opens the next row with its own separator), so a
+      // timed divider covers the opening time unless a real >= gapMs idle gap follows.
+      // A timeless divider leaves the next visible row to carry the opening separator.
+      before = time
+      out.push(item)
+      continue
+    }
+    if (time !== undefined) {
+      if (before === undefined || time - before >= gapMs) out.push({ kind: 'divider', time })
+      before = time
+    }
+    out.push(item)
+  }
+  return out
+}
 
 /**
  * The inverted FlatList data (index 0 = screen bottom). Visual order top→bottom is

@@ -360,7 +360,11 @@ export function ReplyGuide({ box, active }) {
   useEffect(() => {
     const node = box.current
     if (!long || !scroller || !activePill || !node || typeof MutationObserver !== 'function') return undefined
+    let disposed = false
+    let raf = null
+    let pending = false
     const syncOutline = () => {
+      if (disposed) return
       const headings = headingsIn(node)
       headingsRef.current = headings
       const nextOutline = outlineOf(headings)
@@ -370,9 +374,33 @@ export function ReplyGuide({ box, active }) {
         ? { current: nextCurrent, outline: nextOutline }
         : prev))
     }
-    const observer = new MutationObserver(syncOutline)
+    const scheduleOutline = () => {
+      if (disposed || pending) return
+      pending = true
+      if (typeof requestAnimationFrame === 'function') {
+        const id = requestAnimationFrame(() => {
+          pending = false
+          raf = null
+          syncOutline()
+        })
+        if (pending) raf = id
+      } else {
+        queueMicrotask(() => {
+          pending = false
+          syncOutline()
+        })
+      }
+    }
+    syncOutline()
+    const observer = new MutationObserver(scheduleOutline)
     observer.observe(node, { childList: true, subtree: true, characterData: true })
-    return () => observer.disconnect()
+    return () => {
+      disposed = true
+      pending = false
+      if (raf !== null && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(raf)
+      raf = null
+      observer.disconnect()
+    }
   }, [long, scroller, activePill])
   useEffect(() => { if (view === null) setMenu(false) }, [view === null])
   useEffect(() => {

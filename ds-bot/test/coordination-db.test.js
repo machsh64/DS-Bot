@@ -839,6 +839,32 @@ test('readonly mode safely reads WAL snapshot from active writer, blocks all mut
   assert.equal(rt.coordDb, null)
 })
 
+test('install(rt) write fence applies host read-only demotion before the handle is swapped', () => {
+  const dir = tempDir('dsb-coord-readonly-demotion-')
+  let roReason
+  const disposes = []
+  const rt = {
+    home: dir,
+    readOnly: () => roReason,
+    onAdopted: () => () => {},
+    ctx: { effect: fn => disposes.push(fn()) },
+  }
+  install(rt)
+
+  const db = rt.coordDb
+  assert.equal(db.readonly, false)
+  const fg = db.ensureForegroundWork({ botId: 'botA', sessionId: 's-demotion' }).work
+
+  roReason = 'locked by another host'
+  assert.throws(
+    () => db.receiveMessage({ workId: fg.workId, kind: 'request', bodyPreview: 'must not write after demotion' }),
+    err => err instanceof CoordinationError && err.code === 'coordination/readonly',
+  )
+
+  for (const fn of disposes) fn()
+  assert.equal(db.isClosed(), true)
+})
+
 test('writeFence blocks every mutation path and rolls back a mid-transaction lease loss', (t) => {
   let leaseLost = false
   const leaseError = () => Object.assign(new Error('write lease lost'), { code: 'ELOCKLOST' })
@@ -2180,7 +2206,7 @@ test('corrupt recovery refuses to delete or replace DB when backup fails and pre
 
   // 1c. Caller `install(rt)` propagates `coordination/corrupt_backup_failed` on `rt.coordDb`
   //     instead of silently swallowing it and running on an empty ledger.
-  if (process.platform !== 'win32') {
+  if (process.platform !== 'win32' && process.getuid?.() !== 0) {
     const dir = tempDir('dsb-coord-install-backup-fail-')
     const dbPath = join(dir, 'coordination.sqlite')
     writeFileSync(dbPath, 'definitely-corrupt-header-for-install-test')
@@ -3673,3 +3699,280 @@ test('exactSeq delivery rotated via rotateDeliveryKey never falls back to ackInb
   assert.equal(rows3.find(r => r.seq === 1)?.readAt, null, 'explicit deliveryStatus.exactSeq must never ack seq=1')
   assert.equal(db.getWork(work3.workId).lastConsumedSeq, 0)
 })
+
+test('partial active-status indexes are created idempotently on fresh and existing v4 DBs without bumping user_version', (t) => {
+  const dir = tempDir('dsb-partial-idx-mig-')
+  const dbPath = join(dir, 'coordination.sqlite')
+
+  const first = openCoordinationDb({ home: dir })
+  const listPartialIndexes = (rawConn) => rawConn.prepare(
+    "SELECT name FROM sqlite_schema WHERE type = 'index' AND name IN ('idx_works_active_status', 'idx_calls_open_status') ORDER BY name ASC",
+  ).all().map(row => row.name)
+
+  const raw1 = new DatabaseSync(dbPath)
+  try {
+    assert.equal(raw1.prepare('PRAGMA user_version').get().user_version, SCHEMA_VERSION)
+    assert.deepEqual(listPartialIndexes(raw1), ['idx_calls_open_status', 'idx_works_active_status'])
+  } finally {
+    raw1.close()
+  }
+  first.close()
+
+  // Simulate a pre-existing v4 database created before these partial indexes existed.
+  const rawDrop = new DatabaseSync(dbPath)
+  try {
+    rawDrop.exec('DROP INDEX idx_works_active_status; DROP INDEX idx_calls_open_status;')
+    assert.equal(rawDrop.prepare('PRAGMA user_version').get().user_version, SCHEMA_VERSION)
+    assert.deepEqual(listPartialIndexes(rawDrop), [])
+  } finally {
+    rawDrop.close()
+  }
+
+  // Keep a concurrent readonly v4 connection open across the additive migration.
+  const ro = openCoordinationDb({ home: dir, readonly: true })
+  t.after(() => ro.close())
+  assert.equal(ro.schemaVersion(), SCHEMA_VERSION)
+  assert.deepEqual(ro.listWorks({ activeOnly: true }), [])
+
+  const upgraded = openCoordinationDb({ home: dir })
+  t.after(() => upgraded.close())
+  assert.equal(upgraded.schemaVersion(), SCHEMA_VERSION)
+
+  const raw2 = new DatabaseSync(dbPath)
+  t.after(() => raw2.close())
+  assert.equal(raw2.prepare('PRAGMA user_version').get().user_version, SCHEMA_VERSION)
+  assert.deepEqual(listPartialIndexes(raw2), ['idx_calls_open_status', 'idx_works_active_status'])
+  // Readonly client remains healthy after the additive index creation.
+  assert.deepEqual(ro.listWorks({ activeOnly: true }), [])
+})
+
+test('reconciliation queries use partial active-status indexes and never full-scan works, calls, or api_run_id autoindex', (t) => {
+  const { db, path: dbPath } = makeDb(t)
+  const raw = new DatabaseSync(dbPath)
+  t.after(() => raw.close())
+
+  // Seed historical terminal rows alongside a handful of active rows (no ANALYZE).
+  raw.exec('BEGIN IMMEDIATE')
+  const insertWork = raw.prepare(`
+    INSERT INTO works (
+      work_id, bot_id, kind, logical_address, status, priority, revision,
+      root_work_id, created_at, updated_at, finished_at
+    ) VALUES (?, ?, 'task', ?, ?, 'background', 1, ?, ?, ?, ?)
+  `)
+  const insertCall = raw.prepare(`
+    INSERT INTO calls (
+      call_id, parent_work_id, child_work_id, caller_bot_id, callee_bot_id,
+      return_address, status, delivery_status, created_at, updated_at, settled_at, delivered_at
+    ) VALUES (?, ?, ?, 'botA', 'botB', 'foreground:botA', ?, ?, ?, ?, ?, ?)
+  `)
+  const terminalStatuses = ['done', 'failed', 'stopped']
+  for (let i = 0; i < 600; i++) {
+    const wid = `hist-work-${i}`
+    const st = terminalStatuses[i % 3]
+    const ts = 1_700_000_000_000 + i
+    insertWork.run(wid, `bot-${i % 4}`, `task:${wid}`, st, wid, ts, ts, ts)
+  }
+  for (let i = 0; i < 600; i++) {
+    const cid = `hist-call-${i}`
+    const st = terminalStatuses[i % 3]
+    const ts = 1_700_000_000_000 + i
+    insertCall.run(cid, `hist-work-${i}`, `hist-work-${(i + 1) % 600}`, st, 'delivered', ts, ts, ts, ts)
+  }
+  const activeFixtures = [
+    ['active-running', 'running', 1_700_010_000_050],
+    ['active-waiting-a', 'waiting', 1_700_010_000_040],
+    ['active-waiting-b', 'waiting', 1_700_010_000_040],
+    ['active-idle', 'idle', 1_700_010_000_030],
+    ['active-queued', 'queued', 1_700_010_000_020],
+  ]
+  for (const [wid, st, ts] of activeFixtures) {
+    insertWork.run(wid, 'botA', `task:${wid}`, st, wid, ts, ts, null)
+  }
+  insertCall.run('open-call-1', 'active-waiting-a', 'active-running', 'open', 'pending', 1_700_010_000_060, 1_700_010_000_060, null, null)
+  raw.exec('COMMIT')
+
+  // Verify behavioral parity and ordering (`updated_at DESC, work_id ASC`) on listWorks.
+  assert.deepEqual(
+    db.listWorks({ status: 'running', limit: null }).map(w => w.workId),
+    ['active-running'],
+  )
+  assert.deepEqual(
+    db.listWorks({ statuses: ['waiting', 'idle'], limit: null }).map(w => w.workId),
+    ['active-waiting-a', 'active-waiting-b', 'active-idle'],
+  )
+  assert.deepEqual(
+    db.listWorks({ activeOnly: true, limit: 200 }).map(w => w.workId),
+    ['active-running', 'active-waiting-a', 'active-waiting-b', 'active-idle', 'active-queued'],
+  )
+  assert.equal(db.listWorks({ status: 'done', limit: 10 }).length, 10)
+  assert.ok(
+    db.listWorks({ statuses: ['running', 'done'], limit: 10 }).some(w => w.status === 'done'),
+    'mixed terminal+active statuses must still return terminal rows',
+  )
+
+  const explain = (sql, args = []) => raw.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...args).map(row => String(row.detail ?? '')).join(' | ')
+  const assertNoFullScanOrAutoindex = (label, plan) => {
+    assert.ok(
+      !/\bSCAN\s+(?:works|w|ch)\b(?!\s+USING\s+(?:COVERING\s+)?INDEX\s+idx_works_active_status)/i.test(plan),
+      `${label} must not full-scan works: ${plan}`,
+    )
+    assert.ok(
+      !/\bSCAN\s+(?:calls|c)\b(?!\s+USING\s+(?:COVERING\s+)?INDEX\s+idx_calls_open_status)/i.test(plan),
+      `${label} must not full-scan calls: ${plan}`,
+    )
+    assert.ok(
+      !/sqlite_autoindex_works_3/i.test(plan),
+      `${label} must not use api_run_id autoindex: ${plan}`,
+    )
+  }
+
+  const worksIndexQueries = [
+    ['listWorks(running)', "SELECT * FROM works WHERE status = ? AND status NOT IN ('done', 'failed', 'stopped') ORDER BY updated_at DESC, work_id ASC", ['running']],
+    ['listWorks(waiting,idle)', "SELECT * FROM works WHERE status IN (?, ?) AND status NOT IN ('done', 'failed', 'stopped') ORDER BY updated_at DESC, work_id ASC", ['waiting', 'idle']],
+    ['listWorks(activeOnly)', "SELECT * FROM works WHERE status NOT IN ('done', 'failed', 'stopped') ORDER BY updated_at DESC, work_id ASC LIMIT ?", [200]],
+    ['hasRuntimeReconcileCandidates', `
+      SELECT 1 WHERE
+        EXISTS (SELECT 1 FROM waits WHERE status = 'open')
+        OR EXISTS (SELECT 1 FROM calls WHERE status = 'open')
+        OR EXISTS (SELECT 1 FROM works WHERE status IN ('queued', 'waiting') AND status NOT IN ('done', 'failed', 'stopped'))
+        OR EXISTS (SELECT 1 FROM inbox WHERE read_at IS NULL AND kind <> 'note')
+    `, []],
+    ['strandedChildren', `
+      SELECT w.* FROM works w
+      WHERE w.status = 'idle'
+        AND w.status NOT IN ('done', 'failed', 'stopped')
+        AND w.kind <> 'foreground'
+        AND NOT (w.kind = 'room_work' AND w.origin_kind IN ('group', 'group_report'))
+        AND +w.api_run_id IS NULL
+        AND COALESCE(w.origin_kind, '') <> 'request_dedup'
+        AND (w.last_consumed_seq > 0 OR w.delivery_attempt > 0)
+        AND w.active_delivery_key IS NULL
+        AND EXISTS (SELECT 1 FROM calls c WHERE c.child_work_id = w.work_id AND c.status = 'open')
+        AND NOT EXISTS (SELECT 1 FROM calls oc WHERE oc.parent_work_id = w.work_id AND oc.status = 'open')
+        AND NOT EXISTS (SELECT 1 FROM works ch WHERE ch.parent_work_id = w.work_id AND ch.status NOT IN ('done', 'failed', 'stopped'))
+        AND NOT EXISTS (SELECT 1 FROM waits wt WHERE wt.work_id = w.work_id AND wt.status = 'open')
+        AND NOT EXISTS (SELECT 1 FROM inbox i WHERE i.work_id = w.work_id AND i.read_at IS NULL AND i.kind <> 'note')
+        AND NOT EXISTS (SELECT 1 FROM ready r WHERE r.work_id = w.work_id)
+    `, []],
+    ['missingReady', `
+      SELECT w.* FROM works w
+      WHERE w.status = 'queued'
+        AND w.status NOT IN ('done', 'failed', 'stopped')
+        AND NOT (w.kind = 'room_work' AND w.origin_kind IN ('group', 'group_report'))
+        AND +w.api_run_id IS NULL
+        AND COALESCE(w.origin_kind, '') <> 'request_dedup'
+        AND NOT EXISTS (SELECT 1 FROM ready r WHERE r.work_id = w.work_id)
+    `, []],
+    ['starved', `
+      SELECT w.* FROM works w
+      WHERE w.status = 'waiting'
+        AND w.status NOT IN ('done', 'failed', 'stopped')
+        AND NOT (w.kind = 'room_work' AND w.origin_kind IN ('group', 'group_report'))
+        AND +w.api_run_id IS NULL
+        AND COALESCE(w.origin_kind, '') <> 'request_dedup'
+        AND NOT EXISTS (SELECT 1 FROM waits WHERE waits.work_id = w.work_id AND waits.status = 'open' AND waits.required = 1)
+    `, []],
+    ['unblockedUnread', `
+      SELECT w.* FROM works w
+      WHERE w.status IN ('idle', 'waiting')
+        AND w.status NOT IN ('done', 'failed', 'stopped')
+        AND NOT (w.kind = 'room_work' AND w.origin_kind IN ('group', 'group_report'))
+        AND +w.api_run_id IS NULL
+        AND COALESCE(w.origin_kind, '') <> 'request_dedup'
+        AND w.active_delivery_key IS NULL
+        AND EXISTS (
+          SELECT 1 FROM inbox i
+          WHERE i.work_id = w.work_id
+            AND i.read_at IS NULL
+            AND i.kind <> 'note'
+        )
+    `, []],
+    ['cancelActiveWorksStaleRequiredCallWaits', `
+      UPDATE waits
+      SET status = 'cancelled', resolution_json = json_object('reason', 'target_work_unavailable', 'targetWorkId', target_work_id),
+          updated_at = ?, resolved_at = ?
+      WHERE work_id IN (SELECT work_id FROM works WHERE status NOT IN ('done', 'failed', 'stopped'))
+        AND status = 'open' AND required = 1 AND kind = 'call'
+        AND target_work_id IS NOT NULL
+        AND NOT EXISTS (
+          SELECT 1 FROM works AS child
+          WHERE child.work_id = waits.target_work_id AND child.status NOT IN ('done', 'failed', 'stopped')
+        )
+    `, [1, 1]],
+    ['cancelActiveWorksOrphanedCallWaits', `
+      UPDATE waits
+      SET status = 'cancelled', resolution_json = json_object('reason', 'call_target_unavailable', 'targetId', target_id, 'targetWorkId', target_work_id),
+          updated_at = ?, resolved_at = ?
+      WHERE work_id IN (SELECT work_id FROM works WHERE status NOT IN ('done', 'failed', 'stopped'))
+        AND status = 'open' AND kind = 'call'
+        AND target_work_id IS NOT NULL
+        AND NOT EXISTS (
+          SELECT 1 FROM works AS child
+          WHERE child.work_id = waits.target_work_id AND child.status NOT IN ('done', 'failed', 'stopped')
+        )
+    `, [1, 1]],
+    ['listActiveWorksStaleAskWaits', `
+      SELECT w.*, target.status AS target_status
+      FROM waits w
+      LEFT JOIN works target ON target.work_id = w.target_work_id
+      WHERE w.work_id IN (SELECT work_id FROM works WHERE status NOT IN ('done', 'failed', 'stopped'))
+        AND w.status = 'open' AND w.kind = 'ask'
+        AND w.target_work_id IS NOT NULL
+        AND (target.work_id IS NULL OR target.status IN ('done', 'failed', 'stopped'))
+    `, []],
+    ['cancelActiveWorksStaleAskWaits', `
+      UPDATE waits
+      SET status = 'cancelled', resolution_json = json_object('reason', 'ask_target_unavailable', 'targetWorkId', target_work_id),
+          updated_at = ?, resolved_at = ?
+      WHERE work_id IN (SELECT work_id FROM works WHERE status NOT IN ('done', 'failed', 'stopped'))
+        AND status = 'open' AND kind = 'ask'
+        AND target_work_id IS NOT NULL
+        AND NOT EXISTS (
+          SELECT 1 FROM works AS target
+          WHERE target.work_id = waits.target_work_id AND target.status NOT IN ('done', 'failed', 'stopped')
+        )
+    `, [1, 1]],
+  ]
+  for (const [label, sql, args] of worksIndexQueries) {
+    const plan = explain(sql, args)
+    assertNoFullScanOrAutoindex(label, plan)
+    assert.ok(
+      /idx_works_active_status/i.test(plan),
+      `${label} must use idx_works_active_status: ${plan}`,
+    )
+  }
+
+  const callsIndexQueries = [
+    ['hasRuntimeReconcileCandidates(calls)', `
+      SELECT 1 WHERE
+        EXISTS (SELECT 1 FROM waits WHERE status = 'open')
+        OR EXISTS (SELECT 1 FROM calls WHERE status = 'open')
+        OR EXISTS (SELECT 1 FROM works WHERE status IN ('queued', 'waiting') AND status NOT IN ('done', 'failed', 'stopped'))
+        OR EXISTS (SELECT 1 FROM inbox WHERE read_at IS NULL AND kind <> 'note')
+    `, []],
+    ['archiveOrphanedOpenCalls', `
+      UPDATE calls
+      SET status = COALESCE(
+            (SELECT child.status FROM works AS child WHERE child.work_id = calls.child_work_id AND child.status IN ('done', 'failed', 'stopped')),
+            'stopped'
+          ),
+          delivery_status = 'archived',
+          updated_at = ?,
+          settled_at = COALESCE(settled_at, ?)
+      WHERE status = 'open'
+        AND NOT EXISTS (
+          SELECT 1 FROM works AS child
+          WHERE child.work_id = calls.child_work_id AND child.status NOT IN ('done', 'failed', 'stopped')
+        )
+    `, [1, 1]],
+  ]
+  for (const [label, sql, args] of callsIndexQueries) {
+    const plan = explain(sql, args)
+    assertNoFullScanOrAutoindex(label, plan)
+    assert.ok(
+      /idx_calls_open_status/i.test(plan),
+      `${label} must use idx_calls_open_status: ${plan}`,
+    )
+  }
+})
+

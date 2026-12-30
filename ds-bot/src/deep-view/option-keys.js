@@ -10,6 +10,25 @@ const isTypingTarget = node => (typeof HTMLInputElement !== 'undefined' && node 
   || (typeof HTMLSelectElement !== 'undefined' && node instanceof HTMLSelectElement)
   || (typeof HTMLElement !== 'undefined' && node instanceof HTMLElement && node.isContentEditable)
 
+// ArrowUp, ArrowDown, Home and End walk a list's rows. In a text row the keys stay with
+// the text until the caret is at its edge.
+export function stepListFocus(event, selector) {
+  if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key) || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return false
+  const { target } = event
+  if (event.nativeEvent?.isComposing || event.isComposing) return false
+  if (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA') {
+    const atEdge = event.key === 'ArrowUp' ? target.selectionEnd === 0 : event.key === 'ArrowDown' && target.selectionStart === target.value.length
+    if (!atEdge) return false
+  }
+  const rows = [...event.currentTarget.querySelectorAll(selector)]
+  const at = rows.indexOf(target)
+  if (rows.length < 2 || at === -1) return false
+  event.preventDefault()
+  const next = event.key === 'Home' ? 0 : event.key === 'End' ? rows.length - 1 : (at + (event.key === 'ArrowDown' ? 1 : -1) + rows.length) % rows.length
+  rows[next].focus()
+  return true
+}
+
 const keyCards = (() => {
   let count = 0
   const listeners = new Set()

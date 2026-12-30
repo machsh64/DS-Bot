@@ -426,6 +426,8 @@ test('HtmlFrame enforces strict frame nonce and clamps reported height to 1600px
       removeEventListener: (ev) => listeners.delete(ev),
     },
     document: { body: null, documentElement: null },
+    setTimeout,
+    clearTimeout,
     Math,
     Object,
     Array,
@@ -494,7 +496,7 @@ test('deep-view-assets serves /api/bot/deep-view-rich.js and /api/bot/deep-view-
   const htmlRes = await htmlRoute.fetch(new Request(`http://127.0.0.1/${DEEP_VIEW_HTML_FRAME_ROUTE}?inject=<script>alert(1)</script>`))
   assert.equal(htmlRes.status, 200)
   assert.equal(htmlRes.headers.get('content-type'), 'text/html; charset=utf-8')
-  assert.match(htmlRes.headers.get('content-security-policy') || '', /connect-src 'none'/)
+  assert.match(htmlRes.headers.get('content-security-policy') || '', /^sandbox allow-scripts; .*connect-src 'none'.*frame-src 'none'/)
   assert.doesNotMatch(htmlRes.headers.get('content-security-policy') || '', /navigate-to/)
   assert.equal(htmlRes.headers.get('referrer-policy'), 'no-referrer')
   const htmlBody = await htmlRes.text()
@@ -674,3 +676,146 @@ test('DEEP_VIEW_CSS bridges every referenced --dsw-* token and styles .dv-view-f
 
 
 
+
+test('an updated HTML page gets a new frame, at the height the last one had', async () => {
+  const { outputFiles } = await build({
+    stdin: {
+      contents: "export { HtmlFrame } from './src/deep-view/react/frame.jsx'",
+      resolveDir: fileURLToPath(new URL('..', import.meta.url)),
+    },
+    bundle: true, format: 'cjs', platform: 'browser', write: false, logLevel: 'silent',
+    external: ['react', 'react-dom'],
+  })
+  // Only HtmlFrame itself runs here, so one kept ref stands for the mounted component.
+  let kept
+  const react = {
+    createElement: (type, props, ...children) => ({ type, props: { ...(props ?? {}), children } }),
+    createContext: initial => ({ value: initial }),
+    useContext: ctx => ctx.value,
+    useRef: (current) => { kept ??= { current }; return kept },
+  }
+  const mod = { exports: {} }
+  runInNewContext(outputFiles[0].text, {
+    module: mod, exports: mod.exports, require: name => (name === 'react' ? react : {}),
+    window: { location: { protocol: 'http:' } }, location: { protocol: 'http:' }, document: {},
+  })
+  const draw = html => mod.exports.HtmlFrame({ node: { type: 'html', html, height: 200 } }).props
+  const first = draw('<p>Collecting data</p>')
+  assert.equal(draw('<p>Collecting data</p>').key, first.key, 'drawing the same page again keeps the frame')
+  first.onHeight(420)
+  const next = draw('<p>Complete</p>')
+  assert.notEqual(next.key, first.key)
+  assert.equal(next.initialHeight, 420)
+})
+
+test('InlineHtmlCard and SrcDocHtmlFrame invoke the latest onHeight callback after parent rerender', async () => {
+  const { makeStatefulReact } = await import('./stateful-react.js')
+  const { outputFiles } = await build({
+    stdin: {
+      contents: `
+        export { InlineHtmlCard } from './src/deep-view/react/canvas/InlineHtmlCard.jsx'
+        export { HtmlFrame } from './src/deep-view/react/frame.jsx'
+        export { CANVAS_RESIZE_EVENT } from './src/deep-view/react/canvas/capture.js'
+      `,
+      resolveDir: fileURLToPath(new URL('..', import.meta.url)),
+    },
+    bundle: true, format: 'cjs', platform: 'browser', write: false, logLevel: 'silent',
+    external: ['react', 'react-dom'],
+  })
+  const findAll = (node, pred, out = []) => {
+    if (Array.isArray(node)) { for (const child of node) findAll(child, pred, out); return out }
+    if (!node || typeof node !== 'object') return out
+    if (pred(node)) out.push(node)
+    if (Array.isArray(node.children)) findAll(node.children, pred, out)
+    return out
+  }
+
+  // Test 1: InlineHtmlCard keeps props.onHeight current inside its message listener without rebinding.
+  {
+    const { React, render, unmount } = makeStatefulReact()
+    const listeners = []
+    const fakeWin = {
+      location: { protocol: 'http:' },
+      addEventListener: (type, fn) => { if (type === 'message') listeners.push(fn) },
+      removeEventListener: (type, fn) => {
+        const idx = listeners.indexOf(fn)
+        if (idx >= 0) listeners.splice(idx, 1)
+      },
+    }
+    const mod = { exports: {} }
+    runInNewContext(outputFiles[0].text, {
+      module: mod, exports: mod.exports, require: name => (name === 'react' ? React : {}),
+      window: fakeWin, location: fakeWin.location, document: {}, URLSearchParams, Set, Map,
+      setTimeout, clearTimeout,
+    })
+    const { InlineHtmlCard, CANVAS_RESIZE_EVENT } = mod.exports
+    const firstCalls = []
+    const secondCalls = []
+    const contentWindow = {}
+    const attach = (tree) => {
+      for (const iframe of findAll(tree, n => n.type === 'iframe')) {
+        if (iframe.props?.ref) iframe.props.ref.current = { contentWindow }
+      }
+    }
+
+    // Mount once (sets frame state), then render again to install the message listener.
+    render(React.createElement(InlineHtmlCard, { html: '<p>Hi</p>', streaming: false, onHeight: h => firstCalls.push(h) }), attach)
+    const mountedTree = render(React.createElement(InlineHtmlCard, { html: '<p>Hi</p>', streaming: false, onHeight: h => firstCalls.push(h) }), attach)
+    const iframeNode = findAll(mountedTree, n => n.type === 'iframe')[0]
+    assert.ok(iframeNode, 'InlineHtmlCard mounted iframe')
+    const hash = iframeNode.props.src.split('#')[1]
+    const nonce = new URLSearchParams(hash).get('nonce')
+    assert.ok(nonce)
+    assert.equal(listeners.length, 1, 'message listener attached once')
+    const initialListener = listeners[0]
+
+    // Rerender with a new onHeight callback without changing frame or onFrameLoad.
+    render(React.createElement(InlineHtmlCard, { html: '<p>Hi</p>', streaming: false, onHeight: h => secondCalls.push(h) }), attach)
+    assert.equal(listeners.length, 1, 'message listener stays bound without churn')
+    assert.equal(listeners[0], initialListener)
+
+    // Dispatch resize message from the iframe: only the latest callback must fire.
+    listeners[0]({ source: contentWindow, data: { type: CANVAS_RESIZE_EVENT, nonce, height: 345, overflow: false } })
+    assert.deepEqual(firstCalls, [], 'stale initial onHeight closure must not be called')
+    assert.deepEqual(secondCalls, [345], 'latest onHeight callback receives resized height')
+    unmount()
+  }
+
+  // Test 2: SrcDocHtmlFrame (non-http fallback via HtmlFrame) also keeps height across updates with onHeightRef.
+  {
+    const { React, render, unmount } = makeStatefulReact()
+    const listeners = []
+    const fakeWin = {
+      location: { protocol: 'file:' },
+      addEventListener: (type, fn) => { if (type === 'message') listeners.push(fn) },
+      removeEventListener: (type, fn) => {
+        const idx = listeners.indexOf(fn)
+        if (idx >= 0) listeners.splice(idx, 1)
+      },
+    }
+    const mod = { exports: {} }
+    runInNewContext(outputFiles[0].text, {
+      module: mod, exports: mod.exports, require: name => (name === 'react' ? React : {}),
+      window: fakeWin, location: fakeWin.location, document: {}, Set, Map, Math, Number, String, JSON,
+      setTimeout, clearTimeout,
+    })
+    const { HtmlFrame } = mod.exports
+    const contentWindow = {}
+    const attach = (tree) => {
+      for (const iframe of findAll(tree, n => n.type === 'iframe')) {
+        if (iframe.props?.ref) iframe.props.ref.current = { contentWindow }
+      }
+    }
+    const tree1 = render(React.createElement(HtmlFrame, { node: { type: 'html', html: '<p>A</p>', height: 150 } }), attach)
+    const iframe1 = findAll(tree1, n => n.type === 'iframe')[0]
+    assert.ok(iframe1, 'SrcDocHtmlFrame mounted iframe')
+    const nonce = iframe1.props['data-dv-nonce']
+    assert.ok(nonce)
+    assert.equal(listeners.length, 1)
+    listeners[0]({ source: contentWindow, data: { type: 'dv-view-height', nonce, height: 310 } })
+    const tree2 = render(React.createElement(HtmlFrame, { node: { type: 'html', html: '<p>B</p>', height: 150 } }), attach)
+    const iframe2 = findAll(tree2, n => n.type === 'iframe')[0]
+    assert.equal(iframe2.props.style.height, '310px', 'updated SrcDocHtmlFrame preserves measured height')
+    unmount()
+  }
+})

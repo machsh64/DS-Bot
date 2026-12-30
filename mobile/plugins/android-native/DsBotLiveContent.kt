@@ -190,7 +190,7 @@ data class DsBotLiveContent(
       return if (value.length <= maxLen) value else value.substring(0, maxLen)
     }
 
-    private fun wordSafeFit(raw: String?, limit: Int): String? {
+    internal fun wordSafeFit(raw: String?, limit: Int): String? {
       val trimmed = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return null
       if (trimmed.length <= limit) return trimmed
       // For multi-word labels, keep the first complete word only if it fits cleanly.

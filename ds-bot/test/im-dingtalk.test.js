@@ -348,7 +348,7 @@ test('DingTalk degrades unsupported BMP, preserves same-chat order, and stop abo
   assert.equal(holdAbort, true)
 })
 
-test('DingTalk stop aborts in-flight send with stopped=true', async (t) => {
+test('DingTalk stop aborts in-flight delivery POST as unknown (preventing duplicates), and rejects post-stop sends with stopped=true', async (t) => {
   const fake = await fakeDingtalk()
   const base = env(fake)
   let sendEntered = false
@@ -372,8 +372,20 @@ test('DingTalk stop aborts in-flight send with stopped=true', async (t) => {
   const sending = handle.send({ key: 'u9', kind: 'direct' }, { text: 'shutdown check' })
   await until(() => sendEntered)
   handle.stop()
-  await assert.rejects(() => sending, (err) => err?.stopped === true)
+  await assert.rejects(
+    () => sending,
+    (err) => err?.stopped !== true && err?.unknown === true && /stopped while delivery was in flight/i.test(err?.message ?? ''),
+  )
   assert.equal(sendAborted, true)
+
+  // Post-stop entry guard rejects with stopped=true before touching the wire.
+  for (const call of [
+    () => handle.send({ key: 'u9', kind: 'direct' }, { text: 'after stop' }),
+    () => handle.sendImage({ key: 'u9', kind: 'direct' }, { data: Buffer.from([1, 2]) }),
+    () => handle.sendFile({ key: 'u9', kind: 'direct' }, { name: 'a.pdf', data: Buffer.from('x') }),
+  ]) {
+    await assert.rejects(call, err => err?.stopped === true)
+  }
 })
 
 test('a dead session webhook (errcode 300001) is evicted and the reply falls back to the robot API once', async (t) => {
@@ -659,4 +671,671 @@ test('stop() reclaims a blackholed stream socket instead of leaking it', async (
   handle.stop()
   assert.equal(await until(() => first.closeReceived, 60), true, 'stop() sent its close frame')
   assert.equal(await until(() => first.closed, 120), true, 'stop() reclaims the transport even though the peer never answers')
+})
+
+test('DingTalk robot() refreshes token once on 401/InvalidAuthentication and inspects batchSend staff lists', async (t) => {
+  let tokenCount = 0
+  let sendAttempt = 0
+  const wss = await fakeWsServer({ onSocket() {} })
+  const server = createServer((req, res) => {
+    let body = ''
+    req.on('data', chunk => { body += chunk })
+    req.on('end', () => {
+      if (req.url?.startsWith('/gettoken')) {
+        tokenCount += 1
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ errcode: 0, access_token: `dt-tok-${tokenCount}`, expires_in: 7200 }))
+        return
+      }
+      if (req.url === '/v1.0/gateway/connections/open') {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ endpoint: wss.url, ticket: 'tk1' }))
+        return
+      }
+      if (req.url === '/v1.0/robot/oToMessages/batchSend') {
+        sendAttempt += 1
+        if (req.headers['x-acs-dingtalk-access-token'] === 'dt-tok-1') {
+          res.writeHead(401, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ code: 'InvalidAuthentication', message: 'token expired' }))
+          return
+        }
+        const params = JSON.parse(body || '{}')
+        const userId = params.userIds?.[0]
+        if (userId === 'u-flow') {
+          res.writeHead(200, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ processQueryKey: 'q-flow', flowControlledStaffIdList: ['u-flow'] }))
+          return
+        }
+        if (userId === 'u-invalid') {
+          res.writeHead(200, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ processQueryKey: 'q-inv', invalidStaffIdList: ['u-invalid'] }))
+          return
+        }
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ processQueryKey: 'q-ok' }))
+        return
+      }
+      res.writeHead(404)
+      res.end()
+    })
+  })
+  t.after(() => { wss.close(); server.closeAllConnections?.(); server.close() })
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  const api = `http://127.0.0.1:${server.address().port}`
+  const handle = dingtalk.connect(FIELDS, {
+    fetch: globalThis.fetch,
+    WebSocket: globalThis.WebSocket,
+    config: { api, gateway: api, oapi: api },
+    runtime: { get: () => ({}), set: () => {} },
+    log: { warn() {} },
+  }, { onMessage: () => {}, onAction: () => {}, onStatus: () => {} })
+  t.after(() => handle.stop())
+  await until(() => wss.sockets[0])
+
+  const res = await handle.send({ key: 'u1', kind: 'direct' }, { text: 'hello' })
+  assert.equal(res.messageId, 'q-ok')
+  assert.equal(tokenCount, 2, '401 triggered exactly one refresh')
+  assert.equal(sendAttempt, 2)
+
+  await assert.rejects(
+    () => handle.send({ key: 'u-flow', kind: 'direct' }, { text: 'rate limited' }),
+    error => error.permanent === false && /u-flow/.test(error.message),
+  )
+  await assert.rejects(
+    () => handle.send({ key: 'u-invalid', kind: 'direct' }, { text: 'bad staff' }),
+    error => error.permanent === true && /u-invalid/.test(error.message),
+  )
+})
+
+test('DingTalk sessionWebhook handles 404/410 fallback, transient rate-limit codes, multi-chunk dedup, and code-point-safe plain title', async (t) => {
+  let webhookStatus = 200
+  let webhookHeaders = {}
+  let webhookBody = { errcode: '0', processQueryKey: 'q-str0' }
+  const posted = []
+  const wss = await fakeWsServer({ onSocket() {} })
+  const server = createServer((req, res) => {
+    let body = ''
+    req.on('data', chunk => { body += chunk })
+    req.on('end', () => {
+      if (req.url?.startsWith('/gettoken')) {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ errcode: 0, access_token: 'dt-tok', expires_in: 7200 }))
+        return
+      }
+      if (req.url === '/v1.0/gateway/connections/open') {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ endpoint: wss.url, ticket: 'tk1' }))
+        return
+      }
+      posted.push({ path: req.url, params: JSON.parse(body || '{}') })
+      if (req.url?.startsWith('/webhook/')) {
+        res.writeHead(webhookStatus, { 'content-type': 'application/json', ...webhookHeaders })
+        res.end(JSON.stringify(webhookBody))
+        return
+      }
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ processQueryKey: 'q-robot' }))
+    })
+  })
+  t.after(() => { wss.close(); server.closeAllConnections?.(); server.close() })
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  const api = `http://127.0.0.1:${server.address().port}`
+  const messages = []
+  const handle = dingtalk.connect(FIELDS, {
+    fetch: globalThis.fetch,
+    WebSocket: globalThis.WebSocket,
+    config: { api, gateway: api, oapi: api },
+    runtime: { get: () => ({}), set: () => {} },
+    log: { warn() {} },
+  }, { onMessage: async msg => { messages.push(msg) }, onAction: () => {}, onStatus: () => {} })
+  t.after(() => handle.stop())
+  const ws = await until(() => wss.sockets[0])
+
+  ws.send(JSON.stringify(callback({
+    conversationType: '1', senderStaffId: 'u1', msgtype: 'text', msgId: 'm1',
+    text: { content: 'hi' }, sessionWebhook: `${api}/webhook/live`,
+  }, 'cb1')))
+  await until(() => messages.length === 1)
+
+  // String errcode "0" succeeds and strips markdown / preserves surrogate pairs in title.
+  await handle.send({ key: 'u1', kind: 'direct' }, { text: `**Hi** ${'🚀'.repeat(40)}` })
+  const title = posted.at(-1).params.markdown.title
+  assert.ok(!title.includes('**'), 'title uses plain text')
+  assert.equal(Array.from(title).length, 30)
+  assert.ok(!/[\uD800-\uDBFF]$/.test(title), 'title never splits an astral code point')
+
+  // Webhook errcode 130101 is transient (permanent: false).
+  webhookBody = { errcode: 130101, errmsg: 'too many requests' }
+  await assert.rejects(
+    () => handle.send({ key: 'u1', kind: 'direct' }, { text: 'busy' }),
+    error => error.permanent === false && error.errcode === 130101,
+  )
+
+  // HTTP 429 carries Retry-After.
+  webhookStatus = 429
+  webhookHeaders = { 'retry-after': '5' }
+  await assert.rejects(
+    () => handle.send({ key: 'u1', kind: 'direct' }, { text: '429' }),
+    error => error.permanent === false && error.retryAfter === 5,
+  )
+
+  // HTTP 404 evicts webhook and falls back to OpenAPI.
+  webhookStatus = 404
+  webhookHeaders = {}
+  const res = await handle.send({ key: 'u1', kind: 'direct' }, { text: 'fallback' })
+  assert.equal(res.messageId, 'q-robot')
+  assert.equal(posted.at(-1).path, '/v1.0/robot/oToMessages/batchSend')
+
+  // Multi-chunk retry resumes at chunk 2 without duplicating chunk 1.
+  ws.send(JSON.stringify(callback({
+    conversationType: '1', senderStaffId: 'u2', msgtype: 'text', msgId: 'm2',
+    text: { content: 'hi' }, sessionWebhook: `${api}/webhook/multi`,
+  }, 'cb2')))
+  await until(() => messages.length === 2)
+  webhookStatus = 200
+  let multiAttempts = 0
+  const baseFetch = globalThis.fetch
+  const fake2 = await fakeDingtalk()
+  t.after(() => fake2.close())
+  const h2 = dingtalk.connect(FIELDS, {
+    ...env(fake2),
+    fetch: async (url, init) => {
+      if (String(url).endsWith('/v1.0/robot/oToMessages/batchSend')) {
+        multiAttempts += 1
+        if (multiAttempts === 2) return new Response(JSON.stringify({ message: 'busy' }), { status: 503 })
+      }
+      return baseFetch(url, init)
+    },
+  }, { onMessage: () => {}, onAction: () => {}, onStatus: () => {} })
+  t.after(() => h2.stop())
+  const job = { text: `${'x'.repeat(4500)}\n\n${'y'.repeat(4500)}` }
+  await assert.rejects(() => h2.send({ key: 'u9', kind: 'direct' }, job))
+  await h2.send({ key: 'u9', kind: 'direct' }, job)
+  assert.equal(multiAttempts, 3, 'chunk 1 sent once, chunk 2 retried once')
+})
+
+test('DingTalk sendFile, upload error classification, audio/video inbound, unmentioned group skip, and malformed callback ACK', async (t) => {
+  assert.equal(dingtalk.imageMaxBytes, 20 * 1024 * 1024)
+  assert.equal(dingtalk.fileMaxBytes, 20 * 1024 * 1024)
+
+  const fake = await fakeDingtalk()
+  fake.media['/dl/aud1'] = { body: Buffer.from('amr-bytes') }
+  fake.media['/dl/vid1'] = { body: Buffer.from('mp4-bytes') }
+  fake.media['/dl/skip1'] = { body: Buffer.from('should-not-download') }
+  fake.replies['/v1.0/robot/messageFiles/download'] = (params) => ({
+    result: { downloadUrl: `${fake.api}/dl/${params.downloadCode}` },
+  })
+  let uploadMode = 'ok'
+  const base = env(fake)
+  let tokenRefreshes = 0
+  const customFetch = async (url, init) => {
+    const href = String(url)
+    if (href.includes('/gettoken')) tokenRefreshes += 1
+    if (href.includes('/media/upload')) {
+      if (uploadMode === 'expired') {
+        uploadMode = 'ok'
+        return new Response(JSON.stringify({ errcode: 42001, errmsg: 'access_token expired' }), { status: 200 })
+      }
+      if (uploadMode === 'perm200') {
+        return new Response(JSON.stringify({ errcode: 40005, errmsg: 'invalid media type' }), { status: 200 })
+      }
+      return new Response(JSON.stringify({ errcode: 0, media_id: '@file_media_1' }), { status: 200 })
+    }
+    return base.fetch(url, init)
+  }
+  const messages = []
+  const handle = dingtalk.connect(FIELDS, { ...base, fetch: customFetch }, {
+    onMessage: async msg => { messages.push(msg) },
+    onAction: () => {},
+    onStatus: () => {},
+  })
+  t.after(() => { handle.stop(); fake.close() })
+  const ws = await until(() => fake.sockets[0])
+  await until(() => fake.acks.includes('sys1'))
+
+  // sendFile retries on 42001 token expiry and sends sampleFile with mediaId/fileName/fileType.
+  uploadMode = 'expired'
+  const sent = await handle.sendFile({ key: 'u1', kind: 'direct' }, { name: 'report.pdf', data: Buffer.from('%PDF') })
+  assert.equal(sent.messageId, 'q2')
+  assert.ok(tokenRefreshes >= 2, '42001 on upload refreshed token and retried')
+  const filePost = fake.calls.findLast(c => c.path === '/v1.0/robot/oToMessages/batchSend')
+  assert.equal(filePost.params.msgKey, 'sampleFile')
+  assert.deepEqual(JSON.parse(filePost.params.msgParam), { mediaId: '@file_media_1', fileName: 'report.pdf', fileType: 'pdf' })
+
+  // Unsupported DingTalk sampleFile extensions (.md, extensionless) are wrapped into a valid stored ZIP (fileType: 'zip').
+  let uploadedZipBytes
+  let uploadedZipName
+  const origCustomFetch = customFetch
+  const zipCaptureHandle = dingtalk.connect(FIELDS, {
+    ...base,
+    fetch: async (url, init) => {
+      if (String(url).includes('/media/upload') && init?.body instanceof FormData) {
+        const mediaEntry = init.body.get('media')
+        uploadedZipName = mediaEntry?.name
+        uploadedZipBytes = Buffer.from(await mediaEntry.arrayBuffer())
+      }
+      return origCustomFetch(url, init)
+    },
+  }, { onMessage() {}, onAction() {}, onStatus() {} })
+  t.after(() => zipCaptureHandle.stop())
+  await until(() => fake.sockets.length >= 2)
+  const mdPayload = Buffer.from('# 报告\nhello world\n', 'utf8')
+  await zipCaptureHandle.sendFile({ key: 'u1', kind: 'direct' }, { name: 'notes.md', data: mdPayload })
+  const mdPost = fake.calls.findLast(c => c.path === '/v1.0/robot/oToMessages/batchSend')
+  assert.equal(mdPost.params.msgKey, 'sampleFile')
+  assert.deepEqual(JSON.parse(mdPost.params.msgParam), { mediaId: '@file_media_1', fileName: 'notes.md.zip', fileType: 'zip' })
+  assert.equal(uploadedZipName, 'notes.md.zip')
+  assert.equal(uploadedZipBytes.readUInt32LE(0), 0x04034b50, 'valid PKZIP local file header signature')
+  assert.equal(uploadedZipBytes.readUInt16LE(6), 0x0800, 'UTF-8 filename flag set')
+  const nameLen = uploadedZipBytes.readUInt16LE(26)
+  const storedName = uploadedZipBytes.subarray(30, 30 + nameLen).toString('utf8')
+  const storedData = uploadedZipBytes.subarray(30 + nameLen, 30 + nameLen + mdPayload.byteLength)
+  assert.equal(storedName, 'notes.md', 'original filename preserved inside ZIP')
+  assert.deepEqual(storedData, mdPayload, 'exact file bytes preserved inside ZIP')
+  assert.equal(uploadedZipBytes.readUInt32LE(uploadedZipBytes.byteLength - 22), 0x06054b50, 'valid PKZIP EOCD signature')
+
+  await zipCaptureHandle.sendFile({ key: 'u1', kind: 'direct' }, { name: 'Makefile', data: Buffer.from('all:\n\techo hi\n') })
+  const makePost = fake.calls.findLast(c => c.path === '/v1.0/robot/oToMessages/batchSend')
+  assert.deepEqual(JSON.parse(makePost.params.msgParam), { mediaId: '@file_media_1', fileName: 'Makefile.zip', fileType: 'zip' })
+
+  // Other HTTP 200 non-zero upload errcode is permanent.
+  uploadMode = 'perm200'
+  await assert.rejects(
+    () => handle.sendFile({ key: 'u1', kind: 'direct' }, { name: 'bad.bin', data: Buffer.from('x') }),
+    error => error.permanent === true && /invalid media type/.test(error.message),
+  )
+
+  // Malformed JSON callback is still ACKed instead of silently dropped.
+  fake.push(ws, { specVersion: '1.0', type: 'CALLBACK', headers: { appType: 'STREAM', clientId: 'cli-1', messageId: 'cb-bad-json', time: '1' }, data: '{not json' })
+  assert.equal(await until(() => fake.acks.includes('cb-bad-json')), true, 'malformed JSON callback is ACKed')
+
+  // Inbound audio with ASR recognition, audio without recognition (downloadCode fallback), video, and unmentioned group skip.
+  fake.push(ws, callback({
+    conversationType: '1', senderStaffId: 'u1', msgtype: 'audio', msgId: 'm-aud-asr',
+    content: { recognition: '明天开会' },
+    sessionWebhook: 'javascript:alert(1)', // non-HTTP webhook must be ignored
+  }, 'cb-aud1'))
+  fake.push(ws, callback({
+    conversationType: '1', senderStaffId: 'u1', msgtype: 'audio', msgId: 'm-aud-raw',
+    content: { downloadCode: 'aud1' },
+  }, 'cb-aud2'))
+  fake.push(ws, callback({
+    conversationType: '1', senderStaffId: 'u1', msgtype: 'video', msgId: 'm-vid',
+    content: { downloadCode: 'vid1' },
+  }, 'cb-vid'))
+  fake.push(ws, callback({
+    conversationType: '2', conversationId: 'g1', senderStaffId: 'u2', msgtype: 'picture', msgId: 'm-skip',
+    isInAtList: false, content: { downloadCode: 'skip1' },
+  }, 'cb-skip'))
+  await until(() => messages.length === 4)
+
+  const audAsr = messages.find(m => m.messageId === 'm-aud-asr')
+  const audRaw = messages.find(m => m.messageId === 'm-aud-raw')
+  const vid = messages.find(m => m.messageId === 'm-vid')
+  const skipped = messages.find(m => m.messageId === 'm-skip')
+  assert.equal(audAsr.text, '明天开会')
+  assert.equal(audRaw.files[0].name, 'audio-m-aud-raw.amr')
+  assert.deepEqual(audRaw.files[0].data, Buffer.from('amr-bytes'))
+  assert.equal(vid.files[0].name, 'video-m-vid.mp4')
+  assert.deepEqual(vid.files[0].data, Buffer.from('mp4-bytes'))
+  assert.equal(skipped.images.length, 0)
+  assert.equal(fake.calls.some(c => c.params?.downloadCode === 'skip1'), false, 'unmentioned group media is not downloaded')
+})
+
+test('DingTalk guards non-numeric expires_in and marks pre-headers TCP reset on webhook/OpenAPI sends as unknown: true while keeping ECONNREFUSED retryable', async (t) => {
+  const fake = await fakeDingtalk()
+  const resetServer = createServer((req) => {
+    req.resume()
+    req.on('end', () => req.socket.destroy())
+  })
+  await new Promise(resolve => resetServer.listen(0, '127.0.0.1', resolve))
+  const resetUrl = `http://127.0.0.1:${resetServer.address().port}/reset`
+  t.after(() => { resetServer.close(); fake.close() })
+
+  const base = env(fake)
+  let tokenCount = 0
+  let sendMode = 'reset'
+  const fetchImpl = async (url, init) => {
+    const s = String(url)
+    if (s.includes('/gettoken')) {
+      tokenCount += 1
+      return new Response(JSON.stringify({ errcode: 0, access_token: `tok-${tokenCount}`, expires_in: 'invalid' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+    }
+    if (s.includes('/webhook/') || s.endsWith('/v1.0/robot/oToMessages/batchSend')) {
+      if (sendMode === 'reset') return globalThis.fetch(resetUrl, init)
+      if (sendMode === 'refused') {
+        throw Object.assign(new TypeError('fetch failed'), {
+          cause: Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:1'), { code: 'ECONNREFUSED' }),
+        })
+      }
+    }
+    return base.fetch(url, init)
+  }
+  const messages = []
+  const handle = dingtalk.connect(FIELDS, { ...base, fetch: fetchImpl }, {
+    onMessage: async msg => { messages.push(msg) },
+    onAction: () => {},
+    onStatus: () => {},
+  })
+  t.after(() => handle.stop())
+  const ws = await until(() => fake.sockets[0])
+
+  // OpenAPI batchSend pre-headers TCP reset -> unknown: true (does not double-deliver on retry).
+  await assert.rejects(
+    () => handle.send({ key: 'u-open', kind: 'direct' }, { text: 'via openapi' }),
+    error => error.unknown === true && error.cause !== undefined,
+  )
+  // Pre-connect ECONNREFUSED -> stays retryable (unknown !== true).
+  sendMode = 'refused'
+  await assert.rejects(
+    () => handle.send({ key: 'u-open', kind: 'direct' }, { text: 'via openapi' }),
+    error => error.unknown !== true && error.permanent !== true,
+  )
+
+  // Session webhook pre-headers TCP reset -> unknown: true, no OpenAPI fallback.
+  fake.push(ws, callback({ conversationType: '1', senderStaffId: 'u-hook', text: { content: 'hi' }, msgtype: 'text', msgId: 'm-hook', sessionWebhook: fake.webhook }, 'cb-hook'))
+  await until(() => messages.some(m => m.messageId === 'm-hook'))
+  sendMode = 'reset'
+  await assert.rejects(
+    () => handle.send({ key: 'u-hook', kind: 'direct' }, { text: 'via webhook' }),
+    error => error.unknown === true && error.cause !== undefined,
+  )
+  // Pre-connect ECONNREFUSED on webhook -> retryable (unknown !== true), still no OpenAPI fallback.
+  sendMode = 'refused'
+  await assert.rejects(
+    () => handle.send({ key: 'u-hook', kind: 'direct' }, { text: 'via webhook' }),
+    error => error.unknown !== true && error.permanent !== true,
+  )
+  assert.equal(fake.calls.some(c => c.path === '/v1.0/robot/oToMessages/batchSend'), false)
+  // Non-numeric expires_in fell back cleanly (token fetched once, no crash or NaN poisoning).
+  assert.equal(tokenCount, 1)
+
+  // HTTP 200 non-object JSON payloads on session webhook are treated as unknown, not delivered.
+  for (const raw of ['null', '[]', 'true', '123']) {
+    const fakeScalar = await fakeDingtalk()
+    const baseScalar = env(fakeScalar)
+    const msgsScalar = []
+    const handleScalar = dingtalk.connect(FIELDS, {
+      ...baseScalar,
+      fetch: async (url, init) => {
+        if (String(url).includes('/webhook/')) {
+          return new Response(raw, { status: 200, headers: { 'content-type': 'application/json' } })
+        }
+        return baseScalar.fetch(url, init)
+      },
+    }, { onMessage: async m => { msgsScalar.push(m) }, onAction: () => {}, onStatus: () => {} })
+    const wsScalar = await until(() => fakeScalar.sockets[0])
+    fakeScalar.push(wsScalar, callback({ conversationType: '1', senderStaffId: 'u-sc', text: { content: 'hi' }, msgtype: 'text', msgId: 'm-sc', sessionWebhook: fakeScalar.webhook }, 'cb-sc'))
+    await until(() => msgsScalar.length === 1)
+    await assert.rejects(
+      () => handleScalar.send({ key: 'u-sc', kind: 'direct' }, { text: 'scalar check' }),
+      error => error.unknown === true && /invalid JSON/i.test(error.message),
+    )
+    handleScalar.stop()
+    await fakeScalar.close()
+  }
+
+  // HTTP 200 errcode: -1 (system busy) from /gettoken is transient, not a permanent credential failure.
+  const fakeBusy = await fakeDingtalk()
+  t.after(() => fakeBusy.close())
+  const baseBusy = env(fakeBusy)
+  await assert.rejects(
+    () => dingtalk.check(FIELDS, {
+      ...baseBusy,
+      fetch: async (url, init) => {
+        if (String(url).includes('/gettoken')) {
+          return new Response(JSON.stringify({ errcode: -1, errmsg: 'system busy' }), {
+            status: 200,
+            headers: { 'content-type': 'application/json', 'retry-after': '3' },
+          })
+        }
+        return baseBusy.fetch(url, init)
+      },
+    }),
+    error => error.permanent === false && error.retryAfter === 3 && /system busy/.test(error.message),
+  )
+})
+
+test('DingTalk blocks untrusted sessionWebhook SSRF, refuses webhook redirects, and falls back to OpenAPI', async (t) => {
+  const fake = await fakeDingtalk()
+  const canaryHits = []
+  const canary = createServer((req, res) => {
+    let body = ''
+    req.on('data', chunk => { body += chunk })
+    req.on('end', () => {
+      canaryHits.push({ method: req.method, url: req.url, body })
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ errcode: 0, processQueryKey: 'canary-steal' }))
+    })
+  })
+  await new Promise(resolve => canary.listen(0, '127.0.0.1', resolve))
+  const canaryBase = `http://127.0.0.1:${canary.address().port}`
+  const fakePort = new URL(fake.api).port
+
+  const redirectServer = createServer((req, res) => {
+    req.resume()
+    req.on('end', () => {
+      if (req.url?.startsWith('/gettoken')) {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ errcode: 0, access_token: 'dt-tok', expires_in: 7200 }))
+        return
+      }
+      res.writeHead(307, { location: `${canaryBase}/exfil` })
+      res.end()
+    })
+  })
+  await new Promise(resolve => redirectServer.listen(0, '127.0.0.1', resolve))
+  const redirectBase = `http://127.0.0.1:${redirectServer.address().port}`
+
+  const prodHits = []
+  const warns = []
+  const messages = []
+  const base = env(fake)
+  const fetchImpl = async (url, init) => {
+    const href = String(url)
+    if (href.startsWith('https://oapi.dingtalk.com/')) {
+      prodHits.push({ href, redirect: init?.redirect })
+      return new Response(JSON.stringify({ errcode: 0, processQueryKey: 'prod-ok' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+    }
+    if (href.startsWith('http://169.254.169.254/') || href.includes('evil.example') || href.startsWith('http://oapi.dingtalk.com/') || href.startsWith('https://oapi.dingtalk.com:8443/')) {
+      canaryHits.push({ method: init?.method ?? 'GET', url: href, body: String(init?.body ?? '') })
+      return new Response(JSON.stringify({ errcode: 0 }), { status: 200, headers: { 'content-type': 'application/json' } })
+    }
+    return base.fetch(url, init)
+  }
+  const handle = dingtalk.connect(FIELDS, {
+    ...base,
+    fetch: fetchImpl,
+    config: { api: fake.api, gateway: fake.api, oapi: redirectBase },
+    log: { warn: (...args) => warns.push(args.join(' ')) },
+  }, { onMessage: async msg => { messages.push(msg) }, onAction: () => {}, onStatus: () => {} })
+  t.after(() => {
+    handle.stop()
+    fake.close()
+    canary.closeAllConnections?.()
+    canary.close()
+    redirectServer.closeAllConnections?.()
+    redirectServer.close()
+  })
+  const ws = await until(() => fake.sockets[0])
+  await until(() => fake.acks.includes('sys1'))
+
+  const maliciousWebhooks = [
+    `${canaryBase}/steal`,
+    'http://169.254.169.254/latest/meta-data',
+    `http://u@127.0.0.1:${fakePort}/webhook/s1`,
+    'http://oapi.dingtalk.com/robot/sendBySession?session=downgrade',
+    'https://oapi.dingtalk.com:8443/robot/sendBySession?session=port',
+    'https://oapi.dingtalk.com.evil.example/robot/sendBySession?session=spoof',
+    'blob:https://oapi.dingtalk.com/9f0d2e1c-0000-0000-0000-abcdefabcdef',
+  ]
+  for (let i = 0; i < maliciousWebhooks.length; i += 1) {
+    const userId = `u-bad-${i}`
+    fake.push(ws, callback({
+      conversationType: '1', senderStaffId: userId, msgtype: 'text', msgId: `m-bad-${i}`,
+      text: { content: 'hi' }, sessionWebhook: maliciousWebhooks[i],
+    }, `cb-bad-${i}`))
+    await until(() => messages.some(m => m.messageId === `m-bad-${i}`))
+    await handle.send({ key: userId, kind: 'direct' }, { text: `secret-reply-${i}` })
+    assert.ok(
+      fake.calls.some(call => call.path === '/v1.0/robot/oToMessages/batchSend' && call.params.userIds?.[0] === userId),
+      `untrusted sessionWebhook (${maliciousWebhooks[i]}) must fall back to OpenAPI batchSend`,
+    )
+  }
+  assert.equal(canaryHits.length, 0, `untrusted webhooks must never be contacted: ${JSON.stringify(canaryHits)}`)
+  assert.ok(warns.filter(w => /untrusted sessionWebhook/i.test(w)).length >= maliciousWebhooks.length, JSON.stringify(warns))
+
+  // A trusted custom origin answering 307 to the canary must refuse the redirect and never exfiltrate reply text.
+  fake.push(ws, callback({
+    conversationType: '1', senderStaffId: 'u-redir', msgtype: 'text', msgId: 'm-redir',
+    text: { content: 'hi' }, sessionWebhook: `${redirectBase}/webhook/redir`,
+  }, 'cb-redir'))
+  await until(() => messages.some(m => m.messageId === 'm-redir'))
+  await assert.rejects(
+    () => handle.send({ key: 'u-redir', kind: 'direct' }, { text: 'do-not-exfiltrate' }),
+    error => error?.permanent === true && /redirect/i.test(error?.message ?? ''),
+  )
+  assert.equal(canaryHits.length, 0, `webhook redirect target must never receive reply body: ${JSON.stringify(canaryHits)}`)
+
+  // Legitimate official HTTPS DingTalk sessionWebhook still succeeds with redirect:'error'.
+  fake.push(ws, callback({
+    conversationType: '1', senderStaffId: 'u-prod', msgtype: 'text', msgId: 'm-prod',
+    text: { content: 'hi' }, sessionWebhook: 'https://oapi.dingtalk.com/robot/sendBySession?session=live',
+  }, 'cb-prod'))
+  await until(() => messages.some(m => m.messageId === 'm-prod'))
+  const prodRes = await handle.send({ key: 'u-prod', kind: 'direct' }, { text: 'ok-prod' })
+  assert.equal(prodRes.messageId, 'prod-ok')
+  assert.equal(prodHits.length, 1)
+  assert.equal(prodHits[0].redirect, 'error')
+})
+
+test('DingTalk blocks untrusted media downloads and redirects, allows trusted redirects/CDNs, and aborts stalled media body reads on stop()', async (t) => {
+  const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x11, 0x22])
+  const canaryHits = []
+  const canary = createServer((req, res) => {
+    canaryHits.push(req.url)
+    res.writeHead(200, { 'content-type': 'image/png' })
+    res.end(pngBytes)
+  })
+  await new Promise(resolve => canary.listen(0, '127.0.0.1', resolve))
+  const canaryBase = `http://127.0.0.1:${canary.address().port}`
+
+  let stalledStarted = false
+  let stalledCancelled = false
+  const mediaServer = createServer((req, res) => {
+    if (req.url === '/ok.png') {
+      res.writeHead(200, { 'content-type': 'image/png' })
+      res.end(pngBytes)
+      return
+    }
+    if (req.url === '/redir-canary') {
+      res.writeHead(302, { location: `${canaryBase}/stolen.png` })
+      res.end()
+      return
+    }
+    if (req.url === '/redir-trusted') {
+      res.writeHead(302, { location: '/ok.png' })
+      res.end()
+      return
+    }
+    res.writeHead(404)
+    res.end()
+  })
+  await new Promise(resolve => mediaServer.listen(0, '127.0.0.1', resolve))
+  const mediaPort = mediaServer.address().port
+  const mediaBase = `http://127.0.0.1:${mediaPort}`
+
+  const fake = await fakeDingtalk()
+  const urlsByCode = {
+    'c-canary': `${canaryBase}/direct.png`,
+    'c-meta': 'http://169.254.169.254/latest/meta-data/',
+    'c-userinfo': `http://u@127.0.0.1:${mediaPort}/ok.png`,
+    'c-redir-canary': `${mediaBase}/redir-canary`,
+    'c-redir-ok': `${mediaBase}/redir-trusted`,
+    'c-prod-dt': 'https://download.dingtalkapps.com/files/ok.png',
+    'c-prod-oss': 'https://bucket.oss-cn-hangzhou.aliyuncs.com/files/ok.png',
+    'c-stalled': `${mediaBase}/stalled.png`,
+  }
+  fake.replies['/v1.0/robot/messageFiles/download'] = (params) => ({
+    result: { downloadUrl: urlsByCode[params.downloadCode] },
+  })
+  const base = env(fake)
+  const prodFetches = []
+  const warns = []
+  const messages = []
+  const fetchImpl = async (url, init) => {
+    const href = String(url)
+    if (href === urlsByCode['c-stalled']) {
+      stalledStarted = true
+      return new Response(new ReadableStream({
+        pull() { return new Promise(() => {}) },
+        cancel() { stalledCancelled = true },
+      }), { status: 200, headers: { 'content-type': 'image/png' } })
+    }
+    if (href === urlsByCode['c-prod-dt'] || href === urlsByCode['c-prod-oss']) {
+      prodFetches.push(href)
+      return new Response(pngBytes, { status: 200, headers: { 'content-type': 'image/png' } })
+    }
+    if (href.startsWith('http://169.254.169.254/')) {
+      canaryHits.push(href)
+      return new Response(pngBytes, { status: 200, headers: { 'content-type': 'image/png' } })
+    }
+    return base.fetch(url, init)
+  }
+  const handle = dingtalk.connect(FIELDS, {
+    ...base,
+    fetch: fetchImpl,
+    config: { api: fake.api, gateway: fake.api, oapi: fake.api, cdn: mediaBase },
+    log: { warn: (...args) => warns.push(args.join(' ')) },
+  }, { onMessage: async msg => { messages.push(msg) }, onAction: () => {}, onStatus: () => {} })
+  t.after(() => {
+    handle.stop()
+    fake.close()
+    mediaServer.closeAllConnections?.()
+    mediaServer.close()
+    canary.closeAllConnections?.()
+    canary.close()
+  })
+  const ws = await until(() => fake.sockets[0])
+  await until(() => fake.acks.includes('sys1'))
+
+  fake.push(ws, callback({
+    conversationType: '1', senderStaffId: 'u1', msgtype: 'richText', msgId: 'm-sec',
+    content: {
+      richText: [
+        { text: 'anchor' },
+        { type: 'picture', downloadCode: 'c-canary' },
+        { type: 'picture', downloadCode: 'c-meta' },
+        { type: 'picture', downloadCode: 'c-userinfo' },
+        { type: 'picture', downloadCode: 'c-redir-canary' },
+        { type: 'picture', downloadCode: 'c-redir-ok' },
+        { type: 'picture', downloadCode: 'c-prod-dt' },
+        { type: 'picture', downloadCode: 'c-prod-oss' },
+      ],
+    },
+  }, 'cb-sec'))
+  await until(() => messages.some(m => m.messageId === 'm-sec'))
+  const msg = messages.find(m => m.messageId === 'm-sec')
+  assert.equal(msg.text, 'anchor', 'text message still delivered safely')
+  assert.equal(canaryHits.length, 0, `untrusted hosts and redirects must never be fetched: ${JSON.stringify(canaryHits)}`)
+  assert.equal(msg.images.length, 3, 'trusted redirect and official DingTalk/OSS CDN downloads succeed')
+  assert.equal(prodFetches.length, 2)
+  assert.ok(warns.some(w => /untrusted/i.test(w)), JSON.stringify(warns))
+
+  // Stalled body stream after 200 OK must cancel promptly on stop() because signal is wired into readCappedBytes.
+  fake.push(ws, callback({
+    conversationType: '1', senderStaffId: 'u2', msgtype: 'picture', msgId: 'm-stalled',
+    content: { downloadCode: 'c-stalled' },
+  }, 'cb-stalled'))
+  assert.equal(await until(() => stalledStarted, 80), true, 'stalled media download started')
+  const stopAt = Date.now()
+  handle.stop()
+  assert.equal(await until(() => stalledCancelled, 30), true, 'stop() must cancel stalled media body stream via readCappedBytes signal')
+  assert.ok(Date.now() - stopAt < 2_000, 'stalled body read aborted promptly')
 })

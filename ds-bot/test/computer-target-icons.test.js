@@ -259,3 +259,58 @@ test('real macOS app icon extraction returns a crisp PNG data URL for Finder', {
   const missing = await resolver.resolve('app', 'DefinitelyNotAnInstalledApp99999')
   assert.equal(missing, null)
 })
+
+test('win32 app icon extraction resolves SystemRoot PowerShell with windowsHide: true and falls back to powershell.exe on ENOENT', async () => {
+  const calls = []
+  const resolver = createTargetIconResolver({
+    platform: 'win32',
+    env: { SystemRoot: 'C:\\Windows' },
+    exists: p => p === 'C:\\Program Files\\Notepad\\notepad.exe',
+    lookupKnownApp: () => ({ path: 'C:\\Program Files\\Notepad\\notepad.exe' }),
+    run: async (file, args, opts) => {
+      calls.push({ file, args, opts })
+      return { stdout: TINY_PNG.toString('base64') }
+    },
+  })
+  const hit = await resolver.resolve('app', 'Notepad')
+  assert.ok(hit?.dataUrl?.startsWith('data:image/png;base64,'))
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].file, 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe')
+  assert.equal(calls[0].opts.windowsHide, true)
+
+  // Missing SystemRoot -> bare powershell.exe with windowsHide: true.
+  const bareCalls = []
+  const bareResolver = createTargetIconResolver({
+    platform: 'win32',
+    env: {},
+    exists: () => true,
+    lookupKnownApp: () => ({ path: 'C:\\app.exe' }),
+    run: async (file, args, opts) => {
+      bareCalls.push({ file, args, opts })
+      return { stdout: TINY_PNG.toString('base64') }
+    },
+  })
+  assert.ok((await bareResolver.resolve('app', 'App'))?.dataUrl?.startsWith('data:image/png;base64,'))
+  assert.equal(bareCalls[0].file, 'powershell.exe')
+  assert.equal(bareCalls[0].opts.windowsHide, true)
+
+  // ENOENT on absolute SystemRoot path -> retries once with bare powershell.exe.
+  const fallbackCalls = []
+  const fallbackResolver = createTargetIconResolver({
+    platform: 'win32',
+    env: { SystemRoot: 'D:\\Win' },
+    exists: () => true,
+    lookupKnownApp: () => ({ path: 'C:\\app.exe' }),
+    run: async (file, args, opts) => {
+      fallbackCalls.push({ file, args, opts })
+      if (fallbackCalls.length === 1) throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' })
+      return { stdout: TINY_PNG.toString('base64') }
+    },
+  })
+  assert.ok((await fallbackResolver.resolve('app', 'FallbackApp'))?.dataUrl?.startsWith('data:image/png;base64,'))
+  assert.deepEqual(fallbackCalls.map(c => c.file), [
+    'D:\\Win\\System32\\WindowsPowerShell\\v1.0\\powershell.exe',
+    'powershell.exe',
+  ])
+  assert.equal(fallbackCalls[1].opts.windowsHide, true)
+})

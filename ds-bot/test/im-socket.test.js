@@ -11,6 +11,7 @@ import {
   proxyBypassed,
   proxyForTarget,
   resolveProxyEnv,
+  startSocketPing,
   terminateSocket,
 } from '../src/host/im/platforms/socket.js'
 import { fakeWsServer, rawWsServer } from './fake-ws.js'
@@ -50,6 +51,14 @@ const firstOf = (promises, timeoutMs = 4000) => Promise.race([
   ...promises,
   new Promise((_, reject) => setTimeout(() => reject(new Error('timed out waiting for the socket')), timeoutMs).unref()),
 ])
+
+// Deterministic ENOTFOUND lookup for direct-dial assertions so tests do not
+// depend on the host resolver refusing `.test` (e.g. under TUN fake-IP DNS).
+const makeEnotfoundLookup = (seen) => (host, options, cb) => {
+  const done = typeof options === 'function' ? options : cb
+  seen?.push(host)
+  queueMicrotask(() => done(Object.assign(new Error(`getaddrinfo ENOTFOUND ${host}`), { code: 'ENOTFOUND', hostname: host })))
+}
 
 // The shared socket helpers: closeOrTerminate is the bounded teardown every
 // stream platform relies on, cacheSettled backs the lazy `ws` import. The
@@ -309,11 +318,13 @@ test('a ws: socket reaches the gateway only through the CONNECT tunnel when the 
   proxy.connects.length = 0
   delete process.env.http_proxy
   delete process.env.https_proxy
-  const direct = new Ws(target)
+  const directLookups = []
+  const direct = new Ws(target, { lookup: makeEnotfoundLookup(directLookups) })
   t.after(() => direct.close())
   const directEvents = watchSocket(direct)
   const error = await firstOf([directEvents.error])
   assert.match(error.message, /ENOTFOUND|getaddrinfo/, 'without the proxy the same URL cannot connect at all')
+  assert.deepEqual(directLookups, ['gw-proxied.test'])
   assert.equal(proxy.connects.length, 0)
   assert.equal(wss.sockets.length, 1, 'no extra connection reached the server')
 })
@@ -393,11 +404,13 @@ test('no_proxy bypasses the proxy exactly where it matches and nowhere else', as
   const Ws = await loadWs()
   // The bypassed host dials direct — and fails fast, because the client
   // cannot resolve the .test name without the proxy.
-  const bypassed = new Ws(`ws://gw-bypassed.test:${targetPort}/socket`)
+  const bypassedLookups = []
+  const bypassed = new Ws(`ws://gw-bypassed.test:${targetPort}/socket`, { lookup: makeEnotfoundLookup(bypassedLookups) })
   t.after(() => bypassed.close())
   const bypassedEvents = watchSocket(bypassed)
   const error = await firstOf([bypassedEvents.error])
   assert.match(error.message, /ENOTFOUND|getaddrinfo/, 'the bypassed host dialed direct')
+  assert.deepEqual(bypassedLookups, ['gw-bypassed.test'])
   assert.equal(proxy.connects.length, 0, 'no CONNECT was attempted for the bypassed host')
   // A host the entry does NOT cover still tunnels: notexample-style suffix
   // confusion must not bypass.
@@ -722,4 +735,248 @@ test('terminating a proxied wss socket between req.onSocket and req socket event
     true,
     'proxy must observe client FIN/close immediately with no open client tunnel',
   )
+})
+
+test('proxyBypassed supports IPv4/IPv6 CIDRs and restricts domain suffix matching to non-IP hostnames', () => {
+  // IPv4 CIDRs
+  assert.equal(proxyBypassed('127.0.0.0/8', '127.0.0.1', 443), true)
+  assert.equal(proxyBypassed('127.0.0.0/8', '127.255.255.254', 80), true)
+  assert.equal(proxyBypassed('127.0.0.0/8', '128.0.0.1', 443), false)
+  assert.equal(proxyBypassed('10.0.0.0/8,192.168.0.0/16', '10.42.1.5', 443), true)
+  assert.equal(proxyBypassed('10.0.0.0/8,192.168.0.0/16', '192.168.100.1', 443), true)
+  assert.equal(proxyBypassed('10.0.0.0/8,192.168.0.0/16', '192.169.0.1', 443), false)
+  assert.equal(proxyBypassed('10.0.0.0/8:443', '10.1.2.3', 443), true)
+  assert.equal(proxyBypassed('10.0.0.0/8:443', '10.1.2.3', 80), false)
+  assert.equal(proxyBypassed('0.0.0.0/0', '8.8.8.8', 443), true)
+  assert.equal(proxyBypassed('10.0.0.1/32', '10.0.0.1', 443), true)
+  assert.equal(proxyBypassed('10.0.0.1/32', '10.0.0.2', 443), false)
+  // Invalid CIDRs never match
+  assert.equal(proxyBypassed('10.0.0.0/33,10.0.0.0/bad,10.0.0.0/8/8', '10.0.0.1', 443), false)
+  // IPv6 CIDRs
+  assert.equal(proxyBypassed('fc00::/7', 'fd12:3456::1', 443), true)
+  assert.equal(proxyBypassed('fc00::/7', 'fc00::1', 443), true)
+  assert.equal(proxyBypassed('fc00::/7', 'fe80::1', 443), false)
+  assert.equal(proxyBypassed('2001:db8::/32', '2001:0db8:abcd::1', 443), true)
+  assert.equal(proxyBypassed('2001:db8::/32', '2001:db9::1', 443), false)
+  assert.equal(proxyBypassed('::1/128', '0:0:0:0:0:0:0:1', 443), true)
+  assert.equal(proxyBypassed('::/0', '2001:db8::1', 443), true)
+  assert.equal(proxyBypassed('fc00::/129', 'fc00::1', 443), false)
+  // Cross-family CIDR never matches
+  assert.equal(proxyBypassed('127.0.0.0/8', '::1', 443), false)
+  assert.equal(proxyBypassed('::/0', '127.0.0.1', 443), false)
+  // Domain suffix matching is strictly disabled for IP literal targets
+  assert.equal(proxyBypassed('1.1', '127.0.1.1', 443), false)
+  assert.equal(proxyBypassed('.1.1', '127.0.1.1', 443), false)
+  assert.equal(proxyBypassed('0.1', '127.0.0.1', 443), false)
+  assert.equal(proxyBypassed('example.com', 'sub.example.com', 443), true)
+})
+
+test('startSocketPing detects silent peers, resets on pong/ping/message, and no-ops without ping()', async () => {
+  // No-ops cleanly on sockets lacking ping()
+  const noopStop1 = startSocketPing(null, { onDead: () => assert.fail('must not fire') })
+  const noopStop2 = startSocketPing({ readyState: 1 }, { onDead: () => assert.fail('must not fire') })
+  noopStop1()
+  noopStop2()
+
+  // EventEmitter-like double supporting ping() and pong/ping/message
+  const makeEmitterSocket = () => {
+    const map = new Map()
+    return {
+      readyState: 1,
+      pings: 0,
+      on(ev, fn) { (map.get(ev) ?? map.set(ev, new Set()).get(ev)).add(fn) },
+      off(ev, fn) { map.get(ev)?.delete(fn) },
+      emit(ev, ...args) { for (const fn of [...(map.get(ev) ?? [])]) fn(...args) },
+      listenerCount(ev) { return map.get(ev)?.size ?? 0 },
+      ping() { this.pings += 1 },
+    }
+  }
+
+  // Healthy pong keeps socket alive and stop() cleans all listeners
+  const healthy = makeEmitterSocket()
+  let healthyDead = 0
+  const stopHealthy = startSocketPing(healthy, {
+    intervalMs: 25,
+    timeoutMs: 40,
+    onDead: () => { healthyDead += 1 },
+  })
+  await until(() => healthy.pings >= 1, 40)
+  healthy.emit('pong')
+  await sleep(50)
+  healthy.emit('message')
+  await sleep(30)
+  assert.equal(healthyDead, 0, 'pong and message keep watchdog alive')
+  stopHealthy()
+  assert.equal(healthy.listenerCount('pong'), 0)
+  assert.equal(healthy.listenerCount('ping'), 0)
+  assert.equal(healthy.listenerCount('message'), 0)
+  assert.equal(healthy.listenerCount('close'), 0)
+
+  // Silent peer fires onDead after intervalMs + timeoutMs
+  const silent = makeEmitterSocket()
+  let deadReason
+  startSocketPing(silent, {
+    intervalMs: 20,
+    timeoutMs: 30,
+    onDead: (err) => { deadReason = err },
+  })
+  assert.equal(await until(() => deadReason !== undefined, 40), true)
+  assert.match(deadReason.message, /ping timed out/i)
+  assert.equal(silent.pings, 1)
+  assert.equal(silent.listenerCount('pong'), 0)
+
+  // Throwing ping() fires onDead immediately
+  const broken = makeEmitterSocket()
+  broken.ping = () => { throw new Error('broken pipe') }
+  let brokenReason
+  startSocketPing(broken, {
+    intervalMs: 15,
+    timeoutMs: 50,
+    onDead: (err) => { brokenReason = err },
+  })
+  assert.equal(await until(() => brokenReason !== undefined, 40), true)
+  assert.match(brokenReason.message, /broken pipe/)
+})
+
+test('startSocketPing detects a silent real ws peer when ping frames go unanswered', async (t) => {
+  const raw = await rawWsServer({
+    script(conn) {
+      // Ignore all incoming frames (including WebSocket ping opcode 9).
+      conn.onFrame = () => {}
+    },
+  })
+  t.after(() => raw.close())
+  const Ws = await loadWs()
+  const ws = new Ws(raw.url)
+  t.after(() => ws.terminate())
+  const events = watchSocket(ws)
+  assert.equal(await firstOf([events.open]), true)
+  let dead = false
+  const stop = startSocketPing(ws, { intervalMs: 30, timeoutMs: 60, onDead: () => { dead = true } })
+  t.after(() => stop())
+  assert.equal(await until(() => dead, 60), true, 'unanswered WS ping triggers onDead on real ws socket')
+})
+
+test('boundPeerClose uses once(conclude) so duplicate conclude triggers at most one teardown', () => {
+  let openHandler
+  let concludeMode
+  let concludeHandler
+  let closeCount = 0
+  const fake = {
+    readyState: 1,
+    _receiver: {
+      once(ev, fn) { concludeMode = 'once'; if (ev === 'conclude') concludeHandler = fn },
+      on() { concludeMode = 'on' },
+    },
+    addEventListener(ev, fn) { if (ev === 'open') openHandler = fn },
+    close() { closeCount += 1 },
+  }
+  boundPeerClose(fake)
+  openHandler()
+  assert.equal(concludeMode, 'once')
+  concludeHandler()
+  assert.equal(closeCount, 1)
+})
+
+test('CONNECT authority avoids double-bracketing already-bracketed IPv6 hosts and supports hostname-only options', async (t) => {
+  const proxy = await connectProxy()
+  t.after(() => proxy.close())
+  withProxyEnv(t, { http_proxy: proxy.url, https_proxy: proxy.url, no_proxy: '' })
+  const Ws = await loadWs()
+  // Extract the HttpConnectAgent instance by constructing a proxied socket and
+  // calling createSocket with bracketed IPv6 and hostname-only options directly.
+  const probe = new Ws('ws://gw-probe.test:8080/socket')
+  probe.addEventListener('error', () => {})
+  t.after(() => probe.terminate())
+  const agent = probe._req.agent
+  assert.ok(agent && typeof agent.createSocket === 'function')
+  await until(() => proxy.connects.length >= 1, 60)
+  proxy.connects.length = 0
+
+  const { EventEmitter } = await import('node:events')
+  const makeReq = () => Object.assign(new EventEmitter(), { destroyed: false, aborted: false })
+
+  await new Promise((resolve) => {
+    const req = makeReq()
+    agent.createSocket(req, { host: '[::1]', port: 19998 }, (_err, sock) => {
+      sock?.destroy()
+      resolve()
+    })
+  })
+  assert.equal(proxy.connects.at(-1)?.line, 'CONNECT [::1]:19998 HTTP/1.1', 'already-bracketed IPv6 host is not double-bracketed')
+
+  await new Promise((resolve) => {
+    const req = makeReq()
+    agent.createSocket(req, { hostname: 'hostname-only.test', port: 19997 }, (_err, sock) => {
+      sock?.destroy()
+      resolve()
+    })
+  })
+  assert.equal(proxy.connects.at(-1)?.line, 'CONNECT hostname-only.test:19997 HTTP/1.1', 'hostname-only options build a valid CONNECT authority')
+})
+
+test('CONNECT timeout during TLS wrap surfaces proxy CONNECT timeout (not generic TLS closed early) and release() cleans up clearFree listeners', async (t) => {
+  // Raw TCP proxy that accepts CONNECT 200 and then stalls TLS ClientHello forever.
+  const tlsStallProxy = createNetServer((sock) => {
+    let reqBuf = ''
+    sock.on('data', (chunk) => {
+      if (reqBuf === null) return
+      reqBuf += chunk.toString('latin1')
+      if (reqBuf.includes('\r\n\r\n')) {
+        reqBuf = null
+        sock.write('HTTP/1.1 200 Connection Established\r\n\r\n')
+      }
+    })
+  })
+  await new Promise(resolve => tlsStallProxy.listen(0, '127.0.0.1', resolve))
+  t.after(() => { tlsStallProxy.closeAllConnections?.(); tlsStallProxy.close() })
+  const proxyUrl = `http://127.0.0.1:${tlsStallProxy.address().port}`
+  withProxyEnv(t, { http_proxy: proxyUrl, https_proxy: proxyUrl, no_proxy: '' })
+  const Ws = await loadWs()
+
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const ws = new Ws('wss://gw-tls-stall.test:443/socket')
+  t.after(() => ws.terminate())
+  const errPromise = new Promise(resolve => ws.addEventListener('error', ev => resolve(ev.error ?? ev), { once: true }))
+  // Wait in real time for the proxy to receive CONNECT and answer 200 (TLS handshake starts).
+  let enteredTls = false
+  tlsStallProxy.getConnections((_e, count) => { if (count > 0) enteredTls = true })
+  const realWait = ms => new Promise(done => {
+    const start = Date.now()
+    const poll = () => { if (Date.now() - start >= ms) done(); else setImmediate(poll) }
+    setImmediate(poll)
+  })
+  for (let i = 0; i < 40 && !enteredTls; i += 1) {
+    await realWait(10)
+    tlsStallProxy.getConnections((_e, count) => { if (count > 0) enteredTls = true })
+  }
+  await realWait(40)
+  // Trigger CONNECT_TIMEOUT_MS (15_000ms) while dialTunnel is waiting on TLS secureConnect.
+  t.mock.timers.tick(15_001)
+  const err = await errPromise
+  assert.match(err?.message ?? '', /proxy CONNECT timed out/i, 'timeout during TLS wrap must not be masked as TLS closed early')
+  t.mock.timers.reset()
+
+  // Verify release() removes clearFree from req when adopted or freed.
+  const okProxy = await connectProxy()
+  t.after(() => okProxy.close())
+  const wss = await fakeWsServer({ onSocket() {} })
+  t.after(() => wss.close())
+  const targetPort = Number(new URL(wss.url).port)
+  withProxyEnv(t, { http_proxy: okProxy.url, https_proxy: okProxy.url, no_proxy: '' })
+  const probe = new Ws(`ws://gw-probe-clean.test:${targetPort}/socket`)
+  probe.addEventListener('error', () => {})
+  t.after(() => probe.terminate())
+  const agent = probe._req.agent
+  const { EventEmitter } = await import('node:events')
+  const req = Object.assign(new EventEmitter(), { destroyed: false, aborted: false })
+  const handed = await new Promise((resolve, reject) => {
+    agent.createSocket(req, { host: 'gw-probe-clean.test', port: targetPort }, (e, sock) => (e ? reject(e) : resolve(sock)))
+  })
+  t.after(() => handed.destroy())
+  req.emit('socket', handed)
+  assert.equal(req.listenerCount('socket'), 0, 'release() removes clearFree and onAssigned from req')
+  assert.equal(req.listenerCount('abort'), 0)
+  assert.equal(req.listenerCount('close'), 0)
+  assert.equal(handed.listenerCount('free'), 0, 'release() removes onFree from adopted socket')
 })

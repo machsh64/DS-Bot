@@ -4,10 +4,9 @@
 // background editor. The settings page hands in its own rows and controls.
 import { createElement as h, Fragment, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { ACCENT_INKS, INKS } from './inks.js'
 import { ArrowUpIcon, CheckIcon, ChevronDownIcon, ChevronRightIcon, ClockIcon, SearchIcon } from './icons.js'
 import { BotAvatar } from './mark.js'
-import { accentIn, BACKGROUND_STARTS, deriveThemeMode, moveBasics, themesOf, effectsOf, flatWidthOf, layoutOf, thinkingShown, widthOf, MESSAGE_WIDTH } from './themes.js'
+import { accentIn, BACKGROUND_STARTS, deriveThemeMode, moveAccent, moveBasics, themesOf, effectsOf, flatWidthOf, layoutOf, thinkingShown, widthOf, MESSAGE_WIDTH } from './themes.js'
 import { parseVscodeTheme } from './vscode-theme-import.js'
 import { backgroundPaint, DEFAULT_APPEARANCE_CHANGE, leaveSafeAppearance, onSafeAppearance, pictureUrl, safeAppearance, setPinnedPicture, triggerColorMorph } from './appearance.js'
 import { call } from './api.js'
@@ -16,10 +15,11 @@ import { Segmented, useLinger } from './motion.js'
 import { registerPopupOwner } from './popup-ownership.js'
 import { ESCAPE_PRIORITY, useEscape } from './overlay-hooks.js'
 import { measureSelectPlace } from './select-menu.js'
+import { Collapse } from './ui/collapse.js'
 import { Slider as UiSlider } from './ui/slider.js'
+import { AccentSwatches, isDark, THEME_CARD_CSS, ThemeCard, useDarkMode, useResting } from './theme-card.js'
 import { hostText, t } from './i18n.js'
 
-const capitalize = word => word[0].toUpperCase() + word.slice(1)
 // The three colors most people change, then the rest of the theme's colors.
 const BASIC_LABELS = { accent: 'Accent', bg: 'Background color', text: 'Text color' }
 const MORE_LABELS = { sidebar: 'Sidebar', bubble: 'Bubble', card: 'Card', user: 'Your bubble', userText: 'Your bubble text' }
@@ -38,61 +38,9 @@ const FONT_TEXT = /^[^;{}<>\\\p{Cc}]*$/u
 const FONT_MENU_EXIT_MS = 120
 const previewFamily = (name, kind) => (name ? `${fontStack(name)}, ${kind === 'code' ? 'ui-monospace, monospace' : 'sans-serif'}` : undefined)
 
-const isDark = () => typeof document?.body?.hasAttribute === 'function' && document.body.hasAttribute('data-ds-dark-theme')
-function useDarkMode() {
-  const [dark, setDark] = useState(isDark)
-  useEffect(() => {
-    if (typeof document === 'undefined' || !document.body || typeof MutationObserver !== 'function') return undefined
-    const sync = () => setDark(isDark())
-    sync()
-    const observer = new MutationObserver(sync)
-    observer.observe(document.body, { attributes: true, attributeFilter: ['data-ds-dark-theme'] })
-    return () => observer.disconnect()
-  }, [])
-  return dark
-}
 // A DSH row as settings.js draws it carries its id (`data-item`).
 const dshRowId = row => row?.props?.['data-item']
 const newThemeId = () => `my-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`
-
-// A value that saves once the control rests, like the accent and width sliders do; a
-// change still waiting when the page closes is saved, not dropped. A change saves where it
-// was made: the save of the moment of the pick, not one a later render brings (another
-// theme picked meanwhile).
-// A control that stays while what it edits changes (`scope`, another theme) saves its waiting
-// change at once and shows the new value.
-function useResting(value, save, delay = 350, scope = undefined) {
-  const [shown, setShown] = useState(value)
-  const pending = useRef(undefined)
-  const timer = useRef(0)
-  const flush = () => {
-    clearTimeout(timer.current)
-    const next = pending.current
-    pending.current = undefined
-    if (next !== undefined) next.save(next.value)
-  }
-  const scoped = useRef(scope)
-  useEffect(() => {
-    if (scoped.current !== scope) {
-      scoped.current = scope
-      flush()
-    }
-    if (pending.current === undefined) setShown(value)
-  }, [value, scope])
-  useEffect(() => flush, [])
-  const pick = (next) => {
-    setShown(next)
-    pending.current = { value: next, save }
-    clearTimeout(timer.current)
-    timer.current = setTimeout(flush, delay)
-  }
-  // Another control set the value: the change still waiting must not land after it.
-  const cancel = () => {
-    clearTimeout(timer.current)
-    pending.current = undefined
-  }
-  return [shown, pick, cancel]
-}
 
 export function Slider({ label, value, min, max, step, format = String, save, disabled = false }) {
   return h(UiSlider, { label, value, min, max, step, format, delay: 350, disabled, onCommit: save })
@@ -153,42 +101,6 @@ function LookPreview({ roster, prefs, background }) {
       h('div', { className: 'bt-look-bot', style: { maxWidth: `${flat ? flatWidthOf(prefs) : width}%` } },
         t('Day one: the eastern temples. Day two: Arashiyama. Day three: Nishiki Market and a quiet tea house.')),
       h('div', { className: 'bt-look-composer' }, h('span', { className: 'bt-look-placeholder' }, t('Message')), h('span', { className: 'bt-look-send' }, h(ArrowUpIcon)))))
-}
-
-function ThemeCard({ id, theme, current, dark, pick, disabled = false, children }) {
-  const mode = dark ? theme.dark : theme.light
-  const label = theme.own ? theme.label : t(theme.label)
-  const active = id === current
-  const hasActions = Array.isArray(children) ? children.some(Boolean) : Boolean(children)
-  const swatchStyle = { '--s': mode.sidebar, '--m': mode.bg, '--a': mode.accent, '--b': mode.bubble }
-  const swatch = h('span', { className: 'bt-look-swatch', 'aria-hidden': true, style: swatchStyle }, h('span'), h('span'))
-  if (!hasActions) {
-    return h('button', {
-      type: 'button',
-      className: 'bt-look-theme',
-      disabled,
-      'data-on': active ? '' : undefined,
-      'aria-pressed': active,
-      onClick: () => { if (!disabled) pick(id) },
-    },
-    swatch,
-    h('span', { className: 'bt-look-tname' }, h('span', null, label)))
-  }
-  return h('div', {
-    className: 'bt-look-theme',
-    'data-on': active ? '' : undefined,
-    onClick: () => { if (!disabled) pick(id) },
-  },
-  h('button', {
-    type: 'button',
-    className: 'bt-look-theme-pick',
-    disabled,
-    'aria-pressed': active,
-    onClick: (event) => { event.stopPropagation(); if (!disabled) pick(id) },
-  },
-  swatch,
-  h('span', { className: 'bt-look-tname bt-look-tname-own' }, h('span', null, label))),
-  h('div', { className: 'bt-look-tfoot', onClick: event => event.stopPropagation() }, children))
 }
 
 function download(name, text) {
@@ -274,9 +186,7 @@ function ThemeSection({ prefs, actions, run, Section, Row, Choice, ownWindow, ds
     triggerColorMorph()
     await actions.setPrefs(change)
   }
-  const [accent, pickAccent, dropAccent] = useResting(prefs.accent ?? themes.deepseek.light.accent, (value) => { triggerColorMorph(); return run(actions.setPrefs({ accent: value })) })
-  const custom = Boolean(prefs.accent) && !ACCENT_INKS.some(ink => INKS[ink][0] === prefs.accent)
-  return h(Section, { title: t('Theme') },
+  return h(Section, {},
     ownWindow ? h(Row, { label: t('Color mode'), settingId: 'color-mode' }, h(Choice, { label: t('Color mode'), value: appearance.mode ?? 'system', options: MODES, disabled: readOnly, pick: (id) => { triggerColorMorph(); return run(actions.setPrefs({ appearance: { mode: id } })) } })) : null,
     ownWindow ? null : dshRows.filter(row => dshRowId(row) === 'appearance'),
     h('div', { className: 'bt-look-themes', 'data-tour': 'theme-grid', 'data-setting': 'theme-picker' },
@@ -287,14 +197,7 @@ function ThemeSection({ prefs, actions, run, Section, Row, Choice, ownWindow, ds
         h('label', { className: 'bt-look-tact', 'data-disabled': readOnly ? '' : undefined }, t('Import…'),
           h('input', { type: 'file', accept: 'application/json,.json,.jsonc', hidden: true, disabled: readOnly, onChange: (event) => { const file = event.target.files?.[0]; event.target.value = ''; if (!readOnly && file) void run(importFile(file)) } })))),
     h(Row, { label: t('Accent'), tour: 'accent', settingId: 'accent' },
-      h('div', { className: 'bt-swatches' },
-        h('button', { type: 'button', className: 'bt-swatch bt-swatch-default', disabled: readOnly, title: t('Theme accent'), 'aria-label': t('Theme accent'), 'aria-pressed': !prefs.accent, onClick: () => { if (readOnly) return undefined; dropAccent(); triggerColorMorph(); return run(actions.setPrefs({ accent: null })) } }),
-        ACCENT_INKS.map(ink => h('button', {
-          key: ink, type: 'button', className: 'bt-swatch', disabled: readOnly, title: t(capitalize(ink)), 'aria-label': t(capitalize(ink)), 'aria-pressed': prefs.accent === INKS[ink][0],
-          style: { background: `var(--bt-ink-${ink})` }, onClick: () => { if (readOnly) return undefined; dropAccent(); triggerColorMorph(); return run(actions.setPrefs({ accent: INKS[ink][0] })) },
-        })),
-        h('label', { className: 'bt-swatch bt-swatch-custom', title: t('Custom accent'), 'data-on': custom },
-          h('input', { type: 'color', value: accent, disabled: readOnly, 'aria-label': t('Custom accent'), onChange: event => { if (!readOnly) pickAccent(event.target.value) } })))))
+      h(AccentSwatches, { value: prefs.accent ?? null, fallback: themes.deepseek.light.accent, disabled: readOnly, pick: (accent) => { triggerColorMorph(); return run(actions.setPrefs({ accent })) } })))
 }
 
 // The colors of the theme in use, for one mode: accent, background and text first, the
@@ -354,10 +257,10 @@ export function ColorsSection({ prefs, actions, run, Section, Row, Choice, readO
   }
   return h(Section, { title: theme.own ? t('Colors · {name}', { name: theme.label }) : t('Colors'), action: h(Choice, { label: t('Colors'), value: mode, options: [['light', 'Light mode'], ['dark', 'Dark mode']], pick: setMode }) },
     // The accent here is the theme's; the team's accent above gives way to it.
-    field('accent', BASIC_LABELS.accent, accentIn(theme, mode, prefs.accent), (colors, accent) => ({ ...colors, accent }), { accent: null }),
+    field('accent', BASIC_LABELS.accent, accentIn(theme, mode, prefs.accent), moveAccent, { accent: null }),
     field('bg', BASIC_LABELS.bg, colors.bg, basic('bg')),
     field('text', BASIC_LABELS.text, colors.text, basic('text')),
-    more ? Object.entries(MORE_LABELS).map(([key, label]) => field(key, label, colors[key], own(key))) : null,
+    h(Collapse, { open: more }, more ? Object.entries(MORE_LABELS).map(([key, label]) => field(key, label, colors[key], own(key))) : null),
     // A color under "More settings" that is hard to read shows its hint while they are folded.
     h('button', { type: 'button', className: 'bt-set-row bt-look-more', 'aria-expanded': more, onClick: () => setMore(open => !open) },
       h('span', { className: 'bt-look-more-copy' },
@@ -619,7 +522,7 @@ function TextSection({ prefs, actions, run, Section, Row, ownWindow, dshRows, re
   const appearance = readAppearance(prefs.appearance)
   const [fonts, load] = useLocalFonts()
   const set = change => run(actions.setPrefs({ appearance: change }))
-  return h(Section, { title: t('Text') },
+  return h(Section, {},
     h(Row, { label: t('Interface font'), settingId: 'ui-font' }, h(FontField, { label: t('Interface font'), kind: 'ui', value: appearance.uiFont, disabled: readOnly, save: uiFont => set({ uiFont }), fonts, load })),
     h(Row, { label: t('Code font'), settingId: 'code-font' }, h(FontField, { label: t('Code font'), kind: 'code', value: appearance.codeFont, disabled: readOnly, save: codeFont => set({ codeFont }), fonts, load })),
     ownWindow ? h(Row, { label: t('Font size'), settingId: 'font-size' }, h(Slider, { label: t('Font size'), value: appearance.fontSize ?? FONT_SIZE.initial, min: FONT_SIZE.min, max: FONT_SIZE.max, step: 1, disabled: readOnly, save: fontSize => set({ fontSize }) })) : null,
@@ -712,7 +615,7 @@ function StylesheetField({ value, save, disabled = false }) {
   return h('div', { className: 'bt-set-row bt-look-css-row', 'data-setting': 'custom-css' },
     h('div', { className: 'bt-set-copy' },
       h('span', null, t('Your stylesheet')),
-      h('span', { className: 'bt-set-hint' }, t('Loaded last, after every other style. Hold Shift while the window opens to start without it.'))),
+      h('span', { className: 'bt-set-hint' }, t('Hold Shift while the window opens to skip it.'))),
     h('div', { className: 'bt-look-css' },
       h('textarea', { className: 'bt-input', spellCheck: false, value: text, rows: 6, disabled, placeholder: '.bt-row-title { letter-spacing: .02em }', 'aria-label': t('Your stylesheet'), onChange: event => { if (!disabled) setText(event.target.value) }, onBlur: () => { if (!disabled && text !== (value ?? '') && size <= MAX_CSS) save(text === '' ? null : text) } }),
       size > MAX_CSS ? h('div', { className: 'bt-set-note', role: 'alert' }, t('The stylesheet holds at most {kb} KB', { kb: MAX_CSS / 1024 })) : null))
@@ -758,15 +661,15 @@ export function AppearancePage({ roster, actions, run, Section, Row, Choice, Swi
           onChange: material => set({ material }),
         })) : null,
     ),
-    h(Section, { key: 'messages', title: t('Messages'), tour: 'layout' },
+    h(Section, { key: 'messages', tour: 'layout' },
       h(Row, { label: t('Message layout'), settingId: 'message-layout' }, h(Choice, { label: t('Message layout'), value: layoutOf(prefs), disabled: readOnly, options: LAYOUTS, pick: id => run(actions.setPrefs({ layout: id })) })),
       layoutOf(prefs) === 'flat' ? h(Row, { label: t('Text width'), settingId: 'text-width' }, h(Slider, { label: t('Text width'), value: flatWidthOf(prefs), ...MESSAGE_WIDTH, disabled: readOnly, format: width => `${width}%`, save: flatWidth => run(actions.setPrefs({ flatWidth })) })) : null,
       h(Row, { label: t('Bubble width'), settingId: 'bubble-width' }, h(Slider, { label: t('Bubble width'), value: widthOf(prefs), ...MESSAGE_WIDTH, disabled: readOnly, format: width => `${width}%`, save: width => run(actions.setPrefs({ width })) })),
       h(Row, { label: t('Show thinking'), settingId: 'show-thinking' }, h(Switch, { label: t('Show thinking'), on: thinkingShown(prefs), disabled: readOnly, onChange: thinking => run(actions.setPrefs({ thinking })) }))),
-    h(Section, { key: 'motion', title: t('Motion'), tour: 'motion', settingId: 'motion-section' },
+    h(Section, { key: 'motion', tour: 'motion', settingId: 'motion-section' },
       h(Row, { label: t('Interface motion'), settingId: 'interface-motion' }, h(Choice, { label: t('Interface motion'), value: effectsOf(prefs), disabled: readOnly, options: EFFECTS, pick: id => run(actions.setPrefs({ effects: id })) })),
       h(Row, { label: t('Bot animation'), settingId: 'bot-animation' }, h(Choice, { label: t('Bot animation'), value: motion, disabled: readOnly, options: MOTIONS, className: 'bt-motion-seg', pick: id => run(actions.setPrefs({ motion: id })) }))),
-    h(Section, { key: 'advanced', title: t('Advanced') },
+    h(Section, { key: 'advanced' },
       h(StylesheetField, { value: appearance.css, disabled: readOnly, save: css => set({ css }) }),
       h(Row, { label: t('Restore default appearance'), hint: t('Your own themes stay.'), settingId: 'restore-appearance' }, h(RestoreButton, { disabled: readOnly, restore: () => { triggerColorMorph(); return run(actions.setPrefs(DEFAULT_APPEARANCE_CHANGE)) } }))),
   ]
@@ -811,31 +714,11 @@ function DeriveColors({ colors, teamAccent, mode, save, disabled = false }) {
 }
 
 // Colors from the --bt-* variables only; corners on the standard steps.
-export const APPEARANCE_PAGE_CSS = `
+export const APPEARANCE_PAGE_CSS = `${THEME_CARD_CSS}
 .bt-look[data-bg] .bt-look-chat{background:var(--bt-pane,var(--bt-main))}
 .bt-look[data-bg] .bt-look-side{background:var(--bt-sidebar)}
-.bt-look-themes{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;padding:12px 16px}
-@media (max-width:440px){.bt-look-themes{grid-template-columns:repeat(2,minmax(0,1fr))}}
-.bt-look-theme{display:flex;flex-direction:column;width:100%;padding:0;margin:0;border:.5px solid var(--bt-line-2);border-radius:12px;overflow:hidden;background:var(--bt-card);color:inherit;font:inherit;text-align:left;box-sizing:border-box;transition:border-color .18s ease,box-shadow .18s ease,transform .14s cubic-bezier(.22,1,.36,1)}
-button.bt-look-theme{cursor:pointer}
-button.bt-look-theme:active,.bt-look-theme-pick:active{transform:scale(.98)}
-.bt-look-theme:not([data-on]):not(.bt-look-new):hover{border-color:color-mix(in srgb,var(--bt-ink) 26%,transparent)}
-.bt-look-theme[data-on]{border-color:var(--bt-accent);box-shadow:0 0 0 1px var(--bt-accent)}
-.bt-swatch{transition:transform .16s cubic-bezier(.22,1,.36,1),box-shadow .18s ease,border-color .18s ease}
-.bt-swatch:hover{transform:scale(1.12)}
-.bt-swatch:active{transform:scale(.92)}
-@keyframes bt-swatch-pop{0%{transform:scale(.84)}60%{transform:scale(1.14)}100%{transform:scale(1)}}
-.bt-swatch[aria-pressed=true],.bt-swatch[data-on=true]{animation:bt-swatch-pop .24s cubic-bezier(.22,1,.36,1)}
-body[data-bt-color-morph]:not([data-bt-effects=off]) :is(.bt-settings,.bt-settings-rail,.bt-settings-main,.bt-settings-item,.bt-settings-nav>.bt-thumb,.bt-set-card,.bt-send,.bt-voice,.bt-switch,.bt-look,.bt-look-side,.bt-look-chat,.bt-look-user,.bt-look-bot,.bt-look-think,.bt-look-composer,.bt-look-send,.bt-look-theme,.bt-look-kind,.bt-main-pill,.bt-slider-track-slim,.bt-anchor,.bt-seg,.bt-seg>.bt-thumb,.bt-sel-tick){transition:background-color .22s cubic-bezier(.22,1,.36,1),color .22s cubic-bezier(.22,1,.36,1),border-color .22s cubic-bezier(.22,1,.36,1),box-shadow .22s cubic-bezier(.22,1,.36,1),fill .22s cubic-bezier(.22,1,.36,1),stroke .22s cubic-bezier(.22,1,.36,1)}
-body[data-bt-effects=off] :is(.bt-swatch,.bt-look-theme){animation:none;transition:none}
-@media (prefers-reduced-motion:reduce){.bt-swatch,.bt-look-theme{animation:none;transition:none}body[data-bt-color-morph] *{transition:none!important}}
-.bt-look-theme-pick{display:flex;flex-direction:column;width:100%;padding:0;margin:0;border:0;background:none;color:inherit;font:inherit;text-align:left;cursor:pointer}
-.bt-look-swatch{display:grid;grid-template-columns:30% 1fr;width:100%;height:52px;padding:0;border:0;background:none}
-.bt-look-swatch span:first-child{background:var(--s)}
-.bt-look-swatch span:last-child{position:relative;background:var(--m)}
-.bt-look-swatch span:last-child::before{content:"";position:absolute;left:8px;top:9px;width:44%;height:10px;border-radius:999px;background:var(--b)}
-.bt-look-swatch span:last-child::after{content:"";position:absolute;right:8px;bottom:9px;width:28%;height:10px;border-radius:999px;background:var(--a)}
-.bt-look-tname{display:flex;flex-direction:column;gap:2px;padding:6px 8px;font-size:12px;line-height:16px;color:var(--bt-ink)}
+body[data-bt-color-morph]:not([data-bt-effects=off]) :is(.bt-settings,.bt-liquid-glass,.bt-intent-cover,.bt-settings-rail,.bt-settings-main,.bt-settings-item,.bt-settings-nav>.bt-thumb,.bt-set-card,.bt-send,.bt-voice,.bt-switch,.bt-look,.bt-look-side,.bt-look-chat,.bt-look-user,.bt-look-bot,.bt-look-think,.bt-look-composer,.bt-look-send,.bt-look-theme,.bt-look-kind,.bt-main-pill,.bt-slider-track-slim,.bt-anchor,.bt-seg,.bt-seg>.bt-thumb,.bt-sel-tick){transition:background-color .22s cubic-bezier(.22,1,.36,1),color .22s cubic-bezier(.22,1,.36,1),border-color .22s cubic-bezier(.22,1,.36,1),box-shadow .22s cubic-bezier(.22,1,.36,1),fill .22s cubic-bezier(.22,1,.36,1),stroke .22s cubic-bezier(.22,1,.36,1)}
+@media (prefers-reduced-motion:reduce){body[data-bt-color-morph] *{transition:none!important}}
 .bt-look-tname-own{padding-bottom:2px}
 .bt-look-tfoot{padding:0 8px 6px}
 .bt-look-tacts{display:flex;flex-wrap:wrap;gap:2px;margin:2px -6px -4px}
@@ -855,10 +738,7 @@ body[data-bt-effects=off] :is(.bt-swatch,.bt-look-theme){animation:none;transiti
 .bt-look-derive{display:inline-flex;align-items:center;gap:8px;flex-wrap:wrap}
 .bt-look-cin .bt-look-warn{flex-basis:auto;padding:0}
 .bt-look-hex{width:92px;height:28px;padding:0 8px;font-family:var(--bt-mono,ui-monospace,Menlo,Consolas,monospace);font-size:12px;text-transform:uppercase}
-.bt-look-well{width:28px;height:28px;padding:0;border:.5px solid var(--bt-line-2);border-radius:8px;background:none;cursor:pointer}
-.bt-look-well::-webkit-color-swatch-wrapper{padding:0}
-.bt-look-well::-webkit-color-swatch{border:0;border-radius:8px}
-.bt-look-more{justify-content:space-between;min-height:44px;color:var(--bt-ink-2);font-size:12.5px;font-weight:500}
+.bt-look-more{justify-content:space-between;min-height:44px;color:var(--bt-ink-2);font-size:12px;font-weight:500}
 .bt-look-more:hover{color:var(--bt-ink)}
 .bt-look-more-copy{display:inline-flex;align-items:center;gap:8px;min-width:0}
 .bt-look-more .bt-look-warn{flex-basis:auto;padding-left:0}

@@ -1,5 +1,6 @@
 import { language, t } from '../../../../ds-bot/src/client/i18n.js'
 import { ChevronDownIcon } from '../../../../ds-bot/src/client/icons.js'
+import { Collapse } from '../../../../ds-bot/src/client/ui/popover.js'
 import { createElement as h, useEffect, useMemo, useRef, useState } from 'react'
 import { StagedSchemaGroupForm, StatusAlert } from './form.js'
 import { PluginIconBox, PluginInventorySection, buildDiagnosticConfigItems, normalizeDetailTarget } from './inventory.js'
@@ -7,7 +8,7 @@ import { isBannedNamespace } from './schema.js'
 import { useEngineSettingsState } from './state.js'
 import { SubagentDetailForm } from './subagent.js'
 
-export function EngineDiagnosticsSection({ readOnly = false, subTarget = null, openToken = 0, surfaceMode = 'bot', extraContent = null, summaryItems = null }) {
+export function EngineDiagnosticsSection({ readOnly = false, subTarget = null, openToken = 0, surfaceMode = 'bot', extraContent = null }) {
   const [open, setOpen] = useState(() => Boolean(openToken || subTarget))
   const [expandedIds, setExpandedIds] = useState(() => {
     const initial = subTarget === 'inventory' ? '' : normalizeDetailTarget(subTarget, surfaceMode)
@@ -48,13 +49,9 @@ export function EngineDiagnosticsSection({ readOnly = false, subTarget = null, o
     return buildDiagnosticConfigItems(settingsData, surfaceMode)
   }, [settingsData, activeLang, surfaceMode])
 
-  const collapsedSummary = (Array.isArray(summaryItems) && summaryItems.length > 0
-    ? summaryItems
-    : [t('Shell'), t('Agent loop'), t('Plugin list')]).join(' · ')
   const cfgDisabled = Boolean(busyKey) || readOnly || !settingsData?.writable
 
   return h('section', { className: 'bt-set-section dsb-diag-section', 'data-engine-diagnostics': '' },
-    h('h3', null, t('Advanced')),
     h('div', { className: 'bt-set-card' },
       h('button', {
         type: 'button',
@@ -64,10 +61,9 @@ export function EngineDiagnosticsSection({ readOnly = false, subTarget = null, o
         onClick: () => setOpen(cur => !cur),
       },
       h('span', { className: 'bt-set-copy' },
-        h('span', { className: 'bt-set-collapse-title' }, t('Engine diagnostics')),
-        h('span', { className: 'bt-set-hint' }, collapsedSummary)),
+        h('span', { className: 'bt-set-collapse-title' }, t('Engine diagnostics'))),
       h('span', { className: 'bt-chevron bt-collapse-chevron', 'data-open': open || undefined }, h(ChevronDownIcon))),
-      open ? h('div', { className: 'dsb-diag-body' },
+      h(Collapse, { open }, open ? h('div', { className: 'dsb-diag-body' },
         h(StatusAlert, { error }),
         loading && !settingsData
           ? h('div', { className: 'dsb-engine-loading', role: 'status' }, t('Loading…'))
@@ -91,7 +87,7 @@ export function EngineDiagnosticsSection({ readOnly = false, subTarget = null, o
                 h('div', { className: 'dsb-plug-title-row' },
                   h('span', { className: 'dsb-plug-name' }, item.title))),
               h('span', { className: 'bt-chevron bt-collapse-chevron', 'data-open': isExpanded || undefined }, h(ChevronDownIcon))),
-              isExpanded ? h('div', { className: 'dsb-diag-item-body' },
+              h(Collapse, { open: isExpanded }, isExpanded ? h('div', { className: 'dsb-diag-item-body' },
                 item.id === 'subagent' && surfaceMode === 'agent'
                   ? h(SubagentDetailForm, {
                     entries: item.entries,
@@ -114,9 +110,9 @@ export function EngineDiagnosticsSection({ readOnly = false, subTarget = null, o
                     onOpenConfigFile: () => { void openConfigFile() },
                     onSaveNamespaces: saveNamespaces,
                     onSecretMutate: (descriptor, op) => { void mutateField(descriptor, op) },
-                  })) : null)
+                  })) : null))
           }),
         h('div', { className: 'dsb-diag-inventory', 'data-diagnostic-item': 'inventory' },
           h(PluginInventorySection, { activeLang })),
-        extraContent) : null))
+        extraContent) : null)))
 }

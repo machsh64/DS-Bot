@@ -2,10 +2,10 @@
 // login-shell PATH plus the usual install folders, and an environment that
 // keeps their own sign-in but leaks nothing of ours.
 import { spawn } from 'node:child_process'
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
+import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs'
 import { readdir } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { delimiter, isAbsolute, join, posix, win32 } from 'node:path'
+import { basename, delimiter, dirname, isAbsolute, join, posix, resolve, win32 } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { StringDecoder } from 'node:string_decoder'
 import { compareSemver, parseSemver } from '../../shared/semver.js'
@@ -47,7 +47,7 @@ export function isDroppedEnvKey(key) {
     || DROP_PREFIX.some(prefix => upper.startsWith(prefix))
 }
 
-export function cleanEnv(extra = {}) {
+export function cleanEnv(extra = {}, { cache } = {}) {
   const env = {}
   for (const [key, value] of Object.entries(process.env)) {
     // Git's injected config is one group; dropping only KEY leaves COUNT/VALUE malformed.
@@ -57,7 +57,7 @@ export function cleanEnv(extra = {}) {
   // A CLI found outside our sparse PATH (a script with `#!/usr/bin/env node`)
   // needs the same folders to find its interpreter. Windows spells it `Path`.
   const pathKey = Object.keys(env).find(key => key.toUpperCase() === 'PATH') ?? 'PATH'
-  env[pathKey] = searchDirs().join(delimiter)
+  env[pathKey] = searchDirs(cache).join(delimiter)
   for (const [key, value] of Object.entries(extra)) {
     setCaseInsensitiveEnv(env, key, value)
   }
@@ -168,8 +168,8 @@ export function withProbeEnv(env = cleanEnv()) {
   return next
 }
 
-export function probeEnv(extra = {}) {
-  return withProbeEnv(cleanEnv(extra))
+export function probeEnv(extra = {}, { cache } = {}) {
+  return withProbeEnv(cleanEnv(extra, { cache }))
 }
 
 const ALLOWED_PROFILE_PROBE_ENV = new Set(['AGY_CLI_FORCE_FILE_TOKEN_STORAGE'])
@@ -177,7 +177,7 @@ const ALLOWED_PROFILE_PROBE_ENV = new Set(['AGY_CLI_FORCE_FILE_TOKEN_STORAGE'])
 // Builds a probe environment from sanitized host env + explicit caller/profile
 // overrides (CLAUDE_CONFIG_DIR, CODEX_HOME, MISE_OFFLINE, etc.)
 // without leaking dropped host secrets or losing PATH when overrideEnv is sparse.
-function probeEnvWithOverride(overrideEnv, extraEnv) {
+function probeEnvWithOverride(overrideEnv, extraEnv, { cache } = {}) {
   const merged = {}
   if (overrideEnv !== undefined && overrideEnv !== null && overrideEnv !== process.env) {
     for (const [key, value] of Object.entries(overrideEnv)) {
@@ -191,7 +191,7 @@ function probeEnvWithOverride(overrideEnv, extraEnv) {
       setCaseInsensitiveEnv(merged, key, String(value))
     }
   }
-  return probeEnv(merged)
+  return probeEnv(merged, { cache })
 }
 
 export function agentEnv(executable, env, { platform = process.platform, find = name => findExecutable(name, { platform, env }) } = {}) {
@@ -473,43 +473,72 @@ export async function windowsBundledClis({ env = process.env, query = outputOf, 
 // macOS/Linux apps launched from a dock icon inherit a sparse PATH; the login
 // shell knows where the user actually installed things, and so does npm's global
 // prefix. Both are looked up in the background and kept for a minute.
-let found = { at: 0, dirs: [], bundled: {} }
-let looking
-let lookingForced
-
-export function isBundledExecutable(command, path) {
-  return typeof path === 'string' && Object.hasOwn(found.bundled, command) && found.bundled[command] === path
+// Process-wide OS PATH discovery is cached in `defaultSearchDirCache`, while
+// callers and tests can inject isolated caches via `createSearchDirCache()`.
+export function createSearchDirCache() {
+  return {
+    found: { at: 0, dirs: [], bundled: {} },
+    looking: undefined,
+    lookingForced: false,
+    gen: 0,
+  }
 }
 
-export function refreshSearchDirs({ force = false, platform = process.platform, scanBundled = windowsBundledClis } = {}) {
+const defaultSearchDirCache = createSearchDirCache()
+
+export function resetSearchDirCache(cache = defaultSearchDirCache) {
+  cache.gen = (cache.gen ?? 0) + 1
+  cache.found = { at: 0, dirs: [], bundled: {} }
+  cache.looking = undefined
+  cache.lookingForced = false
+}
+
+export function isBundledExecutable(command, path, { cache = defaultSearchDirCache } = {}) {
+  return typeof path === 'string' && Object.hasOwn(cache.found.bundled, command) && cache.found.bundled[command] === path
+}
+
+export function refreshSearchDirs({ force = false, platform = process.platform, scanBundled = windowsBundledClis, cache = defaultSearchDirCache } = {}) {
   const windows = platform === 'win32'
-  if (!(windows && force) && Date.now() - found.at < 60_000) return Promise.resolve()
-  if (looking) {
+  if (!(windows && force) && Date.now() - cache.found.at < 60_000) return Promise.resolve()
+  const gen = cache.gen ?? 0
+  if (cache.looking) {
     // A normal scan may already have read the old package location before an update.
-    if (windows && force && !lookingForced) return looking.then(() => refreshSearchDirs({ force, platform, scanBundled }))
-    return looking
+    if (windows && force && !cache.lookingForced) {
+      return cache.looking.then(() => {
+        if ((cache.gen ?? 0) !== gen) return
+        return refreshSearchDirs({ force, platform, scanBundled, cache })
+      })
+    }
+    return cache.looking
   }
-  lookingForced = windows && force
-  looking = Promise.all([
+  cache.lookingForced = windows && force
+  const job = Promise.all([
     windows ? undefined : outputOf(process.env.SHELL ?? '/bin/sh', ['-l', '-c', 'printf %s "$PATH"']),
     // `npm bin -g` is gone since npm 9; the prefix holds the bin folder. Node starts
     // no `.cmd` without a shell, and npm's Windows prefix is fixed, so it is not asked.
     windows ? undefined : outputOf('npm', ['prefix', '-g']),
     windows ? scanBundled() : {},
   ]).then(([loginPath, prefix, bundled]) => {
+    if ((cache.gen ?? 0) !== gen) return
     const npmBin = windows ? (process.env.APPDATA ? join(process.env.APPDATA, 'npm') : undefined)
       : prefix?.trim() ? join(prefix.trim(), 'bin') : undefined
-    found = { at: Date.now(), dirs: [...(loginPath ?? '').split(delimiter).filter(Boolean), ...(npmBin ? [npmBin] : [])], bundled }
-  }).finally(() => { looking = undefined })
-  return looking
+    cache.found = { at: Date.now(), dirs: [...(loginPath ?? '').split(delimiter).filter(Boolean), ...(npmBin ? [npmBin] : [])], bundled }
+  }).finally(() => {
+    if (cache.looking === job) {
+      cache.looking = undefined
+      cache.lookingForced = false
+    }
+  })
+  cache.looking = job
+  return job
 }
 
 // Every folder a CLI may hide in, in lookup order.
-function searchDirs() {
+function searchDirs(cache = defaultSearchDirCache) {
   const home = homedir()
   const dirs = (process.env.PATH ?? '').split(delimiter).filter(Boolean)
   for (const extra of [
-    ...found.dirs,
+    ...cache.found.dirs,
     join(home, '.grok', 'bin'),
     join(home, '.local', 'bin'),
     join(home, '.local', 'share', 'devin', 'cli', '_versions', 'current', 'bin'),
@@ -532,7 +561,7 @@ function searchDirs() {
 
 // The executable's full path, or undefined when the CLI is not installed. Only
 // file checks: the folders from refreshSearchDirs() join once it has run.
-export function findExecutable(name, { platform = process.platform, env = process.env, isFile: fileExists = isFile } = {}) {
+export function findExecutable(name, { platform = process.platform, env = process.env, isFile: fileExists = isFile, cache = defaultSearchDirCache } = {}) {
   const windows = platform === 'win32'
   const pathJoin = windows ? win32.join : join
   const allowedExt = ['.cmd', '.exe', '.bat', '.com']
@@ -545,7 +574,7 @@ export function findExecutable(name, { platform = process.platform, env = proces
   const pathExt = env.PATHEXT === undefined ? allowedExt : env.PATHEXT.split(';').map(ext => ext.toLowerCase()).filter(ext => allowedExt.includes(ext))
   const extensions = windows && !hasExtension ? pathExt : ['']
   const pathKey = Object.keys(env).find(key => key.toUpperCase() === 'PATH') ?? 'PATH'
-  const dirs = windows ? [...(env[pathKey] ?? '').split(';').filter(Boolean), ...(platform === process.platform ? searchDirs() : [])] : searchDirs()
+  const dirs = windows ? [...(env[pathKey] ?? '').split(';').filter(Boolean), ...(platform === process.platform ? searchDirs(cache) : [])] : searchDirs(cache)
   const seen = windows ? new Set() : undefined
   for (const dir of dirs) {
     if (seen !== undefined) {
@@ -560,8 +589,8 @@ export function findExecutable(name, { platform = process.platform, env = proces
     }
   }
   // A desktop application's private tools must not join the general command PATH.
-  if (windows && extensions.includes('.exe') && Object.hasOwn(found.bundled, name)) {
-    const executable = found.bundled[name]
+  if (windows && extensions.includes('.exe') && Object.hasOwn(cache.found.bundled, name)) {
+    const executable = cache.found.bundled[name]
     if (executable && fileExists(executable)) return executable
   }
   return undefined
@@ -576,11 +605,11 @@ export function findEngineExecutable(spec, find = findExecutable) {
 }
 
 // Keep a normal launch synchronous up to spawn; only a missing Windows bundle needs I/O.
-export function findEngineExecutableForLaunch(spec, find, { platform = process.platform, refresh = refreshSearchDirs } = {}) {
+export function findEngineExecutableForLaunch(spec, find, { platform = process.platform, refresh = refreshSearchDirs, cache } = {}) {
   const path = findEngineExecutable(spec, find)
   if (path !== undefined || platform !== 'win32' || !['codex', 'claude'].includes(spec.command)) return path
   // A desktop update can remove the cached version directory between listing and launch.
-  return refresh({ force: true }).then(() => findEngineExecutable(spec, find))
+  return refresh(cache !== undefined ? { force: true, cache } : { force: true }).then(() => findEngineExecutable(spec, find))
 }
 
 // npm's shims name their runner in _prog: "%dp0%\node.exe" when one lies beside them, else "node".
@@ -801,7 +830,7 @@ export function cmdkeyHasTarget(stdout, target) {
   return false
 }
 
-async function probeWinCred({ target, targets }, { env, spawnWinCred, timeoutMs, forceKillAfterMs, maxOutputBytes, signal, deadline }) {
+async function probeWinCred({ target, targets }, { env, cache, spawnWinCred, timeoutMs, forceKillAfterMs, maxOutputBytes, signal, deadline }) {
   const list = targets ?? (target === undefined ? [] : [target])
   if (list.length === 0 || signal?.aborted) return null
   const primary = cmdkeyExecutable(env)
@@ -814,7 +843,7 @@ async function probeWinCred({ target, targets }, { env, spawnWinCred, timeoutMs,
       forceKillAfterMs,
       maxOutputBytes,
       signal,
-      env: probeEnvWithOverride(env),
+      env: probeEnvWithOverride(env, undefined, { cache }),
       spawnCommand: spawnWinCred,
     })
     if (result.error?.code === 'ENOENT' && file !== 'cmdkey.exe') continue
@@ -931,8 +960,26 @@ function rawEnvValue(env, name, platform) {
 
 const envValue = (env, name, platform) => rawEnvValue(env, name, platform).trim()
 
-const CODEX_CONFIG_MAX_BYTES = 256 * 1024
-const CODEX_BUILTIN_PROVIDERS = new Set(['oss', 'ollama', 'lmstudio'])
+export const CODEX_CONFIG_MAX_BYTES = 256 * 1024
+// Built-in non-OpenAI Codex model providers that authenticate outside ChatGPT/OpenAI
+// (`built_in_model_providers` in upstream `codex-rs/model-provider-info/src/lib.rs`,
+// plus legacy `oss` from older Codex CLI builds).
+export const CODEX_BUILTIN_PROVIDERS = new Set([
+  'oss',
+  'ollama',
+  'lmstudio',
+  'amazon-bedrock',
+  'amazon-bedrock-runtime',
+  'gcp',
+])
+// Upstream Codex PR #20098 (shipped in rust-v0.129.0) strips provider/profile routing
+// keys (`model_provider`, `model_providers`, `openai_base_url`, `profile`, `profiles`,
+// etc.) from project-local `.codex/config.toml` layers via `PROJECT_LOCAL_CONFIG_DENYLIST`
+// even for trusted projects. Older builds (< 0.129.0) honor those keys in trusted layers.
+export const CODEX_PROJECT_PROVIDER_DENYLIST_MIN = '0.129.0'
+const CONFIG_CACHE_MAX = 32
+const codexConfigCache = new Map()
+const codexDotEnvCache = new Map()
 
 function isTomlBareKeyChar(ch) {
   return typeof ch === 'string' && /[A-Za-z0-9_-]/u.test(ch)
@@ -1135,49 +1182,42 @@ function skipTomlInlineTrivia(text, start) {
 }
 
 const TOML_INLINE_NUMBER = /^(?:[+-]?(?:\d[\d_]*(?:\.\d[\d_]*)?(?:[eE][+-]?\d+)?|inf|nan)|0x[0-9A-Fa-f_]+|0o[0-7_]+|0b[01_]+)$/u
+const TOML_INLINE_DATETIME = /^(?:(\d{4})-(\d{2})-(\d{2})(?:[Tt ](\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?(?:[Zz]|([+-])(\d{2}):(\d{2}))?)?|(\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?)$/u
+const MAX_TOML_NESTING_DEPTH = 64
+
+function isValidTomlDateTime(raw) {
+  const match = TOML_INLINE_DATETIME.exec(raw)
+  if (match === null) return false
+  if (match[1] !== undefined) {
+    const year = Number(match[1])
+    const month = Number(match[2])
+    const day = Number(match[3])
+    if (month < 1 || month > 12) return false
+    const leap = (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0
+    const maxDay = month === 2 ? (leap ? 29 : 28) : (month === 4 || month === 6 || month === 9 || month === 11 ? 30 : 31)
+    if (day < 1 || day > maxDay) return false
+    if (match[4] !== undefined) {
+      const hour = Number(match[4])
+      const minute = Number(match[5])
+      const second = match[6] === undefined ? 0 : Number(match[6])
+      if (hour > 23 || minute > 59 || second > 60) return false
+      if (match[7] !== undefined && (Number(match[8]) > 23 || Number(match[9]) > 59)) return false
+    }
+    return true
+  }
+  const hour = Number(match[10])
+  const minute = Number(match[11])
+  const second = match[12] === undefined ? 0 : Number(match[12])
+  return hour <= 23 && minute <= 59 && second <= 60
+}
 
 function parseTomlInlineScalarAt(text, start) {
   const len = text.length
-  let i = start
+  const i = start
   if (text[i] === '"' || text[i] === "'") {
     const parsed = parseTomlStringAt(text, i)
     if (parsed === undefined) return undefined
     return { value: parsed.value, end: parsed.end }
-  }
-  if (text[i] === '[') {
-    let depth = 0
-    while (i < len) {
-      const ch = text[i]
-      if (ch === '#') {
-        while (i < len && text[i] !== '\n' && text[i] !== '\r') i += 1
-        continue
-      }
-      if (ch === '"' || ch === "'") {
-        const parsed = parseTomlStringAt(text, i)
-        if (parsed === undefined) return undefined
-        i = parsed.end
-        continue
-      }
-      if (ch === '[') {
-        depth += 1
-        i += 1
-        continue
-      }
-      if (ch === ']') {
-        if (depth <= 0) return undefined
-        depth -= 1
-        i += 1
-        if (depth === 0) return { value: undefined, end: i }
-        continue
-      }
-      if (ch === '\r') {
-        if (text[i + 1] !== '\n') return undefined
-        i += 2
-        continue
-      }
-      i += 1
-    }
-    return undefined
   }
   for (const word of ['true', 'false']) {
     if (text.startsWith(word, i) && !isTomlBareKeyChar(text[i + word.length])) {
@@ -1187,15 +1227,57 @@ function parseTomlInlineScalarAt(text, start) {
   let end = i
   while (end < len) {
     const ch = text[end]
-    if (ch === ',' || ch === '}' || ch === '#' || ch === '\n' || ch === '\r') break
+    if (ch === ',' || ch === '}' || ch === ']' || ch === '#' || ch === '\n' || ch === '\r') break
     end += 1
   }
   const raw = text.slice(i, end).trimEnd()
-  if (raw === '' || !TOML_INLINE_NUMBER.test(raw)) return undefined
+  if (raw === '' || (!TOML_INLINE_NUMBER.test(raw) && !isValidTomlDateTime(raw))) return undefined
   return { value: undefined, end: i + raw.length }
 }
 
-function parseTomlInlineTableAt(text, start) {
+function parseTomlArrayAt(text, start, depth = 0) {
+  if (depth >= MAX_TOML_NESTING_DEPTH) return undefined
+  const len = text.length
+  let i = skipTomlInlineTrivia(text, start + 1)
+  if (i === undefined || i >= len) return undefined
+  const strings = []
+  let allStrings = true
+  if (text[i] === ']') return { value: strings, end: i + 1 }
+  while (true) {
+    if (i >= len) return undefined
+    if (text[i] === '"' || text[i] === "'") {
+      const parsed = parseTomlStringAt(text, i)
+      if (parsed === undefined) return undefined
+      if (allStrings) strings.push(parsed.value)
+      i = parsed.end
+    } else if (text[i] === '[') {
+      allStrings = false
+      const nested = parseTomlArrayAt(text, i, depth + 1)
+      if (nested === undefined) return undefined
+      i = nested.end
+    } else if (text[i] === '{') {
+      allStrings = false
+      const nested = parseTomlInlineTableAt(text, i, depth + 1)
+      if (nested === undefined) return undefined
+      i = nested.end
+    } else {
+      allStrings = false
+      const parsed = parseTomlInlineScalarAt(text, i)
+      if (parsed === undefined) return undefined
+      i = parsed.end
+    }
+    i = skipTomlInlineTrivia(text, i)
+    if (i === undefined || i >= len) return undefined
+    if (text[i] === ']') return { value: allStrings ? strings : undefined, end: i + 1 }
+    if (text[i] !== ',') return undefined
+    i = skipTomlInlineTrivia(text, i + 1)
+    if (i === undefined || i >= len) return undefined
+    if (text[i] === ']') return { value: allStrings ? strings : undefined, end: i + 1 }
+  }
+}
+
+function parseTomlInlineTableAt(text, start, depth = 0) {
+  if (depth >= MAX_TOML_NESTING_DEPTH) return undefined
   const len = text.length
   let i = skipTomlInlineTrivia(text, start + 1)
   if (i === undefined || i >= len) return undefined
@@ -1210,11 +1292,16 @@ function parseTomlInlineTableAt(text, start) {
     i = skipTomlInlineTrivia(text, i + 1)
     if (i === undefined || i >= len) return undefined
     if (text[i] === '{') {
-      const nested = parseTomlInlineTableAt(text, i)
+      const nested = parseTomlInlineTableAt(text, i, depth + 1)
       if (nested === undefined) return undefined
       entries.push({ path: [...key.path] })
       for (const entry of nested.entries) entries.push({ path: [...key.path, ...entry.path], value: entry.value })
       i = nested.end
+    } else if (text[i] === '[') {
+      const arr = parseTomlArrayAt(text, i, depth + 1)
+      if (arr === undefined) return undefined
+      entries.push({ path: [...key.path], value: arr.value })
+      i = arr.end
     } else {
       const parsed = parseTomlInlineScalarAt(text, i)
       if (parsed === undefined) return undefined
@@ -1240,6 +1327,11 @@ function parseTomlValue(text, start) {
     const inline = parseTomlInlineTableAt(text, i)
     if (inline === undefined) return undefined
     return { value: undefined, end: inline.end, inlineEntries: inline.entries }
+  }
+  if (text[i] === '[') {
+    const arr = parseTomlArrayAt(text, i)
+    if (arr === undefined) return undefined
+    return { value: arr.value, end: arr.end }
   }
   if (text[i] === '"' || text[i] === "'") {
     const parsed = parseTomlStringAt(text, i)
@@ -1304,7 +1396,7 @@ function skipTomlLineTail(text, start) {
 // Minimal TOML reader for Codex config: tracks table headers (including quoted
 // and dotted keys) and reads only the scalar values that decide the provider.
 // Returns undefined on malformed input so the probe fails closed.
-function parseTomlDocument(text) {
+export function parseTomlDocument(text) {
   const len = text.length
   let i = 0
   let currentTable = []
@@ -1368,69 +1460,435 @@ function parseTomlDocument(text) {
   return entries
 }
 
-function codexConfigSkipsOpenAiAuth(home, platform, fileEnv, isolated) {
-  const codexHome = envValue(fileEnv, 'CODEX_HOME', platform)
-  let dir
-  if (codexHome !== '') {
-    if (!isAbsoluteFor(codexHome, platform)) return false
-    dir = codexHome
-  } else {
-    if (isolated === true || typeof home !== 'string' || home === '') return false
-    dir = join(home, '.codex')
-  }
-  const file = join(dir, 'config.toml')
-  let stat
-  try {
-    stat = statSync(file)
-  } catch {
-    return false
-  }
-  if (!stat.isFile() || stat.size > CODEX_CONFIG_MAX_BYTES) return false
-  let text
-  try {
-    text = readFileSync(file, 'utf8')
-  } catch {
-    return false
-  }
-  if (text.charCodeAt(0) === 0xFEFF) text = text.slice(1)
-  const entries = parseTomlDocument(text)
-  if (entries === undefined) return false
-
+function summarizeCodexConfig(entries) {
   let topProvider
   let selectedProfile
+  let topOpenAiBaseUrl
   const profileProviders = new Map()
+  const profileOpenAiBaseUrls = new Map()
   const providerRequiresAuth = new Map()
+  const providerBaseUrls = new Map()
   const providerTables = new Set()
   for (const entry of entries) {
     if (entry.table !== undefined) {
-      if (entry.table[0] === 'model_providers' && entry.table.length >= 2) providerTables.add(entry.table[1])
+      if (entry.table[0] === 'model_providers' && entry.table.length >= 2 && typeof entry.table[1] === 'string') {
+        providerTables.add(entry.table[1])
+      }
       continue
     }
     const path = entry.path
-    if (path[0] === 'model_providers' && path.length >= 2) providerTables.add(path[1])
+    if (path[0] === 'model_providers' && path.length >= 2 && typeof path[1] === 'string') {
+      providerTables.add(path[1])
+    }
     if (path.length === 1 && path[0] === 'model_provider' && typeof entry.value === 'string') {
       topProvider = entry.value
     } else if (path.length === 1 && path[0] === 'profile' && typeof entry.value === 'string') {
       selectedProfile = entry.value
+    } else if (path.length === 1 && path[0] === 'openai_base_url' && typeof entry.value === 'string') {
+      topOpenAiBaseUrl = entry.value
     } else if (path.length === 3 && path[0] === 'profiles' && path[2] === 'model_provider' && typeof entry.value === 'string') {
       profileProviders.set(path[1], entry.value)
-    } else if (path.length === 3 && path[0] === 'model_providers' && path[2] === 'requires_openai_auth' && typeof entry.value === 'boolean') {
+    } else if (path.length === 3 && path[0] === 'profiles' && path[2] === 'openai_base_url' && typeof entry.value === 'string') {
+      profileOpenAiBaseUrls.set(path[1], entry.value)
+    } else if (path.length === 3 && path[0] === 'model_providers' && typeof path[1] === 'string' && path[2] === 'requires_openai_auth' && typeof entry.value === 'boolean') {
       providerRequiresAuth.set(path[1], entry.value)
+    } else if (path.length === 3 && path[0] === 'model_providers' && typeof path[1] === 'string' && path[2] === 'base_url' && typeof entry.value === 'string') {
+      providerBaseUrls.set(path[1], entry.value)
     }
   }
 
   let provider = ''
+  let selected
   if (typeof selectedProfile === 'string' && selectedProfile.trim() !== '') {
+    selected = selectedProfile
     const profileProvider = profileProviders.get(selectedProfile)
-    if (typeof profileProvider === 'string' && profileProvider.trim() !== '') provider = profileProvider
+    if (typeof profileProvider === 'string' && profileProvider.trim() !== '') provider = profileProvider.trim()
   }
-  if (provider === '' && typeof topProvider === 'string' && topProvider.trim() !== '') provider = topProvider
+  if (provider === '' && typeof topProvider === 'string' && topProvider.trim() !== '') provider = topProvider.trim()
   if (provider === '') provider = 'openai'
+  // Provider IDs are exact, case-sensitive keys in TOML and Codex's HashMap.
+  const isOpenAiProvider = provider === 'openai'
   const requiresOpenAiAuth = providerRequiresAuth.get(provider)
-  if (provider === 'openai') return requiresOpenAiAuth === false
-  if (requiresOpenAiAuth === true) return false
-  if (CODEX_BUILTIN_PROVIDERS.has(provider)) return true
-  return providerTables.has(provider)
+  const providerBaseUrl = providerBaseUrls.get(provider)
+  const hasProviderTable = providerTables.has(provider)
+  const skipsOpenAiAuth = isOpenAiProvider
+    ? requiresOpenAiAuth === false
+    : requiresOpenAiAuth === true
+      ? false
+      : (CODEX_BUILTIN_PROVIDERS.has(provider) || hasProviderTable)
+
+  return {
+    status: 'ok',
+    provider,
+    isOpenAiProvider,
+    selectedProfile: selected,
+    profileOpenAiBaseUrl: selected === undefined ? undefined : profileOpenAiBaseUrls.get(selected),
+    topOpenAiBaseUrl,
+    providerBaseUrl,
+    requiresOpenAiAuth,
+    hasProviderTable,
+    skipsOpenAiAuth,
+  }
+}
+
+function extractCodexProjectDiscovery(entries) {
+  let projectRootMarkers
+  let invalidProjectRootMarkers = false
+  const projectsTrust = new Map()
+  for (const entry of entries) {
+    if (entry.table !== undefined) continue
+    const path = entry.path
+    if (path.length === 1 && path[0] === 'project_root_markers') {
+      if (Array.isArray(entry.value)) {
+        projectRootMarkers = entry.value
+        invalidProjectRootMarkers = false
+      } else {
+        invalidProjectRootMarkers = true
+      }
+    } else if (path.length === 3 && path[0] === 'projects' && typeof path[1] === 'string' && path[2] === 'trust_level' && typeof entry.value === 'string') {
+      projectsTrust.set(path[1], entry.value)
+    }
+  }
+  let hasAnyTrusted = false
+  for (const level of projectsTrust.values()) {
+    if (level === 'trusted') {
+      hasAnyTrusted = true
+      break
+    }
+  }
+  return { projectRootMarkers, invalidProjectRootMarkers, projectsTrust, hasAnyTrusted }
+}
+
+// Stat-validated bounded cache for Codex config.toml: a hot edit, deletion, or
+// oversize rewrite invalidates immediately, while repeated quota/view reads avoid
+// re-reading the same file on the event loop.
+function readCodexConfigRecord(file) {
+  try {
+    const info = statSync(file, { bigint: true, throwIfNoEntry: false })
+    if (info === undefined) {
+      codexConfigCache.delete(file)
+      return { status: 'missing', summary: { status: 'missing', skipsOpenAiAuth: false } }
+    }
+    if (!info.isFile() || Number(info.size) > CODEX_CONFIG_MAX_BYTES) {
+      codexConfigCache.delete(file)
+      return { status: 'unreadable', summary: { status: 'unreadable', skipsOpenAiAuth: false } }
+    }
+    const stamp = `${info.mtimeNs}:${info.ctimeNs}:${info.size}:${info.ino}`
+    const cached = codexConfigCache.get(file)
+    if (cached?.stamp === stamp) return cached.record
+    let text = readFileSync(file, 'utf8')
+    if (text.charCodeAt(0) === 0xFEFF) text = text.slice(1)
+    const entries = parseTomlDocument(text)
+    const record = entries === undefined
+      ? { status: 'malformed', summary: { status: 'malformed', skipsOpenAiAuth: false } }
+      : {
+          status: 'ok',
+          entries,
+          summary: summarizeCodexConfig(entries),
+          discovery: extractCodexProjectDiscovery(entries),
+        }
+    codexConfigCache.delete(file)
+    codexConfigCache.set(file, { stamp, record })
+    if (codexConfigCache.size > CONFIG_CACHE_MAX) codexConfigCache.delete(codexConfigCache.keys().next().value)
+    return record
+  } catch (error) {
+    codexConfigCache.delete(file)
+    const status = error?.code === 'ENOENT' || error?.code === 'ENOTDIR' ? 'missing' : 'unreadable'
+    return { status, summary: { status, skipsOpenAiAuth: false } }
+  }
+}
+
+function codexAllowsProjectProviderConfig(version) {
+  if (typeof version !== 'string' || version.trim() === '') return true
+  const match = /\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?/u.exec(version)
+  if (match === null || parseSemver(match[0]) === null) return true
+  return compareSemver(match[0], CODEX_PROJECT_PROVIDER_DENYLIST_MIN) < 0
+}
+
+function stripWindowsUncPrefix(filePath) {
+  if (filePath.slice(0, 8).toUpperCase() === '\\\\?\\UNC\\') return `\\\\${filePath.slice(8)}`
+  if (filePath.startsWith('\\\\?\\')) return filePath.slice(4)
+  return filePath
+}
+
+const useWin32Path = (filePath, platform) => platform === 'win32'
+  && (process.platform === 'win32' || /^[A-Za-z]:|^\\\\/u.test(filePath))
+
+function resolvePathForCodex(filePath, platform) {
+  return useWin32Path(filePath, platform) ? stripWindowsUncPrefix(win32.resolve(filePath)) : resolve(filePath)
+}
+
+function dirnameForCodex(filePath, platform) {
+  return useWin32Path(filePath, platform) ? win32.dirname(filePath) : dirname(filePath)
+}
+
+function canonicalPathForCodex(filePath, platform) {
+  try {
+    const real = realpathSync(filePath)
+    return platform === 'win32' ? stripWindowsUncPrefix(real) : real
+  } catch {
+    return resolvePathForCodex(filePath, platform)
+  }
+}
+
+function projectTrustLookupKeys(dir, platform) {
+  const resolved = resolvePathForCodex(dir, platform)
+  const canonical = canonicalPathForCodex(resolved, platform)
+  const norm = value => (platform === 'win32' ? value.toLowerCase() : value)
+  const normCanonical = norm(canonical)
+  const normResolved = norm(resolved)
+  return normCanonical === normResolved ? [normCanonical] : [normCanonical, normResolved]
+}
+
+function lookupProjectTrust(projectsTrust, lookupKey, platform) {
+  if (projectsTrust.has(lookupKey)) return projectsTrust.get(lookupKey)
+  if (platform !== 'win32') return undefined
+  let bestKey
+  let bestLevel
+  for (const [candidate, level] of projectsTrust) {
+    if (stripWindowsUncPrefix(candidate).toLowerCase() !== lookupKey) continue
+    if (bestKey === undefined || candidate < bestKey) {
+      bestKey = candidate
+      bestLevel = level
+    }
+  }
+  return bestLevel
+}
+
+function decisionForCodexDir(dir, projectRootKeys, repoRootKeys, projectsTrust, platform) {
+  const keys = [
+    ...projectTrustLookupKeys(dir, platform),
+    ...projectRootKeys,
+    ...(repoRootKeys ?? []),
+  ]
+  for (const key of keys) {
+    const level = lookupProjectTrust(projectsTrust, key, platform)
+    if (level !== undefined) return level
+  }
+  return undefined
+}
+
+function resolveGitWorktreeCommonRoot(projectRoot, platform) {
+  try {
+    const dotGit = join(projectRoot, '.git')
+    const info = statSync(dotGit, { throwIfNoEntry: false })
+    if (info === undefined || !info.isFile() || info.size > 4096) return undefined
+    const text = readFileSync(dotGit, 'utf8')
+    const match = /^gitdir:\s*(.+)$/miu.exec(text)
+    if (match === null) return undefined
+    const gitDir = resolve(projectRoot, match[1].trim())
+    const commonFile = join(gitDir, 'commondir')
+    const commonInfo = statSync(commonFile, { throwIfNoEntry: false })
+    if (commonInfo === undefined || !commonInfo.isFile() || commonInfo.size > 4096) return undefined
+    const commonRel = readFileSync(commonFile, 'utf8').trim()
+    if (commonRel === '') return undefined
+    const commonDir = resolve(gitDir, commonRel)
+    const name = basename(commonDir)
+    const isDotGit = platform === 'win32' ? name.toLowerCase() === '.git' : name === '.git'
+    if (!isDotGit) return undefined
+    return dirnameForCodex(commonDir, platform)
+  } catch {
+    return undefined
+  }
+}
+
+function discoverCodexProjectRoot(resolvedCwd, markers, platform) {
+  if (markers.length === 0) return resolvedCwd
+  let cursor = resolvedCwd
+  for (;;) {
+    for (const marker of markers) {
+      if (typeof marker !== 'string' || marker === '') continue
+      if (existsSync(join(cursor, marker))) return cursor
+    }
+    const parent = dirnameForCodex(cursor, platform)
+    if (parent === cursor) break
+    cursor = parent
+  }
+  return resolvedCwd
+}
+
+function collectTrustedCodexProjectConfigFiles(codexHomeDir, cwd, discovery, platform) {
+  if (typeof cwd !== 'string' || cwd.trim() === '' || !isAbsoluteFor(cwd, platform)) return []
+  const resolvedCwd = resolvePathForCodex(cwd, platform)
+  const markers = discovery.projectRootMarkers ?? ['.git']
+  const projectRoot = discoverCodexProjectRoot(resolvedCwd, markers, platform)
+  const projectRootKeys = projectTrustLookupKeys(projectRoot, platform)
+  const repoRoot = resolveGitWorktreeCommonRoot(projectRoot, platform)
+  const repoRootKeys = repoRoot === undefined ? undefined : projectTrustLookupKeys(repoRoot, platform)
+  const codexHomeKeys = new Set(projectTrustLookupKeys(codexHomeDir, platform))
+
+  const dirs = []
+  let cursor = resolvedCwd
+  const rootKey = platform === 'win32' ? projectRoot.toLowerCase() : projectRoot
+  for (;;) {
+    dirs.push(cursor)
+    if ((platform === 'win32' ? cursor.toLowerCase() : cursor) === rootKey) break
+    const parent = dirnameForCodex(cursor, platform)
+    if (parent === cursor) break
+    cursor = parent
+  }
+  dirs.reverse()
+
+  const files = []
+  for (const dir of dirs) {
+    const dotCodex = join(dir, '.codex')
+    const dotCodexInfo = statSync(dotCodex, { throwIfNoEntry: false })
+    if (dotCodexInfo === undefined || !dotCodexInfo.isDirectory()) continue
+    const dotCodexKeys = projectTrustLookupKeys(dotCodex, platform)
+    if (dotCodexKeys.some(key => codexHomeKeys.has(key))) continue
+    if (decisionForCodexDir(dir, projectRootKeys, repoRootKeys, discovery.projectsTrust, platform) !== 'trusted') {
+      continue
+    }
+    const configFile = join(dotCodex, 'config.toml')
+    if (statSync(configFile, { throwIfNoEntry: false }) !== undefined) {
+      files.push(configFile)
+    }
+  }
+  return files
+}
+
+function parseDotEnvValue(raw) {
+  const trimmed = raw.trim()
+  if (trimmed === '') return { ok: true, value: '' }
+  const quote = trimmed[0]
+  if (quote === '"') {
+    let out = ''
+    for (let i = 1; i < trimmed.length; i += 1) {
+      const ch = trimmed[i]
+      if (ch === '\\') {
+        const next = trimmed[i + 1]
+        if (next === undefined) return { ok: false }
+        if (next === 'n') out += '\n'
+        else if (next === 'r') out += '\r'
+        else if (next === 't') out += '\t'
+        else out += next
+        i += 1
+        continue
+      }
+      if (ch === '"') {
+        const tail = trimmed.slice(i + 1).trimStart()
+        if (tail !== '' && !tail.startsWith('#')) return { ok: false }
+        return { ok: true, value: out }
+      }
+      out += ch
+    }
+    return { ok: false }
+  }
+  if (quote === "'") {
+    const end = trimmed.indexOf("'", 1)
+    if (end === -1) return { ok: false }
+    const tail = trimmed.slice(end + 1).trimStart()
+    if (tail !== '' && !tail.startsWith('#')) return { ok: false }
+    return { ok: true, value: trimmed.slice(1, end) }
+  }
+  const comment = /\s+#/.exec(trimmed)
+  return { ok: true, value: (comment === null ? trimmed : trimmed.slice(0, comment.index)).trim() }
+}
+
+function readCodexDotEnvVar(file, targetKey, platform) {
+  const cacheKey = `${platform}:${targetKey}:${file}`
+  try {
+    const info = statSync(file, { bigint: true, throwIfNoEntry: false })
+    if (info === undefined || !info.isFile() || Number(info.size) > CODEX_CONFIG_MAX_BYTES) {
+      codexDotEnvCache.delete(cacheKey)
+      return undefined
+    }
+    const stamp = `${info.mtimeNs}:${info.ctimeNs}:${info.size}:${info.ino}`
+    const cached = codexDotEnvCache.get(cacheKey)
+    if (cached?.stamp === stamp) return cached.entry
+    let text = readFileSync(file, 'utf8')
+    if (text.charCodeAt(0) === 0xFEFF) text = text.slice(1)
+    let entry
+    for (const rawLine of text.split(/\r?\n/u)) {
+      let line = rawLine.trimStart()
+      if (line === '' || line.startsWith('#')) continue
+      if (/^export\s+/u.test(line)) line = line.replace(/^export\s+/u, '')
+      const eq = line.indexOf('=')
+      if (eq <= 0) continue
+      const key = line.slice(0, eq).trim()
+      const matches = platform === 'win32' ? key.toUpperCase() === targetKey : key === targetKey
+      if (!matches) continue
+      const parsed = parseDotEnvValue(line.slice(eq + 1))
+      if (parsed.ok) entry = { declared: true, value: parsed.value }
+    }
+    codexDotEnvCache.delete(cacheKey)
+    codexDotEnvCache.set(cacheKey, { stamp, entry })
+    if (codexDotEnvCache.size > CONFIG_CACHE_MAX) codexDotEnvCache.delete(codexDotEnvCache.keys().next().value)
+    return entry
+  } catch {
+    return undefined
+  }
+}
+
+function resolveCodexHomeDir(home, platform, fileEnv, isolated) {
+  const codexHome = envValue(fileEnv, 'CODEX_HOME', platform)
+  if (codexHome !== '') {
+    if (!isAbsoluteFor(codexHome, platform)) return { status: 'relative-override' }
+    return { status: 'ok', dir: codexHome }
+  }
+  if (isolated === true || typeof home !== 'string' || home === '') return { status: 'missing' }
+  return { status: 'ok', dir: join(home, '.codex') }
+}
+
+/**
+ * Whether `cwd` contains any trusted project `.codex/config.toml` that would affect
+ * provider classification on Codex builds prior to `CODEX_PROJECT_PROVIDER_DENYLIST_MIN`.
+ */
+export function hasCodexTrustedProjectConfig(home, platform, fileEnv, isolated, { cwd } = {}) {
+  if (typeof cwd !== 'string' || cwd.trim() === '' || !isAbsoluteFor(cwd, platform)) return false
+  const resolvedHome = resolveCodexHomeDir(home, platform, fileEnv, isolated)
+  if (resolvedHome.status !== 'ok') return false
+  const userRecord = readCodexConfigRecord(join(resolvedHome.dir, 'config.toml'))
+  if (userRecord.status !== 'ok' || !userRecord.discovery.hasAnyTrusted || userRecord.discovery.invalidProjectRootMarkers) {
+    return false
+  }
+  return collectTrustedCodexProjectConfigFiles(resolvedHome.dir, cwd, userRecord.discovery, platform).length > 0
+}
+
+/**
+ * Single source of truth for Codex CLI `config.toml` (plus trusted project
+ * `.codex/config.toml` layers on pre-0.129.0 builds) and `$CODEX_HOME/.env` provider
+ * resolution, shared by sign-in probing (#4080) and official ChatGPT quota gating (#3926, #4081).
+ */
+export function inspectCodexProviderConfig(home, platform, fileEnv, isolated, { cwd, version } = {}) {
+  const resolvedHome = resolveCodexHomeDir(home, platform, fileEnv, isolated)
+  if (resolvedHome.status !== 'ok') return { status: resolvedHome.status, skipsOpenAiAuth: false }
+  const dir = resolvedHome.dir
+  const userRecord = readCodexConfigRecord(join(dir, 'config.toml'))
+  let summary = userRecord.summary
+  if (
+    userRecord.status === 'ok'
+    && typeof cwd === 'string'
+    && cwd.trim() !== ''
+    && isAbsoluteFor(cwd, platform)
+    && codexAllowsProjectProviderConfig(version)
+  ) {
+    if (userRecord.discovery.invalidProjectRootMarkers) {
+      return { status: 'malformed', skipsOpenAiAuth: false }
+    }
+    if (userRecord.discovery.hasAnyTrusted) {
+      const projectFiles = collectTrustedCodexProjectConfigFiles(dir, cwd, userRecord.discovery, platform)
+      if (projectFiles.length > 0) {
+        const mergedEntries = [...userRecord.entries]
+        for (const projectFile of projectFiles) {
+          const projectRecord = readCodexConfigRecord(projectFile)
+          if (projectRecord.status === 'missing') continue
+          if (projectRecord.status !== 'ok') return { status: 'malformed', skipsOpenAiAuth: false }
+          mergedEntries.push(...projectRecord.entries)
+        }
+        summary = summarizeCodexConfig(mergedEntries)
+      }
+    }
+  }
+  const dotEnvOpenAiBaseUrl = readCodexDotEnvVar(join(dir, '.env'), 'OPENAI_BASE_URL', platform)
+  return dotEnvOpenAiBaseUrl === undefined ? summary : { ...summary, dotEnvOpenAiBaseUrl }
+}
+
+// Sign-in check (#4080) asks whether Codex skips OpenAI auth (`requires_openai_auth`),
+// not whether it bypasses ChatGPT subscription quota (#4081): redirecting `OPENAI_BASE_URL`
+// (via env or `$CODEX_HOME/.env`) keeps OpenAI auth required unless the provider opts out.
+function codexConfigSkipsOpenAiAuth(home, platform, fileEnv, isolated) {
+  return inspectCodexProviderConfig(home, platform, fileEnv, isolated).skipsOpenAiAuth === true
 }
 
 function probeGrokAuth(home, platform, env, isolated) {
@@ -1625,14 +2083,108 @@ function resolveSimpleFile(check, home, platform, env, { isolated = false } = {}
 const ANTIGRAVITY_PROFILE_TOKENS = {
   stringGroups: [[['refresh_token']], [['token', 'refresh_token']], [['access_token']], [['token', 'access_token']]],
 }
+const ANTIGRAVITY_PROFILE_TOKEN_MAX_BYTES = 64 * 1024
+const isMissingFsError = error => error?.code === 'ENOENT' || error?.code === 'ENOTDIR'
 
-function probeAntigravityProfileAuth(profileDir) {
-  if (typeof profileDir !== 'string' || profileDir.trim() === '') return false
-  const appDir = join(profileDir, 'antigravity-acp')
-  for (const name of ['antigravity-oauth-token', 'acp_token.json']) {
-    if (probeFile(join(appDir, name), ANTIGRAVITY_PROFILE_TOKENS) === true) return true
+// Classifies an isolated Antigravity profile's credential files into:
+// - true:  a valid regular token file carrying a refresh/access token
+// - false: confirmed missing (ENOENT/ENOTDIR), non-directory profile/app path,
+//          or readable valid JSON with no tokens
+// - null:  transient filesystem error (EACCES/EPERM/EBUSY/EIO/ELOOP),
+//          unparseable/mid-write JSON, or an internal symlink / oversized entry
+//          that we refuse to follow or read — never treat an uninspectable
+//          layout as confirmed sign-out (which would block chat routing) or drop
+//          lastGood quota during a transient read failure.
+// Note: validateProfile checks canonical targets for collisions but saves the
+// original symlink path, and ensureProfileDir accepts a symlink to an existing
+// directory via statSync. Resolving the configured profile root link here keeps
+// auth/chat routing working for linked folders while quota.js retains its
+// stricter non-symlink path restrictions for isolated credential staging.
+function probeAntigravityProfileAuth(profileDir, {
+  statFile = lstatSync,
+  readFile = readFileSync,
+  resolveRealPath = realpathSync,
+} = {}) {
+  if (typeof profileDir !== 'string' || profileDir.trim() === '' || profileDir.includes('\0')) return false
+  const resolvedProfileDir = resolve(profileDir)
+  let profileStat
+  try {
+    profileStat = statFile(resolvedProfileDir)
+  } catch (error) {
+    return isMissingFsError(error) ? false : null
   }
-  return false
+  let effectiveProfileDir = resolvedProfileDir
+  if (profileStat.isSymbolicLink()) {
+    try {
+      effectiveProfileDir = resolveRealPath(resolvedProfileDir)
+    } catch (error) {
+      return isMissingFsError(error) ? false : null
+    }
+    try {
+      profileStat = statFile(effectiveProfileDir)
+    } catch (error) {
+      return isMissingFsError(error) ? false : null
+    }
+    if (profileStat.isSymbolicLink()) return null
+  }
+  if (!profileStat.isDirectory()) return false
+  const appDir = join(effectiveProfileDir, 'antigravity-acp')
+  let appStat
+  try {
+    appStat = statFile(appDir)
+  } catch (error) {
+    return isMissingFsError(error) ? false : null
+  }
+  if (appStat.isSymbolicLink()) return null
+  if (!appStat.isDirectory()) return false
+  let sawIndeterminate = false
+  for (const name of ['antigravity-oauth-token', 'acp_token.json']) {
+    const file = join(appDir, name)
+    let stat
+    try {
+      stat = statFile(file)
+    } catch (error) {
+      if (isMissingFsError(error)) continue
+      sawIndeterminate = true
+      continue
+    }
+    if (stat.isSymbolicLink()) {
+      sawIndeterminate = true
+      continue
+    }
+    if (!stat.isFile()) continue
+    if (typeof stat.size === 'number' && stat.size > ANTIGRAVITY_PROFILE_TOKEN_MAX_BYTES) {
+      sawIndeterminate = true
+      continue
+    }
+    let text
+    try {
+      text = readFile(file, 'utf8')
+    } catch (error) {
+      if (isMissingFsError(error)) {
+        try {
+          const recheck = statFile(file)
+          if (recheck.isSymbolicLink() || recheck.isFile()) sawIndeterminate = true
+        } catch (recheckError) {
+          if (!isMissingFsError(recheckError)) sawIndeterminate = true
+        }
+        continue
+      }
+      sawIndeterminate = true
+      continue
+    }
+    let data
+    try {
+      data = JSON.parse(text.charCodeAt(0) === 0xFEFF ? text.slice(1) : text)
+    } catch {
+      sawIndeterminate = true
+      continue
+    }
+    if (ANTIGRAVITY_PROFILE_TOKENS.stringGroups.some(group => group.every(path => isNonEmptyString(pathValue(data, path))))) {
+      return true
+    }
+  }
+  return sawIndeterminate ? null : false
 }
 
 function hasIsolatedProfileEnv(env, extraEnv, isolated) {
@@ -1653,7 +2205,7 @@ function mergeExtraEnv(base, extra) {
   return merged
 }
 
-function probeOne(executable, check, { home, platform, env, extraEnv, isolated, spawnKeychain, spawnWinCred, timeoutMs, forceKillAfterMs, maxOutputBytes, signal, deadline }) {
+function probeOne(executable, check, { home, platform, env, extraEnv, cache, isolated, spawnKeychain, spawnWinCred, statFile, readFile, resolveRealPath, timeoutMs, forceKillAfterMs, maxOutputBytes, signal, deadline }) {
   if (signal?.aborted) return Promise.resolve(null)
   const isIsolated = hasIsolatedProfileEnv(env, extraEnv, isolated)
   // Isolated profiles must read file-probe roots only from their own `extraEnv`,
@@ -1670,13 +2222,13 @@ function probeOne(executable, check, { home, platform, env, extraEnv, isolated, 
     // Windows Credential Manager stores the global default account; never attribute it to an isolated profile.
     if (isIsolated) return Promise.resolve(null)
     return platform === 'win32'
-      ? probeWinCred(check.winCred, { env, spawnWinCred, timeoutMs, forceKillAfterMs, maxOutputBytes, signal, deadline })
+      ? probeWinCred(check.winCred, { env, cache, spawnWinCred, timeoutMs, forceKillAfterMs, maxOutputBytes, signal, deadline })
       : Promise.resolve(null)
   }
   if (check.grokAuth === true) return Promise.resolve(probeGrokAuth(home, platform, fileEnv, isIsolated))
   if (check.kimiAuth === true) return Promise.resolve(probeKimiAuth(home, platform, fileEnv, isIsolated))
   if (check.openCodeAuth === true) return Promise.resolve(probeOpenCodeAuth(home, platform, fileEnv, isIsolated))
-  if (typeof check.antigravityProfileDir === 'string') return Promise.resolve(probeAntigravityProfileAuth(check.antigravityProfileDir))
+  if (typeof check.antigravityProfileDir === 'string') return Promise.resolve(probeAntigravityProfileAuth(check.antigravityProfileDir, { statFile, readFile, resolveRealPath }))
   if (check.file !== undefined) {
     const file = resolveSimpleFile(check, home, platform, fileEnv, { isolated: isIsolated })
     return Promise.resolve(file === undefined ? null : probeFile(file, check))
@@ -1699,7 +2251,7 @@ function probeOne(executable, check, { home, platform, env, extraEnv, isolated, 
       forceKillAfterMs,
       maxOutputBytes,
       signal,
-      env: probeEnvWithOverride(env, extraEnv),
+      env: probeEnvWithOverride(env, extraEnv, { cache }),
       spawnOptions: launch.options,
     }).then((result) => {
       if (result.timedOut || result.aborted || result.overflowed) return null
@@ -1715,11 +2267,11 @@ function probeOne(executable, check, { home, platform, env, extraEnv, isolated, 
 
 // true, false, or null when the check cannot tell. Only a CLI's status command
 // can say false; a missing credential in one store proves nothing.
-export async function probeSignIn(executable, check, { home = homedir(), platform = process.platform, env = process.env, extraEnv, isolated = false, spawnKeychain = spawn, spawnWinCred = spawn, timeoutMs = SIGN_IN_TIMEOUT_MS, forceKillAfterMs = PROBE_FORCE_KILL_AFTER_MS, maxOutputBytes = MAX_PROBE_OUTPUT_BYTES, signal } = {}) {
+export async function probeSignIn(executable, check, { home = homedir(), platform = process.platform, env = process.env, extraEnv, cache, isolated = false, spawnKeychain = spawn, spawnWinCred = spawn, statFile, readFile, resolveRealPath, timeoutMs = SIGN_IN_TIMEOUT_MS, forceKillAfterMs = PROBE_FORCE_KILL_AFTER_MS, maxOutputBytes = MAX_PROBE_OUTPUT_BYTES, signal } = {}) {
   const deadline = Date.now() + timeoutMs
   for (let current = check; current !== undefined; current = current.fallback) {
     if (signal?.aborted) return null
-    const result = await probeOne(executable, current, { home, platform, env, extraEnv, isolated, spawnKeychain, spawnWinCred, timeoutMs, forceKillAfterMs, maxOutputBytes, signal, deadline })
+    const result = await probeOne(executable, current, { home, platform, env, extraEnv, cache, isolated, spawnKeychain, spawnWinCred, statFile, readFile, resolveRealPath, timeoutMs, forceKillAfterMs, maxOutputBytes, signal, deadline })
     if (signal?.aborted) return null
     if (result !== null) return result
   }

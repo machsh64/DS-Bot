@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 import { createRuntime } from '../index.js'
 import { stableCacheKey } from '../src/host/cache-key.js'
-import { fakeContext } from './fake-ctx.js'
+import { fakeContext, fakePiAiImageRequestTarget } from './fake-ctx.js'
 
 // Some routes (OpenCode Go among them) turn down every model request that names no
 // Session. DS Bot's own requests name the Session they serve, and the hooks that act
@@ -69,6 +69,8 @@ function start() {
   Object.assign(ctx, {
     llm: {
       listProviders: () => [{ id: 'deepseek', name: 'DeepSeek' }],
+      listConfigurableProviders: () => [{ provider: 'deepseek', displayName: 'DeepSeek', settingsNs: 'llm-pi-ai', settingsPath: ['providers', 'deepseek'], declared: true }],
+      imageRequestTarget: fakePiAiImageRequestTarget(['deepseek']),
       listModels: async () => [{ id: 'v4' }, { id: 'vision', inputModalities: ['text', 'image'] }],
       resolveModelInfo: async (_provider, model) => ({
         inputModalities: model === 'vision' ? ['text', 'image'] : ['text'],

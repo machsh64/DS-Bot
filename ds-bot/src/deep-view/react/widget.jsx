@@ -1,12 +1,12 @@
 // Deep View declarative UI renderer for DS Bot.
 // Adapted from @klarkxy/dsh-deep-view@0.4.0 (Apache-2.0) and deep-view@0.1.2 (Apache-2.0).
-import React, { Fragment, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
-import { ANSWER_TYPES, FRAMED_TYPES, asText, choiceValue, hasInputs, inputDefault, inputsSummary, mathDefaults, resolve, viewInputs, viewScope } from '../core/index.js'
+import React, { Fragment, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { ANSWER_TYPES, FRAMED_TYPES, asText, choiceValue, groupedText as grouped, hasInputs, inputDefault, inputsSummary, mathDefaults, resolve, viewInputs, viewScope } from '../core/index.js'
 import { isSourceItem, isStepItem } from '../contracts.js'
 import { subscribeWorkspaceImageReader } from '../workspace-image.js'
 import { PALETTE, WidgetChart, formatNumber, sparkline } from './chart.jsx'
 import { HtmlFrame } from './frame.jsx'
-import { CheckIcon, CopyIcon, DotsIcon, DownloadIcon, InfoIcon, LinkIcon, Segmented, TableIcon, english, keyLetter, useOptionKeys, useViewUi } from './ui.jsx'
+import { CheckIcon, CopyIcon, DotsIcon, DownloadIcon, InfoIcon, LinkIcon, Segmented, TableIcon, english, keyLetter, stepListFocus, useOptionKeys, useViewUi } from './ui.jsx'
 import { cardMarkdown, hasTabular } from './export.js'
 import { RichNode } from './rich-lazy.jsx'
 import { AskButton } from './ask.jsx'
@@ -48,7 +48,6 @@ function hasType(node, types) {
 }
 const answerValues = (answer, node) => (answer != null && answer.action === node.id ? answer.values : undefined)
 const withUnit = (value, unit) => `${asText(value)}${unit ? ` ${unit}` : ''}`
-const grouped = value => (typeof value === 'number' && Number.isFinite(value) ? value.toLocaleString('en-US', { maximumFractionDigits: 6 }) : asText(value))
 
 function ActionButton({ primary = false, className = '', children, host: Host, ...props }) {
   const classes = `${primary ? 'dvui-submit dv-q-submit' : 'dvui-button dv-q-btn'}${className ? ` ${className}` : ''}`
@@ -130,15 +129,24 @@ function OptionsInput({ node, ctx, t }) {
   }
   const globalKeys = ctx.keys === true
   const globalHints = useOptionKeys(globalKeys && ctx.editable ? options.length : 0, index => choose(options[index].label), ownRef)
-  const showHints = globalKeys ? globalHints : true
+  // The letters stay while an answer is on its way, so the labels keep their place.
+  const lastHints = useRef(false)
+  if (ctx.editable) lastHints.current = globalHints
+  const showHints = globalKeys ? lastHints.current : true
   const customTrimmed = customText.trim()
+  // A click or Enter picks the typed answer again; arrow keys only pass through it.
+  const chooseCustom = () => {
+    if (!ctx.editable || customTrimmed === '') return
+    setCustomSelected(true)
+    if (!multi) setPicked([])
+  }
   const activeCustom = allowCustom && customSelected && customTrimmed !== '' ? [customTrimmed] : []
   const effectivePicked = multi
     ? [...picked, ...activeCustom.filter(item => !picked.includes(item))]
     : (activeCustom.length > 0 ? activeCustom : picked)
   const values = () => ({ selected: effectivePicked })
   const onKey = (event) => {
-    if (globalKeys) return
+    if (stepListFocus(event, 'button.dvui-option:not(:disabled), .dvui-custom-input') || globalKeys) return
     const tag = event.target?.tagName
     if (tag === 'INPUT' || tag === 'TEXTAREA') return
     if (event.key.length !== 1) return
@@ -161,7 +169,7 @@ function OptionsInput({ node, ctx, t }) {
               className="dvui-option dv-q-opt"
               disabled={!ctx.editable}
               aria-pressed={staged ? selected : undefined}
-              aria-keyshortcuts={showHints ? keyLetter(index).toLowerCase() : undefined}
+              aria-keyshortcuts={showHints && ctx.editable ? keyLetter(index).toLowerCase() : undefined}
               onClick={() => choose(option.label)}
             >
               {showHints ? <span className="dvui-key dv-key" aria-hidden="true">{keyLetter(index)}</span> : null}
@@ -184,7 +192,7 @@ function OptionsInput({ node, ctx, t }) {
               readOnly={!ctx.editable}
               placeholder={customPlaceholder}
               aria-label={customPlaceholder}
-              onFocus={() => { if (ctx.editable && customText.trim() !== '') { setCustomSelected(true); if (!multi) setPicked([]) } }}
+              onClick={chooseCustom}
               onChange={(event) => {
                 const raw = event.target.value
                 setCustomText(raw)
@@ -193,8 +201,9 @@ function OptionsInput({ node, ctx, t }) {
                 if (!multi && hasText) setPicked([])
               }}
               onKeyDown={(event) => {
-                if (event.key !== 'Enter' || event.nativeEvent?.isComposing || !ctx.editable || effectivePicked.length === 0) return
+                if (event.key !== 'Enter' || event.nativeEvent?.isComposing || !ctx.editable || (customTrimmed === '' && effectivePicked.length === 0)) return
                 event.preventDefault()
+                if (customTrimmed !== '' && !customSelected) { chooseCustom(); return }
                 const act = ctx.onSubmit ?? ctx.onFillDraft
                 act?.(node.id, values())
               }}
@@ -515,14 +524,17 @@ function WidgetProgress({ node, lookup, t }) {
       value: Math.max(0, Number(resolve(segment?.value, lookup, 0)) || 0),
     }))
     const total = parts.reduce((sum, part) => sum + part.value, 0) || 1
+    // Parts without a tone take the chart series colors, so neighbours stay apart.
+    const plain = toneAttr === undefined && parts.every(part => part.tone === undefined)
+    const colorOf = index => (plain ? { background: PALETTE[index % PALETTE.length] } : undefined)
     const summary = parts.map(part => `${part.label !== '' ? `${part.label} ` : ''}${Math.round((part.value / total) * 100)}%`).join(', ')
     return (
       <div className="dvui-progress dvui-progress-segmented" data-tone={toneAttr}>
         {node.label !== undefined || right !== undefined ? <span className="dvui-progress-label"><span>{node.label}</span>{right !== undefined ? <span>{right}</span> : null}</span> : null}
         <div className="dvui-progress-track dvui-progress-segments" role="img" aria-label={`${node.label ?? t('Progress')}: ${summary}`} aria-roledescription={t('Segmented bar')}>
-          {parts.map((part, index) => <div key={index} className="dvui-progress-fill" data-tone={part.tone} style={{ flexGrow: part.value, flexBasis: 0 }} />)}
+          {parts.map((part, index) => <div key={index} className="dvui-progress-fill" data-tone={part.tone} style={{ flexGrow: part.value, flexBasis: 0, ...colorOf(index) }} />)}
         </div>
-        {parts.some(part => part.label !== '') ? <div className="dvui-progress-legend">{parts.filter(part => part.label !== '').map((part, index) => <span key={index}><i data-tone={part.tone} />{part.label} {Math.round((part.value / total) * 100)}%</span>)}</div> : null}
+        {parts.some(part => part.label !== '') ? <div className="dvui-progress-legend">{parts.map((part, index) => (part.label === '' ? null : <span key={index}><i data-tone={part.tone} style={colorOf(index)} />{part.label} {Math.round((part.value / total) * 100)}%</span>))}</div> : null}
       </div>
     )
   }
@@ -704,17 +716,10 @@ function WidgetSources({ node, t }) {
 }
 
 const STEP_STATUSES = new Set(['done', 'active', 'blocked', 'pending'])
-const STEP_LABEL = {
-  active: { color: 'var(--dsw-alias-label-primary)', fontWeight: 600 },
-  blocked: { color: 'var(--dsw-alias-state-error-primary)' },
-  pending: { color: 'var(--dsw-alias-label-secondary)' },
-  done: { color: 'var(--dsw-alias-label-primary)' },
-}
-
 function WidgetSteps({ node, lookup, t }) {
   const items = stepsOf(node)
   return (
-    <ol className="dvui-steps" role="list" aria-label={t('Steps')} aria-live="polite" style={{ display: 'flex', flexDirection: 'column', gap: 2, margin: 0, padding: 0, listStyle: 'none' }}>
+    <ol className="dvui-steps" role="list" aria-label={t('Steps')} aria-live="polite">
       {items.map((item, index) => {
         const status = resolve(item.status, lookup, 'pending')
         const state = typeof status === 'string' && STEP_STATUSES.has(status) ? status : 'pending'
@@ -722,19 +727,19 @@ function WidgetSteps({ node, lookup, t }) {
         const time = item.time === undefined ? '' : asText(resolve(item.time, lookup, ''))
         const last = index === items.length - 1
         return (
-          <li key={`${item.label}-${index}`} className="dvui-step" data-status={state} aria-current={state === 'active' ? 'step' : undefined} style={{ display: 'flex', gap: 10, minWidth: 0 }}>
-            <span aria-hidden="true" style={{ flex: 'none', width: 12, display: 'flex', flexDirection: 'column', alignItems: 'center' }}>
-              <span className="dvui-step-dot" style={{ flex: 'none', width: 9, height: 9, marginTop: 6, borderRadius: '50%' }} />
-              {last ? null : <span className="dvui-step-line" style={{ flex: '1 1 auto', minHeight: 8, margin: '2px 0 -2px' }} />}
+          <li key={`${item.label}-${index}`} className="dvui-step" data-status={state} aria-current={state === 'active' ? 'step' : undefined}>
+            <span className="dvui-step-rail" aria-hidden="true">
+              <span className="dvui-step-dot" />
+              {last ? null : <span className="dvui-step-line" />}
             </span>
-            <span style={{ flex: '1 1 auto', minWidth: 0, display: 'flex', flexDirection: 'column', gap: 1, paddingBottom: last ? 0 : 10 }}>
-              <span style={{ fontSize: 13, lineHeight: '20px', fontWeight: 500, overflowWrap: 'anywhere', ...STEP_LABEL[state] }}>
+            <div className="dvui-step-body">
+              <span className="dvui-step-label">
                 {item.label}{time !== '' ? <span className="dvui-step-time">{time}</span> : null}
               </span>
               {detail === '' ? null : node.collapsible === true
                 ? <details className="dvui-step-detail"><summary>{t('Details')}</summary><span className="dvui-option-desc">{detail}</span></details>
-                : <span className="dvui-option-desc">{detail}</span>}
-            </span>
+                : <span className="dvui-step-note">{detail}</span>}
+            </div>
           </li>
         )
       })}
@@ -771,6 +776,7 @@ function SliderInput({ node, ctx }) {
         step={node.step ?? 'any'}
         value={value}
         disabled={ctx.locked}
+        aria-valuetext={withUnit(grouped(value), node.unit)}
         style={{ '--_dvui-fill': `${percent}%` }}
         onChange={event => ctx.setInput(node.id, Number(event.target.value))}
       />
@@ -1340,8 +1346,23 @@ export function ViewMenuList({ charts, pick, t: tProp }) {
   const ui = useViewUi()
   const t = tProp ?? ui.t ?? english
   const runPick = fn => (pick ? pick(fn) : fn)
+  const menu = useRef(null)
+  // Focus moves into the menu when it opens and back to its button when it closes, except
+  // when a press elsewhere closed it.
+  useLayoutEffect(() => {
+    const node = menu.current
+    const opener = document.activeElement
+    node?.querySelector('[role=menuitem]')?.focus({ preventScroll: true })
+    let pressedAway = false
+    const press = (event) => { pressedAway = !node?.contains(event.target) }
+    document.addEventListener('pointerdown', press, true)
+    return () => {
+      document.removeEventListener('pointerdown', press, true)
+      if (!pressedAway && node?.contains(document.activeElement)) opener?.focus?.({ preventScroll: true })
+    }
+  }, [])
   return (
-    <div className="dv-menu dv-view-menu" role="menu">
+    <div ref={menu} className="dv-menu dv-view-menu" role="menu" onKeyDown={event => stepListFocus(event, '[role=menuitem]')}>
       {charts.map((chart, index) => (
         <Fragment key={index}>
           {charts.length > 1 ? (

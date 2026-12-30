@@ -9,6 +9,7 @@ test('all gated, privileged, and unlisted endpoints are refused in the browser i
   context.after(() => setLang(previous))
   const denied = [
     ...GATED,
+    'agent-adopt', 'agent-archive', 'agent-rename', 'remove-agent',
     'connector-add', 'connector-remove', 'connector-set', 'connector-import', 'connector-cancel',
     'secret-encrypt', 'secret-decrypt', 'secret-unlock', 'secret-store',
     'provider-models', 'provider-detail',

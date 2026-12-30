@@ -121,11 +121,11 @@ test('a request with an id is delivered once, and a repeat gives the first recei
   const { agents, tool, stop } = await boot(home, team())
   t.after(async () => { await stop(); cleanup(home) })
 
-  const first = await tool('delegate_work', { to: 'Writer', goal: 'do the thing', request_id: 'r-1' }, 'a')
+  const first = await tool('delegate_work', { to: 'Writer', goal: 'do the thing', request_id: 'r-1', deliver_to: 'me' }, 'a')
   assert.match(first, /^Delegated work #W\d+ to Writer\./)
   assert.equal(agents.get('b').calls.length, 1)
 
-  const again = await tool('delegate_work', { to: 'Writer', goal: 'do the thing', request_id: 'r-1' }, 'a')
+  const again = await tool('delegate_work', { to: 'Writer', goal: 'do the thing', request_id: 'r-1', deliver_to: 'me' }, 'a')
   assert.equal(again, first)
   assert.equal(agents.get('b').calls.length, 1)
 })
@@ -137,14 +137,14 @@ test('the same request id with other content is refused, and nothing goes out', 
   const { agents, tool, stop } = await boot(home, seed)
   t.after(async () => { await stop(); cleanup(home) })
 
-  await tool('delegate_work', { to: 'Writer', goal: 'do the thing', request_id: 'r-1' }, 'a')
-  await assert.rejects(tool('delegate_work', { to: 'Writer', goal: 'do another thing', request_id: 'r-1' }, 'a'), /request_id "r-1" was already used for a different request/)
+  await tool('delegate_work', { to: 'Writer', goal: 'do the thing', request_id: 'r-1', deliver_to: 'me' }, 'a')
+  await assert.rejects(tool('delegate_work', { to: 'Writer', goal: 'do another thing', request_id: 'r-1', deliver_to: 'me' }, 'a'), /request_id "r-1" was already used for a different request/)
   assert.equal(agents.get('b').calls.length, 1)
   // Another target under the same name is another request, and is refused as well.
   // (The goals differ on purpose: since #2551 an identical goal for the same Bot is a
   // duplicate of the running work, not a new request, so it cannot exercise request ids.)
-  await tool('delegate_work', { to: 'Writer', goal: 'do the third thing', request_id: 'r-2' }, 'c')
-  await assert.rejects(tool('delegate_work', { to: 'Chief', goal: 'do the other thing', request_id: 'r-2' }, 'c'), /request_id "r-2" was already used for a different request/)
+  await tool('delegate_work', { to: 'Writer', goal: 'do the third thing', request_id: 'r-2', deliver_to: 'me' }, 'c')
+  await assert.rejects(tool('delegate_work', { to: 'Chief', goal: 'do the other thing', request_id: 'r-2', deliver_to: 'me' }, 'c'), /request_id "r-2" was already used for a different request/)
   assert.equal(agents.get('a')?.calls.length ?? 0, 0)
 })
 
@@ -155,8 +155,8 @@ test('two callers with the same request id do not collide', async (t) => {
   const { rt, agents, emit, tool, stop } = await boot(home, seed)
   t.after(async () => { await stop(); cleanup(home) })
 
-  const fromChief = await tool('delegate_work', { to: 'Writer', goal: 'from Chief', request_id: 'r-1' }, 'a')
-  const fromTester = await tool('delegate_work', { to: 'Writer', goal: 'from Tester', request_id: 'r-1' }, 'c')
+  const fromChief = await tool('delegate_work', { to: 'Writer', goal: 'from Chief', request_id: 'r-1', deliver_to: 'me' }, 'a')
+  const fromTester = await tool('delegate_work', { to: 'Writer', goal: 'from Tester', request_id: 'r-1', deliver_to: 'me' }, 'c')
   assert.match(fromChief, /^Delegated work #W1 to Writer/)
   assert.match(fromTester, /^Delegated work #W2 to Writer/)
   // Work #1 holds the 1:1 session claim on 'b'; work #2 waits in SQLite `ready`.
@@ -178,8 +178,8 @@ test('two calls at once with the same request id admit it once', async (t) => {
   t.after(async () => { await stop(); cleanup(home) })
 
   const [first, second] = await Promise.all([
-    tool('delegate_work', { to: 'Writer', goal: 'same request', request_id: 'r-1' }, 'a'),
-    tool('delegate_work', { to: 'Writer', goal: 'same request', request_id: 'r-1' }, 'a'),
+    tool('delegate_work', { to: 'Writer', goal: 'same request', request_id: 'r-1', deliver_to: 'me' }, 'a'),
+    tool('delegate_work', { to: 'Writer', goal: 'same request', request_id: 'r-1', deliver_to: 'me' }, 'a'),
   ])
   assert.equal(first, second)
   assert.equal(agents.get('b').calls.length, 1)
@@ -188,12 +188,12 @@ test('two calls at once with the same request id admit it once', async (t) => {
 test('a repeat after a restart gives the receipt back and sends nothing', async (t) => {
   const home = tempHome()
   const first = await boot(home, team())
-  const receipt = await first.tool('delegate_work', { to: 'Writer', goal: 'do the thing', request_id: 'r-1' }, 'a')
+  const receipt = await first.tool('delegate_work', { to: 'Writer', goal: 'do the thing', request_id: 'r-1', deliver_to: 'me' }, 'a')
   await first.stop()
 
   const again = await boot(home)
   t.after(async () => { await again.stop(); cleanup(home) })
-  const out = await again.tool('delegate_work', { to: 'Writer', goal: 'do the thing', request_id: 'r-1' }, 'a')
+  const out = await again.tool('delegate_work', { to: 'Writer', goal: 'do the thing', request_id: 'r-1', deliver_to: 'me' }, 'a')
   assert.equal(out, receipt)
   assert.equal(freshSends(again.agentOf('b')).length, 0)
 })
@@ -203,10 +203,10 @@ test('a repeat after the recipient read the message does not send it again', asy
   const { agents, emit, tool, stop } = await boot(home, team())
   t.after(async () => { await stop(); cleanup(home) })
 
-  const first = await tool('delegate_work', { to: 'Writer', goal: 'do the thing', request_id: 'r-1' }, 'a')
+  const first = await tool('delegate_work', { to: 'Writer', goal: 'do the thing', request_id: 'r-1', deliver_to: 'me' }, 'a')
   const delivered = agents.get('b').calls[0][1]
   emit('b', 'user/message', { content: delivered.content, source: delivered.source })
-  const again = await tool('delegate_work', { to: 'Writer', goal: 'do the thing', request_id: 'r-1' }, 'a')
+  const again = await tool('delegate_work', { to: 'Writer', goal: 'do the thing', request_id: 'r-1', deliver_to: 'me' }, 'a')
   assert.equal(again, first)
   assert.equal(agents.get('b').calls.length, 1)
 })
@@ -220,11 +220,11 @@ test('a request whose delivery failed is not sent again', async (t) => {
   const { followup, steer } = writer
   writer.followup = () => { throw new Error('dsh is down') }
   writer.steer = () => { throw new Error('dsh is down') }
-  await assert.rejects(tool('delegate_work', { to: 'Writer', goal: 'do the thing', request_id: 'r-1' }, 'a'), /dsh is down/)
+  await assert.rejects(tool('delegate_work', { to: 'Writer', goal: 'do the thing', request_id: 'r-1', deliver_to: 'me' }, 'a'), /dsh is down/)
   writer.followup = followup
   writer.steer = steer
   // The outcome of that admission is not known, so it is not sent again.
-  await assert.rejects(tool('delegate_work', { to: 'Writer', goal: 'do the thing', request_id: 'r-1' }, 'a'), /outcome of request_id "r-1" is not known/)
+  await assert.rejects(tool('delegate_work', { to: 'Writer', goal: 'do the thing', request_id: 'r-1', deliver_to: 'me' }, 'a'), /outcome of request_id "r-1" is not known/)
   assert.equal(writer.calls.length, 0)
 })
 
@@ -236,14 +236,14 @@ test('separate request IDs get separate assignments; retrying one does not enque
   const writer = agentOf('b')
   writer.followup = (message) => { writer.calls.push(['followup', message]); writer.inbox.nextTurn.push(message) }
 
-  const first = await tool('delegate_work', { to: 'Writer', goal: 'task 1', request_id: 'r-1', when: 'queue' }, 'a')
-  const second = await tool('delegate_work', { to: 'Writer', goal: 'task 2', request_id: 'r-2', when: 'queue' }, 'a')
+  const first = await tool('delegate_work', { to: 'Writer', goal: 'task 1', request_id: 'r-1', when: 'queue', deliver_to: 'me' }, 'a')
+  const second = await tool('delegate_work', { to: 'Writer', goal: 'task 2', request_id: 'r-2', when: 'queue', deliver_to: 'me' }, 'a')
   assert.match(first, /#W1/)
   assert.match(second, /#W2/)
   assert.equal(writer.inbox.nextTurn.length, 1)
   assert.equal(rt.coordDb.peekReady({ botId: 'b' }).length, 1)
 
-  const again = await tool('delegate_work', { to: 'Writer', goal: 'task 1', request_id: 'r-1', when: 'queue' }, 'a')
+  const again = await tool('delegate_work', { to: 'Writer', goal: 'task 1', request_id: 'r-1', when: 'queue', deliver_to: 'me' }, 'a')
   assert.equal(again, first)
   assert.equal(writer.inbox.nextTurn.length, 1)
   assert.equal(rt.coordDb.peekReady({ botId: 'b' }).length, 1)
@@ -272,10 +272,10 @@ test('a request with an id that queues, or that answers the user, goes out once'
   t.after(async () => { await stop(); cleanup(home) })
 
   // Writer runs queued work #W1 first; a second deliver_to 'user' request queues in SQLite `fg:b` until #W1 settles.
-  const queued = await tool('delegate_work', { to: 'Writer', goal: 'later', when: 'queue', request_id: 'r-1' }, 'a')
+  const queued = await tool('delegate_work', { to: 'Writer', goal: 'later', when: 'queue', request_id: 'r-1', deliver_to: 'me' }, 'a')
   assert.match(queued, /^Queued work #W\d+ for Writer/)
   assert.deepEqual(agents.get('b').calls.map(([kind]) => kind), ['followup'])
-  assert.equal(await tool('delegate_work', { to: 'Writer', goal: 'later', when: 'queue', request_id: 'r-1' }, 'a'), queued)
+  assert.equal(await tool('delegate_work', { to: 'Writer', goal: 'later', when: 'queue', request_id: 'r-1', deliver_to: 'me' }, 'a'), queued)
 
   const toUser = await tool('delegate_work', { to: 'Writer', goal: 'tell them', deliver_to: 'user', request_id: 'r-2' }, 'a')
   assert.match(toUser, /It will answer the user in its own chat/)
@@ -334,7 +334,7 @@ test('a request that was in the air when DS Bot stopped is not sent again', asyn
   const first = await boot(home, team())
   // The delivery hangs, as it would when DS Bot stops in the middle of it.
   first.ctx.sessions.flush = async () => new Promise(() => {})
-  const inFlight = first.tool('delegate_work', { to: 'Writer', goal: 'do the thing', request_id: 'r-1' }, 'a')
+  const inFlight = first.tool('delegate_work', { to: 'Writer', goal: 'do the thing', request_id: 'r-1', deliver_to: 'me' }, 'a')
   inFlight.catch(() => {})
   const reqRows = () => (first.rt.coordDb.getWork('reqlog:a') ? first.rt.coordDb.listInbox('reqlog:a') : [])
   for (let count = 0; count < 200 && reqRows().length === 0; count += 1) await delay(10)
@@ -348,7 +348,7 @@ test('a request that was in the air when DS Bot stopped is not sent again', asyn
   await delay(50)
   const beforeRepeat = freshSends(again.agentOf('b')).length
   // The outcome of that admission is not known, so it is not sent again.
-  await assert.rejects(again.tool('delegate_work', { to: 'Writer', goal: 'do the thing', request_id: 'r-1' }, 'a'), /outcome of request_id "r-1" is not known/)
+  await assert.rejects(again.tool('delegate_work', { to: 'Writer', goal: 'do the thing', request_id: 'r-1', deliver_to: 'me' }, 'a'), /outcome of request_id "r-1" is not known/)
   assert.equal(freshSends(again.agentOf('b')).length, beforeRepeat)
 })
 
@@ -357,7 +357,7 @@ test('a name whose receipt is no longer kept is not used again', async (t) => {
   const { rt, agents, tool, stop } = await boot(home, team())
   t.after(async () => { await stop(); cleanup(home) })
 
-  await tool('delegate_work', { to: 'Writer', goal: 'do the thing', request_id: 'r-1' }, 'a')
+  await tool('delegate_work', { to: 'Writer', goal: 'do the thing', request_id: 'r-1', deliver_to: 'me' }, 'a')
   // The receipt falls out of what is kept; the name itself stays taken in reqlog:a.
   const rows = rt.coordDb.listInbox('reqlog:a')
   const settled = rows.find(row => row.payload?.op === 'settle')
@@ -378,7 +378,7 @@ test('a name whose receipt is no longer kept is not used again', async (t) => {
     },
     wake: false,
   })
-  const out = await tool('delegate_work', { to: 'Writer', goal: 'do the thing', request_id: 'r-1' }, 'a')
+  const out = await tool('delegate_work', { to: 'Writer', goal: 'do the thing', request_id: 'r-1', deliver_to: 'me' }, 'a')
   assert.match(out, /Nothing was sent again: request_id "r-1" was admitted before/)
   assert.equal(agents.get('b').calls.length, 1)
 })
@@ -390,11 +390,11 @@ test('a request whose receipt cannot be saved is not sent', async (t) => {
 
   const save = rt.save
   rt.save = async () => { throw new Error('the disk is full') }
-  await assert.rejects(tool('delegate_work', { to: 'Writer', goal: 'do the thing', request_id: 'r-1' }, 'a'), /the disk is full/)
+  await assert.rejects(tool('delegate_work', { to: 'Writer', goal: 'do the thing', request_id: 'r-1', deliver_to: 'me' }, 'a'), /the disk is full/)
   assert.equal(agents.get('b')?.calls.length ?? 0, 0)
   // Nothing went out, so the name is free again.
   rt.save = save
-  const out = await tool('delegate_work', { to: 'Writer', goal: 'do the thing', request_id: 'r-1' }, 'a')
+  const out = await tool('delegate_work', { to: 'Writer', goal: 'do the thing', request_id: 'r-1', deliver_to: 'me' }, 'a')
   assert.match(out, /^Delegated work #W\d+ to Writer/)
   assert.equal(agents.get('b').calls.length, 1)
 })
@@ -404,8 +404,8 @@ test('calls without a request id are sent as they were', async (t) => {
   const { rt, agents, emit, tool, stop } = await boot(home, team())
   t.after(async () => { await stop(); cleanup(home) })
 
-  await tool('delegate_work', { to: 'Writer', goal: 'one' }, 'a')
-  await tool('delegate_work', { to: 'Writer', goal: 'two' }, 'a')
+  await tool('delegate_work', { to: 'Writer', goal: 'one', deliver_to: 'me' }, 'a')
+  await tool('delegate_work', { to: 'Writer', goal: 'two', deliver_to: 'me' }, 'a')
   assert.equal(agents.get('b').calls.length, 1)
   assert.equal(rt.coordDb.peekReady({ botId: 'b' }).length, 1)
   const firstMsg = agents.get('b').calls[0][1]
@@ -419,7 +419,7 @@ test('calls without a request id are sent as they were', async (t) => {
 test('the receipt of a request is kept durably in coordination.sqlite', async (t) => {
   const home = tempHome()
   const first = await boot(home, team())
-  const receipt = await first.tool('delegate_work', { to: 'Writer', goal: 'do the thing', request_id: 'r-1' }, 'a')
+  const receipt = await first.tool('delegate_work', { to: 'Writer', goal: 'do the thing', request_id: 'r-1', deliver_to: 'me' }, 'a')
   const rows = first.rt.coordDb.listInbox('reqlog:a')
   const settled = rows.filter(row => row.payload?.op === 'settle')
   assert.equal(settled.length, 1)
@@ -429,7 +429,7 @@ test('the receipt of a request is kept durably in coordination.sqlite', async (t
 
   const second = await boot(home)
   t.after(async () => { await second.stop(); cleanup(home) })
-  assert.equal(await second.tool('delegate_work', { to: 'Writer', goal: 'do the thing', request_id: 'r-1' }, 'a'), receipt)
+  assert.equal(await second.tool('delegate_work', { to: 'Writer', goal: 'do the thing', request_id: 'r-1', deliver_to: 'me' }, 'a'), receipt)
 })
 
 for (const reason of ['stopped', 'lock lost']) {
@@ -437,7 +437,7 @@ for (const reason of ['stopped', 'lock lost']) {
     const home = tempHome()
     const host = await boot(home, team())
     t.after(async () => { await host.stop(); cleanup(home) })
-    const args = { to: 'Writer', goal: 'do the thing', request_id: 'r-1' }
+    const args = { to: 'Writer', goal: 'do the thing', deliver_to: 'me', request_id: 'r-1' }
     let attempt
     let closing
     if (reason === 'stopped') {

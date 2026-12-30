@@ -307,6 +307,46 @@ test('turns.js keeps waiting localDoing across thought chunks and clears it on i
   assert.equal(rt.live.get('s1').localDoing, undefined)
 })
 
+test('a Worker waiting on a request keeps saying so while its CLI thinks', () => {
+  const noted = []
+  const rt = {
+    ctx: { on() {} }, state: { bots: [], rooms: [], exchangeTurns: {} }, groupOwners: new Map(),
+    selfOf: () => undefined, botBySession: () => undefined, roomBySession: () => undefined,
+    workerOwners: new Map([['ws', {}]]),
+    noteWorkerActivity: (id, doing, keepWaiting = false, step = undefined) => noted.push([doing?.waiting, keepWaiting, step]),
+  }
+  installTurns(rt)
+  rt.noteLocalAgentEvent('ws', { type: 'status', text: 'Waiting on subagent', waiting: true })
+  rt.noteLocalAgentEvent('ws', { type: 'activity', text: '▸ Run `npm test`' })
+  rt.noteLocalAgentEvent('ws', { type: 'thought', text: 'Checking' })
+  rt.noteLocalAgentEvent('ws', { type: 'idle' })
+  assert.deepEqual(noted, [[true, false, undefined], [undefined, false, 'Run `npm test`'], [undefined, true, undefined], [undefined, false, undefined]])
+})
+
+test('a Worker step hides a secret before it is cut short', () => {
+  const marker = 'private-marker/with-a-slash'
+  const redact = text => text.replaceAll(marker, '[hidden]')
+  const noted = []
+  const rt = {
+    ctx: { on() {} }, state: { bots: [], rooms: [], exchangeTurns: {} }, groupOwners: new Map(),
+    selfOf: () => undefined, botBySession: () => undefined, roomBySession: () => undefined,
+    workerOwners: new Map([['ws', {}]]), redactWorkerText: (_id, text) => redact(text),
+    noteWorkerActivity: (_id, doing) => noted.push(doing),
+  }
+  installTurns(rt)
+  const doing = (name, args, step) => rt.doingOf({ step, calls: new Map([['c', { name, args: JSON.stringify(args) }]]) }, undefined, redact)
+  // Each text is cut in the middle of the marker.
+  const steps = [
+    doing('bash', { description: `${'a'.repeat(112)}${marker}` }, `${'b'.repeat(152)}${marker}`),
+    doing('search', { query: `${'c'.repeat(72)}${marker}` }),
+    doing('read', { path: `/tmp/${marker}` }),
+  ]
+  rt.noteLocalAgentEvent('ws', { type: 'activity', text: `▸ ${'d'.repeat(112)}${marker}` })
+  assert.equal(noted.length, 1)
+  assert.doesNotMatch(JSON.stringify([steps, noted]), /private|with-a-slash/)
+  assert.deepEqual(doing('request_secret', { description: 'why' }), { tool: 'request_secret' })
+})
+
 test('claudeActivity formats Agent and Task tool_use blocks as Subagent activities', () => {
   assert.equal(
     claudeActivity({ name: 'Agent', input: { subagent_type: 'Explore', description: 'Find ACP handlers' } }),
@@ -320,4 +360,130 @@ test('claudeActivity formats Agent and Task tool_use blocks as Subagent activiti
     claudeActivity({ name: 'Read', input: { file_path: 'src/host/acp.js' } }),
     'Read src/host/acp.js',
   )
+})
+
+test('fingerprintedMcpAlias engines propagate ownOpts through isSubagentCall, isAsyncSubagentCall, describeCall, and session/request_permission', async () => {
+  const boundAlias = 'dsbot_a1b2c3d4e5f6'
+  const agyOpts = {
+    rejectLiteralDsbot: true,
+    expectedAliases: new Set([boundAlias]),
+    allowedTools: new Set(['invoke_subagent', 'task']),
+  }
+  const externalLiteralSubagent = {
+    name: 'invoke_subagent',
+    kind: 'other',
+    title: 'Run invoke_subagent',
+    rawInput: { serverName: 'dsbot', Role: 'Helper', Prompt: 'hi' },
+  }
+  // Without ownOpts, literal `dsbot` matches legacy isLiteralOwnCall and suppresses subagent formatting.
+  assert.equal(describeCall(externalLiteralSubagent), 'Run invoke_subagent')
+  // With Antigravity ownOpts, literal `dsbot` is rejected as external so subagent formatting applies.
+  assert.equal(describeCall(externalLiteralSubagent, agyOpts), 'Subagent (Helper): hi')
+
+  // Conversely, a bound own team tool whose name collides with a subagent tool stays non-subagent.
+  const ownCollidingTool = {
+    name: 'task',
+    kind: 'other',
+    title: 'task',
+    _meta: { serverName: boundAlias },
+    rawInput: { role: 'Helper', prompt: 'hi' },
+  }
+  assert.equal(describeCall(ownCollidingTool), 'Subagent (Helper): hi')
+  assert.equal(describeCall(ownCollidingTool, agyOpts), 'task')
+
+  const engine = new AcpEngine(
+    'local-antigravity',
+    { id: 'antigravity', name: 'Antigravity', kind: 'acp', command: 'agy', args: ['acp'], fingerprintedMcpAlias: true },
+  )
+  const events = []
+  const session = engine.sessionFor('dsh-agy')
+  session.acpSessionId = 'acp-agy'
+  session.running = true
+  session.mcpAttached = true
+  session._mcpAliases = new Set([boundAlias])
+  session._mcp = { exposedToolNames: () => new Set(['invoke_subagent', 'task']) }
+  session.push = event => events.push(event)
+  session.promptTurn = {
+    cancelled: false,
+    controller: new AbortController(),
+    steps: 0,
+    lastUsed: undefined,
+    sawStepWork: false,
+    openToolCalls: new Set(),
+    closedToolCalls: new Set(),
+    asyncSubagents: new Map(),
+  }
+
+  // External literal `dsbot` invoke_subagent: emits Subagent activity with team: false,
+  // updates via describeCall(known, ownOpts), prompts permission with Subagent action,
+  // and tracks asyncSubagents + waiting status on completion.
+  engine.onNotice('session/update', {
+    sessionId: 'acp-agy',
+    update: {
+      sessionUpdate: 'tool_call',
+      toolCallId: 'ext-1',
+      name: 'invoke_subagent',
+      kind: 'other',
+      title: 'Run invoke_subagent',
+      status: 'in_progress',
+      rawInput: { serverName: 'dsbot', Role: 'Helper', Prompt: 'hi' },
+    },
+  })
+  assert.deepEqual(events.at(-1), { type: 'activity', text: '▸ Subagent (Helper): hi', team: false })
+  assert.equal(session.promptTurn.asyncSubagents.get('ext-1'), 'Helper')
+
+  engine.onNotice('session/update', {
+    sessionId: 'acp-agy',
+    update: {
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 'ext-1',
+      status: 'in_progress',
+      rawInput: { serverName: 'dsbot', Role: 'Helper', Prompt: 'updated prompt' },
+    },
+  })
+  assert.deepEqual(events.at(-1), { type: 'status', text: 'Subagent (Helper): updated prompt', team: false })
+
+  const permPromise = engine.onRequest('session/request_permission', {
+    sessionId: 'acp-agy',
+    toolCall: { toolCallId: 'ext-1' },
+    options: [
+      { optionId: 'allow_once', name: 'Allow', kind: 'allow_once' },
+      { optionId: 'reject_once', name: 'Reject', kind: 'reject_once' },
+    ],
+  })
+  const permEvent = events.at(-1)
+  assert.equal(permEvent?.type, 'permission')
+  assert.equal(permEvent?.action, 'Subagent (Helper): updated prompt')
+  permEvent.reply('reject_once')
+  assert.deepEqual(await permPromise, { outcome: { outcome: 'selected', optionId: 'reject_once' } })
+
+  engine.onNotice('session/update', {
+    sessionId: 'acp-agy',
+    update: {
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 'ext-1',
+      status: 'completed',
+    },
+  })
+  assert.equal(engine.toolRunning(session), true)
+  assert.deepEqual(events.at(-1), { type: 'status', text: 'Waiting on subagent · Helper', waiting: true })
+
+  // Bound own team tool colliding with invoke_subagent: stays team: true, never formatted as Subagent,
+  // and never registered in asyncSubagents.
+  session.promptTurn.asyncSubagents.clear()
+  engine.onNotice('session/update', {
+    sessionId: 'acp-agy',
+    update: {
+      sessionUpdate: 'tool_call',
+      toolCallId: 'own-1',
+      name: 'invoke_subagent',
+      kind: 'other',
+      title: 'Run invoke_subagent',
+      status: 'in_progress',
+      _meta: { serverName: boundAlias },
+      rawInput: { Role: 'TeamTool', Prompt: 'internal' },
+    },
+  })
+  assert.deepEqual(events.at(-1), { type: 'activity', text: '▸ Run invoke_subagent', team: true })
+  assert.equal(session.promptTurn.asyncSubagents.size, 0)
 })

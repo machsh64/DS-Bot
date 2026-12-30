@@ -767,7 +767,7 @@ test('P2-1: learning fails closed on corrupt state.json, guards double-approve, 
     config: {
       memoryReview: false,
       agentsMd: false,
-      learningTimes: { minTurnMs: 0, idleMs: 0, intervalMs: 12 * 60 * 60_000, retryMs: 200 },
+      learningTimes: { minTurnMs: 0, idleMs: 0, intervalMs: 12 * 60 * 60_000, retryMs: 200, requireSignal: false },
     },
   })
   t.after(() => rLearn.stop())

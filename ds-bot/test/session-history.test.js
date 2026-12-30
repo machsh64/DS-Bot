@@ -392,7 +392,7 @@ describe('mouseSideButtonDirection, modal blocking, and deduplication', () => {
     const resolve = event => {
       const code = event.code ?? (event.button === 3 ? 'MouseBack' : event.button === 4 ? 'MouseForward' : '')
       if (!code) return { id: null, matchedId: null, bound: false }
-      const backTarget = Object.prototype.hasOwnProperty.call(overrides, 'MouseBack') ? overrides.MouseBack : 'history-back'
+      const backTarget = Object.hasOwn(overrides, 'MouseBack') ? overrides.MouseBack : 'history-back'
       const matchedId = code === 'MouseBack' ? backTarget : null
       if (!matchedId) return { id: null, matchedId: null, bound: false }
       if (recording || modal === 'settings') return { id: null, matchedId, bound: true }

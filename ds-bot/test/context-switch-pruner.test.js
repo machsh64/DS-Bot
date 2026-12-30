@@ -163,6 +163,8 @@ async function bootRealDshBot(t, {
   }
   if (resumeFrom !== undefined) await applyJsonlPersistence(root, { root: resumeFrom.storageRoot })
   await mountAgentLoopTestHarness(root)
+  // Participate in DSH `sessions.flush()` durability checkpoints on the in-memory rig when JSONL persistence is not mounted.
+  if (resumeFrom === undefined) root.on('session/flush', () => {})
   const { agents, tools } = await new Promise(resolve => root.inject(['agents', 'tools'], resolve))
   tools.register(defineTool({
     name: 'inspect_file',
@@ -415,7 +417,7 @@ test('P0-1: takeOverStep sets entry.switched=true on past/job takeovers so phant
     dropImOrigin: () => {},
   }
   installParts(rt)
-  const preStep = ctx.listeners.get('agent/pre-step').at(-1)
+  const preStep = ctx.listeners.get('agent/pre-step').find(fn => /guardTaskInputPreStep/.test(String(fn)))
 
   // 1) Past-owner takeover on step 1 sets entry.switched=true so turns.js ignores phantom turn/end.
   liveOf('s-old').switched = false
@@ -1235,7 +1237,7 @@ test('F7: bare HANDOFF_ACK never swallows REPLY_KIND, schedule, tool-jobs, subag
 
   // 2) Check forward() from pastOwners wakes current part via followup() for all waking kinds,
   // and keeps non-waking / null-source messages non-waking (inject) with a non-user v4 source.kind.
-  const preStep = ctx.listeners.get('agent/pre-step').at(-1)
+  const preStep = ctx.listeners.get('agent/pre-step').find(fn => /guardTaskInputPreStep/.test(String(fn)))
   await preStep({
     agent: { id: 's-old', session: { id: 's-old' } },
     step: 1,
@@ -1982,4 +1984,182 @@ test('real DSH runtime: redriveInbox wakes stranded next-turn user input after k
   await agent.whenIdle()
   assert.equal(agent.inbox.nextTurn.length, 0, 'redriveInbox drains stranded next-turn user message')
   assert.ok(seenUsers.some(list => list.some(text => text.includes('queued behind cancelled turn'))), 'stranded message executed in a fresh turn')
+})
+
+test('real DSH runtime: fresh non-silent user group relay cancels idle compactNow maintenance immediately (#4563)', async (t) => {
+  const warnings = []
+  let checkpointStarted
+  const checkpointActive = new Promise(resolve => { checkpointStarted = resolve })
+  let checkpointSignal
+  let checkpointAborted = false
+  let turnCount = 0
+
+  const { root, rt, agents, calls, archived, runTurn, workspace } = await bootRealDshBot(t, {
+    contextWindow: 64_000,
+    defaultMaxTokens: 2_000,
+    checkRatio: 0.45,
+    withPruner: false,
+    onTurn: async () => {
+      turnCount += 1
+      if (turnCount === 1) return { text: 'Initial long group reply.', usage: { inputTokens: 34_000, outputTokens: 200 } }
+      return { text: '[PASS]', usage: { inputTokens: 20_000, outputTokens: 100 } }
+    },
+    onSteward: async () => ({ text: JSON.stringify({ action: 'compact', reason: 'condense' }) }),
+    onCheckpoint: async (_record, _calls, req) => {
+      checkpointSignal = req?.signal
+      checkpointStarted()
+      return await new Promise((_resolve, reject) => {
+        const abortNow = () => {
+          checkpointAborted = true
+          reject(req?.signal?.reason ?? Object.assign(new Error('aborted'), { name: 'AbortError' }))
+        }
+        if (req?.signal?.aborted) { abortNow(); return }
+        req?.signal?.addEventListener('abort', abortNow, { once: true })
+      })
+    },
+  })
+
+  const origWarn = rt.warn
+  rt.warn = (...args) => { warnings.push(args.map(String).join(' ')); return origWarn?.(...args) }
+
+  const memberSid = 'g-m1-4563'
+  rt.state.rooms.r1 = { id: 'r1', name: 'Ops', members: ['m1'], sessions: { m1: memberSid }, log: [], seq: 0, seen: {} }
+  rt.groupOwners.set(memberSid, { botId: 'm1', roomId: 'r1' })
+  const { agent: memberAgent } = await agents.create({
+    sessionId: memberSid,
+    agentOptions: { provider: 'mock', model: 'm', maxTokens: 2_000, reasoningEffort: 'high', temperature: 0.3 },
+    meta: { cwd: workspace },
+  })
+
+  await runTurn('Seed long group history.', memberAgent)
+  await checkpointActive
+
+  assert.equal(memberAgent.status, 'idle', 'member stays idle during runMaintenance idle compaction')
+  assert.equal(rt.isCompactingPart(memberSid), true, 'idle compaction is active on group member session')
+  assert.equal(checkpointSignal?.aborted, false)
+
+  const turnDone = new Promise((resolve) => {
+    const off = root.on('agent/status', ({ agent: a, status }) => {
+      if (a.id === memberSid && status === 'idle') { off(); resolve() }
+    })
+  })
+  await rt.deliver({
+    toId: 'm1',
+    sessionId: memberSid,
+    role: 'room',
+    roomId: 'r1',
+    exchangeId: 'ex-user-group-1',
+    userOriginated: true,
+    note: 'new message from the user',
+    text: 'Please check this right now.',
+  })
+  await turnDone
+
+  assert.equal(checkpointSignal?.aborted, true, 'fresh user group relay must abort idle compaction immediately')
+  assert.equal(checkpointAborted, true)
+  assert.equal(turnCount, 2, 'member must execute the fresh user group message right away')
+  assert.equal(memberAgent.inbox.nextTurn.length, 0, 'group relay must not remain queued in next-turn')
+  assert.equal(rt.state.rooms.r1.sessions.m1, memberSid, 'cancelled idle compaction must not trigger a part switch')
+  assert.equal(archived.includes(memberSid), false)
+  assert.equal(warnings.some(w => w.includes('condensing')), false, 'cancelled idle compaction must not log failure warnings')
+  assert.equal(calls.filter(c => c.kind === 'note').length, 0)
+})
+
+test('real DSH runtime: silent, replay, handoff, recovery, Bot-originated, or mismatched-room relays do not cancel idle compactNow (#4563)', async (t) => {
+  let checkpointStarted
+  const checkpointActive = new Promise(resolve => { checkpointStarted = resolve })
+  let releaseCheckpoint
+  const checkpointGate = new Promise(resolve => { releaseCheckpoint = resolve })
+  let checkpointSignal
+  let checkpointAborted = false
+  let checkpointCompleted = false
+
+  const { rt, agents, runTurn, workspace } = await bootRealDshBot(t, {
+    contextWindow: 64_000,
+    defaultMaxTokens: 2_000,
+    checkRatio: 0.45,
+    withPruner: false,
+    onTurn: async () => ({ text: 'Initial long group reply.', usage: { inputTokens: 34_000, outputTokens: 200 } }),
+    onSteward: async () => ({ text: JSON.stringify({ action: 'compact', reason: 'condense' }) }),
+    onCheckpoint: async (_record, _calls, req) => {
+      checkpointSignal = req?.signal
+      checkpointStarted()
+      return await new Promise((resolve, reject) => {
+        const abortNow = () => {
+          checkpointAborted = true
+          reject(req?.signal?.reason ?? Object.assign(new Error('aborted'), { name: 'AbortError' }))
+        }
+        if (req?.signal?.aborted) { abortNow(); return }
+        req?.signal?.addEventListener('abort', abortNow, { once: true })
+        checkpointGate.then(() => {
+          req?.signal?.removeEventListener('abort', abortNow)
+          checkpointCompleted = true
+          resolve({ text: '- Done: earlier turns summarized cleanly\n- Remaining: none' })
+        })
+      })
+    },
+  })
+
+  const memberSid = 'g-m1-4563-neg'
+  rt.state.rooms.r1 = { id: 'r1', name: 'Ops', members: ['m1'], sessions: { m1: memberSid }, log: [], seq: 0, seen: {} }
+  rt.groupOwners.set(memberSid, { botId: 'm1', roomId: 'r1' })
+  const { agent: memberAgent } = await agents.create({
+    sessionId: memberSid,
+    agentOptions: { provider: 'mock', model: 'm', maxTokens: 2_000, reasoningEffort: 'high', temperature: 0.3 },
+    meta: { cwd: workspace },
+  })
+
+  await runTurn('Seed long group history.', memberAgent)
+  await checkpointActive
+  assert.equal(rt.isCompactingPart(memberSid), true)
+
+  const baseRoomSource = {
+    kind: SOURCE_KIND,
+    form: 'relay',
+    role: 'room',
+    roomId: 'r1',
+    exchangeId: 'ex-neg',
+    userOriginated: true,
+  }
+  const nonCancellingCases = [
+    ['silent notice', { ...baseRoomSource, exchangeId: 'ex-silent', silent: true }, 'silent note'],
+    ['bot-originated relay', { ...baseRoomSource, exchangeId: 'ex-bot', userOriginated: false }, 'peer msg'],
+    ['handoff relay', { ...baseRoomSource, exchangeId: 'ex-handoff', handoff: true }, 'handoff'],
+    ['resume relay', { ...baseRoomSource, exchangeId: 'ex-resume', resume: true }, 'resume'],
+    ['resumed recovery', { ...baseRoomSource, exchangeId: 'ex-resumed', resumed: true }, 'resumed'],
+    ['resumedUpstream recovery', { ...baseRoomSource, exchangeId: 'ex-resumed-up', resumedUpstream: true }, 'resumed up'],
+    ['deferred relay', { ...baseRoomSource, exchangeId: 'ex-deferred', deferred: true }, 'deferred'],
+    ['retried relay', { ...baseRoomSource, exchangeId: 'ex-retried', retried: true }, 'retried'],
+    ['abandoned relay', { ...baseRoomSource, exchangeId: 'ex-abandoned', abandoned: true }, 'abandoned'],
+    ['replayed relay', { ...baseRoomSource, exchangeId: 'ex-replayed', replayed: true }, 'replayed'],
+    ['PAUSE_NOTE recovery', { ...baseRoomSource, exchangeId: 'ex-pause' }, 'DS Bot paused your turn for a context check. Go on with it now from where you stopped.'],
+    ['wrong roomId', { ...baseRoomSource, roomId: 'r-other', exchangeId: 'ex-wrong-room' }, 'wrong room'],
+    ['missing exchangeId', { ...baseRoomSource, exchangeId: '' }, 'missing exchange'],
+    ['non-relay form', { ...baseRoomSource, form: 'notice', exchangeId: 'ex-non-relay' }, 'non relay'],
+  ]
+  for (const [label, source, body] of nonCancellingCases) {
+    const msg = createUserMessage({ content: [{ type: 'text', text: body }], source })
+    memberAgent.send(msg, 'next-step', false)
+    assert.equal(checkpointSignal?.aborted, false, `${label} must not abort idle compaction`)
+    assert.equal(checkpointAborted, false, `${label} must not trigger abort handler`)
+    memberAgent.inbox.remove(msg.id)
+  }
+  // Real rt.deliver silent room notice (wake: false) must also keep idle compaction running.
+  await rt.deliver({
+    toId: 'm1',
+    sessionId: memberSid,
+    role: 'room',
+    roomId: 'r1',
+    exchangeId: 'ex-deliver-silent',
+    userOriginated: true,
+    wake: false,
+    note: 'silent context',
+    text: 'Do not wake.',
+  })
+  assert.equal(checkpointSignal?.aborted, false, 'wake:false room notice must not abort idle compaction')
+
+  releaseCheckpoint()
+  assert.equal(await waitFor(() => checkpointCompleted && !rt.isCompactingPart(memberSid), 5_000), true)
+  await memberAgent.whenIdle()
+  assert.equal(checkpointAborted, false)
 })

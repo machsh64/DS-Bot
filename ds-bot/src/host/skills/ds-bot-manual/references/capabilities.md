@@ -18,7 +18,7 @@ Connected remote servers can have **Read-only** enabled. It exposes only tools m
 
 ## Secrets
 
-Use **Settings → Secrets** to manage credentials. `list_secrets` lists metadata, not secret values. `request_secret` opens a secure card so the user supplies a key without putting it in chat. Use its injected environment variable without printing it. In Bash the form is $DSH_SECRET_<NAME>; in PowerShell it is $env:DSH_SECRET_<NAME>. Scope controls which Bots receive it.
+Use **Settings → Secrets** to manage credentials. `list_secrets` lists metadata, not secret values. `request_secret` opens a secure card so the user supplies a key without putting it in chat; pass `rotate: true` (with `delivery: "vault"`) when an existing saved key has expired and needs to be updated. Use its injected environment variable without printing it. In Bash the form is $DSH_SECRET_<NAME>; in PowerShell it is $env:DSH_SECRET_<NAME>. Scope controls which Bots receive it.
 
 Optional at-rest encryption protects copied disks and backups, not a compromised running process. The user must keep the passphrase separately. Losing it means the encrypted keys cannot be recovered. A locked store rejects writes; unlock it in **Secrets**, not by replacing the file.
 

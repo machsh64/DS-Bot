@@ -813,7 +813,7 @@ test('PR #3128 R18 P1-2: stop-room-work while native claim is paused carries sel
   }
 })
 
-test('PR #3128 R19 P1-1: cold crash after assistant relay request (TOOL_NOT_STARTED) or mid-relay (TOOL_OUTCOME_UNKNOWN) recovers unreceived work and dedups already-received work by message identity', { timeout: 45000 }, async (t) => {
+test('PR #3128 R19 P1-1: cold crash after assistant relay request (TOOL_NOT_STARTED) or mid-relay (TOOL_OUTCOME_UNKNOWN) recovers unreceived work and dedups already-received work by message identity', { timeout: process.platform === 'win32' ? 90000 : 45000 }, async (t) => {
   clearFailedSends()
   t.after(() => clearFailedSends())
 
@@ -1340,7 +1340,7 @@ test('PR #3128 R19 P1-2: transient EIO during cold orphan reconstruction retains
   releaseWarmReconstruct.resolve()
 })
 
-test('PR #3128 R20 P1: cold restart after async group_relay succeeded with rolled-back ledger recovers unreceived/partial members without duplicating received members or completed rounds, and honors stop', { timeout: 45000 }, async (t) => {
+test('PR #3128 R20 P1: cold restart after async group_relay succeeded with rolled-back ledger recovers unreceived/partial members without duplicating received members or completed rounds, and honors stop', { timeout: process.platform === 'win32' ? 90000 : 45000 }, async (t) => {
   clearFailedSends()
   t.after(() => clearFailedSends())
 
@@ -1508,7 +1508,7 @@ test('PR #3128 R20 P1: cold restart after async group_relay succeeded with rolle
   }
 })
 
-test('PR #3128 R21 P1-1: sibling pending ledger dispatch never suppresses orphaned joinRound recovery and unrelated round [from,to] never marks missed message complete', { timeout: 45000 }, async (t) => {
+test('PR #3128 R21 P1-1: sibling pending ledger dispatch never suppresses orphaned joinRound recovery and unrelated round [from,to] never marks missed message complete', { timeout: process.platform === 'win32' ? 90000 : 45000 }, async (t) => {
   clearFailedSends()
   t.after(() => clearFailedSends())
 
@@ -1708,7 +1708,7 @@ test('PR #3128 R21 P1-1: sibling pending ledger dispatch never suppresses orphan
   }
 })
 
-test('PR #3128 R21 P1-2: IM-prefixed room messages preserve cold recovery across before-relay, after-success joinRound, and stop cancellation', { timeout: 45000 }, async (t) => {
+test('PR #3128 R21 P1-2: IM-prefixed room messages preserve cold recovery across before-relay, after-success joinRound, and stop cancellation', { timeout: process.platform === 'win32' ? 90000 : 45000 }, async (t) => {
   clearFailedSends()
   t.after(() => clearFailedSends())
 

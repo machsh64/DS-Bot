@@ -73,6 +73,10 @@ function fixture(t, {
   onConstruct,
   noHello,
 } = {}) {
+  // The connector's timers are unref'd and nothing here opens a real socket, so without this
+  // Node 22 ends the run while a send still waits for its rate-limit window.
+  const alive = setInterval(() => {}, 1000)
+  t.after(() => clearInterval(alive))
   const sockets = []
   const attempts = []
   const restLog = []
@@ -193,7 +197,7 @@ const connectReady = async (t, fix, { handlers = {}, readyData } = {}) => {
 
 const guildMessage = (id, channel = 'g1') => ({
   op: 0, t: 'MESSAGE_CREATE', s: Number(id) + 10,
-  d: { id, channel_id: channel, guild_id: 'w1', content: `text ${id}`, author: { id: 'u1', username: 'Fei' }, mentions: [] },
+  d: { id, channel_id: channel, guild_id: 'w1', content: `<@81> text ${id}`, author: { id: 'u1', username: 'Fei' }, mentions: [{ id: '81' }] },
 })
 
 const directMessage = id => ({
@@ -436,9 +440,9 @@ test('a late non-resumable close from a long-dead socket never wipes a session t
   assert.equal(replacement.url, 'wss://gw.fixture/?v=10&encoding=json', 'the resuming socket never reached RESUMED, so the fallback itself forgets the unproven resume address')
   assert.ok(await until(() => replacement.sent.some(packet => packet.op === 6)), 'the fallback still tries the same session on the main gateway')
   // The gateway answers the resume with a definitive invalid session instead:
-  // the connection re-identifies and earns a brand-new session.
+  // the connection waits 1-5s before re-identifying and earns a brand-new session.
   replacement.receive({ op: 9, d: false })
-  const identifying = await until(() => fix.sockets[3], 200)
+  const identifying = await until(() => fix.sockets[3], 300)
   assert.ok(identifying, 'the invalid session re-identifies')
   assert.ok(await until(() => identifying.sent.some(packet => packet.op === 2)), 'the re-identify goes out')
   identifying.receive({
@@ -495,20 +499,21 @@ test('a heartbeat that stays unacknowledged closes the socket, and stop() freeze
   assert.equal(recovered.closeCalls.length, closesOnLive, 'no stale timer closes the socket after stop()')
 })
 
-test('inbound messages are delivered in socket order even when a channel lookup is slow', async (t) => {
+test('inbound messages preserve socket order per channel without cross-channel head-of-line blocking', async (t) => {
   const lookup = hanging()
   const fix = fixture(t, { routes: { 'GET /api/v10/channels/g1': lookup.fn } })
   const { socket, messages, deliveries } = await connectReady(t, fix)
-  socket.receive(guildMessage(1))
-  socket.receive(directMessage(2))
-  // Message 2 needs nothing but microtasks: without the inbound queue it would
-  // reach the core while message 1 is still waiting on its channel's name.
-  await sleep(120)
-  assert.equal(messages.length, 0, 'the fast message waits behind the slow one')
+  socket.receive(guildMessage(1, 'g1'))
+  socket.receive(guildMessage(2, 'g1'))
+  socket.receive(directMessage(3))
+  // A DM on channel dm1 does not wait behind g1's slow lookup, while message 2
+  // on the SAME channel g1 waits strictly behind message 1.
+  await until(() => messages.some(m => m.messageId === '3'))
+  assert.equal(messages.length, 1, 'dm1 arrives immediately while g1 messages wait on g1 lookup')
   lookup.release({ id: 'g1', name: 'general' })
-  await until(() => messages.length === 2)
-  assert.deepEqual(deliveries, [['message', '1'], ['message', '2']], 'delivery follows socket order')
-  assert.equal(messages[0].chat.title, 'general')
+  await until(() => messages.length === 3)
+  assert.deepEqual(deliveries, [['message', '3'], ['message', '1'], ['message', '2']], 'per-channel order is preserved without cross-channel blocking')
+  assert.equal(messages[1].chat.title, 'general')
 })
 
 test('a message whose handler rejects does not stall the messages behind it', async (t) => {
@@ -523,22 +528,22 @@ test('a message whose handler rejects does not stall the messages behind it', as
       },
     },
   })
-  socket.receive(guildMessage(1))
-  socket.receive(directMessage(2))
+  socket.receive(guildMessage(1, 'g1'))
+  socket.receive(guildMessage(2, 'g1'))
   lookup.release({ id: 'g1', name: 'general' })
   await until(() => messages.length === 1)
-  assert.equal(messages[0].messageId, '2', 'the next message is delivered even though the first one failed')
+  assert.equal(messages[0].messageId, '2', 'the next message in the same channel is delivered even though the first one failed')
   assert.ok(fix.warnings.some(line => line.includes('core is having a bad day')), 'the failure is logged, not swallowed')
 })
 
-test('an interaction is ACKed inside its three seconds while the action itself keeps socket order', async (t) => {
+test('an interaction is ACKed inside its three seconds while the action itself keeps socket order within its channel', async (t) => {
   const lookup = hanging()
   const fix = fixture(t, { routes: { 'GET /api/v10/channels/g1': lookup.fn } })
   const { socket, messages, actions, deliveries } = await connectReady(t, fix)
-  socket.receive(guildMessage(1))
+  socket.receive(guildMessage(1, 'g1'))
   socket.receive({
     op: 0, t: 'INTERACTION_CREATE', s: 20,
-    d: { type: 3, id: 'i1', token: 'tk', channel_id: 'dm1', user: { id: 'u1', username: 'Fei' }, data: { custom_id: 'q:q1:0' }, message: { id: '77' } },
+    d: { type: 3, id: 'i1', token: 'tk', channel_id: 'g1', guild_id: 'w1', user: { id: 'u1', username: 'Fei' }, data: { custom_id: 'q:q1:0' }, message: { id: '77' } },
   })
   // The ACK must not queue behind message 1's slow lookup: Discord answers an
   // interaction within three seconds, and the message may take far longer.
@@ -546,20 +551,21 @@ test('an interaction is ACKed inside its three seconds while the action itself k
   assert.ok(ack, 'the deferred-update ACK goes out immediately')
   assert.equal(ack.body?.type, 6)
   assert.equal(messages.length, 0, 'the slow message is still pending when the ACK leaves')
-  assert.equal(actions.length, 0, 'the action itself waits its turn behind the message')
+  assert.equal(actions.length, 0, 'the action itself waits its turn behind the message in the same channel')
   lookup.release({ id: 'g1', name: 'general' })
   await until(() => actions.length === 1)
   assert.deepEqual(deliveries, [['message', '1'], ['action', 'q:q1:0']], 'the action keeps socket order behind the message')
+  assert.equal(actions[0].id, 'i1', 'interaction id is propagated for host-side dedupe')
 })
 
 test('stop() during a pending lookup suppresses delivery and aborts the background read', async (t) => {
   const lookup = hanging()
   const fix = fixture(t, { routes: { 'GET /api/v10/channels/g1': lookup.fn } })
   const { handle, socket, messages, actions } = await connectReady(t, fix)
-  socket.receive(guildMessage(1))
+  socket.receive(guildMessage(1, 'g1'))
   socket.receive({
     op: 0, t: 'INTERACTION_CREATE', s: 20,
-    d: { type: 3, id: 'i1', token: 'tk', channel_id: 'dm1', user: { id: 'u1', username: 'Fei' }, data: { custom_id: 'q:q1:0' }, message: { id: '77' } },
+    d: { type: 3, id: 'i1', token: 'tk', channel_id: 'g1', guild_id: 'w1', user: { id: 'u1', username: 'Fei' }, data: { custom_id: 'q:q1:0' }, message: { id: '77' } },
   })
   await until(() => fix.restLog.some(call => call.path === '/api/v10/interactions/i1/tk/callback'))
   handle.stop()
@@ -582,7 +588,7 @@ test('stop() aborts a pending /gateway/bot read and no socket is ever opened', a
   assert.equal(fix.attempts.length, 0, 'no socket is opened after stop()')
 })
 
-test('send and edit time out as unknown so the core never double-posts a maybe-delivered reply', async (t) => {
+test('send times out as unknown while idempotent edit PATCH stays plainly retryable', async (t) => {
   const posts = hanging()
   const patches = hanging()
   const fix = fixture(t, {
@@ -600,9 +606,9 @@ test('send and edit time out as unknown so the core never double-posts a maybe-d
   assert.equal(posts.state.aborted, true, 'the stalled POST is aborted by the deadline')
   await assert.rejects(
     () => handle.edit({ key: 'ch1', kind: 'group' }, '55', { text: 'edited', buttons: [] }),
-    error => error.unknown === true && error.permanent !== true,
+    error => error.unknown !== true && error.permanent !== true && (error.name === 'TimeoutError' || error.name === 'AbortError'),
   )
-  assert.equal(patches.state.aborted, true, 'the stalled PATCH is aborted by the deadline')
+  assert.equal(patches.state.aborted, true, 'the stalled idempotent PATCH is aborted and stays retryable')
 })
 
 test('a plain REST failure keeps its verdict instead of being read as a timeout', async (t) => {
@@ -1430,4 +1436,184 @@ test('no_proxy bypass leaves the gateway direct, which fails fast on the unresol
   assert.equal(server.connections.length, 0, 'and never reached the gateway either')
   assert.equal(statuses.some(s => s.state === 'ready'), false)
   assert.equal(statuses.some(s => s.state === 'connecting'), true, 'the adapter keeps retrying direct, as configured')
+})
+
+test('Discord multi-chunk send resumes without duplicating earlier chunks and exposes delivered parts on error', async (t) => {
+  let posts = 0
+  const fix = fixture(t, {
+    routes: {
+      'POST /api/v10/channels/ch1/messages': () => {
+        posts += 1
+        if (posts === 2) return jsonResponse({ message: 'Internal Server Error' }, 500)
+        return jsonResponse({ id: `m-${posts}` })
+      },
+    },
+  })
+  const { handle } = await connectReady(t, fix)
+  const msg = { text: 'a'.repeat(2500) } // 2 chunks (2000 + 500)
+  let firstErr
+  try {
+    await handle.send({ key: 'ch1', kind: 'group' }, msg)
+  } catch (error) {
+    firstErr = error
+  }
+  assert.ok(firstErr)
+  assert.equal(firstErr.status, 500)
+  assert.equal(firstErr.parts?.length, 1, 'delivered chunk 1 is exposed on error.parts')
+  assert.deepEqual(firstErr.parts[0].ids, ['m-1'])
+
+  const retried = await handle.send({ key: 'ch1', kind: 'group' }, msg)
+  assert.equal(posts, 3, 'retry posts only chunk 2, never duplicating chunk 1')
+  assert.equal(retried.messageId, 'm-3')
+  assert.equal(retried.parts.length, 2)
+})
+
+test('Discord REST pacing gate honors X-RateLimit-Remaining/Reset-After per route and X-RateLimit-Global across channels', async (t) => {
+  const times = []
+  let ch1Count = 0
+  let globalHit = false
+  const fix = fixture(t, {
+    routes: {
+      'POST /api/v10/channels/ch1/messages': () => {
+        ch1Count += 1
+        times.push(['ch1', Date.now()])
+        if (ch1Count === 1) {
+          return jsonResponse({ id: 'p1' }, 200, {
+            'x-ratelimit-remaining': '0',
+            'x-ratelimit-reset-after': '0.15',
+          })
+        }
+        return jsonResponse({ id: `p${ch1Count}` })
+      },
+      'POST /api/v10/channels/ch2/messages': () => {
+        times.push(['ch2', Date.now()])
+        if (!globalHit) {
+          globalHit = true
+          return jsonResponse({ message: 'global rate limit', global: true, retry_after: 0.15 }, 429, {
+            'x-ratelimit-global': 'true',
+          })
+        }
+        return jsonResponse({ id: 'g1' })
+      },
+      'POST /api/v10/channels/ch3/messages': () => {
+        times.push(['ch3', Date.now()])
+        return jsonResponse({ id: 'c3' })
+      },
+    },
+  })
+  const { handle } = await connectReady(t, fix)
+
+  // Multi-chunk send on ch1 paces chunk 2 after chunk 1 reports remaining=0 & reset-after=0.15s.
+  await handle.send({ key: 'ch1', kind: 'group' }, { text: 'x'.repeat(2500) })
+  const ch1Times = times.filter(([ch]) => ch === 'ch1').map(([, ts]) => ts)
+  assert.equal(ch1Times.length, 2)
+  assert.ok(ch1Times[1] - ch1Times[0] >= 120, `chunk 2 waited for per-route reset window (${ch1Times[1] - ch1Times[0]}ms)`)
+
+  // Global 429 on ch2 paces an unrelated channel ch3.
+  const err = await handle.send({ key: 'ch2', kind: 'group' }, { text: 'trigger global' }).then(() => null, e => e)
+  assert.equal(err?.status, 429)
+  const beforeCh3 = Date.now()
+  await handle.send({ key: 'ch3', kind: 'group' }, { text: 'after global' })
+  const ch3Elapsed = Date.now() - beforeCh3
+  assert.ok(ch3Elapsed >= 120, `global reset window paced concurrent channel ch3 (${ch3Elapsed}ms)`)
+})
+
+test('Discord Gateway Op 9 non-resumable waits 1-5s before re-identifying while resumable Op 9 reconnects promptly, and interaction ACK errors are logged', async (t) => {
+  const fix = fixture(t, {
+    routes: {
+      'POST /api/v10/interactions/i-bad/tk/callback': { json: { message: 'Unknown interaction' }, status: 404 },
+    },
+  })
+  const { socket, actions } = await connectReady(t, fix)
+
+  // Failed interaction ACK logs a warning while still delivering the action with id.
+  socket.receive({
+    op: 0, t: 'INTERACTION_CREATE', s: 2,
+    d: { type: 3, id: 'i-bad', token: 'tk', channel_id: 'dm1', user: { id: 'u1', username: 'Fei' }, data: { custom_id: 'btn' }, message: { id: '9' } },
+  })
+  await until(() => actions.length === 1)
+  assert.equal(actions[0].id, 'i-bad')
+  await until(() => fix.warnings.some(w => /interaction ACK failed/i.test(w)))
+
+  // Resumable Op 9 (d: true) reconnects promptly (~250ms backoff) and resumes.
+  const tResumable = Date.now()
+  socket.receive({ op: 9, d: true })
+  const s1 = await until(() => fix.sockets[1], 100)
+  assert.ok(s1)
+  assert.ok(Date.now() - tResumable < 900, 'resumable Op 9 reconnects without the 1-5s penalty')
+  assert.ok(await until(() => s1.sent.some(p => p.op === 6)))
+  s1.receive({ op: 0, t: 'RESUMED', s: 9, d: {} })
+
+  // Non-resumable Op 9 (d: false) waits at least 1s before re-identifying.
+  const tNonResumable = Date.now()
+  s1.receive({ op: 9, d: false })
+  const s2 = await until(() => fix.sockets[2], 300)
+  assert.ok(s2)
+  const delayMs = Date.now() - tNonResumable
+  assert.ok(delayMs >= 950 && delayMs <= 6000, `non-resumable Op 9 waited 1-5s before re-identifying (got ${delayMs}ms)`)
+  assert.ok(await until(() => s2.sent.some(p => p.op === 2)), 're-identifies fresh after non-resumable Op 9')
+})
+
+test('Discord sendFile/sendImage stalled HTTP 200 body marks unknown while stalled non-2xx preserves status and Retry-After', async (t) => {
+  const { createServer } = await import('node:http')
+  const stalled = new Set()
+  let mode = '200'
+  const server = createServer((req, res) => {
+    req.resume()
+    req.on('end', () => {
+      if (req.url === '/api/v10/gateway/bot') {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ url: 'wss://gw.fixture' }))
+        return
+      }
+      stalled.add(res.socket)
+      if (mode === '200') {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.write('{"id":')
+        res.flushHeaders()
+      } else if (mode === '429') {
+        res.writeHead(429, { 'content-type': 'application/json', 'retry-after': '2.5' })
+        res.write('{"message":')
+        res.flushHeaders()
+      } else {
+        res.writeHead(403, { 'content-type': 'application/json' })
+        res.write('{"message":')
+        res.flushHeaders()
+      }
+    })
+  })
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  const api = `http://127.0.0.1:${server.address().port}/api/v10`
+  const handle = discord.connect(
+    { token: 'tok' },
+    {
+      fetch: globalThis.fetch,
+      WebSocket: class extends EventTarget { close() {} send() {} },
+      config: { api, gateway: 'wss://gw.fixture', fetchTimeoutMs: 120 },
+      log: { warn() {} },
+    },
+    { onMessage: () => {}, onAction: () => {}, onStatus: () => {} },
+  )
+  t.after(() => {
+    handle.stop()
+    for (const s of stalled) { try { s.destroy() } catch { /* down */ } }
+    server.closeAllConnections?.()
+    server.close()
+  })
+
+  mode = '200'
+  await assert.rejects(
+    () => handle.sendFile({ key: 'ch1', kind: 'group' }, { name: 'a.txt', data: Buffer.from('hi') }),
+    err => err?.unknown === true && err?.permanent !== true,
+  )
+  mode = '429'
+  await assert.rejects(
+    () => handle.sendFile({ key: 'ch1', kind: 'group' }, { name: 'a.txt', data: Buffer.from('hi') }),
+    err => err?.status === 429 && err?.retryAfter === 2.5 && err?.permanent === false && err?.unknown !== true,
+  )
+  mode = '403'
+  await assert.rejects(
+    () => handle.sendFile({ key: 'ch1', kind: 'group' }, { name: 'a.txt', data: Buffer.from('hi') }),
+    err => err?.status === 403 && err?.permanent === true && err?.unknown !== true,
+  )
 })

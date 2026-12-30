@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { AppState, Linking, PermissionsAndroid, Platform, Pressable, ScrollView, StyleSheet, Switch, Text, View } from 'react-native'
+import { AppState, Linking, PermissionsAndroid, Platform, StyleSheet, Text, View } from 'react-native'
 import { readPrefs, writePrefs } from '../store.ts'
 import { useTeam } from '../team/context.tsx'
 import { describeLiveActivityStatus, type LiveActivityStatus } from '../team/live-activity.ts'
@@ -36,13 +36,9 @@ import {
 } from '../team/notifications-native'
 import { t } from '../ui/i18n.ts'
 import { type as typeScale, useTheme } from '../ui/tokens.ts'
-import {
-  SettingsBack as Back,
-  SettingsChoice as Choice,
-  SettingsRow as Row,
-  SettingsScreen as Screen,
-  SettingsSection as Section,
-} from './settings-primitives.tsx'
+import { OptionSheet } from '../ui/bottom-sheet.tsx'
+import { ChoiceRow, Page, PageScroll, Row, Section, SwitchRow } from '../ui/form.tsx'
+import { TopBar } from '../ui/top-bar.tsx'
 
 export function NotificationsSettings({ navigation }: any) {
   const { p } = useTheme()
@@ -226,9 +222,9 @@ export function NotificationsSettings({ navigation }: any) {
           : t('Off')
 
   return (
-    <Screen>
-      <Back title={t('Notifications')} onBack={() => navigation.goBack()} />
-      <ScrollView contentContainerStyle={{ paddingBottom: 40 }}>
+    <Page>
+      <TopBar title={t('Notifications')} onBack={() => navigation.goBack()} />
+      <PageScroll>
         {isAndroid || isIos ? (
           <Section label={t('System permission')}>
             <Row
@@ -249,17 +245,11 @@ export function NotificationsSettings({ navigation }: any) {
 
         {isAndroid || isIos ? (
           <Section label={isIos ? t('Dynamic Island & Live Activities') : t('Live Updates & Island')}>
-            <Row
+            <SwitchRow
               label={isIos ? t('Live Activities') : t('Live Updates & Island')}
-              end={
-                <Switch
-                  value={prefs.enabled && prefs.liveActivity}
-                  onValueChange={on => void updatePref(on ? { notifyLiveActivity: 'on', notifyEnabled: 'on' } : { notifyLiveActivity: 'off' }, on)}
-                  trackColor={{ false: p.line2, true: p.accent }}
-                  thumbColor={p.knob}
-                />
-              }
-            />
+              on={prefs.enabled && prefs.liveActivity}
+              onChange={on => void updatePref(on ? { notifyLiveActivity: 'on', notifyEnabled: 'on' } : { notifyLiveActivity: 'off' }, on)}
+              />
             <Row
               label={t('Status')}
               value={liveDesc.badge}
@@ -291,36 +281,42 @@ export function NotificationsSettings({ navigation }: any) {
         <Section label={t('Alerts')}>
           {isAndroid || isIos ? (
             <>
-              <Row
+              <SwitchRow
                 label={t('Notifications')}
-                end={<Switch value={prefs.enabled} onValueChange={on => void updatePref({ notifyEnabled: on ? 'on' : 'off' }, true)} trackColor={{ false: p.line2, true: p.accent }} thumbColor={p.knob} />}
-              />
+                on={prefs.enabled}
+                onChange={on => void updatePref({ notifyEnabled: on ? 'on' : 'off' }, true)}
+                />
               {prefs.enabled ? (
                 <>
-                  <Row
+                  <SwitchRow
                     label={t('Needs you')}
-                    end={<Switch value={prefs.needsYou} onValueChange={on => void updatePref({ notifyNeedsYou: on ? 'on' : 'off' })} trackColor={{ false: p.line2, true: p.accent }} thumbColor={p.knob} />}
-                  />
-                  <Row
+                    on={prefs.needsYou}
+                    onChange={on => void updatePref({ notifyNeedsYou: on ? 'on' : 'off' })}
+                    />
+                  <SwitchRow
                     label={t('Replies & completions')}
-                    end={<Switch value={prefs.replies} onValueChange={on => void updatePref({ notifyReplies: on ? 'on' : 'off' })} trackColor={{ false: p.line2, true: p.accent }} thumbColor={p.knob} />}
-                  />
-                  <Row
+                    on={prefs.replies}
+                    onChange={on => void updatePref({ notifyReplies: on ? 'on' : 'off' })}
+                    />
+                  <SwitchRow
                     label={t('Group messages')}
-                    end={<Switch value={prefs.groups} onValueChange={on => void updatePref({ notifyGroups: on ? 'on' : 'off' })} trackColor={{ false: p.line2, true: p.accent }} thumbColor={p.knob} />}
-                  />
-                  <Row
+                    on={prefs.groups}
+                    onChange={on => void updatePref({ notifyGroups: on ? 'on' : 'off' })}
+                    />
+                  <SwitchRow
                     label={t('Show message preview')}
-                    end={<Switch value={prefs.preview} onValueChange={on => void updatePref({ notifyPreview: on ? 'on' : 'off' })} trackColor={{ false: p.line2, true: p.accent }} thumbColor={p.knob} />}
-                  />
+                    on={prefs.preview}
+                    onChange={on => void updatePref({ notifyPreview: on ? 'on' : 'off' })}
+                    />
                 </>
               ) : null}
             </>
           ) : null}
-          <Row
+          <SwitchRow
             label={t('In-app banners')}
-            end={<Switch value={prefs.banners} onValueChange={on => void updatePref({ banners: on ? 'on' : 'off' })} trackColor={{ false: p.line2, true: p.accent }} thumbColor={p.knob} />}
-          />
+            on={prefs.banners}
+            onChange={on => void updatePref({ banners: on ? 'on' : 'off' })}
+            />
           {isIos && prefs.enabled ? (
             <Row
               label={t('Send test notification')}
@@ -333,7 +329,7 @@ export function NotificationsSettings({ navigation }: any) {
 
         {isAndroid && prefs.enabled ? (
           <Section label={t('Background delivery')}>
-            <Choice<BackgroundDeliveryMode>
+            <ChoiceRow<BackgroundDeliveryMode>
               label={t('Background mode')}
               value={prefs.bgMode}
               onPick={pickBgMode}
@@ -353,32 +349,8 @@ export function NotificationsSettings({ navigation }: any) {
               label={t('Offline push (UnifiedPush)')}
               value={upStatusText}
               valueColor={upSynced ? p.green : (bgStatus?.unifiedPushError || hostSyncState === 'failed') ? p.danger : p.ink2}
-              onPress={distributors.length > 0 || bgStatus?.unifiedPushDistributor ? () => setPickingDistributor(open => !open) : undefined}
+              onPress={distributors.length > 0 || bgStatus?.unifiedPushDistributor ? () => setPickingDistributor(true) : undefined}
             />
-            {pickingDistributor ? (
-              <View style={styles.distBox}>
-                {distributors.map(dist => (
-                  <Pressable
-                    key={dist.packageName}
-                    accessibilityRole="button"
-                    onPress={() => void pickDistributor(dist.packageName)}
-                    style={({ pressed }) => [styles.distRow, pressed && { backgroundColor: p.hover }]}>
-                    <Text style={[typeScale.settingsRow, { color: p.ink, flex: 1 }]}>{dist.label}</Text>
-                    {bgStatus?.unifiedPushDistributor === dist.packageName ? (
-                      <Text style={[typeScale.small, { color: p.accent, fontWeight: '600' }]}>{t('Selected')}</Text>
-                    ) : null}
-                  </Pressable>
-                ))}
-                {bgStatus?.unifiedPushDistributor ? (
-                  <Pressable
-                    accessibilityRole="button"
-                    onPress={() => void disableUnifiedPush()}
-                    style={({ pressed }) => [styles.distRow, pressed && { backgroundColor: p.hover }]}>
-                    <Text style={[typeScale.settingsRow, { color: p.danger }]}>{t('Turn off offline push')}</Text>
-                  </Pressable>
-                ) : null}
-              </View>
-            ) : null}
             {!pushSupportedByHost && bgStatus?.unifiedPushEndpoint ? (
               <View style={styles.noteRow}>
                 <Text style={[typeScale.small, { color: p.star }]}>{t('Update DS Bot on the computer to enable offline push.')}</Text>
@@ -392,13 +364,17 @@ export function NotificationsSettings({ navigation }: any) {
             />
           </Section>
         ) : null}
-      </ScrollView>
-    </Screen>
+      </PageScroll>
+      <OptionSheet repick visible={pickingDistributor} title={t('Offline push (UnifiedPush)')} value={bgStatus?.unifiedPushDistributor ?? undefined} onClose={() => setPickingDistributor(false)}
+        options={[
+          ...distributors.map(dist => ({ id: dist.packageName, label: dist.label })),
+          ...(bgStatus?.unifiedPushDistributor ? [{ id: '', label: t('Turn off offline push'), danger: true }] : []),
+        ]}
+        onPick={id => void (id === '' ? disableUnifiedPush() : pickDistributor(id))} />
+    </Page>
   )
 }
 
 const styles = StyleSheet.create({
-  distBox: { paddingVertical: 4 },
-  distRow: { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 16, minHeight: 44, gap: 8 },
   noteRow: { paddingHorizontal: 16, paddingVertical: 10 },
 })

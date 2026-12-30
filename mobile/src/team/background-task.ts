@@ -1,8 +1,17 @@
 import { AppState, Platform } from 'react-native'
-import { openPushEnvelope, parsePushEnvelope } from '../../../link/src/index.ts'
+import { parsePushEnvelope } from '../../../link/src/index.ts'
 import { callBot, openLink, type TeamState } from '../connection.ts'
 import { listComputers, loadComputer, loadIdentity, readPrefs } from '../store.ts'
 import { resolvedLang, setLang, t } from '../ui/i18n.ts'
+import {
+  findComputersForPushEnvelope,
+  isBackgroundAuthStopError,
+  isDialableComputerServer,
+  openPushFromCandidates,
+} from './background-helpers.ts'
+import { loadCloudSession } from './cloud-auth.ts'
+import { isDshComputer } from './dsh-auth-core.ts'
+import { resolveDshClientIdentity } from './dsh-auth.ts'
 import {
   emptyLiveActivitySnapshot,
   reduceLiveActivity,
@@ -19,16 +28,6 @@ import { onStopKeepalive, updateBackgroundStatusText } from './notifications-nat
 const DEMO = process.env.EXPO_PUBLIC_DSB_DEMO === '1'
 export const BG_LIVE_DEBOUNCE_MS = 800
 
-function isValidWsServerUrl(server: string | undefined): boolean {
-  if (!server) return false
-  try {
-    const parsed = new URL(server)
-    return (parsed.protocol === 'ws:' || parsed.protocol === 'wss:') && parsed.host.length > 0
-  } catch {
-    return false
-  }
-}
-
 export interface BackgroundTaskParams {
   kind?: 'push' | 'sync' | 'keepalive'
   rawPayload?: string
@@ -44,13 +43,17 @@ async function handlePushWakeup(rawPayload?: string): Promise<void> {
   if (!rawPayload) return
   const envelope = parsePushEnvelope(rawPayload)
   if (envelope === null) return
-  const [identity, { computers }] = await Promise.all([loadIdentity(), listComputers()])
-  const computer = computers.find(item => item.hostDeviceId === envelope.h)
-  if (computer === undefined || !computer.hostKey) return
-  // Verifies both E2E confidentiality and host static-key sender authentication.
-  const opened = openPushEnvelope(identity.privateKey, identity.publicKey, computer.hostKey, envelope)
+  const [identity, { computers, activeId }] = await Promise.all([loadIdentity(), listComputers()])
+  const candidates = findComputersForPushEnvelope(computers, envelope.h, activeId ?? undefined)
+  if (candidates.length === 0) return
+  // Verifies both E2E confidentiality and host static-key sender authentication across
+  // all matching entries, preferring the active computer and supporting DSH Remote
+  // UUIDv8 computers with rotated phone identities alongside direct/custom-relay entries.
+  const matched = await openPushFromCandidates(candidates, identity, envelope, resolveDshClientIdentity)
+  if (matched === null) return
+  const { computer, opened, hostId } = matched
   await deliverSystemNotice(opened.payload.notice, {
-    hostId: opened.hostDeviceId,
+    hostId,
     hostName: opened.payload.hostName || computer.name,
     boot: opened.payload.boot,
     appActive: false,
@@ -78,7 +81,7 @@ async function handlePeriodicSync(): Promise<void> {
     const prefs = readNotifyPrefsFromRecord(await readPrefs().catch(() => ({} as Record<string, string>)))
     if (shouldYield() || !prefs.enabled || prefs.bgMode === 'off') return
     const [identity, computer] = await Promise.all([loadIdentity(), loadComputer()])
-    if (shouldYield() || computer === undefined || !isValidWsServerUrl(computer.server)) return
+    if (shouldYield() || computer === undefined || !isDialableComputerServer(computer)) return
 
     const client = await openLink(computer, identity, undefined, { signal })
     const bufferedLive: NoticeEntry[] = []
@@ -197,7 +200,7 @@ async function handleKeepalive(): Promise<void> {
       const prefs = readNotifyPrefsFromRecord(await readPrefs().catch(() => ({} as Record<string, string>)))
       if (signal.aborted || !prefs.enabled || prefs.bgMode !== 'instant') break
       const [identity, computer] = await Promise.all([loadIdentity(), loadComputer()])
-      if (signal.aborted || computer === undefined || !isValidWsServerUrl(computer.server)) break
+      if (signal.aborted || computer === undefined || !isDialableComputerServer(computer)) break
 
       if (bgHostId !== computer.hostDeviceId) {
         bgHostId = computer.hostDeviceId
@@ -451,7 +454,13 @@ async function handleKeepalive(): Promise<void> {
           }
         }
       } catch (failure) {
+        if (signal.aborted) break
         if ((failure as { code?: unknown })?.code === 'ANDROID_RELAY_TLS_REQUIRED') {
+          break
+        }
+        const isDsh = isDshComputer(computer)
+        const hasCloudSession = isDsh ? false : (await loadCloudSession().catch(() => null)) !== null
+        if (isBackgroundAuthStopError(failure, { isDsh, hasCloudSession })) {
           break
         }
         /* backoff before retry */

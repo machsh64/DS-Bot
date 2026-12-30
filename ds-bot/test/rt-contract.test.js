@@ -73,6 +73,16 @@ test('production pack tools register rt.usePack and rt.dropPack as consumed memb
   assert.ok(scan.consumes.dropPack?.includes('src/host/tools.js'), 'expected src/host/tools.js to consume rt.dropPack')
 })
 
+test('store.js has zero upward rt.* dependencies on higher-level host modules (#3140 Step 7)', () => {
+  const storeSource = readFileSync(new URL('../src/host/store.js', import.meta.url), 'utf8')
+  const storeUsage = scanSourceRtUsage('src/host/store.js', storeSource)
+  assert.deepEqual(
+    [...storeUsage.consumed].sort((a, b) => a.localeCompare(b)),
+    ['ctx', 'home', 'readOnly', 'statePath', 'warn'],
+    'store.js must not read higher-level rt.* members directly; register an explicit store hook/subscription instead.',
+  )
+})
+
 test('rt-contract AST scanner handles assignments, Object.assign, spreads, defineProperty, destructuring, static computed keys, and reads', () => {
   const sample = scanSourceRtUsage('src/host/sample.js', `
     export function install(rt, cond) {

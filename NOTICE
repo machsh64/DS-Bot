@@ -21,7 +21,7 @@ MIT License, Copyright (c) 2026 DeepSeek
     fixture use a generic JSON schema; the captured parameter schemas and
     descriptions are from DeepSeek Harness.
   - mobile/src/ui/icons.tsx FishLogo, app/ui/src/primitives.js FishLogo, and
-    ds-bot/src/client/provider-logo-data.js DeepSeek mark draw DSH's official mark,
+    ds-bot/src/shared/provider-logo-data.js DeepSeek mark draw DSH's official mark,
     the path of FishLogo in @deepseek-ai/dsh-client-ui-primitives (owner: DeepSeek),
     to name the DSH Agent and DeepSeek provider across the phone app, desktop
     window, and model provider cards.
@@ -157,6 +157,12 @@ MIT License, Copyright (c) 2026 DSH Remote contributors
   - link/src/host.ts follows the flow of HostServerConnection in
     packages/plugin/src/server-connection.ts (reconnect, connect.incoming,
     the responder handshake, Relay sends), written again for DS Bot.
+  - link/src/dsh-api.ts, link/src/dsh-frames.ts, link/src/dsh-client-transport.ts,
+    and link/src/dsh-host.ts implement client/host interoperability with the
+    DSH Remote relay protocol (gateway routing, OAuth QR login, device token
+    refresh, Control WS, and independent Relay Data WS `relay.attach`/`relay.ready`),
+    following the MIT-licensed wire schemas in packages/protocol, packages/plugin,
+    and packages/webrtc of DSH Remote.
   - mobile/src/polyfills.ts copies apps/android/src/polyfills.ts.
 
   Full license text: the same MIT terms as printed under DeepSeek Harness
@@ -301,16 +307,18 @@ their ideas; it does not contain their code.
     All Kotlin, Swift, Objective-C, TypeScript, and Expo config plugin code in
     DS Bot is an original Apache-2.0 implementation.
 
-Agent logos (ds-bot/src/client/agent-logos.js)
+Agent logos (ds-bot/src/shared/agent-logos.js)
 The logos name the agent CLI a Bot runs on. Each is a trademark of its owner:
 Claude (Anthropic), Cursor (Anysphere), Gemini and Antigravity (Google), OpenCode (SST),
 Cline (Cline Bot Inc.), Qwen (Alibaba Cloud), Devin (Cognition AI),
-GitHub Copilot (GitHub), Kimi (Moonshot AI), MiniMax (MiniMax), Mistral AI (Mistral AI),
-OpenAI (OpenAI). DS Bot is not affiliated with or endorsed by these owners.
+GitHub Copilot (GitHub), Kimi (Moonshot AI), Grok Build (xAI), MiniMax (MiniMax),
+Mistral AI (Mistral AI), OpenAI (OpenAI). DS Bot is not affiliated with or endorsed by
+these owners.
 Vector marks from Simple Icons (https://simpleicons.org), CC0-1.0.
+Grok Build vector mark scaled from xAI's official mark (shared with provider-logo-data.js).
 Devin, OpenAI and Antigravity marks from the vendors' application icons.
 
-Provider and model logos (ds-bot/src/client/provider-logo-data.js)
+Provider and model logos (ds-bot/src/shared/provider-logo-data.js)
 The marks identify third-party model providers and model families in Settings -> Providers
 and Usage views across desktop, Web, and mobile. Each is a trademark of its owner:
 DeepSeek, OpenAI, Anthropic / Claude, Google / Gemini, xAI / Grok, Alibaba / Qwen,

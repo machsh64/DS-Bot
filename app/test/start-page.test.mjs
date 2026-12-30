@@ -229,6 +229,11 @@ test('the team view that did not load says what happened and what to do, and fol
   const card = cardOf('viewFailed')
   assert.match(card, /<p class="lead" data-t="card\.viewFailed\.lead"><\/p><p class="small do" data-t="card\.viewFailed\.do"><\/p>/u)
   assert.match(card, /data-look="primary" data-act="reloadView"/u)
+  for (const cause of ['crashed', 'oom', 'load']) {
+    assert.ok(`card.viewFailed.${cause}.lead` in TEXT.zh, cause)
+    assert.ok(`card.viewFailed.${cause}.do` in TEXT.zh, cause)
+    assert.match(code['start.js'], new RegExp(`card\\.viewFailed\\.${cause}\\.lead`, 'u'))
+  }
   recovers(card, 'viewFailed')
 })
 

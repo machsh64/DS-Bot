@@ -7,10 +7,11 @@
 import { chunkMarkdown, toPlain } from '../format.js'
 import { toQqMarkdown } from '../qq-markdown.js'
 import {
-  createChatQueue, detectImageMediaType, discardBody, fetchTimeoutOf, fetchWithDeadline,
-  fileExtension, FILE_LIMIT, IMAGE_LIMIT, isHttpUrl, mediaSignal, readCappedBytes, readJson,
+  createChatQueue, detectImageMediaType, discardBody, fetchTimeoutOf, fetchTrustedMedia,
+  fetchWithDeadline, fileExtension, FILE_LIMIT, IMAGE_LIMIT, isTrustedUrl, mediaSignal,
+  readCappedBytes, readJson,
 } from './media.js'
-import { retryDelay, retryWait } from './retry.js'
+import { parseRetryAfter, retryDelay, retryWait } from './retry.js'
 import { boundPeerClose, CLOSE_GRACE_MS, closeOrTerminate, socketClass, terminateSocket } from './socket.js'
 
 const API = 'https://api.sgroup.qq.com'
@@ -23,10 +24,24 @@ const INTENTS = 1 << 25
 // this deadline a server that accepts the upgrade but never speaks held the
 // connection open forever: no close event, no heartbeat, no reconnect.
 const SOCKET_TIMEOUT = 30_000
+const MIN_HEARTBEAT_INTERVAL_MS = 1_000
+const MAX_TIMER_MS = 2_147_483_647
+const PASSIVE_WINDOW_MS = 5 * 60_000 - 5_000
+const PASSIVE_MAX_REPLIES = 5
+const TOKEN_EXPIRED_CODES = new Set([11244, 11243, 11242])
+const MARKDOWN_UNSUPPORTED_CODES = new Set([40034090, 40054005, 50056])
+const isAuthRetryable = error => error?.status === 401 || TOKEN_EXPIRED_CODES.has(Number(error?.bizCode))
+
+const clampHeartbeatInterval = (raw) => {
+  const value = Number(raw)
+  if (!Number.isFinite(value) || value <= 0) return 40_000
+  return Math.min(MAX_TIMER_MS, Math.max(MIN_HEARTBEAT_INTERVAL_MS, value))
+}
 
 // Chunks QQ already took, by reply job: a retry of the same job (after a backoff
 // or from Try again) resumes after them instead of posting them a second time.
 const delivered = new WeakMap()
+const pendingMediaReplies = new WeakMap()
 
 // QQ hands out the same token until its last minute, so refresh inside that
 // window: half a minute before expiry covers clock drift without receiving the
@@ -34,12 +49,18 @@ const delivered = new WeakMap()
 const TOKEN_REFRESH_MARGIN_MS = 30_000
 
 const IMAGE_EXTS = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp'])
+const TRUSTED_MEDIA_HOSTS = /(^|\.)(qpic\.cn|gtimg\.cn|qq\.com|qq\.com\.cn|myqcloud\.com)$/i
 
-const attachmentUrl = (raw) => {
+const isTrustedQqMediaUrl = (raw, env) => isTrustedUrl(raw, {
+  hosts: TRUSTED_MEDIA_HOSTS,
+  customBases: [env?.config?.cdn, env?.config?.api],
+})
+
+const attachmentUrl = (raw, env) => {
   const value = String(raw ?? '').trim()
-  if (value === '') return ''
+  if (value === '') return undefined
   const normalized = value.startsWith('//') ? `https:${value}` : value
-  return isHttpUrl(normalized) ? normalized : ''
+  return isTrustedQqMediaUrl(normalized, env)
 }
 
 const isImageAttachment = (item) => {
@@ -57,18 +78,33 @@ const downloadAttachments = async (d, env, signal) => {
     if (!item || typeof item !== 'object') continue
     const ct = String(item.content_type ?? '').toLowerCase()
     if (ct === 'voice') continue
-    const url = attachmentUrl(item.url)
-    if (url === '') continue
+    const rawUrl = String(item.url ?? '').trim()
+    if (rawUrl === '') continue
+    const trustedUrl = attachmentUrl(rawUrl, env)
+    if (trustedUrl === undefined) {
+      env.log?.warn?.('ds-bot im: qq attachment from untrusted URL, skipped')
+      continue
+    }
     const asImage = isImageAttachment(item)
     const limit = asImage ? IMAGE_LIMIT : FILE_LIMIT
+    const sig = mediaSignal(signal)
     try {
-      const response = await env.fetch(url, { signal: mediaSignal(signal) })
+      const fetched = await fetchTrustedMedia(trustedUrl, {
+        fetch: env.fetch,
+        signal: sig,
+        isTrusted: candidate => isTrustedQqMediaUrl(candidate, env),
+      })
+      if (fetched.rejected !== undefined) {
+        env.log?.warn?.('ds-bot im: qq attachment from untrusted URL (%s), skipped', fetched.rejected)
+        continue
+      }
+      const { response } = fetched
       if (!response.ok) {
         await discardBody(response)
         env.log?.warn?.('ds-bot im: qq attachment download answered %s', response.status)
         continue
       }
-      const got = await readCappedBytes(response, limit)
+      const got = await readCappedBytes(response, limit, sig)
       if (got.overLimit) {
         env.log?.warn?.('ds-bot im: qq attachment over %d byte cap, skipped', limit)
         continue
@@ -120,7 +156,13 @@ const getToken = async (fields, env, signal) => fetchWithDeadline(
     }
     const body = parsed.value && typeof parsed.value === 'object' ? parsed.value : {}
     if (body.access_token === undefined) {
-      const error = new Error(body.error_reason ?? body.error ?? 'QQ refused these credentials')
+      const detail = [body.message, body.error_reason, body.error]
+        .find(value => typeof value === 'string' && value.trim() !== '')?.trim()
+      const codeText = body.code !== undefined && Number(body.code) !== 0 ? ` (code ${body.code})` : ''
+      const reason = detail !== undefined
+        ? `QQ refused these credentials: ${detail}${codeText}`
+        : `QQ refused these credentials${codeText}`
+      const error = new Error(reason)
       // A refusal is not fixed by trying again; a server or network failure is.
       error.permanent = response.ok || (response.status >= 400 && response.status < 500 && response.status !== 429)
       throw error
@@ -144,11 +186,11 @@ export default {
   },
 
   connect(fields, env, handlers) {
-    const MSG_SEQ_MAX = 2000
-    const LAST_MSG_ID_MAX = 500
+    const PASSIVE_CONTEXT_MAX = 500
     const FATAL_CLOSE_CODES = new Set([4010, 4011, 4012, 4013, 4014])
     let stopped = false
     const stopping = new AbortController()
+    const stoppedError = () => Object.assign(new Error('stopped'), { stopped: true })
     let socket
     let token
     let expiresAt = 0
@@ -163,19 +205,55 @@ export default {
     let generation = 0
     let sequence
     let sessionId
-    // Passive replies reuse the inbound msg_id with a msg_seq that climbs
-    // per id — outside the window the platform refuses (permanent).
-    const msgSeq = new Map()
-    const lastMsgId = new Map()
+    let markdownUnsupported = false
+    // Passive replies reuse the inbound msg_id with a msg_seq that climbs per
+    // id, persisted in env.runtime so restarts inside the 5-minute window stay
+    // passive instead of silently burning the 4/month proactive quota.
+    const passiveContext = new Map() // chatKey → { msgId, receivedAt, seq }
+    const savedPassive = env.runtime?.get?.()?.passiveContext
+    if (savedPassive !== null && typeof savedPassive === 'object') {
+      for (const [chatKey, entry] of Object.entries(savedPassive)) {
+        if (!chatKey || entry === null || typeof entry !== 'object') continue
+        const msgId = typeof entry.msgId === 'string' ? entry.msgId.trim() : ''
+        const receivedAt = Number(entry.receivedAt)
+        const seq = Number(entry.seq)
+        if (msgId === '' || !Number.isFinite(receivedAt) || !Number.isInteger(seq) || seq < 0) continue
+        passiveContext.set(chatKey, { msgId, receivedAt, seq })
+      }
+      while (passiveContext.size > PASSIVE_CONTEXT_MAX) passiveContext.delete(passiveContext.keys().next().value)
+    }
+    const savePassiveContext = () => {
+      env.runtime?.set?.({ passiveContext: Object.fromEntries(passiveContext) })
+    }
+    const rememberPassive = (chatKey, msgId, receivedAt) => {
+      if (!chatKey || !msgId) return
+      const existing = passiveContext.get(chatKey)
+      passiveContext.delete(chatKey)
+      if (existing !== undefined && existing.msgId === msgId) {
+        passiveContext.set(chatKey, existing)
+        return
+      }
+      passiveContext.set(chatKey, { msgId, receivedAt, seq: 0 })
+      while (passiveContext.size > PASSIVE_CONTEXT_MAX) passiveContext.delete(passiveContext.keys().next().value)
+      savePassiveContext()
+    }
     const inOrder = createChatQueue()
 
-    const nextReply = (msgId) => {
-      if (!msgId) return {}
-      const seq = (msgSeq.get(msgId) ?? 0) + 1
-      msgSeq.delete(msgId)
-      msgSeq.set(msgId, seq)
-      if (msgSeq.size > MSG_SEQ_MAX) msgSeq.delete(msgSeq.keys().next().value)
-      return { msg_id: msgId, msg_seq: seq }
+    const nextReply = (chatKey) => {
+      const entry = passiveContext.get(chatKey)
+      if (entry === undefined || !entry.msgId) return {}
+      const ageMs = Date.now() - entry.receivedAt
+      const seq = entry.seq + 1
+      if (ageMs >= PASSIVE_WINDOW_MS || seq > PASSIVE_MAX_REPLIES) {
+        // Keep attaching msg_id rather than falling back to proactive sends
+        // without msg_id, which would silently consume the 4/month proactive quota.
+        env.log?.warn?.('ds-bot im: qq passive reply window/quota may be exhausted for %s (age=%dms, seq=%d); keeping msg_id to avoid burning proactive quota', chatKey, ageMs, seq)
+      }
+      entry.seq = seq
+      passiveContext.delete(chatKey)
+      passiveContext.set(chatKey, entry)
+      savePassiveContext()
+      return { msg_id: entry.msgId, msg_seq: seq }
     }
 
     let terminal = false
@@ -332,6 +410,10 @@ export default {
       if (!stale) return Promise.resolve(token)
       if (stopped) return Promise.reject(new Error('QQ connection stopped before delivery'))
       if (tokenFlight) return tokenFlight
+      if (force && (failedToken === undefined || token === failedToken)) {
+        token = undefined
+        expiresAt = 0
+      }
       const flight = (async () => {
         try {
           if (stopped || stopping.signal.aborted) throw new Error('QQ connection stopped before delivery')
@@ -399,24 +481,28 @@ export default {
       const c2c = packet.t === 'C2C_MESSAGE_CREATE'
       const group = packet.t === 'GROUP_AT_MESSAGE_CREATE'
       if (!c2c && !group) return
+      const receivedAt = Date.now()
       const d = packet.d ?? {}
       const key = String(c2c ? d.author?.user_openid ?? d.channel_id ?? '' : d.group_openid ?? d.channel_id ?? '')
-      lastMsgId.delete(key)
-      lastMsgId.set(key, String(d.id ?? ''))
-      if (lastMsgId.size > LAST_MSG_ID_MAX) lastMsgId.delete(lastMsgId.keys().next().value)
-      const sender = c2c ? d.author?.user_openid : d.author?.member_openid ?? d.author?.id
-      await inOrder(key, async () => {
+      const msgId = String(d.id ?? '').trim()
+      const senderId = String((c2c ? d.author?.user_openid : d.author?.member_openid ?? d.author?.id) ?? '')
+      const authorName = [d.author?.username, d.author?.nick]
+        .find(value => typeof value === 'string' && value.trim() !== '')?.trim()
+      const senderName = authorName ?? senderId
+      const task = async () => {
         if (stopped) return
+        if (key !== '' && msgId !== '') rememberPassive(key, msgId, receivedAt)
         const { images, files } = await downloadAttachments(d, env, stopping.signal)
         if (stopped) return
         await handlers.onMessage({
           chat: { key, kind: c2c ? 'direct' : 'group', title: '' },
-          sender: { id: String(sender ?? ''), name: String(sender ?? '') },
+          sender: { id: senderId, name: senderName },
           text: textOf(d),
           images, files,
           mentioned: group, messageId: String(d.id ?? ''),
         })
-      })
+      }
+      await (key === '' ? task() : inOrder(key, task))
     }
 
     const reconnect = async (gen, { resume, forceRefresh = false } = {}) => {
@@ -509,7 +595,7 @@ export default {
         if (packet.op === 10) {
           clearTimeout(connectTimer)
           connectTimer = undefined
-          scheduleHeartbeat(Number(packet.d?.heartbeat_interval) || 40_000, gen, next)
+          scheduleHeartbeat(clampHeartbeatInterval(packet.d?.heartbeat_interval), gen, next)
           send(gen, next, resume && sessionId
             ? { op: 6, d: { token: `QQBot ${token}`, session_id: sessionId, seq: sequence ?? null } }
             : { op: 2, d: { token: `QQBot ${token}`, intents: INTENTS, shard: [0, 1], properties: { os: process.platform, browser: 'ds-bot', device: 'ds-bot' } } })
@@ -612,7 +698,12 @@ export default {
         reconnectTimer = setTimeout(() => { if (!stopped && !terminal && generation === nextGen) void reconnect(nextGen, { resume: sessionId !== undefined }) }, retryDelay(reconnectAttempt++))
         reconnectTimer.unref?.()
       })
-      next.addEventListener('error', () => {})
+      next.addEventListener('error', (event) => {
+        if (stopped || generation !== gen || socket !== next) return
+        const detail = event?.error?.message ?? event?.message ?? 'socket error'
+        env.log?.warn?.('ds-bot im: qq gateway socket error: %s', String(detail))
+        handlers.onStatus({ state: 'retrying', error: `QQ gateway error: ${detail}` })
+      })
       // The hello deadline is armed only after the socket exists: constructing
       // it can throw, and a socket that never opens must not double with the
       // close its refusal already produces.
@@ -652,7 +743,7 @@ export default {
             stopPermanently(error.message)
             return
           }
-          if (error?.status === 401) failedToken = current
+          if (isAuthRetryable(error)) failedToken = current
           handlers.onStatus({ state: 'retrying', error: error.message })
           await retryWait(retryDelay(attempt))
           attempt += 1
@@ -664,9 +755,10 @@ export default {
     })()
 
     // Every outbound platform call goes through authedApi: the token is fresh
-    // by construction, and a 401 anyway means the platform dropped or superseded
-    // it early, so the token is force-refreshed once and the exact same request
-    // (same body, same msg_seq) is retried once.
+    // by construction, and a 401 or HTTP-200 token-expired code anyway means
+    // the platform dropped or superseded it early, so the token is
+    // force-refreshed once and the exact same request (same body, same msg_seq)
+    // is retried once.
     const authedApi = async (path, opts) => {
       const current = await ensureToken()
       if (stopped || stopping.signal.aborted) throw new Error('QQ connection stopped before delivery')
@@ -674,63 +766,171 @@ export default {
       try {
         return await api(env, current, path, withSignal)
       } catch (error) {
-        if (error?.status !== 401 || stopped || stopping.signal.aborted) throw error
+        if ((stopped || stopping.signal.aborted) && error?.permanent !== true && error?.unknown !== true) {
+          throw new Error('QQ connection stopped before delivery')
+        }
+        if (!isAuthRetryable(error) || stopped || stopping.signal.aborted) throw error
         const fresh = await ensureToken({ force: true, failedToken: current })
         if (stopped || stopping.signal.aborted) throw new Error('QQ connection stopped before delivery')
-        return api(env, fresh, path, withSignal)
+        try {
+          return await api(env, fresh, path, withSignal)
+        } catch (retryError) {
+          if ((stopped || stopping.signal.aborted) && retryError?.permanent !== true && retryError?.unknown !== true) {
+            throw new Error('QQ connection stopped before delivery')
+          }
+          throw retryError
+        }
       }
     }
 
     const sendMedia = async (chat, item, { fileType, fallbackName, label }) => {
+      if (stopped || stopping.signal.aborted) throw stoppedError()
       const bytes = Buffer.isBuffer(item?.data) ? item.data : Buffer.from(item?.data ?? [])
       if (bytes.length === 0 || bytes.length > DIRECT_UPLOAD_LIMIT) {
         throw Object.assign(new Error(`QQ ${label} must be non-empty and at most 5 MiB`), { permanent: true })
       }
-      const msgId = lastMsgId.get(chat.key)
       const base = chat.kind === 'direct' ? `/v2/users/${chat.key}` : `/v2/groups/${chat.key}`
       const { file_info: fileInfo } = await authedApi(`${base}/files`, {
         method: 'POST',
         body: { file_type: fileType, file_name: item.name || fallbackName, file_data: bytes.toString('base64'), srv_send_msg: false },
       })
       if (typeof fileInfo !== 'string' || fileInfo === '') throw new Error(`QQ ${label} upload returned no file_info`)
+      const cachedReply = typeof item === 'object' && item !== null ? pendingMediaReplies.get(item) : undefined
+      const currentMsgId = passiveContext.get(chat.key)?.msgId
+      let reply
+      if (cachedReply !== undefined && cachedReply.chatKey === chat.key && cachedReply.msgId === currentMsgId) {
+        reply = { msg_id: cachedReply.msgId, msg_seq: cachedReply.seq }
+      } else {
+        reply = nextReply(chat.key)
+        if (typeof item === 'object' && item !== null && reply.msg_id !== undefined) {
+          pendingMediaReplies.set(item, { chatKey: chat.key, msgId: reply.msg_id, seq: reply.msg_seq })
+        }
+      }
       const sent = await authedApi(`${base}/messages`, {
         method: 'POST',
-        body: { msg_type: 7, media: { file_info: fileInfo }, ...nextReply(msgId) },
+        body: { msg_type: 7, media: { file_info: fileInfo }, ...reply },
+        delivery: true,
       })
+      if (typeof item === 'object' && item !== null) pendingMediaReplies.delete(item)
       return { messageId: String(sent?.id ?? '') }
     }
 
     return {
       send: async (chat, message) => {
-        const text = String(message.text ?? '')
-        const chunks = chunkMarkdown(toQqMarkdown(text), TEXT_LIMIT)
-        const msgId = lastMsgId.get(chat.key)
+        if (stopped || stopping.signal.aborted) throw stoppedError()
+        const text = String(message?.text ?? '')
         const base = chat.kind === 'direct' ? `/v2/users/${chat.key}/messages` : `/v2/groups/${chat.key}/messages`
-        const done = delivered.get(message)?.text === text ? delivered.get(message) : undefined
+        const prev = typeof message === 'object' && message !== null ? delivered.get(message) : undefined
+        const done = prev?.text === text && prev?.chatKey === chat.key ? prev : undefined
+        let usePlain = done?.plain === true || markdownUnsupported
         let count = done?.count ?? 0
+        const toPlainChunks = (sourceText, fallback) => {
+          const plainChunks = chunkMarkdown(toPlain(sourceText), TEXT_LIMIT)
+          if (plainChunks.length > 0) return plainChunks
+          const trimmed = String(fallback ?? sourceText ?? '').trim()
+          return trimmed !== '' ? [trimmed] : []
+        }
+        let chunks
+        if (done?.chunks !== undefined) {
+          chunks = [...done.chunks]
+          if (!done.plain && usePlain) {
+            if (count === 0) {
+              chunks = toPlainChunks(text, chunks[0])
+            } else if (count < chunks.length) {
+              const tailPlain = chunks.slice(count).flatMap(part => toPlainChunks(part, part))
+              chunks = [...chunks.slice(0, count), ...tailPlain]
+            }
+            if (typeof message === 'object' && message !== null) {
+              delivered.set(message, {
+                chatKey: chat.key, text, plain: true, chunks: [...chunks], count, messageId: done.messageId,
+                ...(done.pending !== undefined ? { pending: done.pending } : {}),
+              })
+            }
+          }
+        } else {
+          chunks = usePlain
+            ? toPlainChunks(text)
+            : chunkMarkdown(toQqMarkdown(text), TEXT_LIMIT)
+        }
         let messageId = done?.messageId
-        for (const chunk of chunks.slice(count)) {
-          const reply = nextReply(msgId)
+        let pendingReply = done?.pending
+        const currentMsgId = passiveContext.get(chat.key)?.msgId
+        const allocateReply = (index) => {
+          if (pendingReply !== undefined && pendingReply.index === index && pendingReply.msgId === currentMsgId) {
+            return { msg_id: pendingReply.msgId, msg_seq: pendingReply.seq }
+          }
+          const reply = nextReply(chat.key)
+          if (reply.msg_id !== undefined) {
+            pendingReply = { index, msgId: reply.msg_id, seq: reply.msg_seq }
+            if (typeof message === 'object' && message !== null) {
+              delivered.set(message, { chatKey: chat.key, text, plain: usePlain, chunks: [...chunks], count, messageId, pending: pendingReply })
+            }
+          }
+          return reply
+        }
+        for (let index = count; index < chunks.length; index += 1) {
+          if (stopped || stopping.signal.aborted) throw new Error('QQ connection stopped before delivery')
+          const chunk = chunks[index]
+          const reply = allocateReply(index)
           let sent
-          try {
+          if (usePlain) {
             sent = await authedApi(base, {
               method: 'POST',
-              body: { markdown: { content: chunk }, msg_type: 2, ...reply },
+              body: { content: chunk, msg_type: 0, ...reply },
+              delivery: true,
             })
-          } catch (error) {
-            // 40034090 is the platform refusing the markdown itself (no permission
-            // for it). Any other refusal is about this reply and is not retried.
-            if (Number(error?.bizCode) !== 40034090) throw error
-            sent = await authedApi(base, {
-              method: 'POST',
-              body: { content: toPlain(chunk), msg_type: 0, ...reply },
-            })
+          } else {
+            try {
+              sent = await authedApi(base, {
+                method: 'POST',
+                body: { markdown: { content: chunk }, msg_type: 2, ...reply },
+                delivery: true,
+              })
+            } catch (error) {
+              // 40034090 / 40054005 / 50056 mean the bot has no markdown
+              // permission. Cache that for this connection and re-chunk plain
+              // text cleanly before sending so later replies skip markdown too.
+              if (!MARKDOWN_UNSUPPORTED_CODES.has(Number(error?.bizCode))) throw error
+              markdownUnsupported = true
+              usePlain = true
+              if (index === 0) {
+                chunks = toPlainChunks(text, chunk)
+                if (typeof message === 'object' && message !== null) {
+                  delivered.set(message, {
+                    chatKey: chat.key, text, plain: true, chunks: [...chunks], count, messageId,
+                    ...(pendingReply !== undefined ? { pending: pendingReply } : {}),
+                  })
+                }
+                sent = await authedApi(base, {
+                  method: 'POST',
+                  body: { content: chunks[0], msg_type: 0, ...reply },
+                  delivery: true,
+                })
+              } else {
+                const tailPlain = chunks.slice(index).flatMap(part => toPlainChunks(part, part))
+                chunks = [...chunks.slice(0, index), ...tailPlain]
+                if (typeof message === 'object' && message !== null) {
+                  delivered.set(message, {
+                    chatKey: chat.key, text, plain: true, chunks: [...chunks], count, messageId,
+                    ...(pendingReply !== undefined ? { pending: pendingReply } : {}),
+                  })
+                }
+                sent = await authedApi(base, {
+                  method: 'POST',
+                  body: { content: chunks[index], msg_type: 0, ...reply },
+                  delivery: true,
+                })
+              }
+            }
           }
           messageId = String(sent?.id ?? messageId ?? '')
           count += 1
-          delivered.set(message, { text, count, messageId })
+          pendingReply = undefined
+          if (typeof message === 'object' && message !== null) {
+            delivered.set(message, { chatKey: chat.key, text, plain: usePlain, chunks: [...chunks], count, messageId })
+          }
         }
-        delivered.delete(message)
+        if (typeof message === 'object' && message !== null) delivered.delete(message)
         return { messageId }
       },
       sendImage: async (chat, image) => sendMedia(chat, image, {
@@ -756,8 +956,7 @@ export default {
         clearTimeout(refreshTimer)
         refreshTimer = undefined
         pendingDrop = undefined
-        msgSeq.clear()
-        lastMsgId.clear()
+        passiveContext.clear()
         const previous = socket
         socket = undefined
         closeOrTerminate(previous, 1000, 'stop')
@@ -766,60 +965,120 @@ export default {
   },
 }
 
-const parseRetryAfter = (headers) => {
-  const raw = headers?.get?.('retry-after')?.trim()
-  if (!raw) return undefined
-  const seconds = Number(raw)
-  return Number.isFinite(seconds) && seconds > 0 ? seconds : undefined
+const PRE_CONNECT_ERROR_CODES = new Set([
+  'ENOTFOUND', 'EAI_AGAIN', 'EAI_NONAME', 'EAI_FAIL', 'EAI_NODATA', 'EAI_ADDRFAMILY',
+  'ECONNREFUSED', 'EHOSTUNREACH', 'EHOSTDOWN', 'ENETUNREACH', 'ENETDOWN',
+  'EADDRNOTAVAIL', 'EACCES', 'EPERM',
+  'UND_ERR_CONNECT_TIMEOUT',
+  'CERT_HAS_EXPIRED', 'CERT_NOT_YET_VALID', 'DEPTH_ZERO_SELF_SIGNED_CERT',
+  'SELF_SIGNED_CERT_IN_CHAIN', 'UNABLE_TO_VERIFY_LEAF_SIGNATURE',
+  'UNABLE_TO_GET_ISSUER_CERT', 'UNABLE_TO_GET_ISSUER_CERT_LOCALLY',
+  'ERR_TLS_CERT_ALTNAME_INVALID', 'ERR_TLS_HANDSHAKE_TIMEOUT',
+  'ERR_INVALID_URL', 'ERR_HTTP_INVALID_HEADER_VALUE',
+])
+
+function isPreConnectError(error, depth = 0) {
+  if (error === null || error === undefined || typeof error !== 'object' || depth > 5) return false
+  const code = typeof error.code === 'string' ? error.code.trim().toUpperCase() : ''
+  if (code !== '') return PRE_CONNECT_ERROR_CODES.has(code) || code.startsWith('ERR_SSL_')
+  if (Array.isArray(error.errors) && error.errors.length > 0) {
+    return error.errors.every(item => isPreConnectError(item, depth + 1))
+  }
+  if (error.cause !== undefined) return isPreConnectError(error.cause, depth + 1)
+  return false
 }
 
-async function api(env, token, path, { method = 'GET', body, signal } = {}) {
-  return await fetchWithDeadline(
-    env.fetch,
-    `${apiBase(env)}${path}`,
-    {
-      method,
-      headers: { authorization: `QQBot ${token}`, 'content-type': 'application/json' },
-      body: body === undefined ? undefined : JSON.stringify(body),
-      ...(signal !== undefined ? { signal } : {}),
-    },
-    async (response, deadlineSignal) => {
-      if (response.status === 204) {
-        await discardBody(response)
-        return {}
-      }
-      const parsed = await readJson(response, { allowInvalid: true, signal: deadlineSignal })
-      const json = parsed.value && typeof parsed.value === 'object' ? parsed.value : {}
-      const bizCode = [json.err_code, json.code].find(code => code !== undefined && Number(code) !== 0)
-      // Awaiting audit is accepted, not a refusal; retrying could duplicate delivery.
-      if ([304023, 304024].includes(Number(bizCode))) return json
-      if (!response.ok || bizCode !== undefined) {
-        const reason = json.message ?? json.error ?? `QQ answered ${response.status}`
-        const traceId = json.trace_id ?? response.headers.get('X-Tps-trace-ID')
-        const error = new Error(`${reason}${traceId ? ` (trace_id: ${traceId})` : ''}`)
-        error.status = response.status
-        error.bizCode = bizCode
-        // Auth and rate-limit answers are transient regardless of localized reason
-        // text: the caller refreshes a 401 once or backs off a 429. A refusal
-        // outside the reply window or over quota is permanent; other 4xx are too.
-        if (response.status === 401 || response.status === 429) {
-          error.permanent = false
-        } else {
-          error.permanent = response.ok && bizCode !== undefined
-            || response.status >= 400 && response.status < 500
-            || /reply.*window|quota|frequency|超过|过期/i.test(String(reason))
+async function api(env, token, path, { method = 'GET', body, signal, delivery = false } = {}) {
+  if (signal?.aborted === true) throw new Error('QQ connection stopped before delivery')
+  let headersReceived = false
+  try {
+    return await fetchWithDeadline(
+      env.fetch,
+      `${apiBase(env)}${path}`,
+      {
+        method,
+        headers: { authorization: `QQBot ${token}`, 'content-type': 'application/json' },
+        body: body === undefined ? undefined : JSON.stringify(body),
+        ...(signal !== undefined ? { signal } : {}),
+      },
+      async (response, deadlineSignal) => {
+        headersReceived = true
+        if (response.status === 204) {
+          await discardBody(response)
+          return {}
         }
-        if (response.status === 429) {
-          const retryAfter = parseRetryAfter(response.headers)
-          if (retryAfter !== undefined) error.retryAfter = retryAfter
+        let parsed
+        try {
+          parsed = await readJson(response, { allowInvalid: true, signal: deadlineSignal })
+        } catch (error) {
+          if (!response.ok) {
+            const failure = new Error(`QQ answered ${response.status}`)
+            failure.status = response.status
+            failure.permanent = response.status >= 400 && response.status < 500 && response.status !== 401 && response.status !== 429
+            if (!failure.permanent) {
+              const retryAfter = parseRetryAfter(response.headers)
+              if (retryAfter !== undefined) failure.retryAfter = retryAfter
+            }
+            failure.cause = error
+            throw failure
+          }
+          if (delivery) {
+            throw Object.assign(new Error('QQ accepted the send but did not finish the response body'), { unknown: true, cause: error })
+          }
+          throw error
         }
-        throw error
+        const isPlainObject = parsed.value !== null && typeof parsed.value === 'object' && !Array.isArray(parsed.value)
+        const json = isPlainObject ? parsed.value : {}
+        const bizCode = [json.err_code, json.code].find(code => code !== undefined && Number(code) !== 0)
+        // Awaiting audit is accepted, not a refusal; retrying could duplicate delivery.
+        if ([304023, 304024].includes(Number(bizCode))) return json
+        if (!response.ok || bizCode !== undefined) {
+          const reason = json.message ?? json.error ?? `QQ answered ${response.status}`
+          const traceId = json.trace_id ?? response.headers.get('X-Tps-trace-ID')
+          const error = new Error(`${reason}${traceId ? ` (trace_id: ${traceId})` : ''}`)
+          error.status = response.status
+          error.bizCode = bizCode
+          // Auth and rate-limit answers are transient regardless of localized reason
+          // text: the caller refreshes a 401/token-expired code once or backs off a
+          // rate limit. A refusal outside the reply window or over quota is permanent;
+          // other 4xx are too.
+          const isTokenExpired = response.status === 401 || TOKEN_EXPIRED_CODES.has(Number(bizCode))
+          const isRateLimit = response.status === 429
+            || (response.status < 500 && /frequency|rate.?limit|频率|限流/i.test(String(reason)))
+          if (isTokenExpired || isRateLimit) {
+            error.permanent = false
+          } else {
+            error.permanent = response.ok && bizCode !== undefined
+              || response.status >= 400 && response.status < 500
+              || (response.status < 500 && /reply.*window|quota|超过|过期/i.test(String(reason)))
+          }
+          if (!error.permanent) {
+            const retryAfter = parseRetryAfter(response.headers)
+            if (retryAfter !== undefined) error.retryAfter = retryAfter
+          }
+          throw error
+        }
+        if (!parsed.ok || !isPlainObject) {
+          const error = new Error(`QQ returned an invalid JSON response (HTTP ${response.status})`)
+          if (delivery) error.unknown = true
+          throw error
+        }
+        return json
+      },
+      fetchTimeoutOf(env),
+    )
+  } catch (error) {
+    if (delivery === true && error?.unknown !== true && error?.permanent !== true && !headersReceived) {
+      if (signal?.aborted === true) {
+        throw Object.assign(new Error('QQ connection stopped while delivery was in flight'), { unknown: true, cause: error })
       }
-      if (!parsed.ok) {
-        throw new Error(`QQ returned an invalid JSON response (HTTP ${response.status})`)
+      if (error?.name === 'TimeoutError' || error?.name === 'AbortError') {
+        throw Object.assign(new Error('QQ did not answer the send in time'), { unknown: true, cause: error })
       }
-      return json
-    },
-    fetchTimeoutOf(env),
-  )
+      if (!isPreConnectError(error)) {
+        throw Object.assign(new Error('QQ connection broke before answering the send'), { unknown: true, cause: error })
+      }
+    }
+    throw error
+  }
 }

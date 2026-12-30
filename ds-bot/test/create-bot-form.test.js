@@ -36,12 +36,16 @@ const rerender = () => { idx = 0; concrete = expand(module.exports.CreateBot(pro
 // — in local mode without a picked CLI the menu does not render at all, and stale
 // props would act on the wrong mode.
 let modelMenuProps = null
+let workerMenuProps = null
 let presetMenuProps = null
 let folderMenuProps = null
 let cliListProps = null
 const react = {
   createElement: (type, p, ...children) => {
-    if (typeof type === 'function' && type.name === 'ModelMenu') modelMenuProps = p
+    if (typeof type === 'function' && type.name === 'ModelMenu') {
+      if (p.bot.id === 'worker-model') workerMenuProps = p
+      else modelMenuProps = p
+    }
     if (typeof type === 'function' && type.name === 'AgentPresetMenu') presetMenuProps = p
     if (typeof type === 'function' && type.name === 'FolderMenu') folderMenuProps = p
     if (typeof type === 'function' && type.name === 'CliList') cliListProps = p
@@ -65,7 +69,7 @@ const react = {
 const dom = new JSDOM('<!doctype html><body></body>')
 const module = { exports: {} }
 runInNewContext(outputFiles[0].text, {
-  module, exports: module.exports, btoa, atob,
+  module, exports: module.exports, btoa, atob, TextEncoder,
   document: dom.window.document,
   window: { matchMedia: () => ({ matches: false }), addEventListener() {}, removeEventListener() {} },
   require: name => (name === 'react' ? react : name === 'react-dom' ? { createPortal: node => node } : {}),
@@ -105,6 +109,7 @@ const MODELS = [
 test('the form opens on Model API and can create at once', () => {
   render({ models: MODELS })
   assert.equal(button('Model API').props['aria-pressed'], true)
+  assert.equal(button('Work directly').props['aria-pressed'], true)
   assert.equal(button('Local agent').props['aria-pressed'], false)
   assert.equal(button('Create').props.disabled, false)
 })
@@ -127,7 +132,7 @@ test('Runs on switch sits below Working folder and right above Model / Local age
   render({ models: MODELS })
   const order = collect(n => (n.type === 'span' && n.props.className === 'bt-field-label') || (n.type === 'div' && n.props.role === 'group' && n.props['aria-label'] === 'Engine'))
     .map(n => (n.props.role === 'group' ? 'Engine' : flatten(n).join('')))
-  assert.deepEqual(order, ['Name', 'Label', 'Instructions', 'Working folder', 'Engine', 'Model', 'Agent preset'])
+  assert.deepEqual(order, ['Name', 'Label', 'Instructions', 'Working folder', 'Engine', 'Model', 'Work mode', 'Agent preset'])
 
   button('Local agent').props.onClick()
   const localOrder = collect(n => (n.type === 'span' && n.props.className === 'bt-field-label') || (n.type === 'div' && n.props.role === 'group' && n.props['aria-label'] === 'Engine'))
@@ -206,11 +211,15 @@ test('a thinking level picked for a DS Bot model reaches the creation payload', 
   props.actions = { createBot: async payload => { created.push(payload); return { id: 'new' } } }
   rerender()
   modelMenuProps.onPickEffort('low')
+  button('Router').props.onClick()
+  workerMenuProps.onStageEngineSwitch({ target: 'local-codex-cli/default' })
   button('Create').props.onClick()
   await new Promise(resolve => setImmediate(resolve))
   assert.equal(created.length, 1)
   assert.equal(created[0].effort, 'low')
   assert.equal(created[0].model, MODELS[0].ref)
+  assert.equal(created[0].workMode, 'router')
+  assert.equal(created[0].workerModel, 'local-codex-cli/default')
 })
 
 test('re-picking the current model keeps the selected thinking level on both modes', async () => {
@@ -309,4 +318,54 @@ test('leaving Label, Instructions, and Working folder empty omits them from the 
   assert.equal('instructions' in created[0], false)
   assert.equal('workDir' in created[0], false)
   assert.equal('extraDirs' in created[0], false)
+})
+
+test('CreateBot inherits prefs.defaultWorkMode, allows explicit Direct override, and never sends workMode for Local agents', async () => {
+  const created = []
+  render({ models: MODELS, prefs: { defaultWorkMode: 'router' } })
+  props.actions = { createBot: async payload => { created.push(payload); return { id: 'new' } }, agentModels() {} }
+  rerender()
+  assert.equal(button('Router').props['aria-pressed'], true)
+  assert.equal(button('Work directly').props['aria-pressed'], false)
+
+  // Leaving Work mode untouched omits workMode so host buildBot inherits prefs.defaultWorkMode cleanly.
+  button('Create').props.onClick()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(created.length, 1)
+  assert.equal('workMode' in created[0], false)
+
+  // Picking a custom Worker model while inheriting Router sends explicit workMode + workerModel.
+  render({ models: MODELS, prefs: { defaultWorkMode: 'router' } })
+  props.actions = { createBot: async payload => { created.push(payload); return { id: 'new1b' } }, agentModels() {} }
+  rerender()
+  workerMenuProps.onStageEngineSwitch({ target: 'local-codex-cli/default' })
+  button('Create').props.onClick()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(created.length, 2)
+  assert.equal(created[1].workMode, 'router')
+  assert.equal(created[1].workerModel, 'local-codex-cli/default')
+
+  // Overriding back to Work directly sends explicit workMode: 'direct' and drops any staged workerModel.
+  render({ models: MODELS, prefs: { defaultWorkMode: 'router' } })
+  props.actions = { createBot: async payload => { created.push(payload); return { id: 'new2' } }, agentModels() {} }
+  rerender()
+  workerMenuProps.onStageEngineSwitch({ target: 'local-codex-cli/default' })
+  button('Work directly').props.onClick()
+  assert.equal(button('Work directly').props['aria-pressed'], true)
+  button('Create').props.onClick()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(created.length, 3)
+  assert.equal(created[2].workMode, 'direct')
+  assert.equal('workerModel' in created[2], false)
+
+  // Switching to Local agent omits workMode even when global default is router.
+  render({ models: MODELS, prefs: { defaultWorkMode: 'router' } })
+  props.actions = { createBot: async payload => { created.push(payload); return { id: 'new3' } }, agentModels() {} }
+  rerender()
+  button('Local agent').props.onClick()
+  cliListProps.onPick({ route: 'local-codex-cli' })
+  button('Create').props.onClick()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(created.length, 4)
+  assert.equal('workMode' in created[3], false)
 })

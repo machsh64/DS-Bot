@@ -307,10 +307,10 @@ async function handedOn({ start, t, configure }, review) {
   const { agents, emit, tool } = first
   const turns = turnTaker(agents, emit)
   turns.userTurn('a', 'have Writer do it')
-  await tool('delegate_work', { to: 'Writer', goal: 'carry out the plan' }, 'a')
+  await tool('delegate_work', { to: 'Writer', goal: 'carry out the plan', deliver_to: 'me' }, 'a')
   turns.end('a', 'asked Writer')
   turns.take('b')
-  await tool('delegate_work', { to: 'Tester', goal: 'review my work' }, 'b')
+  await tool('delegate_work', { to: 'Tester', goal: 'review my work', deliver_to: 'me' }, 'b')
   turns.end('b', 'handed it on')
   turns.take('c')
   turns.end('c', review)
@@ -414,13 +414,13 @@ test('a result inside a result survives a restart too', async (t) => {
   const { agents, emit, tool } = first
   const turns = turnTaker(agents, emit)
   turns.userTurn('a', 'have Writer do it')
-  await tool('delegate_work', { to: 'Writer', goal: 'carry out the plan' }, 'a')
+  await tool('delegate_work', { to: 'Writer', goal: 'carry out the plan', deliver_to: 'me' }, 'a')
   turns.end('a', 'asked Writer')
   turns.take('b')
-  await tool('delegate_work', { to: 'Tester', goal: 'review my work' }, 'b')
+  await tool('delegate_work', { to: 'Tester', goal: 'review my work', deliver_to: 'me' }, 'b')
   turns.end('b', 'handed it on')
   turns.take('c')
-  await tool('delegate_work', { to: 'Editor', goal: 'proofread it' }, 'c')
+  await tool('delegate_work', { to: 'Editor', goal: 'proofread it', deliver_to: 'me' }, 'c')
   turns.end('c', 'handed it on')
   turns.take('d')
   turns.end('d', LONG)
@@ -591,7 +591,7 @@ test('a subagent a Bot delegated to hands its result into the work the turn answ
   const { agents, emit, emitScoped, tool } = first
   const turns = turnTaker(agents, emit)
   turns.userTurn('a', 'have Writer do it')
-  await tool('delegate_work', { to: 'Writer', goal: 'carry out the plan' }, 'a')
+  await tool('delegate_work', { to: 'Writer', goal: 'carry out the plan', deliver_to: 'me' }, 'a')
   turns.end('a', 'asked Writer')
   turns.take('b')
   // Writer delegates part of the work to a subagent instead of another Bot.
@@ -631,7 +631,7 @@ test('a subagent that ends after its wait was given up still hands over its clos
   const { agents, emit, emitScoped, tool, call } = first
   const turns = turnTaker(agents, emit)
   turns.userTurn('a', 'have Writer do it')
-  await tool('delegate_work', { to: 'Writer', goal: 'carry out the plan' }, 'a')
+  await tool('delegate_work', { to: 'Writer', goal: 'carry out the plan', deliver_to: 'me' }, 'a')
   turns.end('a', 'asked Writer')
   turns.take('b')
   emit('b', 'tool/call', { callId: 'call1', name: 'subagent', arguments: JSON.stringify({ description: 'deep review', prompt: 'review the plan' }) })
@@ -685,7 +685,7 @@ for (const stopReason of ['aborted', 'error']) test(`a subagent ending with ${st
   const { agents, emit, emitScoped, tool } = first
   const turns = turnTaker(agents, emit)
   turns.userTurn('a', 'have Writer do it')
-  await tool('delegate_work', { to: 'Writer', goal: 'carry out the plan' }, 'a')
+  await tool('delegate_work', { to: 'Writer', goal: 'carry out the plan', deliver_to: 'me' }, 'a')
   turns.end('a', 'asked Writer')
   turns.take('b')
   emit('b', 'tool/call', { callId: 'call1', name: 'subagent', arguments: JSON.stringify({ description: 'deep review', prompt: 'review the plan' }) })
@@ -712,7 +712,7 @@ test('parallel delegations get each call\'s own description for its child', asyn
   const { agents, emit, emitScoped, tool } = first
   const turns = turnTaker(agents, emit)
   turns.userTurn('a', 'have Writer do it')
-  await tool('delegate_work', { to: 'Writer', goal: 'carry out the plan' }, 'a')
+  await tool('delegate_work', { to: 'Writer', goal: 'carry out the plan', deliver_to: 'me' }, 'a')
   turns.end('a', 'asked Writer')
   turns.take('b')
   emit('b', 'tool/call', { callId: 'call1', name: 'subagent', arguments: JSON.stringify({ description: 'deep review', prompt: 'review the plan' }) })
@@ -756,7 +756,7 @@ test('a continued subagent hands up each run\'s own result', async (t) => {
   const { agents, emit, emitScoped, tool } = first
   const turns = turnTaker(agents, emit)
   turns.userTurn('a', 'have Writer do it')
-  await tool('delegate_work', { to: 'Writer', goal: 'carry out the plan' }, 'a')
+  await tool('delegate_work', { to: 'Writer', goal: 'carry out the plan', deliver_to: 'me' }, 'a')
   turns.end('a', 'asked Writer')
   turns.take('b')
   emit('b', 'tool/call', { callId: 'call1', name: 'subagent', arguments: JSON.stringify({ description: 'checks', prompt: 'check the plan' }) })

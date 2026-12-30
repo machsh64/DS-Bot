@@ -38,11 +38,12 @@ describe('the app profile', () => {
   test('mounts dsbot-engine and the Bot team with zero DSH Web front-end rows', () => {
     const on = new Set(entries.filter((entry) => entry.disabled !== true).map((entry) => entry.id))
     for (const id of [
-      'webserver', 'connection', 'engine-index', 'workspace', 'workspace-changes',
-      'session-controller', 'cordis-host-runner', 'cordis-inspect-providers',
+      'webserver', 'connection', 'authentication-token', 'engine-index', 'workspace', 'workspace-changes',
+      'session-controller', 'cordis-host-runner',
       'session-stats', 'session-turn-outline', 'agent-preset-registry',
       'preset-standard', 'preset-ptc', 'preset-minimal', 'preset-cordis', 'bot',
     ]) assert.ok(on.has(id), `${id} is mounted`)
+    assert.ok(!on.has('cordis-inspect-providers'), 'the Host runner mounts the inspect providers')
     const leaked = rows(entries)
       .filter((entry) => entry.disabled !== true && DSH_WEB_FRONT_END.test(entry.name ?? ''))
       .map((entry) => `${entry.id}:${entry.name}`)
@@ -57,6 +58,11 @@ describe('the app profile', () => {
       assert.ok(toolJobs, `${presetId} mounts tool-jobs`)
       assert.equal(toolJobs.config?.maxWaitTimeoutMs, 240_000, `${presetId} caps job_output wait timeout at 4 minutes`)
     }
+  })
+
+  test('caps workspace snapshot git commands at 3 seconds so they cannot stall group relay for 30 seconds', () => {
+    const workspaceChanges = entries.find((entry) => entry.id === 'workspace-changes')
+    assert.equal(workspaceChanges?.config?.timeoutMs, 3_000)
   })
 })
 

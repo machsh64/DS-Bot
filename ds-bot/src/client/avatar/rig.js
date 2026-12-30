@@ -4,7 +4,7 @@ import { edgeSteps, silhouette } from './silhouette.js'
 import { cross, norm, surfaceAt } from './sdf.js'
 import { clock, STEP_MS } from './steps.js'
 import { eyePolygons, FACES } from './face.js'
-import { CHARACTERS } from '../characters.js'
+import { CHARACTERS } from '../../shared/characters.js'
 
 // A rig is a character made ready to turn: its mesh, where it sits in the mark's
 // 100-unit box at rest, its eye spots, and its decals. Building one takes tens of

@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { runInNewContext } from 'node:vm'
 import { test } from 'node:test'
@@ -8,7 +10,7 @@ const PLUGIN = fileURLToPath(new URL('..', import.meta.url))
 let bundlePromise
 const getBundle = () => (bundlePromise ??= build({
   stdin: {
-    contents: "export { MaskedInput, SecretCard, SecretsPage } from './src/client/secret-card.js'",
+    contents: "export { MaskedInput, SecretCard, SecretsPage, SecretToolCell } from './src/client/secret-card.js'",
     resolveDir: PLUGIN,
   },
   bundle: true,
@@ -276,4 +278,126 @@ test('SecretCard defaults Replace value to 1Password for external secrets and en
   submitBtn().props.onClick()
   await tick()
   assert.deepEqual(plain(saved), [{ requestId: 'req-ext', reference: exactMax, scope: 'all' }])
+})
+
+test('SecretCard renders kind: replace clearly without echoing old value or showing ScopeSwitch', async () => {
+  const { SecretCard, render, findAll } = await loadSecretCard({ cssSupports: true })
+  const saved = []
+  const canceled = []
+  const actions = {
+    holdCard: () => () => {},
+    secretSet: payload => { saved.push(payload); return Promise.resolve(true) },
+    secretCancel: id => { canceled.push(id); return Promise.resolve(true) },
+    secretAllow: () => Promise.resolve(true),
+  }
+  const roster = {
+    bots: [{ id: 'b1', name: 'Chief' }, { id: 'b2', name: 'Writer' }],
+    byId: { b1: { id: 'b1', name: 'Chief' }, b2: { id: 'b2', name: 'Writer' } },
+    secrets: [{ name: 'MY_API_TOKEN', scope: ['b1', 'b2'] }],
+    secretRequests: {},
+  }
+  const props = {
+    sessionId: 'b1',
+    bot: { id: 'b1', name: 'Chief' },
+    request: { id: 'req-rot', kind: 'replace', name: 'MY_API_TOKEN', purpose: 'Update expired token' },
+    roster,
+    actions,
+  }
+
+  let tree = render(SecretCard, props)
+  const textContent = (node) => {
+    if (node == null || typeof node === 'boolean') return ''
+    if (typeof node === 'string' || typeof node === 'number') return String(node)
+    if (Array.isArray(node)) return node.map(textContent).join('')
+    return textContent(node.props?.children)
+  }
+  const fullText = textContent(tree)
+  assert.match(fullText, /Update existing secret/)
+  assert.match(fullText, /Replaces saved key · Chief and Writer/)
+  assert.doesNotMatch(fullText, /Chief needs a key/)
+  assert.doesNotMatch(fullText, /Who may use it/)
+
+  // ScopeSwitch must NOT render on replace cards (scope is preserved).
+  const scopeSwitches = findAll(tree, n => n.props?.['aria-label'] === 'Who may use it')
+  assert.equal(scopeSwitches.length, 0)
+
+  // Input starts empty (never echoes old value) with "New value of ..." placeholder.
+  const textarea = findAll(tree, n => n.type === 'textarea')[0]
+  assert.ok(textarea)
+  assert.equal(textarea.props.value, '')
+  assert.equal(textarea.props.placeholder, 'New value of MY_API_TOKEN')
+
+  const submitBtn = () => findAll(tree, n => n.type === 'button' && n.props.className === 'bt-q-submit')[0]
+  assert.equal(submitBtn().props.disabled, true)
+  assert.match(textContent(submitBtn()), /Update/)
+
+  textarea.props.onChange({ target: { value: 'fresh-rotated-token' } })
+  tree = render(SecretCard, props)
+  assert.equal(submitBtn().props.disabled, false)
+  submitBtn().props.onClick()
+  await tick()
+  assert.deepEqual(plain(saved), [{ requestId: 'req-rot', value: 'fresh-rotated-token', expectedKind: 'replace' }])
+
+  // Cancel invokes secretCancel cleanly.
+  const cancelBtn = findAll(tree, n => n.type === 'button' && textContent(n) === 'Cancel')[0]
+  cancelBtn.props.onClick()
+  await tick()
+  assert.deepEqual(canceled, ['req-rot'])
+
+  // Settled states for replace requests show updated/update-canceled copy.
+  const settledRoster = {
+    ...roster,
+    secretRequests: {
+      b1: [
+        { id: 'req-rot', callId: 'c1', sessionId: 'b1', kind: 'replace', name: 'MY_API_TOKEN', status: 'saved', scope: ['b1', 'b2'] },
+        { id: 'req-can', callId: 'c2', sessionId: 'b1', kind: 'replace', name: 'MY_API_TOKEN', status: 'canceled' },
+      ],
+    },
+  }
+  const savedCtx = await loadSecretCard({ cssSupports: true })
+  const savedCell = savedCtx.render(savedCtx.SecretToolCell, { sessionId: 'b1', callId: 'c1', name: 'MY_API_TOKEN', done: true, roster: settledRoster, actions })
+  assert.match(textContent(savedCell), /Updated MY_API_TOKEN/)
+  const canceledCtx = await loadSecretCard({ cssSupports: true })
+  const canceledCell = canceledCtx.render(canceledCtx.SecretToolCell, { sessionId: 'b1', callId: 'c2', name: 'MY_API_TOKEN', done: true, roster: settledRoster, actions })
+  assert.match(textContent(canceledCell), /Chief asked to update MY_API_TOKEN/)
+})
+
+test('SecretCard kind: replace defaults to 1Password reference prefill for external secrets', async () => {
+  const { SecretCard, render, findAll } = await loadSecretCard({ cssSupports: true })
+  const saved = []
+  const actions = {
+    holdCard: () => () => {},
+    secretSet: payload => { saved.push(payload); return Promise.resolve(true) },
+    secretCancel: () => Promise.resolve(true),
+    secretAllow: () => Promise.resolve(true),
+  }
+  const props = {
+    sessionId: 'b1',
+    bot: { id: 'b1', name: 'Chief' },
+    request: { id: 'req-op-rot', kind: 'replace', name: 'OP_TOKEN', purpose: 'Rotate ref' },
+    roster: {
+      bots: [{ id: 'b1', name: 'Chief' }],
+      byId: { b1: { id: 'b1', name: 'Chief' } },
+      secrets: [{ name: 'OP_TOKEN', kind: 'external', providerId: 'onepassword', reference: 'op://Prod/API/v1', scope: ['b1'] }],
+    },
+    actions,
+  }
+  let tree = render(SecretCard, props)
+  const refInput = findAll(tree, n => n.type === 'input' && n.props['aria-label'] === '1Password reference')[0]
+  assert.ok(refInput, 'external secret replace card must open on the 1Password reference input')
+  assert.equal(refInput.props.value, 'op://Prod/API/v1')
+  refInput.props.onChange({ target: { value: 'op://Prod/API/v2' } })
+  tree = render(SecretCard, props)
+  const submitBtn = findAll(tree, n => n.type === 'button' && n.props.className === 'bt-q-submit')[0]
+  assert.equal(submitBtn.props.disabled, false)
+  submitBtn.props.onClick()
+  await tick()
+  assert.deepEqual(plain(saved), [{ requestId: 'req-op-rot', reference: 'op://Prod/API/v2', expectedKind: 'replace' }])
+})
+
+test('DeepViewFields column rows do not collapse multiline secret field height via flex-basis:0', () => {
+  const blocksCss = readFileSync(join(PLUGIN, 'src/client/ui/deep-view-blocks.js'), 'utf8')
+  const secretCss = readFileSync(join(PLUGIN, 'src/client/secret-card.js'), 'utf8')
+  assert.match(blocksCss, /\.bt-q-field-row>\.bt-q-field\{[^}]*flex:\s*none/)
+  assert.match(secretCss, /\.bt-secret-field-multi\{[^}]*align-items:\s*stretch/)
 })

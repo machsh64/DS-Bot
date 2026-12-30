@@ -84,7 +84,7 @@ export function extractSlotRegistrations(text, filePath = 'input.tsx') {
   try {
     ast = acorn.parse(js, { ecmaVersion: 'latest', sourceType: 'module' })
   } catch {
-    const transformed = transformSync(text, { loader, legalComments: 'none' }).code
+    const transformed = transformSync(text, { loader, legalComments: 'none', target: 'es2022' }).code
     ast = acorn.parse(transformed, { ecmaVersion: 'latest', sourceType: 'module' })
   }
   const results = []
@@ -269,7 +269,8 @@ test('every DSH settings capability discovered from slots has a DS Bot entry poi
 })
 
 test('DS Bot settings IA keeps common items promoted, technical diagnostics default-collapsed, and no duplicate default model', () => {
-  const settingsSrc = readFileSync(join(REPO_ROOT, 'ds-bot/src/client/settings.js'), 'utf8')
+  // The rail, then what each page holds.
+  const settingsSrc = ['settings.js', 'settings-part.js'].map(name => readFileSync(join(REPO_ROOT, 'ds-bot/src/client', name), 'utf8')).join('\n')
   const paletteSrc = readFileSync(join(REPO_ROOT, 'ds-bot/src/client/settings-palette.js'), 'utf8')
   const shellSrc = readFileSync(join(REPO_ROOT, 'ds-bot/src/client/settings-shell.js'), 'utf8')
   const pluginsPageSrc = readFileSync(join(REPO_ROOT, 'ds-bot/src/client/plugins-page.js'), 'utf8')
@@ -332,7 +333,7 @@ test('every DSH volatile settings schema package, field, and parity capability i
   // Track every field of every non-excluded volatile package + watched non-volatile packages.
   const discoveredFields = new Set()
   for (const [pkg, info] of volatilePackages) {
-    if (Object.prototype.hasOwnProperty.call(excludedPackages, pkg)) continue
+    if (Object.hasOwn(excludedPackages, pkg)) continue
     for (const field of info.fields) discoveredFields.add(`${pkg}::${field}`)
   }
   for (const [pkg, info] of watchPackages) {

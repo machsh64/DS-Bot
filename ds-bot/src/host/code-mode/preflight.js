@@ -1,160 +1,75 @@
 import * as acorn from 'acorn'
 import { TOP_LEVEL_ONLY_TOOLS, adaptToolInputSchema, safeIdent } from './sdk-gen.js'
+import { stripTypeScriptSyntax } from './ts-strip.js'
+import {
+  CLOSING_LINE,
+  classifyJsValue,
+  collectAllowedTypes,
+  effectiveObjectSchema,
+  formatExpectedTypes,
+  kindMatchesTypes,
+  matchUnloadedPack,
+  normalizeToolSchemas,
+  normalizeTopLevelTools,
+} from './schema-helpers.js'
 
 const MAX_DIAGNOSTICS = 8
-const CLOSING_LINE = 'The script did not run; no tool was called.'
 
 const MODULE_SYNTAX_RE = /\b(import|export)\b/i
 const ACORN_LOC_SUFFIX_RE = /\s*\(\d+:\d+\)\s*$/
+const TOOLS_REACH_IDENTIFIERS = new Set([
+  'tools',
+  'globalThis',
+  'self',
+  'window',
+  'global',
+  'eval',
+  'Function',
+  'constructor',
+  'prototype',
+  '__proto__',
+  '__defineGetter__',
+  'defineProperty',
+  'defineProperties',
+  'Reflect',
+  'Proxy',
+  'getPrototypeOf',
+  'getOwnPropertyDescriptor',
+  'getOwnPropertyDescriptors',
+])
+
+function isSafeStaticComputedKey(propNode) {
+  if (!propNode || propNode.type !== 'Literal') return false
+  if (typeof propNode.value === 'number') return true
+  if (typeof propNode.value === 'string') return !TOOLS_REACH_IDENTIFIERS.has(propNode.value)
+  return false
+}
 
 function normalizeBindings(bindings) {
   const map = new Map()
   if (!bindings) return map
+  const register = (key, value) => {
+    map.set(key, value)
+    if (
+      typeof value?.toolName === 'string' &&
+      value.toolName.startsWith('mcp__') &&
+      !map.has(value.toolName)
+    ) {
+      map.set(value.toolName, value)
+    }
+  }
   if (bindings instanceof Map) {
     for (const [key, value] of bindings.entries()) {
-      map.set(value?.dotPath ?? key, value)
+      register(value?.dotPath ?? key, value)
     }
     return map
   }
   for (const binding of bindings) {
     if (binding && typeof binding.dotPath === 'string') {
-      map.set(binding.dotPath, binding)
+      register(binding.dotPath, binding)
     }
   }
   return map
-}
-
-function normalizeToolSchemas(toolSchemas) {
-  const map = new Map()
-  if (!toolSchemas) return map
-  if (toolSchemas instanceof Map) {
-    for (const [name, entry] of toolSchemas.entries()) {
-      map.set(name, entry?.parameters ?? entry)
-    }
-    return map
-  }
-  if (Array.isArray(toolSchemas)) {
-    for (const tool of toolSchemas) {
-      if (tool && typeof tool.name === 'string') {
-        map.set(tool.name, tool.parameters ?? tool)
-      }
-    }
-    return map
-  }
-  if (typeof toolSchemas === 'object') {
-    for (const [name, entry] of Object.entries(toolSchemas)) {
-      map.set(name, entry?.parameters ?? entry)
-    }
-  }
-  return map
-}
-
-function normalizeTopLevelTools(topLevelTools) {
-  if (!topLevelTools) return TOP_LEVEL_ONLY_TOOLS
-  if (topLevelTools instanceof Set) return topLevelTools
-  if (Array.isArray(topLevelTools)) return new Set(topLevelTools)
-  return TOP_LEVEL_ONLY_TOOLS
-}
-
-function resolveRef(ref, root) {
-  if (typeof ref !== 'string' || !ref.startsWith('#/') || !root || typeof root !== 'object') return undefined
-  const parts = ref.slice(2).split('/').map(seg => seg.replace(/~1/g, '/').replace(/~0/g, '~'))
-  let cur = root
-  for (const part of parts) {
-    if (cur === null || typeof cur !== 'object' || !Object.hasOwn(cur, part)) return undefined
-    cur = cur[part]
-  }
-  return cur && typeof cur === 'object' ? cur : undefined
-}
-
-function resolveSchemaNode(schema, root, seen = new Set()) {
-  if (!schema || typeof schema !== 'object' || seen.has(schema)) return schema
-  if (typeof schema.$ref === 'string') {
-    const next = new Set(seen)
-    next.add(schema)
-    const target = resolveRef(schema.$ref, root)
-    return target ? resolveSchemaNode(target, root, next) : schema
-  }
-  return schema
-}
-
-function effectiveObjectSchema(schema, root) {
-  const base = resolveSchemaNode(schema, root)
-  if (!base || typeof base !== 'object') return null
-  if (!Array.isArray(base.allOf) || base.allOf.length === 0) return base
-
-  const properties = { ...base.properties }
-  const required = new Set(Array.isArray(base.required) ? base.required : [])
-  let additionalProperties = base.additionalProperties
-
-  for (const branch of base.allOf) {
-    const resolved = effectiveObjectSchema(branch, root)
-    if (!resolved) continue
-    if (resolved.properties && typeof resolved.properties === 'object') {
-      Object.assign(properties, resolved.properties)
-    }
-    if (Array.isArray(resolved.required)) {
-      for (const key of resolved.required) required.add(key)
-    }
-    if (resolved.additionalProperties === false) additionalProperties = false
-  }
-
-  return {
-    ...base,
-    type: base.type ?? 'object',
-    properties,
-    required: [...required],
-    ...(additionalProperties === undefined ? {} : { additionalProperties }),
-  }
-}
-
-function collectAllowedTypes(schema, root, seen = new Set()) {
-  const node = resolveSchemaNode(schema, root, seen)
-  if (!node || typeof node !== 'object' || seen.has(node)) return null
-  const nextSeen = new Set(seen)
-  nextSeen.add(node)
-
-  if (Object.hasOwn(node, 'const')) {
-    return new Set([classifyJsValue(node.const)])
-  }
-
-  if (Array.isArray(node.enum) && node.enum.length > 0) {
-    return new Set(node.enum.map(classifyJsValue))
-  }
-
-  const branches = Array.isArray(node.anyOf)
-    ? node.anyOf
-    : (Array.isArray(node.oneOf) ? node.oneOf : null)
-  if (branches && branches.length > 0) {
-    const combined = new Set()
-    for (const branch of branches) {
-      const sub = collectAllowedTypes(branch, root, nextSeen)
-      if (!sub) return null
-      for (const t of sub) combined.add(t)
-    }
-    return combined
-  }
-
-  if (Array.isArray(node.type)) {
-    return new Set(node.type.filter(t => typeof t === 'string'))
-  }
-  if (typeof node.type === 'string') {
-    return new Set([node.type])
-  }
-  if (node.properties && typeof node.properties === 'object') {
-    return new Set(['object'])
-  }
-  if (node.items !== undefined || Array.isArray(node.prefixItems)) {
-    return new Set(['array'])
-  }
-  return null
-}
-
-function classifyJsValue(value) {
-  if (value === null) return 'null'
-  if (Array.isArray(value)) return 'array'
-  if (typeof value === 'number') return Number.isInteger(value) ? 'integer' : 'number'
-  return typeof value
 }
 
 function extractStaticLiteral(node) {
@@ -183,59 +98,6 @@ function extractStaticLiteral(node) {
   }
   if (node.type === 'ObjectExpression') {
     return { kind: 'object' }
-  }
-  return null
-}
-
-function literalMatchesTypes(literal, allowedTypes) {
-  if (allowedTypes.has(literal.kind)) return true
-  if (literal.kind === 'integer' && allowedTypes.has('number')) return true
-  return false
-}
-
-function formatExpectedTypes(allowedTypes) {
-  return [...allowedTypes].sort().join(' | ')
-}
-
-function matchUnloadedPack(segments, dotPath, unloadedPacks) {
-  if (!Array.isArray(unloadedPacks) || unloadedPacks.length === 0) return null
-  for (const entry of unloadedPacks) {
-    if (!entry || typeof entry !== 'object') continue
-    const packName = entry.packName ?? entry.name
-    if (!packName) continue
-
-    if (typeof entry.serverName === 'string' && entry.serverName.length > 0) {
-      if (
-        segments[0] === 'mcp' &&
-        segments.length >= 2 &&
-        (segments[1] === entry.serverName || segments[1] === safeIdent(entry.serverName))
-      ) {
-        return packName
-      }
-    }
-
-    if (typeof entry.prefix === 'string' && entry.prefix.length > 0) {
-      const prefix = entry.prefix
-      if (prefix.startsWith('mcp__')) {
-        const rest = prefix.slice(5)
-        const server = rest.endsWith('__') ? rest.slice(0, -2) : rest.split('__')[0]
-        if (
-          server &&
-          segments[0] === 'mcp' &&
-          segments.length >= 2 &&
-          (segments[1] === server || segments[1] === safeIdent(server))
-        ) {
-          return packName
-        }
-      } else if (prefix.includes('.')) {
-        const trimmed = prefix.endsWith('.') ? prefix.slice(0, -1) : prefix
-        if (dotPath === trimmed || dotPath.startsWith(`${trimmed}.`)) {
-          return packName
-        }
-      } else if (segments.length === 1 && segments[0].startsWith(prefix)) {
-        return packName
-      }
-    }
   }
   return null
 }
@@ -348,6 +210,7 @@ export function preflightScript({
   toolSchemas,
   topLevelTools,
   unloadedPacks = [],
+  erased,
 } = {}) {
   const source = typeof code === 'string' ? code : ''
   const lines = source.replace(/\r\n/g, '\n').split('\n')
@@ -359,16 +222,20 @@ export function preflightScript({
     return { line, column, message, lineText }
   }
 
+  const { code: jsCode, error: stripError } = erased ?? stripTypeScriptSyntax(source)
+
   let ast
   try {
-    ast = acorn.parse(source, {
+    ast = acorn.parse(jsCode, {
       ecmaVersion: 'latest',
       sourceType: 'script',
       allowAwaitOutsideFunction: true,
       allowReturnOutsideFunction: true,
       locations: true,
     })
-  } catch (error) {
+  } catch (parseError) {
+    // acorn stops at the first type annotation, so the stripper's error is the real one.
+    const error = stripError?.loc ? stripError : parseError
     const rawMsg = String(error?.message ?? 'Syntax error').replace(ACORN_LOC_SUFFIX_RE, '').trim()
     const diagMsg = MODULE_SYNTAX_RE.test(rawMsg)
       ? 'Module import/export syntax is not available in run_code scripts; use declared tools.* bindings instead.'
@@ -383,10 +250,11 @@ export function preflightScript({
 
   const bindingMap = normalizeBindings(bindings)
   const schemaMap = normalizeToolSchemas(toolSchemas)
-  const topLevelSet = normalizeTopLevelTools(topLevelTools)
+  const topLevelSet = normalizeTopLevelTools(topLevelTools, TOP_LEVEL_ONLY_TOOLS)
 
   const diagnostics = []
   const calls = []
+  let mayInvokeTools = false
 
   function validateBoundCall(node, binding, dotPath) {
     const rawSchema = schemaMap.get(binding.toolName)
@@ -461,7 +329,7 @@ export function preflightScript({
       if (!literal) continue
       const allowedTypes = collectAllowedTypes(props[keyName], rawSchema)
       if (!allowedTypes || allowedTypes.size === 0) continue
-      if (!literalMatchesTypes(literal, allowedTypes)) {
+      if (!kindMatchesTypes(literal.kind, allowedTypes)) {
         diagnostics.push(
           makeDiagnostic(
             propNode.value.loc?.start,
@@ -488,6 +356,21 @@ export function preflightScript({
 
   function walk(node, toolsShadowed) {
     if (!node || typeof node.type !== 'string') return
+    if (
+      !mayInvokeTools &&
+      (node.type === 'ThisExpression' ||
+        node.type === 'WithStatement' ||
+        node.type === 'MetaProperty' ||
+        (node.type === 'Identifier' && TOOLS_REACH_IDENTIFIERS.has(node.name)) ||
+        (node.type === 'Literal' && typeof node.value === 'string' && TOOLS_REACH_IDENTIFIERS.has(node.value)) ||
+        (node.type === 'TemplateElement' && typeof node.value?.cooked === 'string' && TOOLS_REACH_IDENTIFIERS.has(node.value.cooked)) ||
+        (node.type === 'MemberExpression' && node.computed === true && !isSafeStaticComputedKey(node.property)) ||
+        ((node.type === 'Property' || node.type === 'MethodDefinition' || node.type === 'PropertyDefinition') &&
+          node.computed === true &&
+          !isSafeStaticComputedKey(node.key)))
+    ) {
+      mayInvokeTools = true
+    }
 
     switch (node.type) {
       case 'Program': {
@@ -549,6 +432,7 @@ export function preflightScript({
         const declared = new Set()
         if (node.param) collectPatternNames(node.param, declared)
         const shadowed = toolsShadowed || declared.has('tools')
+        if (node.param) walk(node.param, shadowed)
         if (node.body) walk(node.body, shadowed)
         return
       }
@@ -602,7 +486,7 @@ export function preflightScript({
                   ),
                 )
               } else {
-                const packName = matchUnloadedPack(segments, dotPath, unloadedPacks)
+                const packName = matchUnloadedPack(segments, dotPath, unloadedPacks, safeIdent)
                 if (packName) {
                   diagnostics.push(
                     makeDiagnostic(
@@ -644,7 +528,7 @@ export function preflightScript({
   walk(ast, false)
 
   if (diagnostics.length === 0) {
-    return { ok: true, calls }
+    return { ok: true, calls, mayInvokeTools }
   }
 
   // Deduplicate, sort deterministically by (line, column), and cap to 8 diagnostics.

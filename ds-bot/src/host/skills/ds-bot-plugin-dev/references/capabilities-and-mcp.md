@@ -39,7 +39,7 @@ Mounted via `@deepseek-ai/dsh-mcp-client` with `failOnStartupError: true` and `E
 Never hardcode API tokens or passwords into capability files, scripts, or `save_capability` payloads:
 
 1. Use `list_secrets` to check whether the needed secret name already exists.
-2. In your own chat (or guide the user in Settings), call `request_secret` (`fill` or `allow` mode). Secret names must match `/^[A-Z][A-Z0-9_]{0,63}$/` (values 4–16,384 characters).
+2. In your own chat (or guide the user in Settings), call `request_secret` (`fill`, `allow`, or `rotate: true` → `replace` mode). Secret names must match `/^[A-Z][A-Z0-9_]{0,63}$/` (values 4–16,384 characters).
 3. Reference secrets in capability fields using `$DSH_SECRET_<NAME>` (`SECRET_REFERENCE = /\$DSH_SECRET_([A-Z][A-Z0-9_]*)/g`):
    - **Preferred:** put `$DSH_SECRET_<NAME>` in `headers` (for `streamable-http`) or `env` (for `stdio`) — injected as the raw secret value into the process/request.
    - **Avoid if avoidable:** inside `url`, `$DSH_SECRET_<NAME>` is automatically `encodeURIComponent`-encoded.

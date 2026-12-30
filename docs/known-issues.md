@@ -4,12 +4,12 @@ English | [中文](known-issues.zh.md)
 
 ## Figma remote MCP cannot be connected directly
 
-Figma's remote MCP server (`https://mcp.figma.com/mcp`) only allows clients approved in the Figma MCP catalog and rejects Dynamic Client Registration from unlisted clients with `HTTP 403 Forbidden` ([#1217](https://github.com/Fei-Craft/DS-Bot/issues/1217)). Custom Figma OAuth apps cannot request the `mcp:connect` scope either.
+Figma's remote MCP server (`https://mcp.figma.com/mcp`) only allows clients approved in the Figma MCP catalog and rejects Dynamic Client Registration from unlisted clients with `HTTP 403 Forbidden` ([#1217](https://github.com/Fei-Craft/DS-Bot/issues/1217)). Custom Figma OAuth apps cannot request the `mcp:connect` scope either, so Figma is not listed in the built-in Connectors catalog.
 
 **Workaround (official local MCP server):**
 
 1. In the **Figma desktop app**, enable the Dev Mode local MCP server (requires a Dev or Full seat; listens at `http://127.0.0.1:3845/mcp` by default).
-2. In DS Bot, open **Settings → Connectors → Design → Figma** and click **Add local server** (or open **Custom → Address**, enter `http://127.0.0.1:3845/mcp`, and leave **Sign in** off).
+2. In DS Bot, open **Settings → Connectors → Custom → Address**, enter a **Name** (for example, `Figma`) and **Server address** `http://127.0.0.1:3845/mcp`, leave **Sign in** off, and click **Add**.
 
 ## Kiro CLI models are missing behind a local proxy (macOS)
 
@@ -41,25 +41,36 @@ If a session fails to load with `tool/result is outside an open turn` or `tool/r
    ```sh
    # Optional: run fail-all diagnostics to list every violation before repairing
    npm exec --legacy-peer-deps --package=ds-bot \
-     --package=@deepseek-ai/cordis@4.1.0 \
-     --package=@deepseek-ai/dsh-error@0.2.2-rc.5 \
-     --package=@deepseek-ai/dsh-scope@0.2.2-rc.5 \
-     --package=@deepseek-ai/dsh-session@0.2.2-rc.5 \
-     --package=@deepseek-ai/dsh-session-format-catalog@0.2.2-rc.5 \
+     --package=@deepseek-ai/cordis@4.3.0 \
+     --package=@deepseek-ai/dsh-error@0.4.0-rc.1 \
+     --package=@deepseek-ai/dsh-scope@0.4.0-rc.1 \
+     --package=@deepseek-ai/dsh-session@0.4.0-rc.1 \
+     --package=@deepseek-ai/dsh-session-format-catalog@0.4.0-rc.1 \
      -- ds-bot repair-session --check "/path/to/session.v4.jsonl.zstd"
 
    # Write a validated repaired copy without touching the original
    npm exec --legacy-peer-deps --package=ds-bot \
-     --package=@deepseek-ai/cordis@4.1.0 \
-     --package=@deepseek-ai/dsh-error@0.2.2-rc.5 \
-     --package=@deepseek-ai/dsh-scope@0.2.2-rc.5 \
-     --package=@deepseek-ai/dsh-session@0.2.2-rc.5 \
-     --package=@deepseek-ai/dsh-session-format-catalog@0.2.2-rc.5 \
+     --package=@deepseek-ai/cordis@4.3.0 \
+     --package=@deepseek-ai/dsh-error@0.4.0-rc.1 \
+     --package=@deepseek-ai/dsh-scope@0.4.0-rc.1 \
+     --package=@deepseek-ai/dsh-session@0.4.0-rc.1 \
+     --package=@deepseek-ai/dsh-session-format-catalog@0.4.0-rc.1 \
      -- ds-bot repair-session "/path/to/session.v4.jsonl.zstd" "/path/to/repaired.zstd"
    ```
 
    This installs the listed DSH libraries only for offline repair, without changing your installed plugin or DSH. Use the raw log path reported in the error and a new output path (or pass `--in-place "/path/to/session.v4.jsonl.zstd"` to save a SHA-256-verified `.corrupt-*.bak` backup beside the file before replacing it). The command repairs post-turn replacement blocks, prunes unreferenced orphan `tool/result` clusters, renumbers `seq` and all event references, and validates the result through DSH's strict v4 reader before writing. Unrecoverable damage is refused with the full violation list.
 3. Keep the original (or `.corrupt-*.bak` backup) somewhere outside the session store. Put the repaired copy at the original path with the original filename. If the session has a cached projection, move its JSON file in `storages/session_projcache/sessions/` aside as well so DSH rebuilds it. Then restart DS Bot.
+
+## Archived Bot sessions still use disk space
+
+Archiving a session does not delete its log ([#2508](https://github.com/Fei-Craft/DS-Bot/issues/2508)). Earlier parts of a Bot or group chat can be archived and still be needed for history, search or recovery. DS Bot has no automatic disk cleanup for archived sessions.
+
+**Offline workaround (DSH 0.2.2-rc.5 JSONL layout):** Move only individual sessions you recognize as discarded and can verify are no longer referenced. If in doubt, leave them in place.
+
+1. Identify the data root used by the affected host or Space. Quit DS Bot Desktop completely (including the tray), and stop all DSH processes, services or containers using that data, including other profiles that share it. Closing a browser tab is not enough. Make an offline backup of the matching `sessions/`, `storages/` and Bot data directory (`bot/` by default; the plugin's `home` can override it).
+2. Look up the exact session ID in `global.archivedSessionIds` in that root's `storages/workspace.json`. The list can also contain archived Classic sessions; it is not a list of Bot logs to remove. Check the ID against the entire Bot `state.json`, including keys and values: current sessions, earlier parts, group member sessions, legacy tasks and pending switches can all keep an archive in use. Also keep sessions referenced by pending work, deliveries or handoffs in `coordination.sqlite`, by schedules, or by other sessions or consumers of the same data. Absence from `state.json` alone is not proof that a session is safe to move.
+3. Under `sessions/<project-key>/`, find the unique directory for that ID containing `session.v4.jsonl.zstd` (or `session.v4.jsonl` for uncompressed storage). If the match is missing or ambiguous, or the layout differs, skip it. Move just that session directory, including all its files, to a private backup location outside DSH storage, preserving the relative path. Do not move the project directory or edit `workspace.json`, Bot state or databases. Use another drive to free space on the DSH drive; moving within the same drive does not free space.
+4. Restart the same host and check current chats, earlier parts, group history and scheduled work. DSH can retain the archive entry, but cannot reopen its history while the files are absent. To undo the move, stop every host sharing the data again, return the directory to its original path, and restart. Keep the backup until you are sure you will not need the history; deleting the last copy is irreversible.
 
 ## "@Name" shows as a file in a message that is not sent yet
 

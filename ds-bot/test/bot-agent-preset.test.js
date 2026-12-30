@@ -153,7 +153,7 @@ function start({ presets = ROSTER, team = TEAM, home: reuse } = {}) {
   // DS Bot's own pre-step listener (parts.js registers it last): a turn starting in a
   // Session checks the preset that Session runs.
   const step = async (sessionId, number = 1) => {
-    const listener = (ctx.listeners.get('agent/pre-step') ?? []).at(-1)
+    const listener = (ctx.listeners.get('agent/pre-step') ?? []).find(fn => /guardTaskInputPreStep/.test(String(fn)))
     assert.ok(listener !== undefined, 'no pre-step listener')
     return listener({ agent: agentOf(sessionId), messages: [], step: number, signal: AbortSignal.timeout(10_000) }, async () => 'next')
   }
@@ -463,7 +463,7 @@ test('the composition inventory marks PTC even when its id does not say so', asy
   t.after(host.stop)
   host.presetService.defaultId = 'standard'
   host.presetService.compositionInventory = async () => [
-    { id: 'composer', rows: [{ moduleName: '@deepseek-ai/dsh-tool-executor-ptc', enabled: true }] },
+    { id: 'composer', rows: [{ moduleName: '@deepseek-ai/dsh-tool-registry-ptc', enabled: true }] },
     { id: 'programming', rows: [] },
   ]
   await host.call('state')

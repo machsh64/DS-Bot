@@ -4,8 +4,8 @@ import { hostname, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { createRuntime } from '../index.js'
-import { CATALOG_PACK_TOOLS, GROUP_ONLY_TOOLS, TEAM_TOOLS, VAULT_SHELL_TOOL } from '../src/host/constants.js'
-import { toolDefs as botBrowserTools } from '../src/host/browser/refs.js'
+import { CATALOG_PACK_TOOLS, GROUP_ONLY_TOOLS, TEAM_TOOLS, VAULT_SHELL_TOOL, WORKER_TOOLS } from '../src/host/constants.js'
+import { botBrowserToolDefs as botBrowserTools } from '../src/host/browser-plugins.js'
 import { fakeContext } from './fake-ctx.js'
 import { installAgentForks } from '../src/client/agent-fork.js'
 
@@ -81,7 +81,13 @@ function start(team, { config = {}, lock } = {}) {
     route = options
     return register(options)
   }
-  rt = createRuntime(ctx, { home, ...config })
+  rt = createRuntime(ctx, {
+    home,
+    // Provide a guaranteed-existing path so built-in Bot Browser passes the
+    // local-executable check on headless CI/Colab hosts without Chromium installed.
+    browserExecutablePath: process.execPath,
+    ...config,
+  })
   const call = async (endpoint, payload) => {
     const response = await route.fetch(new Request('http://localhost/api/bot', { method: 'POST', body: JSON.stringify({ endpoint, payload }) }))
     return response.json()
@@ -393,9 +399,11 @@ test('a corrupt agents field resets instead of crashing the view', async (t) => 
 test('TEAM_TOOLS names exactly the tools ds-bot defines for Bot sessions', async (t) => {
   // read_browser exists only in the Desktop profile; the flag stands in for it.
   // browserPlugin: false isolates core team tools from the default Bot Browser plugin tools.
+  // read_document (DeepSeek OCR) and im_send_message (fork: needs an IM connection)
+  // are dynamic team tools that only join rt.teamTools when their feature is on.
   const { stop } = start(TEAM, { config: { browser: true, browserPlugin: false } })
   t.after(stop)
-  assert.deepEqual(rt.teamTools.map(d => d.name).sort(), [...TEAM_TOOLS].filter(name => name !== 'read_document').sort())
+  assert.deepEqual(rt.teamTools.map(d => d.name).sort(), [...TEAM_TOOLS].filter(name => name !== 'read_document' && name !== 'im_send_message').sort())
 })
 
 test('agent-session honors a known workspace and falls back to the team workspace', async (t) => {
@@ -451,7 +459,7 @@ test('a Bot Session gets the team tools in its own scope; a DSH Agent Session ge
   // Main Bot m1 in a team with no groups and no catalog packs omits group-only tools
   // (keeping create_group), delete_group, group_relay, and catalog pack tools, and
   // receives the default built-in Bot Browser tools in its scope.
-  const prunedForGrouplessMain = new Set(['read_browser', 'open_browser', 'read_document', 'group_relay', 'delete_group', 'schedule_script', VAULT_SHELL_TOOL, ...GROUP_ONLY_TOOLS, ...CATALOG_PACK_TOOLS])
+  const prunedForGrouplessMain = new Set(['read_browser', 'open_browser', 'read_document', 'im_send_message', 'group_relay', 'delete_group', 'schedule_script', VAULT_SHELL_TOOL, ...GROUP_ONLY_TOOLS, ...CATALOG_PACK_TOOLS, ...WORKER_TOOLS])
   assert.deepEqual(scoped.filter(entry => entry.sessionId === 'm1').map(entry => entry.name).sort(),
     [...TEAM_TOOLS.filter(name => !prunedForGrouplessMain.has(name)), ...botBrowserTools.map(tool => tool.name)].sort())
   // In non-app (plugin) mode without a desktop pane relay, default Bot Browser runs in

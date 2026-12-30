@@ -12,7 +12,7 @@ import { createSession } from '../src/host/browser/session.js'
 import { appBrowserEndpoint } from '../src/host/browser-plugins.js'
 import { mountBrowserPlugin } from '../src/host/browser/mount.js'
 import { systemPrompt as refsPrompt, toolDefs as refsTools } from '../src/host/browser/refs.js'
-import { fakeApproval, fakeContext } from './fake-ctx.js'
+import { fakeApproval, fakeContext, fakePiAiImageRequestTarget } from './fake-ctx.js'
 
 const TEAM = {
   version: 1,
@@ -39,7 +39,13 @@ function start(config, { services = {}, team = TEAM } = {}) {
     route = options
     return register(options)
   }
-  rt = createRuntime(ctx, { home, ...config })
+  rt = createRuntime(ctx, {
+    home,
+    // Provide a guaranteed-existing path so built-in Bot Browser passes the
+    // local-executable check on headless CI/Colab hosts without Chromium installed.
+    browserExecutablePath: process.execPath,
+    ...config,
+  })
   return {
     ctx,
     rt,
@@ -319,6 +325,7 @@ test('browserDownloadGraceMs from the config reaches the browser session', async
       }],
     },
     browserDownloadGraceMs: 20,
+    browserWorkerIsolation: false,
     playwrightUrl: pathToFileURL(join(stub, 'fake-playwright.mjs')).href,
   })
   // The team folder is read lazily when the browser opens; the fake context only
@@ -530,12 +537,14 @@ test('user takeover refuses a browser call before opening or connecting', async 
 })
 
 test('Bot Browser is mounted by default; readonly config disables interactive tools', (t) => {
-  const { ctx, stop } = start({})
+  // Supply a stub playwrightUrl so default plugin mounting is verified regardless of
+  // whether the test host (e.g. a headless Linux container) has a system Chrome binary installed.
+  const { ctx, stop } = start({ playwrightUrl: 'data:text/javascript,' })
   t.after(stop)
   assert.equal(ctx.calls.includes('effect ds-bot: browser plugin'), true)
   assert.equal(rt.teamTools.some(d => d.name === 'browser_open'), true)
   assert.equal(rt.teamTools.some(d => d.name === 'browser_click'), true)
-  assert.equal(rt.teamTools.some(d => d.name === 'browser_exec'), false)
+  assert.equal(rt.teamTools.some(d => d.name === 'browser_exec'), true)
   assert.equal(rt.teamTools.some(d => d.name === 'browser_task'), false)
 
   const ro = start({ browserPlugin: false })
@@ -604,6 +613,8 @@ test('browser_task uses the Bot session model route when no test completion is i
   t.after(stop)
   const requests = []
   ctx.llm = {
+    listConfigurableProviders: () => [{ provider: 'mock-provider', settingsNs: 'llm-pi-ai', settingsPath: ['providers', 'mock-provider'], declared: true }],
+    imageRequestTarget: fakePiAiImageRequestTarget(['mock-provider']),
     async *stream(request) {
       requests.push(request)
       yield { type: 'text-delta', index: 0, text: 'Session-routed response.' }
@@ -1517,7 +1528,6 @@ test('browser guard proxy terminates downstream HTTP response when upstream disc
       headers: { host: `truncated.example:${upstreamPort}` },
     }, res => {
       res.on('error', () => { clearTimeout(timer); done('res-aborted') })
-      res.on('aborted', () => { clearTimeout(timer); done('res-aborted') })
       res.on('close', () => { clearTimeout(timer); done(res.complete ? 'complete' : 'res-aborted') })
       res.resume()
     })
@@ -3897,4 +3907,160 @@ test('browser guard proxy releases allowHalfOpen sockets after steady-state upst
   assert.equal(upgSilentResp, 'HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n')
   assert.equal(await waitForZeroSockets(guard), 0, 'proxy must release Upgrade 403 socket FD even without client FIN')
   upgSilentClient.destroy()
+})
+
+test('createBrowserGuardProxy returns 502 instead of unhandledRejection on malformed % proxy credentials and async handler errors', async (t) => {
+  const { request: httpRequest } = await import('node:http')
+  const { connect: netConnect } = await import('node:net')
+  const { createBrowserGuardProxy } = await import('../src/host/browser/proxy.js')
+
+  const rejections = []
+  const onRejection = (error) => { rejections.push(error) }
+  process.on('unhandledRejection', onRejection)
+  t.after(() => process.off('unhandledRejection', onRejection))
+
+  const sendHttpViaProxy = (port, targetUrl) => new Promise((resolve, reject) => {
+    const req = httpRequest({ host: '127.0.0.1', port, method: 'GET', path: targetUrl }, (res) => {
+      let body = ''
+      res.setEncoding('utf8')
+      res.on('data', chunk => { body += chunk })
+      res.on('end', () => resolve({ status: res.statusCode, body }))
+    })
+    req.on('error', reject)
+    req.end()
+  })
+
+  const sendConnectViaProxy = (port, authority) => new Promise((resolve, reject) => {
+    const sock = netConnect({ host: '127.0.0.1', port })
+    let response = ''
+    sock.on('error', reject)
+    sock.on('data', (chunk) => {
+      response += chunk.toString('latin1')
+      if (response.includes('\r\n\r\n')) {
+        sock.destroy()
+        resolve(response)
+      }
+    })
+    sock.on('close', () => resolve(response))
+    sock.write(`CONNECT ${authority} HTTP/1.1\r\nHost: ${authority}\r\n\r\n`)
+  })
+
+  // 1) Malformed percent-encoding in upstream proxy credentials must return 502, never throw URIError.
+  const badCredsGuard = await createBrowserGuardProxy({
+    env: {
+      HTTP_PROXY: 'http://user%ZZ:100%@127.0.0.1:9999',
+      HTTPS_PROXY: 'http://user:100%@127.0.0.1:9999',
+    },
+    dnsLookup: async () => [{ address: '93.184.216.34', family: 4 }],
+  })
+  t.after(() => badCredsGuard.close())
+  const badCredsPort = Number(new URL(badCredsGuard.proxy.server).port)
+
+  const httpBadCreds = await sendHttpViaProxy(badCredsPort, 'http://example.com/')
+  assert.equal(httpBadCreds.status, 502)
+  assert.match(httpBadCreds.body, /Invalid upstream proxy credentials/)
+
+  const connectBadCreds = await sendConnectViaProxy(badCredsPort, 'example.com:443')
+  assert.match(connectBadCreds, /^HTTP\/1\.1 502 Bad Gateway\r\n/)
+
+  // 2) Unexpected async rejection inside route resolution must return 502 cleanly in both HTTP and CONNECT.
+  const throwingGuard = await createBrowserGuardProxy({
+    env: {},
+    detectSystemProxy: async () => ({
+      kind: 'static',
+      get http() { throw new Error('boom system proxy getter') },
+      get https() { throw new Error('boom system proxy getter') },
+      get bypass() { return [] },
+    }),
+    dnsLookup: async () => [{ address: '93.184.216.34', family: 4 }],
+  })
+  t.after(() => throwingGuard.close())
+  const throwingPort = Number(new URL(throwingGuard.proxy.server).port)
+
+  const httpBoom = await sendHttpViaProxy(throwingPort, 'http://example.com/')
+  assert.equal(httpBoom.status, 502)
+
+  const connectBoom = await sendConnectViaProxy(throwingPort, 'example.com:443')
+  assert.match(connectBoom, /^HTTP\/1\.1 502 Bad Gateway\r\n/)
+
+  await new Promise(resolve => setTimeout(resolve, 25))
+  assert.deepEqual(rejections, [], 'proxy must not leak any unhandledRejection')
+})
+
+test('createBrowserGuardProxy CONNECT never writes HTTP 502 after 200 Connection Established if bridgeConnectTunnel throws post-200', async (t) => {
+  const { connect: netConnect } = await import('node:net')
+  const { Duplex } = await import('node:stream')
+  const { createBrowserGuardProxy } = await import('../src/host/browser/proxy.js')
+
+  const rejections = []
+  const onRejection = (error) => { rejections.push(error) }
+  process.on('unhandledRejection', onRejection)
+  t.after(() => process.off('unhandledRejection', onRejection))
+
+  const makeThrowingUpstreamSocket = (onConnect, { socks5Handshake = false } = {}) => {
+    let writeCount = 0
+    const fake = new Duplex({
+      read() {},
+      write(_chunk, _encoding, callback) {
+        callback()
+        if (socks5Handshake) {
+          writeCount += 1
+          if (writeCount === 1) {
+            queueMicrotask(() => fake.push(Buffer.from([0x05, 0x00])))
+          } else if (writeCount === 2) {
+            queueMicrotask(() => fake.push(Buffer.from([0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0x01, 0xbb])))
+          }
+        }
+      },
+    })
+    fake.setNoDelay = () => {}
+    fake.setTimeout = () => {}
+    // `bridgeConnectTunnel` writes `HTTP/1.1 200 Connection Established\r\n\r\n` right before
+    // calling `upstreamSocket.pipe(clientSocket)`: throw synchronously here to simulate a
+    // post-200 bridge failure.
+    fake.pipe = () => { throw new Error('post-200 pipe failure') }
+    queueMicrotask(() => {
+      fake.emit('connect')
+      onConnect?.()
+    })
+    return fake
+  }
+
+  const runConnectCase = async (label, { env, socks5Handshake }) => {
+    let createdUpstream = null
+    const guard = await createBrowserGuardProxy({
+      env,
+      dnsLookup: async () => [{ address: '93.184.216.34', family: 4 }],
+      connectSocket: (_opts, onConnect) => {
+        createdUpstream = makeThrowingUpstreamSocket(onConnect, { socks5Handshake })
+        return createdUpstream
+      },
+    })
+    t.after(() => guard.close())
+    const guardPort = Number(new URL(guard.proxy.server).port)
+
+    const received = await new Promise((resolve, reject) => {
+      const sock = netConnect({ host: '127.0.0.1', port: guardPort })
+      let data = ''
+      sock.on('error', (err) => {
+        if (data.length > 0) resolve(data)
+        else reject(err)
+      })
+      sock.on('data', chunk => { data += chunk.toString('latin1') })
+      sock.on('close', () => resolve(data))
+      sock.write('CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n')
+    })
+
+    assert.equal(received, 'HTTP/1.1 200 Connection Established\r\n\r\n', `${label}: must NOT inject HTTP 502 bytes after 200 Connection Established`)
+    assert.equal(createdUpstream?.destroyed, true, `${label}: upstream socket must be destroyed on post-200 bridge error`)
+    await new Promise(resolve => setTimeout(resolve, 25))
+    assert.equal(guard.activeSocketCount, 0, `${label}: proxy must release client socket FD cleanly`)
+  }
+
+  await runConnectCase('direct CONNECT', { env: {}, socks5Handshake: false })
+  await runConnectCase('upstream-proxy CONNECT', {
+    env: { HTTPS_PROXY: 'socks5://proxy.example:1080' },
+    socks5Handshake: true,
+  })
+  assert.deepEqual(rejections, [], 'post-200 bridge errors must not leak unhandledRejection')
 })

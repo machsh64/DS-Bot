@@ -23,6 +23,9 @@ const SEARCH_MAX = 20
 const MAX_BOOKS = 32
 const MAX_BYTES = 32 * 1024 * 1024
 const LEDGER_CONCURRENCY = 8
+// Short monotonic freshness window stamped by `openAsync()` on read-only hosts so
+// immediate synchronous facade reads in the same async turn skip redundant `statSync` calls.
+const READ_ONLY_FRESH_MS = 25
 // `bookFile()` hashes non-plain book ids into 32-char lowercase hex stems; directory-scan
 // `preload()` skips those stems so it never caches a file under its hash instead of its real id.
 const HASHED_BOOK_STEM = /^[0-9a-f]{32}$/
@@ -919,9 +922,12 @@ export function install(rt) {
     return isDropInFlight(book) ? undefined : live
   }
 
+  const emptyEntry = () => ({ records: [], bySeq: new Map(), size: -1, bytes: 0, ino: 0, dev: 0, readOnly: !writes(), torn: false })
+
   // The first use of a book reads it. A book that does not exist yet starts from what
   // an importer finds of its conversation from before the ledger (writing hosts only).
   function open(book) {
+    if (disposed) return emptyEntry()
     const known = books.get(book)
     const canWrite = writes()
     // A copy read while another host wrote is stale once this host writes.
@@ -945,6 +951,11 @@ export function install(rt) {
       }
       if (canWrite) setBook(book, fresh)
       return fresh
+    }
+    if (known !== undefined && !canWrite && isReadOnlyFresh(known)) {
+      touch(book, known)
+      evict(book)
+      return known
     }
     const stat = !canWrite ? statOfLive(book) : undefined
     if (known !== undefined && !canWrite) {
@@ -1114,11 +1125,32 @@ export function install(rt) {
     return entry
   }
 
-  const emptyEntry = () => ({ records: [], bySeq: new Map(), size: -1, bytes: 0, ino: 0, dev: 0, readOnly: !writes(), torn: false })
+  const markReadOnlyFresh = (entry) => {
+    if (entry !== undefined && entry.readOnly && !entry.torn && !writes()) {
+      entry.freshUntil = performance.now() + READ_ONLY_FRESH_MS
+    }
+    return entry
+  }
+  const isReadOnlyFresh = (entry) => (
+    entry !== undefined
+    && entry.readOnly
+    && !entry.torn
+    && entry.freshUntil !== undefined
+    && performance.now() < entry.freshUntil
+  )
+
+  async function hasBookAsync(book) {
+    if (books.has(book)) return true
+    try {
+      return await statOfLiveStrictAsync(book) !== undefined
+    } catch {
+      return false
+    }
+  }
 
   // Non-blocking counterpart to `open(book)`: single-flight per book, racing safely
   // with sync `open()`, `append()`, `prepend()`, `mergeRecords()`, and `drop()`.
-  async function openAsync(book) {
+  async function openAsyncInternal(book, { skipEmpty = false } = {}) {
     if (disposed) return emptyEntry()
     const known = books.get(book)
     const canWrite = writes()
@@ -1128,8 +1160,12 @@ export function install(rt) {
       return known
     }
     const inflight = opening.get(book)
-    if (inflight !== undefined) return inflight
+    if (inflight !== undefined) {
+      if (!skipEmpty) inflight.pinEmpty = true
+      return inflight.job
+    }
     const gen = dropGen.get(book) ?? 0
+    const inflightState = { job: undefined, pinEmpty: !skipEmpty }
     const job = (async () => {
       const currentKnown = books.get(book)
       const writableNow = writes()
@@ -1140,7 +1176,7 @@ export function install(rt) {
       }
       if (isDropInFlight(book)) {
         const fresh = emptyEntry()
-        if (writableNow && books.get(book) === undefined && (dropGen.get(book) ?? 0) === gen) {
+        if (inflightState.pinEmpty && writableNow && books.get(book) === undefined && (dropGen.get(book) ?? 0) === gen) {
           setBook(book, fresh)
         }
         return fresh
@@ -1158,6 +1194,7 @@ export function install(rt) {
         const currentSize = fileStat?.size ?? -1
         const sameFile = fileStat !== undefined && fileStat.ino !== 0 && fileStat.ino === currentKnown.ino && fileStat.dev === currentKnown.dev
         if ((fileStat === undefined && currentKnown.size === -1) || (!currentKnown.torn && sameFile && currentSize === currentKnown.size)) {
+          markReadOnlyFresh(currentKnown)
           touch(book, currentKnown)
           evict(book)
           return currentKnown
@@ -1227,6 +1264,7 @@ export function install(rt) {
           if (validTail) {
             if (disposed || (dropGen.get(book) ?? 0) !== gen) return emptyEntry()
             if (!writes() && books.get(book) === currentKnown) {
+              markReadOnlyFresh(currentKnown)
               touch(book, currentKnown)
               evict(book)
               return currentKnown
@@ -1290,9 +1328,9 @@ export function install(rt) {
         if (live !== undefined) {
           const canWriteNow = writes()
           if (canWriteNow && !live.readOnly) return live
-          if (!canWriteNow && live.readOnly && writes() === fullWritable) return live
+          if (!canWriteNow && live.readOnly && writes() === fullWritable) return markReadOnlyFresh(live)
         }
-        return open(book)
+        return inflightState.pinEmpty ? open(book) : emptyEntry()
       }
       const raced = books.get(book)
       if (racedFull(raced) || writing.get(book) !== preFullWriting || writes() !== fullWritable) {
@@ -1401,13 +1439,23 @@ export function install(rt) {
         readOnly: !fullWritable,
         torn: buf !== undefined && buf.length > 0 && buf[buf.length - 1] !== 0x0a,
       }
-      setBook(book, entry)
+      markReadOnlyFresh(entry)
+      // Speculative preload() calls must not pin empty entries for non-existent books
+      // into the LRU cache (which would evict real books and make hasBook() report true).
+      if (inflightState.pinEmpty || entry.size >= 0 || entry.records.length > 0) {
+        setBook(book, entry)
+      }
       return entry
     })().finally(() => {
-      if (opening.get(book) === job) opening.delete(book)
+      if (opening.get(book) === inflightState) opening.delete(book)
     })
-    opening.set(book, job)
+    inflightState.job = job
+    opening.set(book, inflightState)
     return job
+  }
+
+  function openAsync(book) {
+    return openAsyncInternal(book)
   }
 
   async function preload(bookNames) {
@@ -1433,11 +1481,19 @@ export function install(rt) {
     }
     if (disposed || names.length === 0) return 0
     let loadedCount = 0
-    await eachLimited(names, LEDGER_CONCURRENCY, async (book) => {
+    // Load coldest-first so if byte-limit eviction occurs during preload, higher-priority
+    // books survive; then touch in reverse priority order so `names[0]` is most-recently-used.
+    await eachLimited([...names].reverse(), LEDGER_CONCURRENCY, async (book) => {
       if (disposed) return
-      const entry = await openAsync(book)
+      const entry = await openAsyncInternal(book, { skipEmpty: true })
       if (entry.size >= 0 || entry.records.length > 0) loadedCount += 1
     })
+    if (!disposed) {
+      for (let i = names.length - 1; i >= 0; i -= 1) {
+        const entry = books.get(names[i])
+        if (entry !== undefined) touch(names[i], entry)
+      }
+    }
     return loadedCount
   }
 
@@ -1446,6 +1502,10 @@ export function install(rt) {
   // dir-sync failed), pass the exact same `record` object reference to retry without
   // duplicating the line (`pendingRecords` deduplicates by object identity).
   function append(book, record) {
+    if (disposed) {
+      if (record !== null && typeof record === 'object') unpersisted.add(record)
+      throw Object.assign(new Error(`ds-bot: ledger ${book} is disposed`), { code: 'ledger/disposed' })
+    }
     const entry = open(book)
     const canWrite = writes()
     if (entry.pendingImport !== undefined && books.get(book) !== entry && canWrite) {
@@ -1771,6 +1831,7 @@ export function install(rt) {
 
   // Prepends earlier records before what the book already holds, once, oldest first.
   function prepend(book, records) {
+    if (disposed) return 0
     const entry = open(book)
     const canWrite = writes()
     if (entry.pendingImport !== undefined && books.get(book) !== entry && canWrite) {
@@ -1954,7 +2015,7 @@ export function install(rt) {
   // is confirmed on disk (either already present on an existing book file or atomically
   // written); returns false on write failure, read-only transition, or concurrent drop(book).
   async function mergeRecords(book, incoming, transform) {
-    if (!writes()) return false
+    if (disposed || !writes()) return false
     const useLease = leaseAware()
     const lease = useLease ? rt.teamWriteLease() : undefined
     const leaseOk = () => {
@@ -2223,6 +2284,7 @@ export function install(rt) {
   }
 
   function drop(book) {
+    if (disposed) return
     const nextGen = (dropGen.get(book) ?? 0) + 1
     dropGen.set(book, nextGen)
     persistedGen.delete(book)
@@ -2277,6 +2339,17 @@ export function install(rt) {
     openAsync,
     preload,
     hasBook: book => books.has(book) || statOfLive(book) !== undefined,
+    hasBookAsync,
+    isCached: (book) => {
+      const known = books.get(book)
+      if (known === undefined) return false
+      return writes() ? !known.readOnly : isReadOnlyFresh(known)
+    },
+    invalidateReadOnlyFreshness: () => {
+      for (const entry of books.values()) {
+        if (entry.freshUntil !== undefined) entry.freshUntil = undefined
+      }
+    },
     append,
     prepend,
     mergeRecords,
@@ -2398,14 +2471,87 @@ export function install(rt) {
     // is the start of its name, up to and with the first "-".
     importer: (prefix, read) => { importers.set(prefix, read) },
     // Exposed for diagnostics/tests.
+    isDisposed: () => disposed,
     cachedBooks: () => books.size,
     cachedBytes: () => totalBytes,
   }
   rt.ledger = ledger
+  const LEDGER_PRELOAD_LIMIT = 32
+  const activeLedgerBooks = () => {
+    const state = rt.state ?? {}
+    const names = []
+    const seen = new Set()
+    const push = (book) => {
+      if (names.length >= LEDGER_PRELOAD_LIMIT || seen.has(book)) return
+      seen.add(book)
+      names.push(book)
+    }
+    const now = new Date()
+    const ym = `${now.getUTCFullYear()}-${String(now.getUTCMonth() + 1).padStart(2, '0')}`
+    push(`events-${ym}`)
+    const bots = Object.values(state.bots ?? {}).filter(bot => bot && typeof bot.id === 'string' && bot.id !== '')
+    for (const bot of bots) {
+      if (names.length >= LEDGER_PRELOAD_LIMIT) break
+      if (bot.private === true) push(`events-priv-${bot.id}-${ym}`)
+    }
+    if (names.length < LEDGER_PRELOAD_LIMIT) {
+      const rooms = Object.values(state.rooms ?? {})
+        .filter(room => room && typeof room.id === 'string' && room.id !== '')
+        .sort((a, b) => {
+          const aTime = a.log?.at(-1)?.time ?? a.updatedAt ?? a.createdAt ?? 0
+          const bTime = b.log?.at(-1)?.time ?? b.updatedAt ?? b.createdAt ?? 0
+          return bTime - aTime
+        })
+      for (const room of rooms) {
+        if (names.length >= LEDGER_PRELOAD_LIMIT) break
+        push(`group-${room.id}`)
+      }
+    }
+    if (names.length < LEDGER_PRELOAD_LIMIT) {
+      // Prioritize recently active bot pairs from exchanges before falling back to bot-id pairs,
+      // stopping as soon as the cache budget is filled (bounded by LEDGER_PRELOAD_LIMIT, never O(N^2)).
+      const botIds = bots.map(bot => bot.id)
+      const botSet = new Set(botIds)
+      const exchanges = Array.isArray(state.exchanges) ? state.exchanges : []
+      for (let i = exchanges.length - 1; i >= 0 && names.length < LEDGER_PRELOAD_LIMIT; i -= 1) {
+        const ex = exchanges[i]
+        if (typeof ex?.from === 'string' && typeof ex?.to === 'string' && ex.from !== ex.to && botSet.has(ex.from) && botSet.has(ex.to)) {
+          push(`pair-${ex.from < ex.to ? `${ex.from}-${ex.to}` : `${ex.to}-${ex.from}`}`)
+        }
+      }
+      for (let i = 0; i < botIds.length && names.length < LEDGER_PRELOAD_LIMIT; i += 1) {
+        for (let j = i + 1; j < botIds.length && names.length < LEDGER_PRELOAD_LIMIT; j += 1) {
+          const a = botIds[i]
+          const b = botIds[j]
+          if (a !== b) push(`pair-${a < b ? `${a}-${b}` : `${b}-${a}`}`)
+        }
+      }
+    }
+    return names
+  }
+  const scheduleLedgerPreload = () => {
+    if (disposed) return
+    queueMicrotask(() => {
+      if (disposed) return
+      void Promise.resolve(ledger.preload(activeLedgerBooks())).catch(() => {})
+    })
+  }
+  const offAdopted = rt.onAdopted?.(() => {
+    ledger.invalidateReadOnlyFreshness()
+  })
+  const offStoreSync = rt.onStoreSync?.(({ warmup = true } = {}) => {
+    if (warmup) scheduleLedgerPreload()
+  })
+  const offStoreLoaded = rt.onStoreLoaded?.(() => {
+    scheduleLedgerPreload()
+  })
   // What is still on its way to disk lands before the plugin goes.
   rt.ctx?.effect?.(() => () => {
     disposed = true
-    return Promise.allSettled([flush(), ...opening.values()]).finally(() => {
+    offAdopted?.()
+    offStoreSync?.()
+    offStoreLoaded?.()
+    return Promise.allSettled([flush(), ...Array.from(opening.values(), state => state.job)]).finally(() => {
       books.clear()
       opening.clear()
       totalBytes = 0

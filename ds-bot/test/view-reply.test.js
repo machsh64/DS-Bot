@@ -109,6 +109,22 @@ test('the bundled report skill can be invoked by the model and by the user with 
   assert.equal(unpackedPath(join('opt', suffix)), join('opt', suffix))
 })
 
+test('issue preparation keeps its original tool description and own-chat boundary', async (t) => {
+  const { stop } = await start()
+  t.after(stop)
+  const tool = rt.teamTools.find(item => item.name === 'prepare_ds_bot_issue')
+  const args = { title: 'Chat history disappears', what: 'Expected the conversation to stay open.', steps: 'Open chat and reload.' }
+  assert.match(await tool.execute(args, { agent: { id: 'writer-group' } }), /in your own chat/)
+  assert.equal(tool.description, 'Prepare a public DS Bot bug report after the user agrees to file one for a DS Bot defect. Read the report-ds-bot-issue skill first. This does not publish anything.')
+
+  const { goalSkillPath } = await import('../src/host/goal-skills.js')
+  const packed = join('opt', 'app.asar', 'node_modules', 'ds-bot', 'src', 'host', 'skills')
+  const unpacked = join('opt', 'app.asar.unpacked', 'node_modules', 'ds-bot', 'src', 'host', 'skills')
+  for (const name of ['goal-grill', 'report-ds-bot-issue']) {
+    assert.equal(goalSkillPath(name, packed), join(unpacked, name, 'SKILL.md'))
+  }
+})
+
 test('a JSON-encoded issue preview still requires the exact draft, chat and confirmation', async t => {
   const { call, show, team, stop } = await start()
   t.after(stop)

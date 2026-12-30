@@ -1,7 +1,7 @@
 // Unified expandable `EventGroup`, `RelayEvent`, `MemoryEvent`, and `GroupReplies`
 // components shared by DM `SessionTranscript`, `ChatRows`, and `ToolCell`.
 // Re-exports pure compaction helpers from `./transcript-compaction.js`.
-import { createElement as h, Fragment, useEffect, useState } from 'react'
+import { createElement as h, Fragment, useEffect, useRef, useState } from 'react'
 import { CellEmpty } from './cell-empty.js'
 import { ChangesCard } from './changes-card.js'
 import { goalEventText } from './goal-model.js'
@@ -9,9 +9,11 @@ import { t } from './i18n.js'
 import { ChevronDownIcon, GoalIcon, MemoryIcon } from './icons.js'
 import { BotMark, toolState } from './mark.js'
 import { lruGet, lruSet } from './memo.js'
+import { SPRING_SLIDE, reducedMotion, useLinger, useMorph } from './motion.js'
 import { postReactionIdentity } from './reaction-key.js'
 import { contentText, isScheduleChangeText, toolArgs, toolName } from './text.js'
 import { GroupFailureEvent } from './turn-error.js'
+import { useScrollFade } from './ui/scroll-fade.js'
 import { compressedRelayPreview, parseReplies, relayRange, stackReplies } from '../shared/group-replies.js'
 import { compactGroupReplies, walkCalls } from './transcript-compaction.js'
 export {
@@ -32,12 +34,31 @@ const MEMORY_TEAM = /^(team|团队|共享)$/i
 const MEMORY_OWN = /^(own|me|mine|self|yours?|自己|我)$/i
 const MEMORY_GROUP = /^(group|this group|群|本群|群聊)$/i
 const joinLabel = (p, n) => (!n ? p : /[:：]$/.test(p) ? `${p}${n}` : `${p} ${n}`)
+const UPDATE_BOT_FIELDS = ['instructions', 'model', 'role', 'name', 'effort', 'work_dir', 'extra_dirs', 'color', 'avatar', 'section']
+const BATCH_ACTIONS = {
+  update_bot: { headline: 'Updated {count} Bots', prefix: 'Updated', openKind: 'session' },
+  create_bot: { headline: 'Created {count} Bots', prefix: 'Created', openKind: 'session' },
+  message_bot: { headline: 'Messaged {count} Bots', prefix: 'Messaged', openKind: 'exchange' },
+  delegate_work: { headline: 'Delegated to {count} Bots', prefix: 'Delegated to', openKind: 'exchange' },
+  note_bot: { headline: 'Left notes for {count} Bots', prefix: 'Left a note for', openKind: 'exchange' },
+  stop_bot: { headline: 'Stopped {count} Bots', prefix: 'Stopped', openKind: 'exchange' },
+  cancel_work: { headline: 'Cancelled work for {count} Bots', prefix: 'Cancelled work for', openKind: 'exchange' },
+}
 
 function findRosterBot(roster, ref) {
   if (!ref || !roster) return undefined
   if (roster.byId?.[ref]) return roster.byId[ref]
   const low = String(ref).toLowerCase()
   return Array.isArray(roster.bots) ? roster.bots.find(b => typeof b?.name === 'string' && b.name.toLowerCase() === low) : undefined
+}
+
+function changedBotFields(argValue) {
+  if (typeof argValue !== 'function') return ''
+  const fields = []
+  for (const field of UPDATE_BOT_FIELDS) {
+    if (argValue(field) !== undefined) fields.push(field)
+  }
+  return fields.join(', ')
 }
 
 export function summarizeEventGroup(items, { roster = null, sessionId = '' } = {}) {
@@ -50,10 +71,33 @@ export function summarizeEventGroup(items, { roster = null, sessionId = '' } = {
     bots.push(bot)
   }
   let preview = ''
+  let batchTool = null
+  let homogeneous = true
+  const batchEntries = []
+  const batchBotKeys = new Set()
+  const recordBatch = (tool, target, key, detail = '') => {
+    if (!homogeneous || !BATCH_ACTIONS[tool] || !target?.id) { homogeneous = false; return }
+    const botKey = target.id
+    if (batchTool === null) batchTool = tool
+    else if (batchTool !== tool) { homogeneous = false; return }
+    if (batchBotKeys.has(botKey)) { homogeneous = false; return }
+    batchBotKeys.add(botKey)
+    const spec = BATCH_ACTIONS[tool]
+    const base = joinLabel(t(spec.prefix), target.name)
+    batchEntries.push({
+      key,
+      bot: target,
+      openKind: spec.openKind,
+      title: detail ? `${base} · ${detail}` : base,
+    })
+  }
   const self = roster?.byId?.[sessionId]
+  let idx = 0
   for (const item of Array.isArray(items) ? items : []) {
+    idx += 1
     if (!item) continue
     if (item.kind === 'event') {
+      homogeneous = false
       const evKind = item.eventKind ?? item.role
       switch (evKind) {
         case 'update': preview = t('Profile updated'); break
@@ -72,59 +116,98 @@ export function summarizeEventGroup(items, { roster = null, sessionId = '' } = {
       continue
     }
     if (item.kind === 'tool' && item.block) {
+      let itemCalls = 0
       for (const call of walkCalls(item.block)) {
         const tool = toolName(call)
-        const { text: arg } = toolArgs(call)
+        const { text: arg, value: argValue } = toolArgs(call)
         const res = contentText(call.content)
+        const entryKey = `${call.callId ?? item.key ?? idx}:${itemCalls}`
         switch (tool) {
+          case 'tool_search': {
+            homogeneous = false
+            const q = arg('query')
+            preview = q ? t('Searched tools: {query}', { query: q }) : t('Searched tools')
+            break
+          }
           case 'wait_for_script':
+            homogeneous = false
             preview = arg('action') === 'kill' ? t('Stopped script') : arg('action') === 'status' ? t('Checked script status') : t('Script finished')
             break
           case 'message_bot': {
             const target = findRosterBot(roster, arg('to')) ?? { name: arg('to') ?? '…', color: 'gray' }
-            addBot(target); preview = joinLabel(t('Messaged'), target.name); break
+            addBot(target); preview = joinLabel(t('Messaged'), target.name)
+            recordBatch(tool, target, entryKey)
+            itemCalls += 1
+            break
           }
           case 'delegate_work': {
             const target = findRosterBot(roster, arg('to')) ?? { name: arg('to') ?? '…', color: 'gray' }
-            addBot(target); preview = joinLabel(/^Paused work\b/.test(res) ? t('Paused delegation to') : t('Delegated to'), target.name); break
+            const paused = /^Paused work\b/.test(res)
+            addBot(target); preview = joinLabel(paused ? t('Paused delegation to') : t('Delegated to'), target.name)
+            if (paused) homogeneous = false
+            else recordBatch(tool, target, entryKey)
+            itemCalls += 1
+            break
           }
           case 'note_bot': {
             const target = findRosterBot(roster, arg('to')) ?? { name: arg('to') ?? '…', color: 'gray' }
-            addBot(target); preview = joinLabel(t('Left a note for'), target.name); break
+            addBot(target); preview = joinLabel(t('Left a note for'), target.name)
+            recordBatch(tool, target, entryKey)
+            itemCalls += 1
+            break
           }
           case 'cancel_work': {
             const raw = arg('target')
             const target = findRosterBot(roster, raw)
-            if (target) { addBot(target); preview = joinLabel(t('Cancelled work for'), target.name) }
-            else preview = raw ? t('Cancelled work {ref}', { ref: raw }) : t('Cancelled work')
+            if (target) {
+              addBot(target); preview = joinLabel(t('Cancelled work for'), target.name)
+              recordBatch(tool, target, entryKey)
+            } else {
+              homogeneous = false
+              preview = raw ? t('Cancelled work {ref}', { ref: raw }) : t('Cancelled work')
+            }
+            itemCalls += 1
             break
           }
-          case 'ask_back': preview = t('Asked caller for input'); break
-          case 'answer_work': preview = t('Answered teammate'); break
+          case 'ask_back': homogeneous = false; preview = t('Asked caller for input'); break
+          case 'answer_work': homogeneous = false; preview = t('Answered teammate'); break
           case 'stop_bot': {
             const target = findRosterBot(roster, arg('bot')) ?? { name: arg('bot') ?? '…', color: 'gray' }
-            addBot(target); preview = joinLabel(t('Stopped'), target.name); break
+            addBot(target); preview = joinLabel(t('Stopped'), target.name)
+            recordBatch(tool, target, entryKey)
+            itemCalls += 1
+            break
           }
           case 'create_bot': {
             const created = findRosterBot(roster, arg('name'))
-            if (created) { addBot(created); preview = joinLabel(t('Created'), created.name) }
+            if (created) {
+              addBot(created); preview = joinLabel(t('Created'), created.name)
+              recordBatch(tool, created, entryKey)
+            } else homogeneous = false
+            itemCalls += 1
             break
           }
           case 'update_bot': {
             const target = findRosterBot(roster, arg('name')) ?? findRosterBot(roster, arg('bot')) ?? (!arg('bot') ? self : undefined)
-            if (target) { addBot(target); preview = joinLabel(t('Updated'), target.name) }
+            if (target) {
+              addBot(target); preview = joinLabel(t('Updated'), target.name)
+              recordBatch(tool, target, entryKey, changedBotFields(argValue))
+            } else homogeneous = false
+            itemCalls += 1
             break
           }
           case 'create_group':
           case 'update_group':
           case 'delete_group':
           case 'post_to_group': {
+            homogeneous = false
             const m = GROUP_ACTION_RE.exec(res)
             const verb = { create_group: 'Created group', update_group: 'Updated group', delete_group: 'Deleted group', post_to_group: 'Posted in' }[tool]
             if (m) preview = joinLabel(t(verb), m[2])
             break
           }
           case 'read_group_chat': {
+            homogeneous = false
             const room = (roster?.rooms ?? []).find(r => r?.name === arg('group'))
             if (room) preview = joinLabel(t('Read'), room.name)
             break
@@ -133,6 +216,7 @@ export function summarizeEventGroup(items, { roster = null, sessionId = '' } = {
           case 'remember':
           case 'bot_forget':
           case 'forget': {
+            homogeneous = false
             if (MEMORY_ALREADY.test(res)) { preview = t('Already saved'); break }
             const named = String(arg('scope') ?? '').trim()
             const team = MEMORY_TEAM.test(named)
@@ -150,6 +234,7 @@ export function summarizeEventGroup(items, { roster = null, sessionId = '' } = {
       continue
     }
     if (item.reply) {
+      homogeneous = false
       const r = item.reply
       const bot = roster?.byId?.[r.botId] ?? (r.name ? { id: r.botId, name: r.name, color: r.color ?? 'gray' } : null)
       if (r.kind === 'goal' || r.kind === 'folder') preview = r.text ? String(r.text) : t('Goal updated')
@@ -157,44 +242,220 @@ export function summarizeEventGroup(items, { roster = null, sessionId = '' } = {
       addBot(bot)
     }
   }
-  return { bots: bots.slice(0, 3), preview }
+  const hasBatch = homogeneous && batchTool !== null && batchEntries.length >= 2
+  const headline = hasBatch ? t(BATCH_ACTIONS[batchTool].headline, { count: batchEntries.length }) : null
+  const batchPreview = hasBatch
+    ? (batchEntries.length <= 3 ? batchEntries.map(e => e.bot.name).join(', ') : '')
+    : null
+  return {
+    bots: bots.slice(0, 3),
+    preview,
+    headline,
+    batchPreview,
+    batchChips: hasBatch ? batchEntries : null,
+  }
 }
 
 const MAX_EXPANDED_GROUPS = 200
 const expandedEventGroups = new Set()
 
-export function EventGroup({ groupKey, items, roster = null, sessionId = '', count, bots, preview, className = '', children }) {
+export function readComposerInset(cs) {
+  const inset = Number.parseFloat(cs?.getPropertyValue?.('--bt-composer-inset'))
+  if (Number.isFinite(inset) && inset >= 0) return inset
+  const legacy = Number.parseFloat(cs?.getPropertyValue?.('--bt-composer-h'))
+  if (Number.isFinite(legacy) && legacy >= 0) return legacy
+  return 88
+}
+
+function revealExpandedGroup(root) {
+  if (!root || typeof root.closest !== 'function' || typeof root.getBoundingClientRect !== 'function') return () => {}
+  const scroller = root.closest('[data-bt-scroll]')
+  if (!scroller || typeof scroller.getBoundingClientRect !== 'function') return () => {}
+  const readPx = (value, fallback) => {
+    const n = Number.parseFloat(value)
+    return Number.isFinite(n) && n > 0 ? n : fallback
+  }
+  const adjust = () => {
+    const sRect = scroller.getBoundingClientRect()
+    const cRect = root.getBoundingClientRect()
+    if (!sRect || !cRect || sRect.height <= 0) return
+    const cs = typeof getComputedStyle === 'function' ? getComputedStyle(scroller) : null
+    const topSafe = sRect.top + readPx(cs?.scrollPaddingTop, 68)
+    const composerInset = readComposerInset(cs)
+    const bottomSafe = sRect.bottom - composerInset - 14
+    const overflow = cRect.bottom - bottomSafe
+    if (overflow <= 1) return
+    const maxShift = Math.max(0, cRect.top - topSafe)
+    const shift = Math.min(overflow, maxShift)
+    if (shift <= 0.5) return
+    if (typeof CustomEvent === 'function' && typeof scroller.dispatchEvent === 'function') {
+      const ev = new CustomEvent('bt:reveal-group', { cancelable: true, detail: { shift, overflow, el: root } })
+      if (!scroller.dispatchEvent(ev)) return
+    }
+    scroller.scrollTop += shift
+  }
+  let stopped = false
+  let ro = null
+  let raf = 0
+  let timer = 0
+  const stop = () => {
+    if (stopped) return
+    stopped = true
+    ro?.disconnect()
+    if (raf && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(raf)
+    clearTimeout(timer)
+    scroller.removeEventListener?.('wheel', stop)
+    scroller.removeEventListener?.('pointerdown', stop)
+    scroller.removeEventListener?.('touchstart', stop)
+    scroller.removeEventListener?.('keydown', stop)
+  }
+  scroller.addEventListener?.('wheel', stop, { passive: true })
+  scroller.addEventListener?.('pointerdown', stop, { passive: true })
+  scroller.addEventListener?.('touchstart', stop, { passive: true })
+  scroller.addEventListener?.('keydown', stop, { passive: true })
+  if (typeof ResizeObserver === 'function') {
+    ro = new ResizeObserver(() => { if (!stopped) adjust() })
+    ro.observe(root)
+  }
+  if (typeof requestAnimationFrame === 'function') {
+    raf = requestAnimationFrame(() => { if (!stopped) adjust() })
+  }
+  const settleMs = reducedMotion() ? 60 : SPRING_SLIDE.duration + 80
+  timer = setTimeout(() => {
+    if (!stopped) adjust()
+    stop()
+  }, settleMs)
+  return stop
+}
+
+export function EventGroup({ groupKey, items, roster = null, sessionId = '', actions = null, align = 'center', count, bots, preview, className = '', dataAttrs = null, children }) {
   const [open, setOpen] = useState(() => Boolean(groupKey && expandedEventGroups.has(groupKey)))
+  const [shownBody, leaving] = useLinger(open, SPRING_SLIDE.duration)
+  const rootRef = useRef(null)
+  const toggleRef = useRef(null)
+  const scrollRef = useRef(null)
+  const justOpenedRef = useRef(false)
+  const closingRef = useRef({ width: 0, headHeight: 28 })
   const list = Array.isArray(items) ? items : null
   const derived = list !== null && bots === undefined && preview === undefined
     ? summarizeEventGroup(list, { roster, sessionId })
     : null
   const shown = Array.isArray(derived ? derived.bots : bots) ? (derived ? derived.bots : bots).slice(0, 3) : []
-  const labelPreview = derived ? derived.preview : (preview ?? '')
   const total = count ?? list?.length ?? 0
-  const toggle = () => setOpen((prev) => {
-    const next = !prev
-    if (groupKey) {
-      if (next) {
-        expandedEventGroups.delete(groupKey)
-        expandedEventGroups.add(groupKey)
-        if (expandedEventGroups.size > MAX_EXPANDED_GROUPS) {
-          expandedEventGroups.delete(expandedEventGroups.values().next().value)
-        }
-      } else {
-        expandedEventGroups.delete(groupKey)
+  const headline = derived?.headline ?? t('{count} activity updates', { count: total })
+  const labelPreview = derived
+    ? (derived.headline ? derived.batchPreview : derived.preview)
+    : (preview ?? '')
+  const batchChips = derived?.batchChips ?? null
+  const isChips = Boolean(batchChips && batchChips.length >= 2 && (typeof actions?.openSession === 'function' || typeof actions?.openExchange === 'function'))
+  const selfId = roster?.byId?.[sessionId]?.id ?? sessionId
+
+  useMorph(rootRef, open, { width: true, curve: SPRING_SLIDE, preserveScroll: true })
+
+  useEffect(() => {
+    if (!open || !justOpenedRef.current) return undefined
+    justOpenedRef.current = false
+    return revealExpandedGroup(rootRef.current)
+  }, [open])
+
+  useScrollFade(scrollRef, { axis: 'y', active: open, syncKey: `${total}:${isChips}` })
+
+  const persistOpen = (next) => {
+    if (!groupKey) return
+    if (next) {
+      expandedEventGroups.delete(groupKey)
+      expandedEventGroups.add(groupKey)
+      if (expandedEventGroups.size > MAX_EXPANDED_GROUPS) {
+        expandedEventGroups.delete(expandedEventGroups.values().next().value)
       }
+    } else {
+      expandedEventGroups.delete(groupKey)
     }
-    return next
-  })
-  return h('div', { className: className ? `bt-event-group ${className}` : 'bt-event-group', 'data-open': open ? '' : undefined, 'data-event-count': String(total) },
-    h('button', { type: 'button', className: 'bt-event-group-toggle', 'aria-expanded': open, onClick: toggle },
-      shown.length > 0 ? h('span', { className: 'bt-event-group-marks', 'aria-hidden': true }, shown.map((bot, i) => h('span', { key: bot.id ?? bot.name ?? i, className: 'bt-event-group-mark' }, h(BotMark, { bot, size: 15 })))) : null,
-      h('span', { className: 'bt-event-group-label' }, t('{count} activity updates', { count: total })),
-      labelPreview ? h('span', { className: 'bt-event-group-sep', 'aria-hidden': true }, '·') : null,
-      labelPreview ? h('span', { className: 'bt-event-group-preview' }, labelPreview) : null,
-      h('span', { className: 'bt-event-group-chev', 'aria-hidden': true }, h(ChevronDownIcon))),
-    open ? h('div', { className: 'bt-event-group-list' }, children) : null)
+  }
+
+  const toggle = () => {
+    const next = !open
+    if (next) {
+      justOpenedRef.current = true
+    } else {
+      const morphW = Number.parseFloat(rootRef.current?.style?.getPropertyValue?.('--bt-morph-w') || '')
+      const width = (Number.isFinite(morphW) && morphW > 0 ? morphW : 0)
+        || scrollRef.current?.offsetWidth
+        || rootRef.current?.offsetWidth
+        || 0
+      const headHeight = toggleRef.current?.offsetHeight ?? 28
+      closingRef.current = { width, headHeight: headHeight > 0 ? headHeight : 28 }
+    }
+    persistOpen(next)
+    setOpen(next)
+  }
+
+  const onKeyDown = (event) => {
+    if (event.key !== 'Escape' || !open) return
+    event.preventDefault()
+    event.stopPropagation()
+    toggle()
+    toggleRef.current?.focus?.()
+  }
+
+  const openChip = (chip) => {
+    const bot = chip?.bot
+    if (!bot?.id || !actions) return
+    if (chip.openKind === 'exchange' && typeof actions.openExchange === 'function') {
+      actions.openExchange(selfId, bot.id)
+    } else if (typeof actions.openSession === 'function') {
+      actions.openSession(bot.id)
+    }
+  }
+
+  const panelStyle = leaving && closingRef.current.width > 0
+    ? { '--bt-eg-close-w': `${closingRef.current.width}px`, '--bt-eg-head': `${closingRef.current.headHeight}px` }
+    : undefined
+
+  return h('div', {
+    ref: rootRef,
+    className: className ? `bt-event-group ${className}` : 'bt-event-group',
+    'data-align': align === 'start' ? 'start' : undefined,
+    'data-open': open ? '' : undefined,
+    'data-leaving': leaving ? '' : undefined,
+    'data-mode': isChips ? 'chips' : 'list',
+    'data-event-count': String(total),
+    ...dataAttrs,
+    onKeyDown,
+  },
+  h('button', { ref: toggleRef, type: 'button', className: 'bt-event-group-toggle', 'aria-expanded': open, onClick: toggle },
+    shown.length > 0 ? h('span', { className: 'bt-event-group-marks', 'aria-hidden': true }, shown.map((bot, i) => h('span', { key: bot.id ?? bot.name ?? i, className: 'bt-event-group-mark' }, h(BotMark, { bot, size: 15 })))) : null,
+    h('span', { className: 'bt-event-group-label' }, headline),
+    labelPreview ? h('span', { className: 'bt-event-group-sep', 'aria-hidden': true }, '·') : null,
+    labelPreview ? h('span', { className: 'bt-event-group-preview' }, labelPreview) : null,
+    h('span', { className: 'bt-event-group-chev', 'aria-hidden': true }, h(ChevronDownIcon))),
+  shownBody
+    ? h('div', {
+      ref: (node) => { if (node && 'inert' in node) node.inert = leaving },
+      className: 'bt-event-group-panel',
+      'data-leaving': leaving ? '' : undefined,
+      'aria-hidden': leaving || undefined,
+      style: panelStyle,
+    },
+    h('div', {
+      ref: scrollRef,
+      className: isChips ? 'bt-event-group-list bt-event-group-chips' : 'bt-event-group-list',
+      role: 'region',
+      'aria-label': headline,
+    },
+    isChips
+      ? batchChips.map(chip => h('button', {
+        key: chip.key,
+        type: 'button',
+        className: 'bt-event-chip',
+        title: chip.title,
+        tabIndex: leaving ? -1 : undefined,
+        onClick: () => openChip(chip),
+      },
+      h(BotMark, { bot: chip.bot, size: 15 }),
+      h('span', { className: 'bt-event-chip-name' }, chip.bot.name)))
+      : children))
+    : null)
 }
 
 function memoryFailure(code) {
@@ -324,35 +585,116 @@ export function RelayEvent({ reply, bot, room, sessionId, actions, latestPaused 
 const MAX_SETTLED_ROWS = 120
 export const settledRows = new Map()
 
+// One poller per (actions, room) while any unsettled relay row is mounted: the room's
+// progress is one request per tick regardless of how many rows wait on it. The entry
+// is dropped (and its timer cleared) as soon as the last row unsubscribes.
+const roomProgressPolls = new WeakMap()
+function startRoomProgressPoll(actions, sessionId, poll) {
+  poll.started = true
+  const tick = async () => {
+    poll.timer = undefined
+    if (poll.stopped) return
+    let result
+    let ok = false
+    try {
+      result = await actions.roomProgress(sessionId)
+      ok = Array.isArray(result)
+    } catch { ok = false }
+    if (poll.stopped) return
+    if (ok) {
+      poll.delay = 1000
+      poll.last = result
+      poll.hasLast = true
+      for (const listener of Array.from(poll.listeners)) {
+        if (!poll.listeners.has(listener)) continue
+        try { listener(result) } catch { /* one row's failure does not stop the room */ }
+      }
+    } else {
+      poll.delay = Math.min(poll.delay * 2, 30_000)
+    }
+    if (poll.stopped) return
+    const hidden = typeof document !== 'undefined' && document.hidden === true
+    poll.timer = setTimeout(tick, hidden ? Math.max(5000, poll.delay) : poll.delay)
+  }
+  void tick()
+}
+function subscribeRoomProgress(actions, sessionId, listener) {
+  if (typeof actions?.roomProgress !== 'function') return () => {}
+  let bySession = roomProgressPolls.get(actions)
+  if (bySession === undefined) { bySession = new Map(); roomProgressPolls.set(actions, bySession) }
+  let poll = bySession.get(sessionId)
+  if (poll === undefined) {
+    poll = { listeners: new Set(), timer: undefined, delay: 1000, last: undefined, hasLast: false, started: false, stopped: false }
+    bySession.set(sessionId, poll)
+  }
+  poll.listeners.add(listener)
+  if (!poll.started) startRoomProgressPoll(actions, sessionId, poll)
+  else if (poll.hasLast) listener(poll.last)
+  return () => {
+    if (!poll.listeners.delete(listener)) return
+    if (poll.listeners.size > 0) return
+    poll.stopped = true
+    clearTimeout(poll.timer)
+    if (bySession.get(sessionId) === poll) {
+      bySession.delete(sessionId)
+      if (bySession.size === 0) roomProgressPolls.delete(actions)
+    }
+  }
+}
+
+// Rows that name the same range and revision scope ask the host for the same slice
+// at the same time; share the in-flight promise only while subscribers stay active so
+// a restarted effect or remount never reuses a stale response from an earlier snapshot.
+const groupRowsInflight = new WeakMap()
+function groupRowsOnce(actions, sessionId, range, scopeKey = '') {
+  if (typeof actions?.groupRows !== 'function') {
+    return { promise: Promise.resolve(null), release() {} }
+  }
+  let byKey = groupRowsInflight.get(actions)
+  if (byKey === undefined) { byKey = new Map(); groupRowsInflight.set(actions, byKey) }
+  const key = `${sessionId}:${range.from}:${range.to ?? ''}:${range.anchor ?? ''}:${scopeKey}`
+  let entry = byKey.get(key)
+  const drop = () => {
+    if (byKey.get(key) === entry) {
+      byKey.delete(key)
+      if (byKey.size === 0) groupRowsInflight.delete(actions)
+    }
+  }
+  if (entry === undefined) {
+    const shared = Promise.resolve()
+      .then(() => actions.groupRows(sessionId, range.from, range.to, range.anchor))
+      .finally(drop)
+    entry = { promise: shared, refs: 0 }
+    byKey.set(key, entry)
+  }
+  entry.refs += 1
+  let released = false
+  return {
+    promise: entry.promise,
+    release() {
+      if (released) return
+      released = true
+      entry.refs -= 1
+      if (entry.refs <= 0) drop()
+    },
+  }
+}
+
 export function GroupReplies({ sessionId, callId, done, content, roster, actions, useRoster, useUi, useWork, openFile, parts }) {
   const { GroupMessage, EarlierUser, Shimmer, workPhrase } = parts
   const [live, setLive] = useState({ replies: [], speaking: [] })
   useEffect(() => {
     if (done) return undefined
-    let stop = false
-    let timer
+    let disposed = false
     let seen = ''
-    let delay = 1000
-    const tick = async () => {
-      try {
-        const result = await actions.roomProgress(sessionId)
-        if (stop) return
-        if (Array.isArray(result)) {
-          delay = 1000
-          const entry = result.find(item => item.callId === callId) ?? result[0]
-          const key = entry ? JSON.stringify([entry.replies, entry.speaking]) : ''
-          if (entry && key !== seen) { seen = key; setLive({ replies: entry.replies ?? [], speaking: [entry.speaking ?? []].flat() }) }
-        } else {
-          delay = Math.min(delay * 2, 30_000)
-        }
-      } catch {
-        if (stop) return
-        delay = Math.min(delay * 2, 30_000)
-      }
-      timer = setTimeout(tick, document.hidden ? Math.max(5000, delay) : delay)
+    const receive = (result) => {
+      if (disposed || !Array.isArray(result)) return
+      const entry = result.find(item => item.callId === callId) ?? result[0]
+      const key = entry ? JSON.stringify([entry.replies, entry.speaking]) : ''
+      if (entry && key !== seen) { seen = key; setLive({ replies: entry.replies ?? [], speaking: [entry.speaking ?? []].flat() }) }
     }
-    void tick()
-    return () => { stop = true; clearTimeout(timer) }
+    const unsubscribe = subscribeRoomProgress(actions, sessionId, receive)
+    return () => { disposed = true; unsubscribe() }
   }, [done, sessionId, callId])
   const resultText = done ? contentText(content) : ''
   const range = done ? relayRange(resultText) : undefined
@@ -379,9 +721,13 @@ export function GroupReplies({ sessionId, callId, done, content, roster, actions
     let timer
     let seen = ''
     let delay = 1000
+    const pendingRows = new Set()
+    const scopeKey = quietKey === undefined ? '' : `quiet:${quietKey}`
     const tick = async () => {
+      const req = groupRowsOnce(actions, sessionId, range, scopeKey)
+      pendingRows.add(req)
       try {
-        const next = await actions.groupRows(sessionId, range.from, range.to, range.anchor)
+        const next = await req.promise
         if (stop) return
         if (next !== null && Array.isArray(next?.rows)) {
           delay = 1000
@@ -395,11 +741,19 @@ export function GroupReplies({ sessionId, callId, done, content, roster, actions
       } catch {
         if (stop) return
         delay = Math.min(delay * 2, 30_000)
+      } finally {
+        pendingRows.delete(req)
+        req.release()
       }
       timer = setTimeout(tick, document.hidden ? Math.max(5000, delay) : delay)
     }
     void tick()
-    return () => { stop = true; clearTimeout(timer) }
+    return () => {
+      stop = true
+      clearTimeout(timer)
+      for (const req of pendingRows) req.release()
+      pendingRows.clear()
+    }
   }, [rowsKey, quietKey])
   let replies = live.replies
   let broken = false
@@ -445,7 +799,7 @@ export function GroupReplies({ sessionId, callId, done, content, roster, actions
     compacted.map((entry, at) => {
       if (entry.kind === 'event-group') {
         const gKey = `${sessionId}:${callId ?? ''}:event-group:${entry.index}`
-        return h(EventGroup, { key: `event-group-${entry.index}`, groupKey: gKey, items: entry.items, roster, sessionId },
+        return h(EventGroup, { key: `event-group-${entry.index}`, groupKey: gKey, items: entry.items, roster, sessionId, actions, align: 'center' },
           entry.items.map(sub => renderRelayEntry(sub, -1)))
       }
       const { reply, index, texts, roomSeqs, files, time, duration, claims, changes, mentionRefsByText, mentionTimesByText } = entry
@@ -457,7 +811,6 @@ export function GroupReplies({ sessionId, callId, done, content, roster, actions
           sessionId,
           roster,
           actions,
-          showTime: true,
         })
       }
       if (reply.kind === 'goal' || reply.kind !== undefined) {

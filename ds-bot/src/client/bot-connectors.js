@@ -1,7 +1,7 @@
 // Kept apart from connectors.js so the Bot settings form can show it without loading
 // the connector pages (widget cells, primitives) into the lazily loaded Settings shell.
 import { createElement as h } from 'react'
-import { isLocalRoute } from './agent-routes.js'
+import { isLocalRoute } from '../shared/agent-routes.js'
 import { SwitchRow } from './ui/controls.js'
 import { t } from './i18n.js'
 

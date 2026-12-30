@@ -4,7 +4,7 @@
 // line is low enough for a few long replies to cross it, yet well above the ~16k tokens
 // of system prompt and tools, so a condensed part can fall back below it:
 //
-//   CONTEXT_WINDOW=100000 CHECK_RATIO=0.45 dev/bench.sh smoke 3096 8796 reset && node dev/smoke.mjs smoke 3096
+//   CONTEXT_WINDOW=100000 CHECK_RATIO=0.47 dev/bench.sh smoke 3096 8796 reset && node dev/smoke.mjs smoke 3096
 //
 // `--out <file>` writes a normalized transcript (names instead of ids, sorted where the
 // order depends on timing), so two runs, before and after a refactor, can be diffed.
@@ -12,7 +12,7 @@ import { existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSyn
 import { tmpdir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { modelsFor } from '../src/client/agent-routes.js'
+import { modelsFor } from '../src/shared/agent-routes.js'
 
 const [name, port, ...rest] = process.argv.slice(2)
 if (!name || !port) {
@@ -307,6 +307,23 @@ await step('the group keeps what the user asks it to remember, in the group memo
 })
 await step('the group memory panel shows it', () => api('memory-view', { roomId: roomNamed('研发群').id }), view => expect(view.entries.some(entry => entry.scope === 'group' && entry.text === groupFact), 'not in the panel'))
 await step('members recall it in the group', () => send(roomNamed('研发群').id, '回忆 out'), (_value, calls) => expect(saidText(calls, new RegExp(`记忆里有：[\\s\\S]*\\[group · MEMORY\\.md\\] ${groupFact}`)), 'no member found it'))
+await step('Code Mode is on by default: Bots call their memory tools in a script', () => api('state'), () => expect(mockLog().some(call => call.out?.some(block => block.name === 'run_code' && block.input.code.includes('bot_recall'))), 'no script called bot_recall'))
+await step('a background script keeps calling tools after run_code returns and notifies back', async () => {
+  const mark = mockLog().length
+  await send(chief().id, '后台脚本烟测')
+  for (const deadline = Date.now() + STEP_TIMEOUT_MS; Date.now() < deadline; await sleep(200)) {
+    if (mockLog().slice(mark).some(call => String(call.last).includes('[Background script'))) break
+  }
+}, (_value, calls) => {
+  const runCodeCall = calls.find(call => call.out?.some(block => block.name === 'run_code' && String(block.input?.code).includes('startInBackground')))
+  const replyCall = runCodeCall && calls.find(call => call.id > runCodeCall.id && call.out?.some(block => block.type === 'text' && block.text.startsWith('Code-mode ok:')))
+  const bgNotice = calls.find(call => String(call.last).includes('[Background script'))
+  return expect(runCodeCall !== undefined, 'no background run_code call')
+    ?? expect(replyCall !== undefined, 'run_code did not return before the background script completed')
+    ?? expect(bgNotice !== undefined, 'the background script never notified back')
+    ?? expect(bgNotice.id > replyCall.id, 'the background notice arrived before run_code returned')
+    ?? expect(String(bgNotice.last).includes('completed') && String(bgNotice.last).includes('BG_SCRIPT_OK:recall'), `background script did not succeed: ${bgNotice.last}`)
+})
 await step('a member\'s own chat does not read it', () => send(botNamed('Writer').id, '回忆 out'), (_value, calls) => expect(saidText(calls, /记忆里有：\nNothing in your memory and the team memory mentions "out"/), 'Writer\'s own chat found it'))
 await step('a Bot outside the group does not read it', async () => {
   // A message sent before the new Bot's kickoff turn starts runs first, before its
@@ -367,6 +384,31 @@ for (const round of [1, 2, 3, 4]) {
       ?? expect(writerParts() > partsBeforeWork, 'Writer did not move on after the work was done')
   })
 }
+
+// Back after a long quiet: going on with the old work stays, something new moves on. This
+// Bot has a roomy model (dev/bench.sh), so nothing but the quiet can start a new part.
+const parts = name => (botNamed(name).segments ?? []).length
+await step('Sleeper writes a long piece', async () => {
+  await api('create-bot', { name: 'Sleeper', model: models.find(model => model.ref.includes('bench-roomy'))?.ref })
+  await settle()
+  return send(botNamed('Sleeper').id, '长文 200 旧事')
+}, () => expect(parts('Sleeper') === 0, 'Sleeper moved on by itself'))
+await step('Sleeper is asked to go on after a long quiet, and stays', async () => {
+  await api('set-prefs', { restHours: 1 / 3600 })
+  await sleep(1_500)
+  return send(botNamed('Sleeper').id, '你好，接着说')
+}, (_value, calls) => expect(saidText(calls, /"action":"same"/), 'nobody asked whether this is new')
+  ?? expect(parts('Sleeper') === 0, 'Sleeper moved on in the middle of its work'))
+await step('Sleeper hears about something new after a long quiet, and moves on', async () => {
+  await sleep(1_500)
+  return send(botNamed('Sleeper').id, '你好，另一件事')
+}, (_value, calls) => expect(saidText(calls, /"action":"new"/), 'nobody asked whether this is new')
+  ?? expect(parts('Sleeper') === 1, 'Sleeper did not move on')
+  ?? expect(saidText(calls, /^收到：你好，另一件事/), 'the message that opened the new part was not answered'))
+await step('a long quiet counts as usual again', async () => {
+  await api('delete-bot', { id: botNamed('Sleeper').id })
+  return api('set-prefs', { restHours: null })
+}, () => expect(botNamed('Sleeper') === undefined, 'Sleeper still there'))
 
 await step('exchange log between Chief and Writer', () => api('exchange', { a: chief().id, b: botNamed('Writer').id }), entries => expect(entries.length >= 2, `got ${entries.length}`))
 
@@ -518,6 +560,16 @@ await step('peer delegation waits for busy Chief, then runs in the same chat', a
     ?? expect(request !== undefined && entries.some(entry => entry.role === 'reply' && entry.from === chiefId
       && entry.replyTo === request.id && entry.text.startsWith('给 Coder 的回复：')), 'Coder did not receive the result')
 })
+
+// An image that is not in DSH's store makes every later request of the Session fail.
+await step('a Bot shows an image from a script', () => send(botNamed('Coder').id, '脚本看图'), (_value, calls) => (
+  expect(calls.some(call => (call.out ?? []).some(block => block.name === 'run_code')), 'Coder ran no script')
+    ?? expect(saidText(calls, /^Code-mode ok/), 'Coder did not answer after its script')
+))
+await step('and answers the next message', () => send(botNamed('Coder').id, '长文 1'), (_value, calls) => (
+  expect(saidText(calls, /./), 'Coder did not answer')
+    ?? expect(botNamed('Coder').failures === undefined, `the request failed: ${JSON.stringify(botNamed('Coder').failures)}`)
+))
 
 if (outFile) writeFileSync(outFile, `${JSON.stringify(transcript, null, 2)}\n`)
 console.log(failures.length === 0 ? `\nsmoke: all ${transcript.length} steps passed` : `\nsmoke: ${failures.length} failed\n${failures.join('\n')}`)

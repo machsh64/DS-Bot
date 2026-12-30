@@ -1,22 +1,21 @@
-import { useEffect, useState } from 'react'
-import { ActivityIndicator, Linking, Pressable, ScrollView, StyleSheet, Switch, Text, TextInput, View } from 'react-native'
+import { useEffect, useRef, useState } from 'react'
+import { ActivityIndicator, Linking, StyleSheet, Text, View } from 'react-native'
 import { readPrefs, writePrefs } from '../store.ts'
-import { defaultUpdateChannel, formatMegabytes, LATEST_RELEASE_URL, normalizeUpdateChannel, type UpdateChannel } from '../team/app-update.ts'
+import { formatMegabytes, LATEST_RELEASE_URL, type UpdateChannel } from '../team/app-update.ts'
 import { saveUpdateChannel, saveUpdateMirror, useAppUpdate } from '../team/app-update-store.ts'
 import { t } from '../ui/i18n.ts'
-import { radius, type as typeScale, useTheme } from '../ui/tokens.ts'
-import {
-  SettingsBack as Back,
-  SettingsRow as Row,
-  SettingsScreen as Screen,
-  SettingsSection as Section,
-} from './settings-primitives.tsx'
+import { type as typeScale, useTheme } from '../ui/tokens.ts'
+import { Button, ButtonRow, ChoiceRow, InputRow, Page, PageScroll, Row, Section, SwitchRow } from '../ui/form.tsx'
+import { TopBar } from '../ui/top-bar.tsx'
 
 export function AppUpdate({ navigation }: any) {
   const { p } = useTheme()
   const update = useAppUpdate()
   const [autoCheck, setAutoCheck] = useState(true)
-  const [channel, setChannel] = useState<UpdateChannel>(update.channel)
+  const channel = update.channel
+  const [savingChannel, setSavingChannel] = useState(false)
+  const saving = useRef(false)
+  const [channelError, setChannelError] = useState('')
   const [mirror, setMirror] = useState('')
   const [editingMirror, setEditingMirror] = useState(false)
   const [mirrorDraft, setMirrorDraft] = useState('')
@@ -25,7 +24,6 @@ export function AppUpdate({ navigation }: any) {
   useEffect(() => {
     void readPrefs().then(prefs => {
       setAutoCheck(prefs.autoUpdate !== 'off')
-      setChannel(normalizeUpdateChannel(prefs.updateChannel) ?? defaultUpdateChannel(update.currentVersion))
       const saved = prefs.updateMirror ?? ''
       setMirror(saved)
       setMirrorDraft(saved)
@@ -38,10 +36,20 @@ export function AppUpdate({ navigation }: any) {
   }
 
   const pickChannel = async (next: UpdateChannel) => {
-    if (next === channel) return
-    setChannel(next)
-    await saveUpdateChannel(next)
-    void update.check()
+    if (saving.current || next === channel) return
+    saving.current = true
+    setSavingChannel(true)
+    setChannelError('')
+    try {
+      const res = await saveUpdateChannel(next)
+      if (res.ok) void update.check()
+      else setChannelError(t('Could not save. Try again.'))
+    } catch {
+      setChannelError(t('Could not save. Try again.'))
+    } finally {
+      saving.current = false
+      setSavingChannel(false)
+    }
   }
 
   const commitMirror = async () => {
@@ -124,9 +132,9 @@ export function AppUpdate({ navigation }: any) {
   }
 
   return (
-    <Screen>
-      <Back title={t('App update')} onBack={() => navigation.goBack()} />
-      <ScrollView contentContainerStyle={{ paddingBottom: 40 }}>
+    <Page>
+      <TopBar title={t('App update')} onBack={() => navigation.goBack()} />
+      <PageScroll>
         <Section label={t('Phone app')}>
           <Row label={t('Current version')} value={`v${update.currentVersion}`} />
           <Row
@@ -167,21 +175,7 @@ export function AppUpdate({ navigation }: any) {
         </Section>
 
         <View style={styles.ctaWrap}>
-          <Pressable
-            accessibilityRole="button"
-            disabled={primaryAction.disabled}
-            onPress={primaryAction.onPress}
-            style={({ pressed }) => [
-              styles.cta,
-              primaryAction.secondary
-                ? { backgroundColor: p.card, borderColor: p.line, borderWidth: StyleSheet.hairlineWidth }
-                : { backgroundColor: p.accent },
-              (pressed || primaryAction.disabled) && { opacity: 0.72 },
-            ]}>
-            <Text style={[typeScale.settingsRow, { color: primaryAction.secondary ? p.ink : p.accentInk, fontWeight: '600' }]}>
-              {primaryAction.label}
-            </Text>
-          </Pressable>
+          <Button wide variant={primaryAction.secondary ? 'secondary' : 'primary'} label={primaryAction.label} disabled={primaryAction.disabled} onPress={primaryAction.onPress} />
         </View>
 
         {update.hasUpdate && update.release?.notes ? (
@@ -195,60 +189,23 @@ export function AppUpdate({ navigation }: any) {
         ) : null}
 
         <Section label={t('Preferences')}>
-          <Row
-            label={t('Auto-check for updates')}
-            end={<Switch value={autoCheck} onValueChange={toggleAutoCheck} trackColor={{ false: p.line2, true: p.accent }} thumbColor={p.knob} />}
-          />
-          <Row
-            label={t('Update channel')}
-            end={
-              <View style={[styles.channelSeg, { backgroundColor: p.hover }]}>
-                {(['stable', 'alpha'] as const).map(id => {
-                  const active = channel === id
-                  return (
-                    <Pressable
-                      key={id}
-                      accessibilityRole="button"
-                      accessibilityState={{ selected: active }}
-                      onPress={() => void pickChannel(id)}
-                      style={[styles.channelBtn, active && { backgroundColor: p.card }]}>
-                      <Text style={[typeScale.small, { color: active ? p.ink : p.ink2, fontWeight: active ? '600' : '400' }]}>
-                        {id === 'alpha' ? t('Alpha') : t('Stable')}
-                      </Text>
-                    </Pressable>
-                  )
-                })}
-              </View>
-            }
-          />
+          <SwitchRow label={t('Auto-check for updates')} on={autoCheck} onChange={toggleAutoCheck} />
+          <ChoiceRow label={t('Update channel')} value={channel} disabled={savingChannel} onPick={id => void pickChannel(id)}
+            options={[{ id: 'stable', label: t('Stable') }, { id: 'alpha', label: t('Alpha') }]} />
+          {channelError ? <Text accessibilityRole="alert" style={[typeScale.caption, { color: p.danger }]}>{channelError}</Text> : null}
           <Row
             label={t('Download mirror')}
             value={mirror || t('Default')}
             onPress={() => { setEditingMirror(open => !open); setMirrorError(null) }}
           />
           {editingMirror ? (
-            <View style={styles.mirrorBox}>
-              <TextInput
-                value={mirrorDraft}
-                onChangeText={setMirrorDraft}
-                placeholder="https://mirror.example.com/ds-bot"
-                placeholderTextColor={p.ink3}
-                autoCapitalize="none"
-                autoCorrect={false}
-                keyboardType="url"
-                style={[styles.field, typeScale.settingsRow, { color: p.ink, borderColor: p.line, backgroundColor: p.main }]}
-              />
-              {mirrorError !== null ? <Text style={[typeScale.small, { color: p.danger, marginTop: 6 }]}>{mirrorError}</Text> : null}
-              <View style={styles.mirrorActions}>
-                {mirror !== '' ? (
-                  <Pressable accessibilityRole="button" onPress={() => void clearMirror()} style={[styles.smallBtn, { backgroundColor: p.hover }]}>
-                    <Text style={[typeScale.small, { color: p.ink }]}>{t('Reset')}</Text>
-                  </Pressable>
-                ) : null}
-                <Pressable accessibilityRole="button" onPress={() => void commitMirror()} style={[styles.smallBtn, { backgroundColor: p.accent }]}>
-                  <Text style={[typeScale.small, { color: p.accentInk, fontWeight: '600' }]}>{t('Save')}</Text>
-                </Pressable>
-              </View>
+            <View>
+              <InputRow value={mirrorDraft} onChangeText={setMirrorDraft} placeholder="https://mirror.example.com/ds-bot" error={mirrorError ?? undefined}
+                autoCapitalize="none" autoCorrect={false} keyboardType="url" />
+              <ButtonRow>
+                {mirror !== '' ? <Button label={t('Reset')} onPress={() => void clearMirror()} /> : null}
+                <Button variant="primary" label={t('Save')} onPress={() => void commitMirror()} />
+              </ButtonRow>
             </View>
           ) : null}
           {update.phase !== 'checking' && update.hasUpdate ? (
@@ -256,8 +213,8 @@ export function AppUpdate({ navigation }: any) {
           ) : null}
           <Row label={t('Open release page')} onPress={openReleasePage} />
         </Section>
-      </ScrollView>
-    </Screen>
+      </PageScroll>
+    </Page>
   )
 }
 
@@ -267,13 +224,6 @@ const styles = StyleSheet.create({
   track: { height: 6, borderRadius: 3, overflow: 'hidden' },
   fill: { height: 6, borderRadius: 3 },
   errorBox: { paddingHorizontal: 16, paddingVertical: 10 },
-  ctaWrap: { marginHorizontal: 14, marginTop: 16 },
-  cta: { minHeight: 48, borderRadius: radius.pill, paddingHorizontal: 16, alignItems: 'center', justifyContent: 'center' },
+  ctaWrap: { marginHorizontal: 16, marginTop: 16 },
   notesWrap: { paddingHorizontal: 16, paddingVertical: 12 },
-  mirrorBox: { paddingHorizontal: 16, paddingVertical: 12 },
-  field: { borderWidth: 1, borderRadius: radius.input, paddingHorizontal: 12, minHeight: 42, paddingVertical: 6 },
-  mirrorActions: { flexDirection: 'row', justifyContent: 'flex-end', gap: 8, marginTop: 10 },
-  smallBtn: { borderRadius: radius.input, paddingHorizontal: 14, minHeight: 36, alignItems: 'center', justifyContent: 'center' },
-  channelSeg: { flexDirection: 'row', borderRadius: radius.pill, padding: 2, gap: 2 },
-  channelBtn: { borderRadius: radius.pill, paddingHorizontal: 10, minHeight: 28, alignItems: 'center', justifyContent: 'center' },
 })

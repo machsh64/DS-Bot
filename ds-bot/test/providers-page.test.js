@@ -24,7 +24,7 @@ const { outputFiles } = await build({
 
 // Components this test opens up; the rest (menus, avatars, ChatGPT sign-in) stay leaves.
 const OPEN = new Set([
-  'ProviderPage', 'ProvidersPage', 'ProviderRow', 'AddChooser', 'ProviderEditor', 'Hero', 'Field', 'KeyField', 'SaveBar', 'Skeleton', 'Logo', 'SponsoredTag',
+  'ProviderPage', 'ProvidersPage', 'ProviderRow', 'AddRow', 'AddChooser', 'ProviderEditor', 'Hero', 'Field', 'KeyField', 'SaveBar', 'Skeleton', 'Logo', 'SponsoredTag',
   'ModelsEditor', 'AddModel', 'DragList', 'ModelForm', 'IdField', 'CapacityField', 'ReasoningEditor', 'ModelPicker', 'Switch',
   'RetryEditor', 'NumberField', 'Section',
 ])
@@ -226,12 +226,13 @@ test('the list opens each provider on its own page and offers to add one', async
     ] }),
     openSettings: (...args) => opened.push(args),
   }
-  const Section = ({ title, action, children }) => react.createElement('section', { 'data-title': title }, action, children)
+  const Section = ({ title = null, action = null, children }) => react.createElement('section', { 'data-title': title }, action, children)
   root = react.createElement(ProvidersPage, { actions, roster: teamRoster([writer({ model: 'relay/a' })]), Section })
   render()
   await settle()
   const [row, keyless] = byClass('bt-pv-row')
-  assert.match(textOf(row), /Relay.*1 models.*Key set/)
+  assert.match(textOf(row), /Relay.*1 models/)
+  assert.doesNotMatch(textOf(row), /Key set/, 'a key that is there needs no word')
   // A provider waiting for its key serves nothing yet; its state is the whole story.
   assert.doesNotMatch(textOf(keyless), /models/)
   assert.match(textOf(keyless), /Needs an API key/)
@@ -1657,4 +1658,165 @@ test('#4057: the Off level can be cancelled through the real pointer path and th
   levelsBox().props.onPointerUp({ pointerId: 5 })
   render()
   assert.deepEqual(pressed().filter(label => label !== 'Off').length > 0, true)
+})
+
+test('#3876: custom-namespace provider keeps API key input editable, savable, and testable while non-writable keys stay visually disabled', async () => {
+  const customAdapterDetail = (extra = {}) => ({
+    id: 'modelgo',
+    name: 'ModelGo',
+    family: null,
+    declared: false,
+    sponsored: true,
+    keyUrl: 'https://modelgo.ai/?utm_source=dsbot',
+    revision: 3,
+    writable: false,
+    removable: false,
+    key: { ref: 'MODELGO_API_KEY', configured: false, writable: true },
+    env: [],
+    fields: [],
+    displayName: { value: '', placeholder: 'ModelGo' },
+    baseURL: { value: '', placeholder: 'https://api.modelgo.ai', env: [] },
+    api: { value: '', choices: [] },
+    models: {
+      user: null,
+      overrides: null,
+      inherited: [],
+      installed: [],
+      served: [],
+      defaults: { contextWindow: 128000, maxTokens: 16384, input: ['text'] },
+      reasoningLevels: [],
+      listable: false,
+    },
+    retry: null,
+    ...extra,
+  })
+
+  const tested = []
+  const calls = await open('provider:modelgo', {
+    detail: customAdapterDetail(),
+    acts: {
+      testProvider: async (body) => {
+        tested.push(structuredClone(body))
+        return { ok: true, mode: 'models', count: 2, latencyMs: 42 }
+      },
+      saveProvider: async (body) => {
+        calls.save.push(structuredClone(body))
+        return customAdapterDetail({
+          key: { ref: 'MODELGO_API_KEY', configured: true, writable: true, source: 'file', masked: 'mgk_••••1234' },
+          models: {
+            ...customAdapterDetail().models,
+            served: [{ id: 'claude-sonnet-4-5', ref: 'modelgo/claude-sonnet-4-5', name: 'Claude Sonnet 4.5' }],
+          },
+        })
+      },
+    },
+  })
+
+  // Key input must stay interactive even though detail.writable is false (fields === []).
+  const keyBox = () => byClass('bt-pv-key')[0]
+  assert.equal(input('API key').props.disabled, false)
+  assert.equal(keyBox().props['data-disabled'], undefined)
+
+  type(input('API key'), 'mgk_live_1234')
+  assert.equal(button('Save').props.disabled, false)
+
+  // Clicking Test sends the typed key to connection discovery without requiring an endpoint field.
+  click('Test')
+  await settle()
+  assert.deepEqual(tested.at(-1), { provider: 'modelgo', key: 'mgk_live_1234' })
+  assert.match(textOf(byClass('bt-pv-conn-status')[0]), /Connected · 2 models/)
+
+  click('Save')
+  await settle()
+  assert.deepEqual(calls.save[0], { provider: 'modelgo', revision: calls.revision, patch: {}, key: 'mgk_live_1234' })
+
+  // After models are served, typing a replacement key and clicking Test still probes via connection
+  // discovery (model omitted) so the typed key can be verified before saving.
+  type(input('API key'), 'mgk_next_5678')
+  click('Test')
+  await settle()
+  assert.deepEqual(tested.at(-1), { provider: 'modelgo', key: 'mgk_next_5678' })
+
+  // A genuinely non-writable key (e.g. read-only credential store) stays disabled and marks data-disabled.
+  await open('provider:modelgo', {
+    detail: customAdapterDetail({
+      key: { ref: 'MODELGO_API_KEY', configured: false, writable: false },
+    }),
+  })
+  assert.equal(input('API key').props.disabled, true)
+  assert.equal(byClass('bt-pv-key')[0].props['data-disabled'], '')
+
+  // On a new provider page with read-only settings and a pre-existing file key, the input
+  // stays disabled without claiming the key came from outside DS Bot.
+  await open('new:modelgo', {
+    detail: {
+      ...customAdapterDetail(),
+      family: 'pi-ai',
+      declared: true,
+      isNew: true,
+      preset: true,
+      writable: false,
+      fields: ['displayName', 'baseURL', 'api', 'models', 'retryPolicy'],
+      key: { ref: 'MODELGO_API_KEY', configured: true, writable: false, source: 'file', masked: 'mgk_••••1234' },
+    },
+  })
+  assert.equal(input('API key').props.disabled, true)
+  assert.equal(byClass('bt-pv-key')[0].props['data-disabled'], '')
+  assert.doesNotMatch(textOf(all()[0]), /outside DS Bot/)
+})
+
+test('#4683: non-removable stored key hides Remove and blocks Backspace/Delete while keeping rotation and save errors working', async () => {
+  const lockedRemoveDetail = () => ({
+    ...catalogDetail(),
+    id: 'anthropic',
+    name: 'Anthropic',
+    writable: false,
+    removable: false,
+    key: { ref: 'ANTHROPIC_API_KEY', configured: true, writable: true, removable: false, source: 'file', masked: 'sk-a••••1234' },
+  })
+  const calls = await open('provider:anthropic', {
+    detail: lockedRemoveDetail(),
+    roster: teamRoster([]),
+    acts: {
+      saveProvider: async (body) => {
+        calls.save.push(structuredClone(body))
+        return lockedRemoveDetail()
+      },
+    },
+  })
+
+  // Input stays enabled for key rotation, Saved tag shows, but Remove is hidden.
+  assert.equal(input('API key').props.disabled, false)
+  assert.equal(byClass('bt-pv-key')[0].props['data-disabled'], undefined)
+  assert.match(textOf(byClass('bt-pv-key-tag')[0]), /Saved/)
+  assert.equal(button('Remove'), undefined)
+
+  // Backspace/Delete on the empty input must not stage key removal.
+  for (const key of ['Backspace', 'Delete']) {
+    input('API key').props.onKeyDown({ key, preventDefault() {} })
+    render()
+  }
+  assert.equal(input('API key').props.placeholder, 'sk-a••••1234')
+  assert.equal(byClass('bt-pv-savebar').length, 0)
+
+  // Rotating the key still saves normally.
+  type(input('API key'), 'sk-ant-rotated')
+  click('Save')
+  await settle()
+  assert.deepEqual(plain(calls.save[0]), { provider: 'anthropic', revision: calls.revision, patch: {}, key: 'sk-ant-rotated' })
+
+  // If settings turn read-only after the page opened, SaveBar surfaces the host rejection cleanly.
+  await open('provider:anthropic', {
+    detail: { ...lockedRemoveDetail(), writable: true, key: { ref: 'ANTHROPIC_API_KEY', configured: true, writable: true, source: 'file', masked: 'sk-a••••1234' } },
+    roster: teamRoster([]),
+    acts: {
+      saveProvider: async () => {
+        throw new Error('The API key for anthropic cannot be removed while settings are read-only')
+      },
+    },
+  })
+  click('Remove')
+  click('Save')
+  await settle()
+  assert.match(saveBar(), /cannot be removed while settings are read-only/)
 })

@@ -14,7 +14,7 @@ import { createAppViewProxy, createBotBrowsers } from '../src/client/bot-browser
 import { installAgentForks } from '../src/client/agent-fork.js'
 import { teamActions } from '../src/client/team-actions.js'
 import { createSource } from '../src/client/sources.js'
-import { characterMarkup, markupCache, maskCache, maskOf } from '../src/client/characters.js'
+import { characterMarkup, markupCache, maskCache, maskOf } from '../src/shared/characters.js'
 import { readSkinSurfaceVars, writeSkinSurfaceVars } from '../src/client/skin.js'
 import { STORAGE } from '../src/client/storage.js'
 import { install as installMobile } from '../src/host/mobile.js'
@@ -37,16 +37,30 @@ function makeStorage() {
   }
 }
 
+const clientBundleCache = new Map()
+
+// Cache only the immutable esbuild JS string by entry; every call to loadClientModule()
+// evaluates it in a fresh vm context with isolated module/exports/React state.
+function getClientBundle(entry) {
+  let pending = clientBundleCache.get(entry)
+  if (!pending) {
+    pending = build({
+      entryPoints: [fileURLToPath(new URL(`../src/client/${entry}`, import.meta.url))],
+      bundle: true,
+      format: 'cjs',
+      platform: 'node',
+      write: false,
+      logLevel: 'silent',
+      external: ['react', 'react-dom', '@deepseek-ai/dsh-client-ui-primitives'],
+    }).then(({ outputFiles }) => outputFiles[0].text)
+    pending.catch(() => { clientBundleCache.delete(entry) })
+    clientBundleCache.set(entry, pending)
+  }
+  return pending
+}
+
 async function loadClientModule(entry, extraGlobals = {}, reactOverrides = {}) {
-  const bundled = await build({
-    entryPoints: [fileURLToPath(new URL(`../src/client/${entry}`, import.meta.url))],
-    bundle: true,
-    format: 'cjs',
-    platform: 'node',
-    write: false,
-    logLevel: 'silent',
-    external: ['react', 'react-dom', '@deepseek-ai/dsh-client-ui-primitives'],
-  })
+  const code = await getClientBundle(entry)
   const mod = { exports: {} }
   const states = []
   const refs = []
@@ -138,7 +152,7 @@ async function loadClientModule(entry, extraGlobals = {}, reactOverrides = {}) {
     },
   }
   Object.defineProperties(vmSandbox, Object.getOwnPropertyDescriptors(extraGlobals))
-  runInNewContext(bundled.outputFiles[0].text, vmSandbox)
+  runInNewContext(code, vmSandbox)
   return {
     exports: mod.exports,
     states,
@@ -1957,4 +1971,69 @@ test('GPU animations avoid box-shadow and background-position infinite loops', a
     assert.ok(kf.includes('translateX'), `${label} ${name} must use composited translateX`)
     assert.equal(kf.includes('background-position'), false, `${label} ${name} must not animate background-position`)
   }
+})
+
+test('Elapsed pauses its 1s timeout when document is hidden and refreshes + resumes on visibilitychange', async () => {
+  let clock = 50_000
+  let hidden = false
+  const visListeners = new Set()
+  const timeouts = new Map()
+  let timeoutId = 0
+  const doc = {
+    body: {},
+    documentElement: { hasAttribute: () => false },
+    get hidden() { return hidden },
+    addEventListener(type, fn) { if (type === 'visibilitychange') visListeners.add(fn) },
+    removeEventListener(type, fn) { if (type === 'visibilitychange') visListeners.delete(fn) },
+  }
+  const emitVisibility = (nextHidden) => {
+    hidden = nextHidden
+    for (const fn of Array.from(visListeners)) fn()
+  }
+  const { exports, states, resetRender, flushEffects, unmount } = await loadClientModule('cells.js', {
+    window: { innerWidth: 1280, addEventListener() {}, removeEventListener() {} },
+    document: doc,
+    Date: { now: () => clock },
+    localStorage: makeStorage(),
+    setTimeout: (fn, ms) => { const id = ++timeoutId; timeouts.set(id, { fn, ms }); return id },
+    clearTimeout: (id) => { timeouts.delete(id) },
+  })
+
+  const renderElapsed = (at) => {
+    resetRender()
+    const tree = exports.Elapsed({ at })
+    flushEffects()
+    return tree
+  }
+
+  // Visible mount schedules one aligned timeout.
+  renderElapsed(48_250)
+  assert.equal(timeouts.size, 1, 'visible Elapsed schedules one aligned timeout')
+  assert.equal(visListeners.size, 1)
+
+  // Hiding clears the timeout immediately.
+  emitVisibility(true)
+  assert.equal(timeouts.size, 0, 'hidden document clears Elapsed timeout')
+
+  // Unhiding after 4s immediately refreshes now and re-arms the aligned timeout.
+  clock += 4_000
+  emitVisibility(false)
+  assert.equal(states[0], clock, 'unhiding refreshes Elapsed timestamp immediately')
+  assert.equal(timeouts.size, 1, 'unhiding resumes Elapsed timeout')
+
+  unmount()
+  assert.equal(timeouts.size, 0)
+  assert.equal(visListeners.size, 0)
+
+  // Mounting while already hidden arms zero timeouts until visibility returns.
+  hidden = true
+  renderElapsed(48_250)
+  assert.equal(timeouts.size, 0, 'mounting Elapsed while hidden arms zero timeouts')
+  clock += 3_000
+  emitVisibility(false)
+  assert.equal(states[0], clock)
+  assert.equal(timeouts.size, 1)
+  unmount()
+  assert.equal(timeouts.size, 0)
+  assert.equal(visListeners.size, 0)
 })

@@ -202,7 +202,7 @@ const validMaxToolsListBytes = (value) => (
     : DEFAULT_MAX_TOOLS_LIST_BYTES
 )
 
-export function createGateway({ credential, readOnly, onUnauthorized, sessionRecovery, reinitTimeoutMs = 30_000, maxToolsListBytes = DEFAULT_MAX_TOOLS_LIST_BYTES, log = () => {} }) {
+export function createGateway({ credential, readOnly, onUnauthorized, sessionRecovery, reportExpiredToolCall = false, reinitTimeoutMs = 30_000, maxToolsListBytes = DEFAULT_MAX_TOOLS_LIST_BYTES, log = () => {} }) {
   maxToolsListBytes = validMaxToolsListBytes(maxToolsListBytes)
   const nonce = randomBytes(24).toString('base64url')
   let server = null
@@ -582,6 +582,18 @@ export function createGateway({ credential, readOnly, onUnauthorized, sessionRec
       return
     }
     if (upstream.statusCode === 401 && req.method === 'POST' && signInAgain(id, body, upstream, res)) return
+    if (reportExpiredToolCall && upstream.statusCode === 404 && matchesSession && session.init !== undefined && !session.closing
+      && rpc?.id != null && rpc.method === 'tools/call') {
+      // DSH retries an HTTP 404 on a new session. The gateway owns that session
+      // recovery, and cannot assume the upstream tool ran no side effects.
+      upstream.resume()
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({
+        jsonrpc: '2.0', id: rpc.id,
+        error: { code: -32000, message: `The ${id} connector session expired during the tool call. Its outcome is unknown.` },
+      }))
+      return
+    }
     if (rpc?.method === 'initialize' && req.headers['mcp-session-id'] === undefined && upstream.statusCode === 200) {
       const idHeader = upstream.headers['mcp-session-id']
       const prev = sessions.get(id)
@@ -652,6 +664,9 @@ export function createGateway({ credential, readOnly, onUnauthorized, sessionRec
     res.end(raw)
   }
 
+  let listeningPromise = null
+  let closed = false
+
   return {
     get port() { return port },
     get nonce() { return nonce },
@@ -664,8 +679,9 @@ export function createGateway({ credential, readOnly, onUnauthorized, sessionRec
       sessions.delete(id)
     },
     async listen() {
-      if (server !== null) return
-      server = createServer((req, res) => {
+      if (closed) throw new Error('Connector gateway is closed')
+      if (listeningPromise !== null) return listeningPromise
+      const candidate = createServer((req, res) => {
         req.on('error', () => res.destroy())
         res.on('error', () => req.destroy())
         const found = /^\/c\/([A-Za-z0-9_-]{1,32})/.exec(req.url ?? '')
@@ -679,21 +695,48 @@ export function createGateway({ credential, readOnly, onUnauthorized, sessionRec
           badGateway(res)
         })
       })
-      server.on('error', error => log('ds-bot: connector gateway server failed: %s', error?.code ?? 'error'))
-      await new Promise((resolve, reject) => {
-        server.once('error', reject)
-        server.listen(0, '127.0.0.1', resolve)
+      candidate.on('error', error => log('ds-bot: connector gateway server failed: %s', error?.code ?? 'error'))
+      server = candidate
+      const run = new Promise((resolve, reject) => {
+        const cleanup = () => {
+          candidate.off('error', onError)
+          candidate.off('listening', onListening)
+          candidate.off('close', onClose)
+        }
+        const onError = (error) => { cleanup(); reject(error) }
+        const onListening = () => { cleanup(); resolve() }
+        const onClose = () => { cleanup(); reject(new Error('Connector gateway closed during listen')) }
+        candidate.once('error', onError)
+        candidate.once('listening', onListening)
+        candidate.once('close', onClose)
+        candidate.listen(0, '127.0.0.1')
+      }).then(async () => {
+        if (closed || server !== candidate) {
+          candidate.closeAllConnections?.()
+          await new Promise(resolve => candidate.close(() => resolve()))
+          throw new Error('Connector gateway is closed')
+        }
+        port = candidate.address().port
       })
-      port = server.address().port
+      listeningPromise = run
+      try {
+        await run
+      } catch (error) {
+        if (listeningPromise === run) listeningPromise = null
+        if (server === candidate) server = null
+        throw error
+      }
     },
     async close() {
+      closed = true
       for (const controller of active) controller.abort()
       active.clear()
       const closing = server
       server = null
+      listeningPromise = null
       if (closing !== null) {
         closing.closeAllConnections?.()
-        await new Promise(resolve => closing.close(resolve))
+        await new Promise(resolve => closing.close(() => resolve()))
       }
       annotations.clear()
       sessions.clear()

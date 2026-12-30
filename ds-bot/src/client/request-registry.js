@@ -7,6 +7,7 @@
 import { currentPart } from './text.js'
 import { heldCardKey } from './sources.js'
 import { foregroundApprovalsOf } from './approval-match.js'
+import { failedLearningProposalsForBot } from '../shared/learning-answer.js'
 
 const VALID_SCOPES = new Set(['any', 'dm', 'room'])
 
@@ -197,6 +198,7 @@ export const TAIL_ORDER = Object.freeze({
   INTERACTION: 20,
   ASK_USER: 30,
   SHOW_VIEW: 40,
+  WORKER_QUESTION: 41,
   REQUEST_SECRET: 50,
   REQUEST_CONNECTOR: 60,
   MAIL_SEND: 61,
@@ -287,6 +289,7 @@ export function probeLearning(roster, sessionId, includeSettled = true) {
   if (!bot || currentPart(bot) !== sessionId) return false
   if ((roster.learning?.[bot.id]?.length ?? 0) > 0) return true
   if (includeSettled && (roster.learningSettled?.[bot.id]?.length ?? 0) > 0) return true
+  if (includeSettled && failedLearningProposalsForBot(bot.id).length > 0) return true
   return false
 }
 

@@ -75,6 +75,12 @@ const menuItem = (node, key) => {
   return [...(button?.children.flat(Infinity).find(child => child?.props?.items)?.props?.items ?? [])].find(item => item.key === key)
 }
 
+const find = (node, test) => {
+  if (Array.isArray(node)) return node.reduce((found, child) => found ?? find(child, test), undefined)
+  if (node === null || typeof node !== 'object') return undefined
+  return test(node) ? node : find(node.children ?? [], test)
+}
+
 const runStatsBundle = await build({
   entryPoints: [fileURLToPath(new URL('../src/client/details-drawer.js', import.meta.url))],
   bundle: true, format: 'cjs', platform: 'node', write: false,
@@ -104,6 +110,47 @@ runInNewContext(runStatsBundle.outputFiles[0].text, {
   },
 })
 const { RunStats } = runStatsModule.exports
+
+test('the details show what a Bot takes care of, when it looks next and what today came to', () => {
+  const calls = []
+  const actions = {
+    updateBot: (id, patch) => { calls.push([id, structuredClone(patch)]); return Promise.resolve() },
+    cancelComeBack: (id, at) => { calls.push([id, at]); return Promise.resolve() },
+  }
+  const rowOf = (own, more = {}) => {
+    const live = { ...bot, ...own }
+    const node = find(drawer('a', actions, { ...roster, ...more, byId: { a: live }, bots: [live] }), entry => entry.type?.name === 'DutyRow')
+    return node.type(node.props)
+  }
+  const says = (row, text) => find(row, node => (node.children ?? []).includes(text)) !== undefined
+  const toggle = row => find(row, node => typeof node.props?.on === 'boolean').props
+  const about = row => find(row, node => node.type?.name === 'About')
+  const button = (row, className) => find(row, node => node.type === 'button' && node.props.className.includes(className))
+
+  const off = rowOf({ duty: { text: 'The mail', on: false } })
+  assert.equal(toggle(rowOf({})).on, false)
+  assert.equal(toggle(off).on, false)
+  assert.equal(about(off), undefined)
+  toggle(off).onChange(true)
+  const on = rowOf({ duty: { text: 'The mail', on: true }, nextLook: { at: Date.now() + 3_600_000, for: 'Read the answer' }, ownToday: { done: 3, tokens: 12_300 } })
+  assert.equal(toggle(on).on, true)
+  assert.equal(about(on).props.text, 'The mail')
+  about(on).props.onSave('The inbox')
+  assert.ok(says(on, 'Read the answer') && says(on, '3 done today') && says(on, '12.3K tokens'))
+  assert.deepEqual(calls.splice(0), [['a', { duty: { on: true } }], ['a', { duty: { text: 'The inbox' } }]])
+  // What it took is shown on a day without a result, too.
+  assert.ok(says(rowOf({ duty: { text: 'The mail', on: true }, ownToday: { done: 0, tokens: 900 } }), '900 tokens'))
+  // A look that is due now shows no time that has passed.
+  assert.equal(find(rowOf({ duty: { text: 'x', on: true }, nextLook: { at: Date.now() - 1 } }), node => node.props?.className === 'bt-own-line'), undefined)
+
+  const held = { duty: { text: 'x', on: true }, nextLook: { held: true } }
+  button(rowOf(held), 'bt-soft').props.onClick()
+  const back = { comeBack: { at: 5, for: 'See if the build passed' } }
+  assert.ok(says(rowOf(back), 'See if the build passed'))
+  button(rowOf(back), 'bt-icon-btn').props.onClick()
+  assert.deepEqual(calls, [['a', { duty: { on: true } }], ['a', 5]])
+  for (const own of [held, back]) assert.equal(find(rowOf(own, { readOnly: true }), node => node.type === 'button'), undefined)
+})
 
 // 公开#456: the Bot drawer and DSH's right column never share the window; whichever
 // the user asked for last wins. The column's state lives on the frame's attributes.
@@ -309,7 +356,7 @@ test('a Bot without instructions gets a field in the drawer, not a way into Sett
   const field = fieldOf(aboutOf(tree))
   assert.equal(field.props.multiline, true)
   assert.equal(field.props.label, 'Instructions')
-  assert.equal(field.props.placeholder, 'What this Bot is responsible for…')
+  assert.equal(field.props.placeholder, 'What this Bot is for…')
   assert.equal(field.props.autoFocus, false)
   assert.equal(field.props.value, '')
   await field.props.onSave('Drafts notes.')

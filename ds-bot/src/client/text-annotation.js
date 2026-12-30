@@ -1,8 +1,39 @@
-import { createElement as h, useEffect, useRef, useState } from 'react'
+import { createElement as h, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { t } from './i18n.js'
 import { CheckIcon, CopyIcon, PencilIcon, QuoteIcon } from './icons.js'
 import { reducedMotion, SPRING_TAP } from './motion.js'
 import { sendDraft } from './send-request.js'
+
+const hasFieldSizing = () => globalThis.CSS?.supports?.('field-sizing', 'content')
+
+function fitAnnotationField(field) {
+  const scrollTop = field.scrollTop
+  const overflowY = field.style.overflowY
+  field.style.overflowY = 'hidden'
+  field.style.height = '0px'
+  const border = field.offsetHeight - field.clientHeight
+  field.style.height = `${field.scrollHeight + border}px`
+  field.style.overflowY = overflowY
+  field.scrollTop = scrollTop
+}
+
+export function useAnnotationFieldSize(ref, value, active) {
+  useLayoutEffect(() => {
+    if (active && ref.current && !hasFieldSizing()) fitAnnotationField(ref.current)
+  }, [ref, value, active])
+  useLayoutEffect(() => {
+    const field = ref.current
+    if (!active || !field || hasFieldSizing() || typeof ResizeObserver !== 'function') return
+    let width = field.offsetWidth
+    const observer = new ResizeObserver(() => {
+      if (field.offsetWidth === width) return
+      width = field.offsetWidth
+      fitAnnotationField(field)
+    })
+    observer.observe(field)
+    return () => observer.disconnect()
+  }, [ref, active])
+}
 
 export const quoteMarkdown = text => text.replace(/\r\n?/gu, '\n').split('\n').map(line => `> ${line}`).join('\n')
 export const annotatedMessage = (text, annotation) => [quoteMarkdown(text), annotation.trim()].filter(Boolean).join('\n\n')
@@ -80,6 +111,7 @@ export function TextSelectionAction({
   const pendingSend = useRef(null)
   const closeTimer = useRef(null)
   const mountedRef = useRef(true)
+  useAnnotationFieldSize(field, annotation, allowAnnotate && editing)
   useEffect(() => { if (!sessionEnabled && !onCopy) dismiss() }, [sessionEnabled, onCopy, dismiss])
   useEffect(() => {
     if (!allowAnnotate || !editing) return
@@ -212,10 +244,9 @@ export function TextSelectionAction({
     onKeyDown: (event) => { if (event.key === 'Escape' && !event.nativeEvent?.isComposing && event.keyCode !== 229) { event.preventDefault(); event.stopPropagation(); close() } },
   },
     h('blockquote', { className: 'bt-annotation-quote' },
-      h('span', { className: 'bt-annotation-mark', 'aria-hidden': true }, '“'),
       h('span', { className: 'bt-annotation-quote-text' }, quoteText())),
     h('textarea', {
-      id: 'bt-annotation-field', ref: field, value: annotation, rows: 2,
+      id: 'bt-annotation-field', className: 'bt-annotation-field', ref: field, value: annotation, rows: 2,
       placeholder: t('Add an annotation…'), 'aria-label': t('Annotation'),
       disabled: sending || closing, onChange: event => setAnnotation(event.target.value), onKeyDown,
     }),
@@ -226,8 +257,8 @@ export function TextSelectionAction({
 
 export const ANNOTATION_CSS = `
 .bt-selection-actions{display:inline-flex;align-items:stretch;overflow:hidden;border-radius:10px;background:var(--dsw-alias-button-floating-fill,var(--bt-card));border:.5px solid var(--bt-line-2);box-shadow:var(--dsw-elevation-panel,var(--bt-glass-shadow));animation:bt-annotation-in ${SPRING_TAP.duration}ms ${SPRING_TAP.easing},bt-annotation-veil .12s ease-out}
-.bt-selection-action{display:inline-flex;align-items:center;gap:5px;height:32px;border:0;border-radius:0;margin:0;padding:0 11px;background:transparent;color:var(--dsw-alias-label-primary,var(--bt-ink));font:500 12.5px/18px var(--bt-font);cursor:pointer;white-space:nowrap;touch-action:manipulation;transition:background-color .12s ease,color .12s ease}
-.bt-selection-action svg{width:13.5px;height:13.5px;flex:none;color:var(--bt-ink-2);transition:color .12s ease}
+.bt-selection-action{display:inline-flex;align-items:center;gap:5px;height:30px;border:0;border-radius:0;margin:0;padding:0 10px;background:transparent;color:var(--dsw-alias-label-primary,var(--bt-ink));font:500 12px/18px var(--bt-font);cursor:pointer;white-space:nowrap;touch-action:manipulation;transition:background-color .12s ease,color .12s ease}
+.bt-selection-action svg{width:13px;height:13px;flex:none;color:var(--bt-ink-2);transition:color .12s ease}
 .bt-selection-action:hover svg,.bt-selection-action:focus-visible svg{color:var(--bt-ink)}
 .bt-selection-action.bt-selection-quote svg{color:var(--bt-accent)}
 .bt-selection-action[data-copied]{color:var(--bt-green)}
@@ -235,24 +266,30 @@ export const ANNOTATION_CSS = `
 .bt-selection-action:focus-visible{outline:2px solid var(--bt-accent);outline-offset:-2px}
 .bt-selection-action+.bt-selection-action{border-left:.5px solid var(--bt-line)}
 .bt-selection-action:focus-visible,.bt-selection-action:hover{background:var(--dsw-alias-button-floating-hover,var(--bt-hover))}
-.bt-annotation{display:flex;flex-direction:column;gap:8px;width:min(368px,calc(100vw - 32px));box-sizing:border-box;padding:10px 12px 12px;background:var(--bt-card);border:.5px solid var(--bt-line-2);border-radius:12px;box-shadow:var(--bt-dialog-shadow,var(--bt-glass-shadow));color:var(--bt-ink);font:13px/18px var(--bt-font);animation:bt-annotation-in ${SPRING_TAP.duration}ms ${SPRING_TAP.easing},bt-annotation-veil .14s ease-out}
+.bt-annotation{display:flex;flex-direction:column;width:min(352px,calc(100vw - 32px));box-sizing:border-box;padding:0;overflow:hidden;background:var(--bt-card);border:.5px solid var(--bt-line-2);border-radius:12px;box-shadow:var(--bt-dialog-shadow,var(--bt-glass-shadow));color:var(--bt-ink);font:13px/18px var(--bt-font);transition:border-color .14s ease,box-shadow .14s ease;animation:bt-annotation-in ${SPRING_TAP.duration}ms ${SPRING_TAP.easing},bt-annotation-veil .14s ease-out}
+.bt-annotation:focus-within{border-color:color-mix(in srgb,var(--bt-accent) 44%,var(--bt-line-2))}
 .bt-annotation[data-leaving]{animation:bt-annotation-out .16s cubic-bezier(.22,1,.36,1) forwards;pointer-events:none}
-.bt-annotation-quote{margin:0;padding:7px 10px;display:flex;align-items:flex-start;gap:6px;border-radius:8px;background:color-mix(in srgb,var(--bt-accent) 9%,transparent);border:.5px solid color-mix(in srgb,var(--bt-accent) 18%,transparent);color:color-mix(in srgb,var(--bt-accent) 62%,var(--bt-ink));font:12.5px/18px var(--bt-font);max-height:88px;overflow:auto}
-body[data-ds-dark-theme] .bt-annotation-quote{background:color-mix(in srgb,var(--bt-accent) 16%,transparent);border-color:color-mix(in srgb,var(--bt-accent) 26%,transparent);color:color-mix(in srgb,var(--bt-accent) 34%,var(--bt-ink))}
-.bt-annotation-mark{flex:none;font:700 17px/16px Georgia,"Times New Roman",serif;color:var(--bt-accent);margin-top:2px;user-select:none}
+.bt-annotation-quote{position:relative;margin:0;padding:9px 14px 9px 22px;display:flex;align-items:flex-start;background:color-mix(in srgb,var(--bt-ink) 2.5%,transparent);border-bottom:.5px solid var(--bt-line);color:var(--bt-ink-2);font:12px/17px var(--bt-font);max-height:68px;overflow:auto;overscroll-behavior:contain}
+.bt-annotation-quote::before{content:"";position:absolute;left:13px;top:10px;bottom:10px;width:2px;border-radius:999px;background:color-mix(in srgb,var(--bt-accent) 62%,transparent)}
+body[data-ds-dark-theme] .bt-annotation-quote{background:color-mix(in srgb,var(--bt-ink) 4.5%,transparent)}
+body[data-ds-dark-theme] .bt-annotation-quote::before{background:color-mix(in srgb,var(--bt-accent) 72%,transparent)}
 .bt-annotation-quote-text{min-width:0;white-space:pre-wrap;overflow-wrap:anywhere}
-.bt-annotation textarea{display:block;resize:vertical;width:100%;min-height:68px;max-height:160px;box-sizing:border-box;padding:8px 10px;border:1px solid var(--bt-line);border-radius:10px;outline:none;background:var(--bt-main);color:var(--bt-ink);font:13.5px/20px var(--bt-font);transition:border-color .12s ease,box-shadow .12s ease}
-.bt-annotation textarea:focus{border-color:var(--bt-accent);box-shadow:0 0 0 2px var(--bt-accent-soft)}
-.bt-annotation textarea::placeholder{color:var(--bt-ink-3)}
-.bt-annotation-actions{display:flex;justify-content:flex-end;gap:6px}
-.bt-annotation-actions button{height:28px;border:.5px solid var(--bt-line-2);border-radius:999px;padding:0 12px;background:var(--bt-main);color:var(--bt-ink);font:500 12px/16px var(--bt-font);cursor:pointer;touch-action:manipulation;transition:background-color .12s ease,filter .12s ease}
-.bt-annotation-actions button:hover{background:var(--bt-hover)}
+.bt-annotation-field{box-sizing:border-box;resize:none;field-sizing:content;overflow-y:auto;overscroll-behavior:contain;color:var(--bt-ink)}
+.bt-annotation-field:focus{outline:none}
+.bt-annotation textarea{display:block;width:100%;min-height:54px;max-height:160px;padding:11px 14px 8px;border:0;border-radius:0;background:transparent;font:14px/20px var(--bt-font)}
+.bt-annotation-field::placeholder{color:var(--bt-ink-3)}
+.bt-annotation-actions{display:flex;align-items:center;justify-content:flex-end;gap:6px;padding:4px 10px 10px 14px}
+.bt-annotation-actions button{height:28px;border:.5px solid var(--bt-line-2);border-radius:8px;padding:0 11px;background:transparent;color:var(--bt-ink-2);font:500 12px/16px var(--bt-font);cursor:pointer;touch-action:manipulation;transition:background-color .12s ease,color .12s ease,border-color .12s ease,filter .12s ease,var(--bt-tap-scale-transition,scale .15s ease)}
+.bt-annotation-actions button:hover:not(:disabled){background:var(--bt-hover);color:var(--bt-ink)}
+.bt-annotation-actions button:active:not(:disabled){scale:.96}
 .bt-annotation-actions button:focus-visible{outline:2px solid var(--bt-accent);outline-offset:2px}
-.bt-annotation-actions .bt-annotation-send{background:var(--bt-accent);border-color:var(--bt-accent);color:var(--bt-accent-ink)}
-.bt-annotation-actions .bt-annotation-send:hover{filter:brightness(1.06)}
-.bt-annotation-actions button:disabled{opacity:.55;cursor:default}
+.bt-annotation-actions .bt-annotation-send{border:0;padding:0 12px;background:var(--bt-accent);color:var(--bt-accent-ink)}
+.bt-annotation-actions .bt-annotation-send:hover:not(:disabled){background:var(--bt-accent);color:var(--bt-accent-ink);filter:brightness(1.06)}
+.bt-annotation-actions button:disabled{opacity:.5;cursor:default}
+body:is([data-bt-effects=reduced],[data-bt-effects=off],[data-bt-motion=quiet]) .bt-annotation-actions button{transition:none}
+body:is([data-bt-effects=reduced],[data-bt-effects=off],[data-bt-motion=quiet]) .bt-annotation-actions button:active:not(:disabled){scale:none}
 @keyframes bt-annotation-in{from{transform:translateY(3px) scale(.98)}to{transform:none}}
 @keyframes bt-annotation-veil{from{opacity:0}to{opacity:1}}
 @keyframes bt-annotation-out{from{opacity:1;transform:none}to{opacity:0;transform:translateY(2px) scale(.98)}}
-@media (prefers-reduced-motion:reduce){.bt-selection-actions,.bt-annotation,.bt-annotation[data-leaving]{animation:none}}
+@media (prefers-reduced-motion:reduce){.bt-selection-actions,.bt-annotation,.bt-annotation[data-leaving]{animation:none}.bt-annotation-actions button:active:not(:disabled){scale:none}}
 `

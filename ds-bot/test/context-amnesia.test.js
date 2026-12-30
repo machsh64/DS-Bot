@@ -108,6 +108,10 @@ test('selectRetainedRange keeps a balanced ~16% verbatim tail, pairs user+assist
   // Single giant turn dominating surface -> prefix < 25% of body -> returns null to fall back cleanly.
   const giantMeasure = { nodes: [{ seq: 0, tokens: 5000 }, { seq: 1, tokens: 500 }, { seq: 2, tokens: 500 }, { seq: 3, tokens: 10000 }, { seq: 4, tokens: 10000 }] }
   assert.equal(selectRetainedRange(simpleSession, giantMeasure, 5000), null)
+
+  // Tiny leading snapshot stub (<200 tokens, below DSH checkpoint framing overhead) must return null even when bodyTokens < 4000.
+  const tinyPrefixMeasure = { nodes: [{ seq: 0, tokens: 4000 }, { seq: 1, tokens: 38 }, { seq: 2, tokens: 1500 }, { seq: 3, tokens: 20 }, { seq: 4, tokens: 1500 }] }
+  assert.equal(selectRetainedRange(simpleSession, tinyPrefixMeasure, 2800), null)
 })
 
 test('mid-turn condense uses compactRegion with retained tail instead of wiping all recent context, and falls back cleanly on errors', async (t) => {

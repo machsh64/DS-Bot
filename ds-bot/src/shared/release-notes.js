@@ -6,11 +6,20 @@ export { cleanSemver, compareSemver, isNewerRelease, parseSemver, RELEASE_NOTES 
 
 /**
  * @typedef {{ title: string, body: string, provider?: string, url?: string, ctaLabel?: string, setupLabel?: string }} ReleaseSponsorNote
- * @typedef {{ intro?: string, items: string[], outro?: string, sponsor?: ReleaseSponsorNote } | string[]} ReleaseLocaleNotes
+ * @typedef {{ value: string, label: string, statusLabel?: string }} ReleaseFeatureOption
+ * @typedef {{ type: 'choice', key: string, options: ReleaseFeatureOption[], defaultValue?: string }
+ *   | { type: 'toggle', key: string, onLabel?: string, offLabel?: string, defaultValue?: boolean }
+ *   | { type: 'navigate', page: string, targetId?: string, label: string }} ReleaseFeatureAction
+ * @typedef {{ id: string, title: string, summary?: string, preview: string, platforms?: ('desktop' | 'plugin' | 'mobile')[], action?: ReleaseFeatureAction }} ReleaseFeatureCard
+ * @typedef {{ intro?: string, cards?: ReleaseFeatureCard[], items: string[], outro?: string, sponsor?: ReleaseSponsorNote } | string[]} ReleaseLocaleNotes
  * @typedef {{ version: string, date?: string, notes: Record<string, ReleaseLocaleNotes | undefined> }} ReleaseNotesEntry
  */
 
 export const SPONSOR_PROVIDER_ID = /^(?=.{1,64}$)[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/u
+export const FEATURE_ID_RE = /^(?=.{1,64}$)[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/u
+export const FEATURE_ACTION_KEY_RE = /^(?=.{1,64}$)[a-zA-Z][a-zA-Z0-9_-]*$/u
+export const FEATURE_PLATFORMS = Object.freeze(['desktop', 'plugin', 'mobile'])
+const FEATURE_PLATFORM_SET = new Set(FEATURE_PLATFORMS)
 
 function hasControlChar(text) {
   for (let i = 0; i < text.length; i += 1) {
@@ -229,6 +238,125 @@ export function pendingReleaseVersions({ current, lastSeenVersion = null, releas
   return [cur]
 }
 
+function normalizeFeatureActionValue(raw) {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+  if (raw.type === 'choice') {
+    const key = typeof raw.key === 'string' && FEATURE_ACTION_KEY_RE.test(raw.key.trim())
+      ? raw.key.trim()
+      : undefined
+    if (!key || !Array.isArray(raw.options) || raw.options.length < 2) return undefined
+    const seen = new Set()
+    const options = []
+    for (const item of raw.options) {
+      if (item === null || typeof item !== 'object' || Array.isArray(item)) return undefined
+      const value = typeof item.value === 'string' && FEATURE_ACTION_KEY_RE.test(item.value.trim())
+        ? item.value.trim()
+        : undefined
+      const label = typeof item.label === 'string' && item.label.trim() !== '' ? item.label.trim() : undefined
+      if (!value || !label || seen.has(value)) return undefined
+      seen.add(value)
+      const statusLabel = typeof item.statusLabel === 'string' && item.statusLabel.trim() !== ''
+        ? item.statusLabel.trim()
+        : undefined
+      options.push({ value, label, ...(statusLabel ? { statusLabel } : {}) })
+    }
+    const defaultValue = typeof raw.defaultValue === 'string' && seen.has(raw.defaultValue.trim())
+      ? raw.defaultValue.trim()
+      : undefined
+    return {
+      type: 'choice',
+      key,
+      options,
+      ...(defaultValue !== undefined ? { defaultValue } : {}),
+    }
+  }
+  if (raw.type === 'toggle') {
+    const key = typeof raw.key === 'string' && FEATURE_ACTION_KEY_RE.test(raw.key.trim())
+      ? raw.key.trim()
+      : undefined
+    if (!key) return undefined
+    const onLabel = typeof raw.onLabel === 'string' && raw.onLabel.trim() !== '' ? raw.onLabel.trim() : undefined
+    const offLabel = typeof raw.offLabel === 'string' && raw.offLabel.trim() !== '' ? raw.offLabel.trim() : undefined
+    const defaultValue = typeof raw.defaultValue === 'boolean' ? raw.defaultValue : undefined
+    return {
+      type: 'toggle',
+      key,
+      ...(onLabel ? { onLabel } : {}),
+      ...(offLabel ? { offLabel } : {}),
+      ...(defaultValue !== undefined ? { defaultValue } : {}),
+    }
+  }
+  if (raw.type === 'navigate') {
+    const page = typeof raw.page === 'string' && FEATURE_ID_RE.test(raw.page.trim())
+      ? raw.page.trim()
+      : undefined
+    const label = typeof raw.label === 'string' && raw.label.trim() !== '' ? raw.label.trim() : undefined
+    if (!page || !label) return undefined
+    const targetId = typeof raw.targetId === 'string' && raw.targetId.trim() !== '' ? raw.targetId.trim() : undefined
+    return {
+      type: 'navigate',
+      page,
+      label,
+      ...(targetId ? { targetId } : {}),
+    }
+  }
+  return undefined
+}
+
+function normalizeCardValue(raw) {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+  const id = typeof raw.id === 'string' && FEATURE_ID_RE.test(raw.id.trim()) ? raw.id.trim() : undefined
+  const title = typeof raw.title === 'string' && raw.title.trim() !== '' ? raw.title.trim() : undefined
+  const preview = typeof raw.preview === 'string' && FEATURE_ID_RE.test(raw.preview.trim()) ? raw.preview.trim() : undefined
+  if (!id || !title || !preview) return undefined
+  const summary = typeof raw.summary === 'string' && raw.summary.trim() !== '' ? raw.summary.trim() : undefined
+  let platforms
+  if (Array.isArray(raw.platforms)) {
+    const picked = [...new Set(raw.platforms
+      .filter(p => typeof p === 'string' && FEATURE_PLATFORM_SET.has(p.trim()))
+      .map(p => p.trim()))]
+    // Fail closed: an explicit non-empty platform list with no known platforms must not widen to all platforms.
+    if (raw.platforms.length > 0 && picked.length === 0) return undefined
+    if (picked.length > 0) platforms = picked
+  }
+  const action = raw.action !== undefined ? normalizeFeatureActionValue(raw.action) : undefined
+  return {
+    id,
+    title,
+    preview,
+    ...(summary ? { summary } : {}),
+    ...(platforms ? { platforms } : {}),
+    ...(action ? { action } : {}),
+  }
+}
+
+function normalizeCardsValue(raw) {
+  if (!Array.isArray(raw) || raw.length === 0) return undefined
+  const seen = new Set()
+  const out = []
+  for (const item of raw) {
+    const card = normalizeCardValue(item)
+    if (card && !seen.has(card.id)) {
+      seen.add(card.id)
+      out.push(card)
+    }
+  }
+  return out.length > 0 ? out : undefined
+}
+
+/**
+ * Filter normalized release feature cards for a target platform (`desktop`, `plugin`, `mobile`).
+ * Cards without `platforms` are eligible on every platform.
+ * @param {ReadonlyArray<ReleaseFeatureCard> | null | undefined} cards
+ * @param {'desktop' | 'plugin' | 'mobile' | null | undefined} platform
+ * @returns {ReleaseFeatureCard[]}
+ */
+export function filterReleaseCards(cards, platform = null) {
+  if (!Array.isArray(cards) || cards.length === 0) return []
+  if (!platform) return [...cards]
+  return cards.filter(card => !Array.isArray(card.platforms) || card.platforms.length === 0 || card.platforms.includes(platform))
+}
+
 function normalizeNoteValue(value) {
   if (Array.isArray(value)) {
     const items = value.filter(item => typeof item === 'string' && item.trim() !== '')
@@ -238,10 +366,12 @@ function normalizeNoteValue(value) {
     const items = value.items.filter(item => typeof item === 'string' && item.trim() !== '')
     if (items.length === 0) return null
     const intro = typeof value.intro === 'string' && value.intro.trim() !== '' ? value.intro.trim() : undefined
+    const cards = normalizeCardsValue(value.cards)
     const outro = typeof value.outro === 'string' && value.outro.trim() !== '' ? value.outro.trim() : undefined
     const sponsor = normalizeSponsorValue(value.sponsor)
     return {
       ...(intro ? { intro } : {}),
+      ...(cards ? { cards } : {}),
       items,
       ...(outro ? { outro } : {}),
       ...(sponsor ? { sponsor } : {}),

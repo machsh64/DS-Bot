@@ -1,10 +1,21 @@
 import { TOP_LEVEL_ONLY_TOOLS, adaptToolInputSchema, safeIdent } from './sdk-gen.js'
+import { stripTypeScriptSyntax } from './ts-strip.js'
+import {
+  CLOSING_LINE,
+  classifyJsValue,
+  collectAllowedTypes,
+  effectiveObjectSchema,
+  formatExpectedTypes,
+  kindMatchesTypes,
+  matchUnloadedPack,
+  normalizeToolSchemas,
+  normalizeTopLevelTools,
+} from './schema-helpers.js'
 
 export const TAINT_SENTINEL = '\u0000__DS_TAINT__\u0000'
 
 const TAINT_SENTINEL_LOWER = TAINT_SENTINEL.toLowerCase()
 const MAX_ERRORS = 8
-const CLOSING_LINE = 'The script did not run; no tool was called.'
 
 function isTaintedRuntimeValue(value) {
   if (typeof value === 'string') {
@@ -14,194 +25,6 @@ function isTaintedRuntimeValue(value) {
     return true
   }
   return false
-}
-
-function normalizeToolSchemas(toolSchemas) {
-  const map = new Map()
-  if (!toolSchemas) return map
-  if (toolSchemas instanceof Map) {
-    for (const [name, entry] of toolSchemas.entries()) {
-      map.set(name, entry?.parameters ?? entry)
-    }
-    return map
-  }
-  if (Array.isArray(toolSchemas)) {
-    for (const tool of toolSchemas) {
-      if (tool && typeof tool.name === 'string') {
-        map.set(tool.name, tool.parameters ?? tool)
-      }
-    }
-    return map
-  }
-  if (typeof toolSchemas === 'object') {
-    for (const [name, entry] of Object.entries(toolSchemas)) {
-      map.set(name, entry?.parameters ?? entry)
-    }
-  }
-  return map
-}
-
-function normalizeTopLevelTools(topLevelTools) {
-  if (!topLevelTools) return TOP_LEVEL_ONLY_TOOLS
-  if (topLevelTools instanceof Set) return topLevelTools
-  if (Array.isArray(topLevelTools)) return new Set(topLevelTools)
-  return TOP_LEVEL_ONLY_TOOLS
-}
-
-function matchUnloadedPack(segments, dotPath, unloadedPacks) {
-  if (!Array.isArray(unloadedPacks) || unloadedPacks.length === 0) return null
-  for (const entry of unloadedPacks) {
-    if (!entry || typeof entry !== 'object') continue
-    const packName = entry.packName ?? entry.name
-    if (!packName) continue
-
-    if (typeof entry.serverName === 'string' && entry.serverName.length > 0) {
-      if (
-        segments[0] === 'mcp' &&
-        segments.length >= 2 &&
-        (segments[1] === entry.serverName || segments[1] === safeIdent(entry.serverName))
-      ) {
-        return packName
-      }
-    }
-
-    if (typeof entry.prefix === 'string' && entry.prefix.length > 0) {
-      const prefix = entry.prefix
-      if (prefix.startsWith('mcp__')) {
-        const rest = prefix.slice(5)
-        const server = rest.endsWith('__') ? rest.slice(0, -2) : rest.split('__')[0]
-        if (
-          server &&
-          segments[0] === 'mcp' &&
-          segments.length >= 2 &&
-          (segments[1] === server || segments[1] === safeIdent(server))
-        ) {
-          return packName
-        }
-      } else if (prefix.includes('.')) {
-        const trimmed = prefix.endsWith('.') ? prefix.slice(0, -1) : prefix
-        if (dotPath === trimmed || dotPath.startsWith(`${trimmed}.`)) {
-          return packName
-        }
-      } else if (segments.length === 1 && segments[0].startsWith(prefix)) {
-        return packName
-      }
-    }
-  }
-  return null
-}
-
-function resolveRef(ref, root) {
-  if (typeof ref !== 'string' || !ref.startsWith('#/') || !root || typeof root !== 'object') return undefined
-  const parts = ref.slice(2).split('/').map(seg => seg.replace(/~1/g, '/').replace(/~0/g, '~'))
-  let cur = root
-  for (const part of parts) {
-    if (cur === null || typeof cur !== 'object' || !Object.hasOwn(cur, part)) return undefined
-    cur = cur[part]
-  }
-  return cur && typeof cur === 'object' ? cur : undefined
-}
-
-function resolveSchemaNode(schema, root, seen = new Set()) {
-  if (!schema || typeof schema !== 'object' || seen.has(schema)) return schema
-  if (typeof schema.$ref === 'string') {
-    const next = new Set(seen)
-    next.add(schema)
-    const target = resolveRef(schema.$ref, root)
-    return target ? resolveSchemaNode(target, root, next) : schema
-  }
-  return schema
-}
-
-function effectiveObjectSchema(schema, root, seen = new Set()) {
-  const base = resolveSchemaNode(schema, root, seen)
-  if (!base || typeof base !== 'object') return null
-  if (!Array.isArray(base.allOf) || base.allOf.length === 0) return base
-
-  const nextSeen = new Set(seen)
-  nextSeen.add(base)
-  const properties = { ...base.properties }
-  const required = new Set(Array.isArray(base.required) ? base.required : [])
-  let additionalProperties = base.additionalProperties
-
-  for (const branch of base.allOf) {
-    const resolved = effectiveObjectSchema(branch, root, nextSeen)
-    if (!resolved) continue
-    if (resolved.properties && typeof resolved.properties === 'object') {
-      Object.assign(properties, resolved.properties)
-    }
-    if (Array.isArray(resolved.required)) {
-      for (const key of resolved.required) required.add(key)
-    }
-    if (resolved.additionalProperties === false) additionalProperties = false
-  }
-
-  return {
-    ...base,
-    type: base.type ?? 'object',
-    properties,
-    required: [...required],
-    ...(additionalProperties === undefined ? {} : { additionalProperties }),
-  }
-}
-
-function classifyJsValue(value) {
-  if (value === null) return 'null'
-  if (Array.isArray(value)) return 'array'
-  if (typeof value === 'number') return Number.isInteger(value) ? 'integer' : 'number'
-  return typeof value
-}
-
-function collectAllowedTypes(schema, root, seen = new Set()) {
-  const node = resolveSchemaNode(schema, root, seen)
-  if (!node || typeof node !== 'object' || seen.has(node)) return null
-  const nextSeen = new Set(seen)
-  nextSeen.add(node)
-
-  if (Object.hasOwn(node, 'const')) {
-    return new Set([classifyJsValue(node.const)])
-  }
-
-  if (Array.isArray(node.enum) && node.enum.length > 0) {
-    return new Set(node.enum.map(classifyJsValue))
-  }
-
-  const branches = Array.isArray(node.anyOf)
-    ? node.anyOf
-    : (Array.isArray(node.oneOf) ? node.oneOf : null)
-  if (branches && branches.length > 0) {
-    const combined = new Set()
-    for (const branch of branches) {
-      const sub = collectAllowedTypes(branch, root, nextSeen)
-      if (!sub) return null
-      for (const t of sub) combined.add(t)
-    }
-    return combined
-  }
-
-  if (Array.isArray(node.type)) {
-    return new Set(node.type.filter(t => typeof t === 'string'))
-  }
-  if (typeof node.type === 'string') {
-    return new Set([node.type])
-  }
-  if (node.properties && typeof node.properties === 'object') {
-    return new Set(['object'])
-  }
-  if (node.items !== undefined || Array.isArray(node.prefixItems)) {
-    return new Set(['array'])
-  }
-  return null
-}
-
-function kindMatchesTypes(actualKind, allowedTypes) {
-  if (allowedTypes.has(actualKind)) return true
-  if (actualKind === 'integer' && allowedTypes.has('number')) return true
-  return false
-}
-
-function formatExpectedTypes(allowedTypes) {
-  return [...allowedTypes].sort().join(' | ')
 }
 
 function deepEqualJson(a, b) {
@@ -243,9 +66,14 @@ function validateValueAgainstSchema(
   call,
   errors,
   seen = new Set(),
+  dynamicCtx = null,
 ) {
   if (fieldPath && taintedSet.has(fieldPath)) return
   if (isTaintedRuntimeValue(value)) return
+  if (dynamicCtx?.hasDynamicSource) {
+    if (value === null) return
+    if (fieldPath && dynamicCtx.undefinedSet.has(fieldPath)) return
+  }
 
   const node = effectiveObjectSchema(fieldSchema, rootSchema, seen)
   if (!node || typeof node !== 'object' || seen.has(node)) return
@@ -272,6 +100,7 @@ function validateValueAgainstSchema(
         call,
         branchErrors,
         nextSeen,
+        dynamicCtx,
       )
       if (branchErrors.length === 0) return
       if (!firstBranchErr) firstBranchErr = branchErrors[0]
@@ -325,6 +154,7 @@ function validateValueAgainstSchema(
     for (let i = 0; i < value.length; i++) {
       const itemPath = fieldPath ? `${fieldPath}.${i}` : String(i)
       if (taintedSet.has(itemPath) || isTaintedRuntimeValue(value[i])) continue
+      if (dynamicCtx?.hasDynamicSource && (value[i] === null || dynamicCtx.undefinedSet.has(itemPath))) continue
       const childSchema = prefixItems && i < prefixItems.length ? prefixItems[i] : itemSchema
       if (childSchema) {
         validateValueAgainstSchema(
@@ -337,6 +167,7 @@ function validateValueAgainstSchema(
           call,
           errors,
           nextSeen,
+          dynamicCtx,
         )
       }
     }
@@ -354,6 +185,7 @@ function validateValueAgainstSchema(
         if (!Object.hasOwn(value, reqKey)) {
           const reqPath = fieldPath ? `${fieldPath}.${reqKey}` : reqKey
           if (taintedSet.has(reqPath)) continue
+          if (dynamicCtx?.hasDynamicSource && dynamicCtx.undefinedSet.has(reqPath)) continue
           errors.push(
             makeError(call, toolLabel, `${targetDesc} is missing required property "${reqKey}".`),
           )
@@ -387,6 +219,7 @@ function validateValueAgainstSchema(
           call,
           errors,
           nextSeen,
+          dynamicCtx,
         )
       } else if (node.additionalProperties && typeof node.additionalProperties === 'object') {
         validateValueAgainstSchema(
@@ -399,6 +232,7 @@ function validateValueAgainstSchema(
           call,
           errors,
           nextSeen,
+          dynamicCtx,
         )
       }
     }
@@ -417,7 +251,9 @@ function validateRecordedCall(call, schemaMap, errors) {
 
   const input = call.input && typeof call.input === 'object'
     ? call.input
-    : { value: undefined, tainted: false, taintedPaths: [] }
+    : { value: undefined, tainted: false, taintedPaths: [], undefinedPaths: [] }
+  const hasDynamicSource = Boolean(call.hasDynamicSource || input.hasDynamicSource)
+  const undefinedSet = new Set(Array.isArray(input.undefinedPaths) ? input.undefinedPaths : [])
 
   if (input.tainted === true || call.rawArgType === 'tainted' || isTaintedRuntimeValue(input.value)) {
     return
@@ -426,6 +262,7 @@ function validateRecordedCall(call, schemaMap, errors) {
   // Exempt bare-string sugar apply_patch(string) while still catching non-string/non-object scalars.
   if (call.toolName === 'apply_patch') {
     if (call.rawArgType === 'string') return
+    if (hasDynamicSource && call.argCount > 0 && (call.rawArgType === 'undefined' || call.rawArgType === 'null')) return
     if (call.rawArgType !== 'object' && call.rawArgType !== 'undefined') {
       errors.push(
         makeError(call, toolLabel, `${toolLabel} expects string or object, got ${call.rawArgType}.`),
@@ -436,6 +273,7 @@ function validateRecordedCall(call, schemaMap, errors) {
 
   const required = Array.isArray(schema.required) ? schema.required : []
   if (call.argCount === 0 || call.rawArgType === 'undefined' || input.value === undefined) {
+    if (hasDynamicSource && call.argCount > 0) return
     for (const reqKey of required) {
       errors.push(
         makeError(call, toolLabel, `${toolLabel} is missing required property "${reqKey}".`),
@@ -445,7 +283,18 @@ function validateRecordedCall(call, schemaMap, errors) {
   }
 
   const taintedSet = new Set(Array.isArray(input.taintedPaths) ? input.taintedPaths : [])
-  validateValueAgainstSchema(input.value, schema, rawSchema, '', taintedSet, dotPath, call, errors)
+  validateValueAgainstSchema(
+    input.value,
+    schema,
+    rawSchema,
+    '',
+    taintedSet,
+    dotPath,
+    call,
+    errors,
+    new Set(),
+    { hasDynamicSource, undefinedSet },
+  )
 }
 
 function formatErrors(errors) {
@@ -458,27 +307,67 @@ function formatErrors(errors) {
   return lines.join('\n')
 }
 
+function expandBindingsWithFlatMcpAliases(bindings) {
+  const list = Array.isArray(bindings) ? bindings : []
+  const effective = list.slice()
+  const existingFlat = new Set()
+  const flatAliases = new Map()
+
+  for (const binding of list) {
+    if (Array.isArray(binding?.path) && binding.path.length === 1) {
+      existingFlat.add(String(binding.path[0]))
+    }
+  }
+
+  for (const binding of list) {
+    if (typeof binding?.toolName !== 'string' || !binding.toolName.startsWith('mcp__')) continue
+    if (flatAliases.has(binding.toolName)) continue
+    flatAliases.set(binding.toolName, binding)
+    if (!existingFlat.has(binding.toolName)) {
+      existingFlat.add(binding.toolName)
+      effective.push({
+        path: [binding.toolName],
+        toolName: binding.toolName,
+        dotPath: binding.toolName,
+      })
+    }
+  }
+
+  return { effectiveBindings: effective, flatAliases }
+}
+
 export async function dryRunScript({
   workerPool,
   code,
   inputs,
   bindings = [],
+  catalog,
+  toolDocs,
+  storeKeysMeta,
   toolSchemas,
   topLevelTools,
   unloadedPacks = [],
   timeoutMs = 500,
   signal,
+  alreadyStripped = false,
 } = {}) {
   if (!workerPool || typeof workerPool.runDryRun !== 'function') {
     return { ok: true, truncated: true, errors: [], calls: [], message: '' }
   }
 
+  const source = typeof code === 'string' ? code : ''
+  const jsCode = alreadyStripped ? source : stripTypeScriptSyntax(source).code
+  const { effectiveBindings, flatAliases } = expandBindingsWithFlatMcpAliases(bindings)
+
   let dryRes
   try {
     dryRes = await workerPool.runDryRun({
-      code,
+      code: jsCode,
       inputs,
-      bindings,
+      bindings: effectiveBindings,
+      ...(catalog !== undefined ? { catalog } : {}),
+      ...(toolDocs !== undefined ? { toolDocs } : {}),
+      ...(storeKeysMeta !== undefined ? { storeKeysMeta } : {}),
       timeoutMs,
       signal,
     })
@@ -501,7 +390,7 @@ export async function dryRunScript({
   }
 
   const schemaMap = normalizeToolSchemas(toolSchemas)
-  const topLevelSet = normalizeTopLevelTools(topLevelTools)
+  const topLevelSet = normalizeTopLevelTools(topLevelTools, TOP_LEVEL_ONLY_TOOLS)
   const rawErrors = []
 
   for (const entry of unboundCalls) {
@@ -510,6 +399,7 @@ export async function dryRunScript({
       : String(entry.dotPath ?? '').split('.').filter(Boolean)
     const dotPath = entry.dotPath || segments.join('.')
     if (!dotPath) continue
+    if (segments.length === 1 && flatAliases.has(segments[0])) continue
     const toolLabel = `tools.${dotPath}`
 
     if (segments.length === 1 && topLevelSet.has(segments[0])) {
@@ -521,7 +411,7 @@ export async function dryRunScript({
         ),
       )
     } else {
-      const packName = matchUnloadedPack(segments, dotPath, unloadedPacks)
+      const packName = matchUnloadedPack(segments, dotPath, unloadedPacks, safeIdent)
       if (packName) {
         rawErrors.push(
           makeError(
@@ -549,6 +439,7 @@ export async function dryRunScript({
   if (rawErrors.length === 0) {
     return {
       ok: true,
+      ...(dryRes.callsOverflowed ? { callsOverflowed: true } : {}),
       errors: [],
       calls: recordedCalls,
       message: '',

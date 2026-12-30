@@ -8,6 +8,7 @@ import { MarkdownText } from './dsh-primitives.js'
 import { hostText, mdLabels, t } from './i18n.js'
 import { failureText } from './btw.js'
 import { ArrowUpIcon } from './icons.js'
+import { botTintStyle } from '../shared/theme-palette.js'
 import { isImeComposing, sendsOnEnter, submitModeForKey } from './enter-key.js'
 import {
   SIDE_SOURCE, SIDE_TOKEN, matchSideClaim, matchSideEnter, matchSideSpace, sideQueryMatches, sideSurface, submitSide,
@@ -99,7 +100,8 @@ export function SideChatView({ subject, chat, roster, actions }) {
       setFail(hostText(error?.message ?? ''))
     })
   }
-  return h('div', { className: 'bt-sidechat' },
+  const bot = roster?.byId?.[subject]
+  return h('div', { className: 'bt-sidechat', 'data-bt-bot-tint': bot ? '' : undefined, style: bot ? botTintStyle(bot.color) : undefined },
     h('p', { className: 'bt-side-note' }, t('Answered from progress so far; nothing was run')),
     h('div', { className: 'bt-side-scroll', ref: scroll },
       entries.map(entry => h(SideEntry, { key: entry.id, chatId: chat.id, sessionId: subject, entry, actions }))),

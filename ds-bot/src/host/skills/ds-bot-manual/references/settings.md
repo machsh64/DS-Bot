@@ -1,6 +1,8 @@
 # Settings reference
 
-Open **Settings** from the sidebar. Settings opens on **Overview** and groups domains in the left rail; multi-part domains scroll as one page with top anchor links, and Settings search (⌘K / Ctrl+K) jumps straight to any setting, Bot, group chat or model. Other references abbreviate paths to the page name. DSH and other plugins can add more pages. A page's presence does not mean every service on it is available on this host.
+Open **Settings** from the sidebar. Settings opens the full pages by default, starting on **Overview**, with one input on top of every page: the user can type what they want to change in their own words, press Enter to see every change listed, and press Enter again (or **Apply**) to save them; **Undo** takes them back. Typing a name — a setting, a page, a connector, a plugin, an IM platform, a provider, a Bot or a group chat — shows it over the page to be changed right there without a model until the words are cleared. Turning off **Always open full settings** under **General** opens Settings as the compact input bar first, with an **All settings** button beside it to expand the pages in the same window. Bot permissions, accounts, keys and pairing are only set on their pages.
+
+The pages group domains in the left rail; multi-part domains scroll as one page with top anchor links, and ⌘K / Ctrl+K goes to the input, where a name finds any setting, Bot, group chat or model. Other references abbreviate paths to the page name. DSH and other plugins can add more pages. A page's presence does not mean every service on it is available on this host.
 
 | Page | Use it for | Who configures it |
 | --- | --- | --- |
@@ -14,7 +16,8 @@ Open **Settings** from the sidebar. Settings opens on **Overview** and groups do
 | Team → Bots | Bot profile, model, folder, instructions, memory, privacy and access | User; supported profile fields also via Bot tools |
 | Team → Group chats | Group membership and settings | User; Main Bot or group admin via supported tools (folder and sidebar-section changes are Main Bot only) |
 | Team → Scheduled tasks | Scheduled prompts for Bots and groups | User; a Bot can create tasks with the available tools for its own chat or current group |
-| Connect → Connectors | Service accounts, custom servers and mail | User sign-in; Bot can request a connection |
+| Extensions → Plugins | Built-in and installed plugins, the plugin catalog, engine plugins and diagnostics | User or Bot; a change by a Bot requires user approval |
+| Extensions → Connectors | Service accounts, custom servers and mail | User sign-in; Bot can request a connection |
 | Connect → IM | Messaging platform connections | User |
 | Connect → Phone | Phone and browser remote access, pairing and device revocation | User |
 | Connect → API | Unified local API gateway (`/v1/*`, `/mcp`, optional OpenAI compat) and scoped tokens | User |
@@ -36,4 +39,4 @@ For any setting not exposed by these supported tools, explain the UI steps. Do n
 
 The UI may be translated. These are the English source labels, not a promise that the user's current language shows English. Plugin-provided pages can differ from the standalone app. If a page or option is missing, ask which host/version is running and inspect its current capabilities rather than inventing a menu.
 
-Sources: src/client/settings.js (NAV_GROUPS), settings-overview.js, settings-palette.js, bot-settings.js; src/host/tools.js, connectors/index.js, secrets.js, api/index.js.
+Sources: src/client/settings-home.js, settings-intent.js; src/host/settings-intent.js; src/client/settings.js (NAV_GROUPS), settings-overview.js, settings-palette.js, bot-settings.js; src/host/tools.js, connectors/index.js, secrets.js, api/index.js.

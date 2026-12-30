@@ -35,7 +35,7 @@ function statusHint(api) {
   if (api.status === 'readonly') return t('Read-only window: API is served by the primary window.')
   if (api.status === 'error' && api.error) return api.error
   if (api.status === 'running' && api.baseUrl) return t('Running at {url}', { url: api.baseUrl })
-  return t('Off. External apps cannot reach DS Bot.')
+  return null
 }
 
 function targetSummary(token) {
@@ -214,7 +214,7 @@ export function ApiPage({ roster, actions, Section, Row }) {
         disabled: busy || readOnly,
         onChange: enabled => void run(actions.apiSet({ enabled })),
       })),
-      h(Row, { label: t('OpenAI compatibility'), settingId: 'api-openai-compat', hint: t('Expose /compat/openai/v1/* endpoints for existing OpenAI clients.') },
+      h(Row, { label: t('OpenAI compatibility'), settingId: 'api-openai-compat' },
         h(Switch, {
           on: api.openaiCompat !== false,
           label: t('OpenAI compatibility'),
@@ -371,9 +371,7 @@ export function ApiPage({ roster, actions, Section, Row }) {
           }, t('Create token'))))
       : null,
 
-    (api.tokens ?? []).length === 0
-      ? h(Row, { label: t('No tokens yet') })
-      : api.tokens.map(token => h('div', { key: token.keyId, className: 'bt-set-row bt-api-token-row' },
+    (api.tokens ?? []).map(token => h('div', { key: token.keyId, className: 'bt-set-row bt-api-token-row' },
         h('div', { className: 'bt-set-copy' },
           h('div', { className: 'bt-api-token-title' },
             h('span', null, token.name),
@@ -406,7 +404,7 @@ export function ApiPage({ roster, actions, Section, Row }) {
         h('button', { type: 'button', className: 'bt-soft bt-soft-sm', onClick: () => setAuditOpen(v => !v) }, auditOpen ? t('Hide') : t('Show'))),
     },
     !auditOpen
-      ? h(Row, { label: t('Audit log records metadata only (never tokens or message text).') })
+      ? null
       : audit.entries.length === 0
         ? h(Row, { label: t('No API requests recorded yet') })
         : audit.entries.map((entry, idx) => h('div', { key: `${entry.time}-${idx}`, className: 'bt-set-row bt-api-audit-row' },

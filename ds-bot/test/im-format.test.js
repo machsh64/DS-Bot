@@ -45,12 +45,11 @@ test('Telegram preserves headings and tables inside tilde and backtick code fenc
     const code = ['# keep this comment', shorter, other, '| A | B |', '| --- | --- |', '| x | y |'].join('\n')
     const fenced = [open, code, close].join('\n')
     const markdown = fenced + '\n# Real heading'
-    const isBacktick = open.startsWith('`')
     assert.deepEqual(chunkTelegram(markdown), [{
-      html: isBacktick ? '<pre><code class="language-sh">' + code + '</code></pre>\n<b>Real heading</b>' : markdown,
-      text: isBacktick ? code + '\nReal heading' : markdown,
+      html: '<pre><code class="language-sh">' + code + '</code></pre>\n<b>Real heading</b>',
+      text: code + '\nReal heading',
     }])
-    assert.equal(toPlain(fenced), isBacktick ? code : fenced)
+    assert.equal(toPlain(fenced), code)
   }
 })
 
@@ -62,9 +61,12 @@ test('a tab after a closing backtick fence leaves later Telegram prose outside c
   }])
 })
 
-test('an unclosed tilde fence keeps the comment literal like dev', () => {
+test('an unclosed tilde fence keeps the comment inside code', () => {
   const markdown = '~~~sh\n# code comment'
-  assert.deepEqual(chunkTelegram(markdown), [{ html: markdown, text: markdown }])
+  assert.deepEqual(chunkTelegram(markdown), [{
+    html: '<pre><code class="language-sh"># code comment</code></pre>',
+    text: '# code comment',
+  }])
 })
 test('a fence whose info string holds a language and a title stays one code block', () => {
   const markdown = 'before\n```js title=demo.js\nlet x = a*b*c < 2\n```\nafter'
@@ -75,35 +77,48 @@ test('a fence whose info string holds a language and a title stays one code bloc
   assert.equal(toPlain(markdown), 'before\nlet x = a*b*c < 2\nafter')
 })
 
-test('Telegram leaves headings and tables inside indented backtick fences literal', () => {
+test('Telegram renders indented backtick fences as code and keeps formatting prose after them', () => {
   const comment = '   ```sh\n   # Literal shell comment\n   ``` '
-  assert.deepEqual(chunkTelegram(comment), [{ html: comment, text: comment }])
+  assert.deepEqual(chunkTelegram(comment), [{
+    html: '<pre><code class="language-sh"># Literal shell comment</code></pre>',
+    text: '# Literal shell comment',
+  }])
 
   const table = '  ```\n  # Literal heading\n\n  | Key | Value |\n  | --- | --- |\n  | A | B |\n  ```'
+  const inner = '# Literal heading\n\n| Key | Value |\n| --- | --- |\n| A | B |'
   assert.deepEqual(chunkTelegram(table + '\n# Actual heading'), [{
-    html: table.replace('\n\n', '\n') + '\n# Actual heading',
-    text: table.replace('\n\n', '\n') + '\n# Actual heading',
+    html: '<pre><code>' + inner + '</code></pre>\n<b>Actual heading</b>',
+    text: inner + '\nActual heading',
   }])
 })
 
-test('a literal backtick fence disables formatting even across a dev code block', () => {
+test('an indented backtick fence closes cleanly and resumes prose formatting', () => {
   const markdown = '   ```sh\n   # Literal comment\n```\t\n# Dev code\n```\n# Actual heading'
   assert.deepEqual(chunkTelegram(markdown), [{
-    html: '   ```sh\n   # Literal comment\n<pre><code># Dev code</code></pre>\n# Actual heading',
-    text: '   ```sh\n   # Literal comment\n# Dev code\n# Actual heading',
+    html: '<pre><code class="language-sh"># Literal comment</code></pre>\n<b>Dev code</b>\n<pre><code># Actual heading</code></pre>',
+    text: '# Literal comment\nDev code\n# Actual heading',
   }])
 })
 
-test('an unclosed indented backtick fence keeps a heading and table literal to EOF', () => {
+test('an unclosed indented backtick fence keeps a heading and table inside code to EOF', () => {
   const comment = '  ```sh\n  # keep this comment'
-  for (const markdown of [comment, comment + '\n  | A | B |\n  | --- | --- |\n  | x | y |']) {
-    assert.deepEqual(chunkTelegram(markdown), [{ html: markdown, text: markdown }])
-  }
+  assert.deepEqual(chunkTelegram(comment), [{
+    html: '<pre><code class="language-sh"># keep this comment</code></pre>',
+    text: '# keep this comment',
+  }])
+  assert.deepEqual(chunkTelegram(comment + '\n  | A | B |\n  | --- | --- |\n  | x | y |'), [{
+    html: '<pre><code class="language-sh"># keep this comment\n| A | B |\n| --- | --- |\n| x | y |</code></pre>',
+    text: '# keep this comment\n| A | B |\n| --- | --- |\n| x | y |',
+  }])
 })
 
-test('a four-space fence inside a list keeps its headings and table literal', () => {
+test('a four-space fence inside a list keeps its headings and table literal and resumes prose after close', () => {
   const markdown = '- Item\n    ```sh\n  # Literal comment\n  | A | B |\n  | --- | --- |\n  | x | y |\n    ```'
   assert.deepEqual(chunkTelegram(markdown), [{ html: markdown, text: markdown }])
+  assert.deepEqual(chunkTelegram(markdown + '\n# After'), [{
+    html: markdown + '\n<b>After</b>',
+    text: markdown + '\nAfter',
+  }])
 })
 
 test('a triple-backtick line inside a four-backtick fence does not expose headings or tables', () => {
@@ -127,25 +142,28 @@ test('a standalone triple-backtick span cannot expose a later fence body', () =>
   assert.equal(toPlain(markdown), 'run\n' + body + '\nAfter')
 })
 
-test('a literal fence with pipes in its info is not a Telegram table row', () => {
+test('an indented fence with pipes in its info is not a Telegram table row', () => {
   const fence = '  ```sh | label\n# Literal heading\n   ``` '
   const markdown = 'Key | Value\n--- | ---\na | b\n' + fence
   assert.deepEqual(chunkTelegram(markdown), [{
-    html: '• <b>Key:</b> a\n• <b>Value:</b> b\n' + fence,
-    text: '• Key: a\n• Value: b\n' + fence,
+    html: '• <b>Key:</b> a\n• <b>Value:</b> b\n<pre><code class="language-sh"># Literal heading</code></pre>',
+    text: '• Key: a\n• Value: b\n# Literal heading',
   }])
 })
 
-test('a closing code fence can have different indentation from its opener', () => {
+test('a closing code fence can have different indentation from its opener and resumes formatting', () => {
   const markdown = '- Item\n  ~~~sh\n  # comment\n   ~~~\nAfter the list\n# Actual heading'
-  assert.deepEqual(chunkTelegram(markdown), [{ html: markdown, text: markdown }])
+  assert.deepEqual(chunkTelegram(markdown), [{
+    html: '- Item\n<pre><code class="language-sh"># comment</code></pre>\nAfter the list\n<b>Actual heading</b>',
+    text: '- Item\n# comment\nAfter the list\nActual heading',
+  }])
 })
 
-test('Telegram leaves a four-space literal fence marker alone', () => {
+test('Telegram leaves a four-space literal fence marker alone without disabling later headings', () => {
   const markdown = '    ```\n\n# Actual heading'
   assert.deepEqual(chunkTelegram(markdown), [{
-    html: '    ```\n# Actual heading',
-    text: '    ```\n# Actual heading',
+    html: '    ```\n<b>Actual heading</b>',
+    text: '    ```\nActual heading',
   }])
 })
 
@@ -157,20 +175,20 @@ test('a four-space backtick marker inside a fence does not close it', () => {
   }])
 })
 
-test('an unclosed indented fence leaves later Telegram headings and tables literal', () => {
+test('an unclosed list-indented fence terminates at list exit so later headings and tables format cleanly', () => {
   const item = '- Item\n  ```sh\n    # code comment'
   const markdown = item + '\n\n# Actual heading\n| A | B |\n| --- | --- |\n| x | y |'
   assert.deepEqual(chunkTelegram(markdown), [{
-    html: markdown.replace('\n\n', '\n'),
-    text: markdown.replace('\n\n', '\n'),
+    html: '- Item\n<pre><code class="language-sh">  # code comment</code></pre>\n<b>Actual heading</b>\n• <b>A:</b> x\n• <b>B:</b> y',
+    text: '- Item\n  # code comment\nActual heading\n• A: x\n• B: y',
   }])
 })
 
-test('a fence after a list marker keeps its contents and later prose literal', () => {
+test('a fence after a list marker keeps its contents literal and exits on list dedent', () => {
   const item = '- ```sh\n  # Literal comment\n  | A | B |\n  | --- | --- |\n  | x | y |'
   assert.deepEqual(chunkTelegram(item + '\n\n# Actual heading'), [{
-    html: item + '\n# Actual heading',
-    text: item + '\n# Actual heading',
+    html: item + '\n<b>Actual heading</b>',
+    text: item + '\nActual heading',
   }])
 })
 
@@ -184,17 +202,20 @@ test('an unclosed flush-left backtick fence keeps shell wildcards literal', () =
   assert.equal(toPlain(markdown), command)
 })
 
-test('indented fences preserve code indentation', () => {
+test('indented fences preserve relative code indentation', () => {
   const markdown = '  ```python\n  if ok:\n      run()\n  ```'
-  assert.deepEqual(chunkTelegram(markdown), [{ html: markdown, text: markdown }])
+  assert.deepEqual(chunkTelegram(markdown), [{
+    html: '<pre><code class="language-python">if ok:\n    run()</code></pre>',
+    text: 'if ok:\n    run()',
+  }])
 })
 
 test('list-like prose before an indented fence does not change its boundaries', () => {
   for (const before of ['- - -', 'Text\n2. Not a list start']) {
     const markdown = before + '\n   ~~~\n# code comment\n   ~~~'
     assert.deepEqual(chunkTelegram(markdown + '\n# Actual heading'), [{
-      html: markdown + '\n# Actual heading',
-      text: markdown + '\n# Actual heading',
+      html: before + '\n<pre><code># code comment</code></pre>\n<b>Actual heading</b>',
+      text: before + '\n# code comment\nActual heading',
     }])
   }
 })
@@ -202,14 +223,18 @@ test('list-like prose before an indented fence does not change its boundaries', 
 test('a thematic break before a backtick fence does not expose a flush-left comment', () => {
   const fence = '- - -\n  ```sh\n# Shell comment\n  ```'
   assert.deepEqual(chunkTelegram(fence + '\n# Actual heading'), [{
-    html: fence + '\n# Actual heading',
-    text: fence + '\n# Actual heading',
+    html: '- - -\n<pre><code class="language-sh"># Shell comment</code></pre>\n<b>Actual heading</b>',
+    text: '- - -\n# Shell comment\nActual heading',
   }])
 })
 
-test('a thematic break before an unclosed backtick fence keeps its contents literal', () => {
+test('a thematic break before an unclosed backtick fence keeps its contents inside code', () => {
   const markdown = '- - -\n  ```sh\n# Literal comment\n| A | B |\n| --- | --- |\n| x | y |'
-  assert.deepEqual(chunkTelegram(markdown), [{ html: markdown, text: markdown }])
+  const code = '# Literal comment\n| A | B |\n| --- | --- |\n| x | y |'
+  assert.deepEqual(chunkTelegram(markdown), [{
+    html: '- - -\n<pre><code class="language-sh">' + code + '</code></pre>',
+    text: '- - -\n' + code,
+  }])
 })
 
 test('a fence in a list cannot expose the contents of a later independent fence', () => {
@@ -221,9 +246,10 @@ test('a fence in a list cannot expose the contents of a later independent fence'
   ]) {
     const inside = item + '\n  ' + marker + 'sh\n  # unclosed'
     const outside = '  ' + marker + '\n  # Literal comment\n  | A | B |\n  | --- | --- |\n  | x | y |\n  ' + marker
+    const outsideCode = '# Literal comment\n| A | B |\n| --- | --- |\n| x | y |'
     assert.deepEqual(chunkTelegram(inside + '\n\n# Actual heading\n\n' + outside), [{
-      html: inside + '\n# Actual heading\n' + outside,
-      text: inside + '\n# Actual heading\n' + outside,
+      html: item + '\n<pre><code class="language-sh"># unclosed</code></pre>\n<b>Actual heading</b>\n<pre><code>' + outsideCode + '</code></pre>',
+      text: item + '\n# unclosed\nActual heading\n' + outsideCode,
     }])
   }
 })
@@ -247,9 +273,10 @@ test('a heading and table label with linked code preserve clickable text', () =>
 test('a fence dedented from padded list content protects flush-left comments', () => {
   for (const item of ['-   Item', '-\tItem']) {
     const fence = item + '\n  ```sh\n# Literal comment\n| A | B |\n| --- | --- |\n| x | y |\n  ```'
+    const code = '# Literal comment\n| A | B |\n| --- | --- |\n| x | y |'
     assert.deepEqual(chunkTelegram(fence + '\n# Actual heading'), [{
-      html: fence + '\n# Actual heading',
-      text: fence + '\n# Actual heading',
+      html: item + '\n<pre><code class="language-sh">' + code + '</code></pre>\n<b>Actual heading</b>',
+      text: item + '\n' + code + '\nActual heading',
     }])
   }
 })
@@ -474,16 +501,17 @@ test('Telegram closes and reopens inline code in an oversized table cell', () =>
   ])
 })
 
-test('Telegram converts a table only when all of its formatted rows fit together', () => {
+test('Telegram emits converted table rows individually when the full table exceeds the chunk limit', () => {
   const header = 'A | B\n--- | ---'
   const cell = 'x'.repeat(2024)
   const row = 'a | ' + cell
-  assert.deepEqual(chunkTelegram(header + '\n' + row), [{
+  const rendered = {
     html: '• <b>A:</b> a\n• <b>B:</b> ' + cell,
     text: '• A: a\n• B: ' + cell,
-  }])
+  }
+  assert.deepEqual(chunkTelegram(header + '\n' + row), [rendered])
   const table = header + '\n' + row + '\n' + row
-  assert.deepEqual(chunkTelegram(table), [{ html: table, text: table }])
+  assert.deepEqual(chunkTelegram(table), [rendered, rendered])
 })
 
 test('chunks stay under the limit and keep whole fences', () => {
@@ -633,13 +661,17 @@ test('Telegram retains a grapheme wider than the escaped chunk budget', () => {
   ])
 })
 
-test('an oversized line in a tilde fence preserves literal fences and aligned chunks', () => {
-  const markdown = '~~~sh\necho `**keep**` ' + 'x'.repeat(4096) + '\n~~~'
-  assert.deepEqual(chunkTelegram(markdown), [
-    { html: '~~~sh', text: '~~~sh' },
-    { html: 'echo <code>**keep**</code> ' + 'x'.repeat(4069), text: 'echo **keep** ' + 'x'.repeat(4069) },
-    { html: 'x'.repeat(27) + '\n~~~', text: 'x'.repeat(27) + '\n~~~' },
-  ])
+test('an oversized line in a tilde fence splits into fenced HTML code chunks within the limit', () => {
+  const body = 'echo `**keep**` ' + 'x'.repeat(4096)
+  const markdown = '~~~sh\n' + body + '\n~~~'
+  const chunks = chunkTelegram(markdown)
+  assert.equal(chunks.length, 2)
+  for (const chunk of chunks) {
+    assert.ok(chunk.html.startsWith('<pre><code class="language-sh">'))
+    assert.ok(chunk.html.endsWith('</code></pre>'))
+    assert.ok(Array.from(chunk.html).length <= 4096)
+  }
+  assert.equal(chunks.map(chunk => chunk.text).join(''), body)
 })
 
 test('chunkMarkdown drops blank lines at the start and end of a message', () => {
@@ -785,4 +817,113 @@ test('chunkMarkdown drops a very long blank run line by line', () => {
   const blanks = chunkMarkdown(`${'x'.repeat(2990)}${'\n'.repeat(30000)}${' '.repeat(40)}next`, 3000)
   // The 40 spaces sit on the same line as the content, so they are that line's indent.
   assert.deepEqual(blanks, ['x'.repeat(2990), `${' '.repeat(40)}next`])
+})
+
+test('chunkMarkdown closes and reopens fenced code blocks across splits preserving info string and markers', () => {
+  const backtickLines = Array.from({ length: 12 }, (_, i) => `const line_${i} = ${i};`).join('\n')
+  const backtickMd = `\`\`\`js title=demo.js\n${backtickLines}\n\`\`\``
+  const chunks = chunkMarkdown(backtickMd, 90)
+  assert.ok(chunks.length >= 3)
+  for (const chunk of chunks) {
+    assert.ok(Array.from(chunk).length <= 90, `chunk exceeded 90 code points: ${Array.from(chunk).length}`)
+    assert.ok(chunk.startsWith('```js title=demo.js\n'), `chunk should open with info string:\n${chunk}`)
+    assert.ok(chunk.endsWith('\n```'), `chunk should close with matching marker:\n${chunk}`)
+  }
+  const reconstructed = chunks.map(c => c.split('\n').slice(1, -1).join('\n')).join('\n')
+  assert.equal(reconstructed, backtickLines)
+
+  // Indented tilde fence with 2 leading spaces and utf16 limit + astral chars.
+  const tildeLines = Array.from({ length: 6 }, (_, i) => `  print("😀 row ${i}")`).join('\n')
+  const tildeMd = `  ~~~python\n${tildeLines}\n  ~~~`
+  const tildeChunks = chunkMarkdown(tildeMd, 65, { unit: 'utf16' })
+  assert.ok(tildeChunks.length >= 2)
+  for (const chunk of tildeChunks) {
+    assert.ok(chunk.length <= 65, `chunk exceeded 65 utf16 units: ${chunk.length}`)
+    assert.ok(chunk.startsWith('  ~~~python\n'), chunk)
+    assert.ok(chunk.endsWith('\n  ~~~'), chunk)
+    assert.ok(!/[\uD800-\uDBFF]$/.test(chunk))
+    assert.ok(!/^[\uDC00-\uDFFF]/.test(chunk))
+  }
+  assert.equal(tildeChunks.map(c => c.split('\n').slice(1, -1).join('\n')).join('\n'), tildeLines)
+
+  // Short fence preceded by prose moves cleanly into the next chunk instead of splitting needlessly.
+  const intro = 'Intro paragraph '.repeat(4).trim()
+  const shortFence = '```sh\necho ok\n```'
+  const keptWhole = chunkMarkdown(`${intro}\n\n${shortFence}`, 70)
+  assert.deepEqual(keptWhole, [intro, shortFence])
+
+  // Tiny limit (1 UTF-16 unit) with astral emoji makes forward progress without looping or splitting surrogate pairs.
+  const tiny = chunkMarkdown('\u{1F600}\u{1F601}', 1, { unit: 'utf16' })
+  assert.deepEqual(tiny, ['\u{1F600}', '\u{1F601}'])
+
+  // Single-line triple-backtick inline code span exceeding `limit` must NOT be misclassified as a fenced code block.
+  const longInlineCode = '```' + 'a '.repeat(995) + 'a ' + 'b'.repeat(500) + '```'
+  const inlineChunks = chunkMarkdown(longInlineCode, 2000, { unit: 'utf16' })
+  assert.equal(inlineChunks.length, 2, 'single-line inline code span splits cleanly without bogus fences or chunk amplification')
+  assert.ok(!inlineChunks[0].endsWith('\n```'), 'must not inject bogus closing fence into inline code span')
+  assert.ok(!inlineChunks[1].startsWith('```a '), 'must not inject bogus reopening fence into inline code span')
+  assert.equal(inlineChunks.join(' '), longInlineCode)
+
+  // Real fenced block whose opening info line exceeds `limit` must not inject bogus fences mid-info-line.
+  const hugeInfoLine = '```' + 'info '.repeat(500) + '\nconsole.log(1)\n```'
+  const hugeInfoChunks = chunkMarkdown(hugeInfoLine, 2000, { unit: 'utf16' })
+  assert.ok(hugeInfoChunks.length <= 3, `huge info-string fence should not amplify chunks (got ${hugeInfoChunks.length})`)
+  for (const c of hugeInfoChunks) assert.ok(c.length <= 2000)
+
+  // Real fenced block whose opening info line nearly fills `limit` drops the info string on continuation chunks
+  // instead of repeating ~1990 chars per chunk and amplifying a ~6 KB message into hundreds of chunks.
+  const nearLimitFence = '```' + 'x'.repeat(1985) + '\n' + 'const y = 1;\n'.repeat(300) + '```'
+  const nearLimitChunks = chunkMarkdown(nearLimitFence, 2000, { unit: 'utf16' })
+  assert.ok(nearLimitChunks.length <= 6, `near-limit info-string fence must not amplify chunks (got ${nearLimitChunks.length})`)
+  for (const c of nearLimitChunks) {
+    assert.ok(c.length <= 2000, `chunk exceeded 2000: ${c.length}`)
+    assert.ok(c.endsWith('\n```') || c.endsWith('```'), 'every chunk remains properly closed')
+  }
+  assert.ok(nearLimitChunks[1].startsWith('```\n'), 'continuation chunk reopens with bare marker to avoid amplification')
+})
+
+test('chunkTelegram closes CRLF fenced code blocks cleanly so following prose formats normally', () => {
+  const md = '```js\r\nconst x = 1\r\n```\r\n\r\nAfter **bold** text.'
+  const chunks = chunkTelegram(md, 4096)
+  assert.equal(chunks.length, 1)
+  assert.match(chunks[0].html, /<pre><code class="language-js">const x = 1<\/code><\/pre>/)
+  assert.match(chunks[0].html, /After <b>bold<\/b> text\./)
+})
+
+test('unclosed blockquote and list container fences close on container exit so later top-level code blocks format cleanly', () => {
+  const afterBlank = '> ```js\n> const a = 1\n\n```python\nprint(1)\n```'
+  assert.deepEqual(chunkTelegram(afterBlank), [{
+    html: '&gt; ```js\n&gt; const a = 1\n<pre><code class="language-python">print(1)</code></pre>',
+    text: '> ```js\n> const a = 1\nprint(1)',
+  }])
+
+  const withoutBlank = '> ```js\n> const a = 1\n```python\nprint(1)\n```'
+  assert.deepEqual(chunkTelegram(withoutBlank), [{
+    html: '&gt; ```js\n&gt; const a = 1\n<pre><code class="language-python">print(1)</code></pre>',
+    text: '> ```js\n> const a = 1\nprint(1)',
+  }])
+
+  const quoteWithBlankMarker = '> ```js\n> # inside\n>\n> # still inside\n> ```\n\n# Outside'
+  assert.deepEqual(chunkTelegram(quoteWithBlankMarker), [{
+    html: '&gt; ```js\n&gt; # inside\n&gt;\n&gt; # still inside\n&gt; ```\n<b>Outside</b>',
+    text: '> ```js\n> # inside\n>\n> # still inside\n> ```\nOutside',
+  }])
+
+  const listUnclosed = '- ```js\n  # inside list\n\n```python\nprint(2)\n```'
+  assert.deepEqual(chunkTelegram(listUnclosed), [{
+    html: '- ```js\n  # inside list\n<pre><code class="language-python">print(2)</code></pre>',
+    text: '- ```js\n  # inside list\nprint(2)',
+  }])
+})
+
+test('container fence scanning stays linear on pathological repeated quote and list prefixes', () => {
+  const started = Date.now()
+  const badQuotes = `${'> '.repeat(120)}\``
+  const badLists = `${'- '.repeat(120)}\``
+  const insideOpen = `> \`\`\`js\n${'> '.repeat(120)}\`\n> \`\`\``
+  for (const sample of [badQuotes, badLists, insideOpen]) {
+    assert.ok(chunkTelegram(sample).length >= 1)
+    assert.ok(toPlain(sample).length >= 1)
+  }
+  assert.ok(Date.now() - started < 500, `container fence scanning must stay linear (took ${Date.now() - started}ms)`)
 })

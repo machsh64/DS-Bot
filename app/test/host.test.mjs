@@ -79,8 +79,8 @@ const tick = async (times = 10) => {
   for (let i = 0; i < times; i += 1) await new Promise(resolve => { setImmediate(resolve) })
 }
 
-const waitFor = async (check, what) => {
-  const until = Date.now() + 10_000
+const waitFor = async (check, what, timeoutMs = 10_000) => {
+  const until = Date.now() + timeoutMs
   for (;;) {
     if (check()) return
     if (Date.now() > until) throw new Error(`the Host did not ${what}`)
@@ -1255,12 +1255,14 @@ describe('the real Host end to end', () => {
     const home = mkdtempSync(join(root, 'end-to-end-'))
     t.after(() => { rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }) })
     const list = join(home, 'check.json')
-    writeFileSync(list, listContent)
-    const cwd = join(home, 'profiles', 'import-check')
+    if (listContent !== undefined) writeFileSync(list, listContent)
+    const cwd = join(home, 'profiles', listContent === undefined ? 'ds-bot' : 'import-check')
     mkdirSync(cwd, { recursive: true })
     const child = spawn(process.execPath, ['--expose-internals', join(appDir, 'src', 'host.mjs'), join(appDir, 'node_modules', 'pnpm', 'bin', 'pnpm.mjs')], {
       cwd,
-      env: { ...process.env, DSH_HOME: home, DS_BOT_CHECK: list, DS_BOT_PORT: '0' },
+      env: {
+        ...process.env, DSH_HOME: home, DS_BOT_CHECK: listContent === undefined ? '' : list, DS_BOT_PORT: '0',
+      },
       stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
     })
     t.after(() => { if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL') })
@@ -1284,6 +1286,20 @@ describe('the real Host end to end', () => {
     })
     return { child, messages, checked: checked.promise, exited, stderrRef: () => stderr }
   }
+
+  test('the desktop Host reports a login URL for the loopback engine', async (t) => {
+    const { child, messages, exited, stderrRef } = await bootHost(t, {})
+    await waitFor(() => messages.some(message => ['ready', 'fatal'].includes(message?.type)), 'report desktop startup', 30_000)
+    const ready = messages.find(message => message?.type === 'ready')
+    assert.ok(ready, stderrRef())
+    const url = new URL(ready.url)
+    assert.equal(url.hostname, '127.0.0.1')
+    const exchange = await fetch(url, { redirect: 'manual' })
+    assert.equal(exchange.status, 303)
+    assert.match(exchange.headers.get('set-cookie') ?? '', /HttpOnly/iu)
+    child.send({ type: 'shutdown' })
+    assert.equal((await exited)[0], 0, stderrRef())
+  }, { timeout: 120_000 })
 
   test('a post-boot fatal error in the real Host exits 1, not the clobbered 0', async (t) => {
     // The malformed JSON list throws in JSON.parse after runProfile() succeeded — the exact

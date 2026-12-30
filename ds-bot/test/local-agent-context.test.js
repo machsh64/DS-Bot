@@ -8,15 +8,16 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { format } from 'node:util'
 import { fileURLToPath } from 'node:url'
-import { test } from 'node:test'
+import { after, test } from 'node:test'
 import { createRuntime } from '../index.js'
 import { LocalAgentAdapter, mergeUsage } from '../src/host/local-agents/adapter.js'
 import { AcpEngine, modelsFromProbe, usageOf } from '../src/host/local-agents/acp.js'
 import { ClaudeEngine } from '../src/host/local-agents/claude.js'
 import { ENGINES } from '../src/host/local-agents/engines.js'
 import { CodexEngine } from '../src/host/local-agents/codex.js'
+import { LoopbackMcp } from '../src/host/local-agents/mcp.js'
 import { install as partsInstall } from '../src/host/parts.js'
-import { runStatsOf } from '../src/client/text.js'
+import { runStatsOf } from '../src/client/bot-figures.js'
 import { fakeContext } from './fake-ctx.js'
 
 const FIXTURE = name => fileURLToPath(new URL(`./fixtures/${name}`, import.meta.url))
@@ -61,9 +62,26 @@ test('Codex 0.166, as recorded: the last request is the context, its usage count
 const user = (id, text) => ({ id, role: 'user', content: [{ type: 'text', text }], source: { kind: 'user' } })
 const system = (id, text) => ({ id, role: 'system', content: [{ type: 'text', text }], source: { kind: 'system-prompt' } })
 
+const trackedCwdDirs = new Set()
+const rmTempDir = (dir) => {
+  try {
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
+    trackedCwdDirs.delete(dir)
+  } catch {}
+}
+const mkTrackedCwdDir = (prefix = 'dsb-cwd-') => {
+  const dir = mkdtempSync(join(tmpdir(), prefix))
+  trackedCwdDirs.add(dir)
+  return dir
+}
+after(() => {
+  for (const dir of trackedCwdDirs) rmTempDir(dir)
+})
+
 function makeAdapter({ kind = 'acp', args = [], records = {}, usage = [], engines = [], windows = {}, windowSaves = [] } = {}) {
   const file = FIXTURE(kind === 'acp' ? 'fake-acp.mjs' : 'fake-codex.mjs')
-  return new LocalAgentAdapter({
+  const ownedCwds = []
+  const adapter = new LocalAgentAdapter({
     rt: { warn: () => {} },
     customAgents: () => [{ id: 'fake', name: 'Fake ACP', command: 'x', args: [] }],
     findExecutable: path => path,
@@ -84,10 +102,27 @@ function makeAdapter({ kind = 'acp', args = [], records = {}, usage = [], engine
     patchRecord: (sessionId, patch) => { if (records[sessionId]) Object.assign(records[sessionId], patch) },
     recordUsage: entry => usage.push(entry),
     presetFor: () => 'workspace-write',
-    cwdFor: async () => mkdtempSync(join(tmpdir(), 'dsb-cwd-')),
-    probeCwd: () => mkdtempSync(join(tmpdir(), 'dsb-probe-')),
+    cwdFor: async () => {
+      const dir = mkTrackedCwdDir('dsb-cwd-')
+      ownedCwds.push(dir)
+      return dir
+    },
+    probeCwd: () => {
+      const dir = mkTrackedCwdDir('dsb-probe-')
+      ownedCwds.push(dir)
+      return dir
+    },
     toolsFor: () => [],
   })
+  const origDispose = adapter.dispose.bind(adapter)
+  adapter.dispose = async (...disposeArgs) => {
+    try {
+      return await origDispose(...disposeArgs)
+    } finally {
+      for (const dir of ownedCwds.splice(0)) rmTempDir(dir)
+    }
+  }
+  return adapter
 }
 
 async function turn(adapter, sessionId, messages, provider = 'local-acp-fake') {
@@ -580,14 +615,14 @@ test('a note the CLI could not write: the part still moves on, with the package'
 test('a busy DSH maintenance owner defers local compaction without scheduling a switch', async t => {
   const { Context } = await import('@deepseek-ai/cordis')
   const { SessionId } = await import('@deepseek-ai/dsh-session')
-  const { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } = await import('@deepseek-ai/dsh-agent-loop-testkit')
+  const { createTestAgent, mountAgentLoopTestDependencies, mountAgentLoopTestHarness } = await import('@deepseek-ai/dsh-agent-loop-testkit')
   const ctx = new Context()
   const held = Promise.withResolvers()
   let work
   t.after(async () => { held.resolve(); await work; await ctx.fiber.dispose() })
   await mountAgentLoopTestDependencies(ctx)
   await mountAgentLoopTestHarness(ctx)
-  const actual = await ctx.agentLoop.create(SessionId('busy-maintenance'), { provider: 'test', model: 'test' })
+  const actual = await createTestAgent(ctx, SessionId('busy-maintenance'), { provider: 'test', model: 'test' })
   work = actual.runMaintenance(() => held.promise)
   const run = localPart({ context: { used: 220_000, size: 262_000, compactions: 0 }, decision: 'compact', after: { used: 30_000 } })
   const agent = await run.rt.resolveAgent('s1')
@@ -627,12 +662,18 @@ test('cancelling local compaction does not trigger a background switch', async (
   assert.deepEqual(run.warnings, [])
 })
 
-test('Antigravity 1.5.9, as recorded: models with per-model thinking levels, context window, commands, permissions, and separate cached usage', async () => {
+test('Antigravity 1.5.9, as recorded: models with per-model thinking levels, context window, commands, permissions, and separate cached usage', async (t) => {
   const fixture = JSON.parse(readFileSync(FIXTURE('recorded/antigravity-acp-1.5.9.json'), 'utf8'))
   const engine = new AcpEngine('local-antigravity', ENGINES['local-antigravity'], { findExecutable: () => undefined })
   const session = engine.sessionFor('s1')
   const id = fixture.sessionNew.sessionId
   session.acpSessionId = id
+  const mcpAlias = engine.nextMcpServerName()
+  const mcp = new LoopbackMcp(() => [{ name: 'ping_team' }], async () => ({ text: 'ok' }))
+  t.after(() => mcp.close())
+  session.mcpAttached = true
+  session._mcp = mcp
+  session._mcpAliases = new Set([mcpAlias])
   const { queue } = drained(session)
 
   for (const message of fixture.messages) engine.onNotice(message.method, message.params)
@@ -643,12 +684,30 @@ test('Antigravity 1.5.9, as recorded: models with per-model thinking levels, con
     { type: 'context', used: 12984, size: 1048576 },
   ])
 
-  const mcpOutcome = await engine.onRequest('session/request_permission', fixture.requests[0].params)
+  // Antigravity binds each session's loopback MCP server to a per-session
+  // `dsbot_<12hex>` alias (#2786): calls naming that bound alias + exposed tool
+  // auto-approve via allow_once, while literal `mcp_dsbot_*` fails closed.
+  const boundMcpRequest = {
+    ...fixture.requests[0].params,
+    toolCall: {
+      ...fixture.requests[0].params.toolCall,
+      toolCallId: `${fixture.requests[0].params.toolCall.toolCallId}_bound`,
+      name: `mcp_${mcpAlias}_ping_team`,
+      title: `Run mcp_${mcpAlias}_ping_team`,
+    },
+  }
+  const mcpOutcome = await engine.onRequest('session/request_permission', boundMcpRequest)
   assert.deepEqual(mcpOutcome, { outcome: { outcome: 'selected', optionId: 'allow' } })
   assert.equal(queue.filter(event => event.type === 'permission').length, 0)
 
+  const literalPending = engine.onRequest('session/request_permission', fixture.requests[0].params)
+  const literalPerm = queue.find(event => event.type === 'permission')
+  assert.equal(literalPerm.action, 'Run mcp_dsbot_ping_team')
+  literalPerm.reply(null)
+  assert.deepEqual(await literalPending, { outcome: { outcome: 'cancelled' } })
+
   const cmdPending = engine.onRequest('session/request_permission', fixture.requests[1].params)
-  const perm = queue.find(event => event.type === 'permission')
+  const perm = queue.filter(event => event.type === 'permission').at(-1)
   assert.equal(perm.action, 'Run `pwd`')
   assert.equal(perm.changes, true)
   perm.reply(null)
@@ -802,7 +861,7 @@ test('ask() finishing on a shared ACP engine does not close it underneath an in-
 
 // The model card's share is what the Session used over the window resolveModel reports:
 // the loop stamps that figure into request/context and the contextPressure view hands it
-// to `text.js`'s runStatsOf. Every local route answered DEFAULT_CONTEXT_WINDOW there, so a
+// to `bot-figures.js`'s runStatsOf. Every local route answered DEFAULT_CONTEXT_WINDOW there, so a
 // CLI that reports 1M -- antigravity-acp-1.5.9.json has 1048576 in every usage_update --
 // read "Context 100%" from 200K up, with 200.0K on hover (#1823).
 test('the window a CLI reports is the one its model card shows', async (t) => {
@@ -1246,6 +1305,7 @@ test('settling, suspending on call/permission, or collecting flushes CLI context
   const liveRecords = {}
   const saveCounts = { s1: 0 }
   const file = FIXTURE('fake-acp.mjs')
+  const ownedCwds = []
   const make = () => new LocalAgentAdapter({
     rt: { warn: () => {} },
     customAgents: () => [{ id: 'fake', name: 'Fake ACP', command: 'x', args: [] }],
@@ -1261,13 +1321,27 @@ test('settling, suspending on call/permission, or collecting flushes CLI context
       if (liveRecords[sessionId]) Object.assign(liveRecords[sessionId], patch)
     },
     presetFor: () => 'workspace-write',
-    cwdFor: async () => mkdtempSync(join(tmpdir(), 'dsb-cwd-')),
-    probeCwd: () => mkdtempSync(join(tmpdir(), 'dsb-probe-')),
+    cwdFor: async () => {
+      const dir = mkTrackedCwdDir('dsb-cwd-')
+      ownedCwds.push(dir)
+      return dir
+    },
+    probeCwd: () => {
+      const dir = mkTrackedCwdDir('dsb-probe-')
+      ownedCwds.push(dir)
+      return dir
+    },
     toolsFor: () => [],
   })
 
   const first = make()
-  t.after(() => first.dispose())
+  t.after(async () => {
+    try {
+      await first.dispose()
+    } finally {
+      for (const dir of ownedCwds.splice(0)) rmTempDir(dir)
+    }
+  })
   const history = [system('sys', 'rules'), user('m1', 'hello grow:10000')]
   const firstOut = await turn(first, 's1', history)
   const usedAfterFirst = first.contextOf('s1').used

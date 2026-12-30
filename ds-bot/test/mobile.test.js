@@ -65,7 +65,8 @@ function start(config = {}) {
       archiveSession: async () => {},
     },
     sessionController: {
-      create: async () => ({ sessionId: `s${++sessions}` }),
+      // The privacy guard also matches private session IDs inside paths (#4448).
+      create: async () => ({ sessionId: `mobile-fixture-session-${++sessions}` }),
       resolveAgent: async sessionId => ({ agent: { session: { id: sessionId, seq: (history[sessionId]?.at(-1)?.seq ?? 0) + 1 }, followup: message => sent.push({ sessionId, message }) } }),
       selectModel: async () => {},
       prompt: async (request) => {
@@ -639,6 +640,66 @@ test('usage-summary adds up a Bot\'s tokens for the last day, week and month, an
   assert.deepEqual(summary.month, summary.week)
   assert.deepEqual(summary.models.map(model => [model.key, model.input]), [['deepseek/v4', 100], ['deepseek/v4-flash', 200]])
   assert.equal((await call('usage-summary', { botId: 'nobody' })).error.code, 'bot/not-found')
+})
+
+test('usage-summary passes bounded 30-day sinceMs and ownerKey and matches unfiltered totals', async (t) => {
+  const { call, rt, stop } = start()
+  t.after(stop)
+  const { chief, writer } = await team(call)
+  const now = Date.now()
+  const seen = []
+  const origUsageView = rt.usageView
+  rt.usageView = async (args) => {
+    seen.push(args)
+    return origUsageView(args)
+  }
+  const { DatabaseSync } = await import('node:sqlite')
+  // Seed usage via recordUsage + direct sqlite ledger entries spanning 24h, 7d, 30d, and >30d across two bots.
+  await origUsageView({ timeZone: 'UTC' })
+  const db = new DatabaseSync(join(rt.home, 'usage.sqlite'))
+  try {
+    const put = db.prepare('INSERT INTO calls (key, session, time, provider, model, kind, live, input, cache_read, cache_write, output, calls) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?)')
+    const writerSession = rt.chatOf(writer.id)
+    const chiefSession = rt.chatOf(chief)
+    put.run('k1', writerSession, now - 45 * 86_400_000, 'deepseek', 'v4', 'chat', 9000, 0, 0, 900, 5)
+    put.run('k2', writerSession, now - 20 * 86_400_000, 'deepseek', 'v4', 'chat', 500, 40, 10, 50, 2)
+    put.run('k3', writerSession, now - 3 * 86_400_000, 'deepseek', 'v4-flash', 'chat', 200, 30, 5, 20, 1)
+    put.run('k4', writerSession, now - 2 * 3_600_000, 'deepseek', 'v4', 'chat', 100, 10, 0, 15, 1)
+    put.run('k5', chiefSession, now - 3_600_000, 'deepseek', 'v4', 'chat', 777, 0, 0, 77, 1)
+  } finally {
+    db.close()
+  }
+
+  const summary = (await call('usage-summary', { botId: writer.id, timeZone: 'America/New_York' })).value
+  assert.equal(seen.length, 1)
+  assert.equal(seen[0].timeZone, 'America/New_York')
+  assert.equal(seen[0].ownerKey, writer.id)
+  assert.equal(typeof seen[0].sinceMs, 'number')
+  assert.ok(Math.abs((now - seen[0].sinceMs) - 30 * 86_400_000) < 10_000)
+
+  // Compare against unfiltered usageView for exact numerical parity.
+  const full = await origUsageView({ timeZone: 'America/New_York' })
+  const ownerIdx = full.owners.findIndex(entry => entry.kind === 'bot' && entry.id === writer.id)
+  const writerRows = full.rows.filter(row => row[1] === ownerIdx)
+  const fmt = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/New_York', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', hourCycle: 'h23' })
+  const hourKey = (ms) => {
+    const p = Object.fromEntries(fmt.formatToParts(new Date(ms)).map(({ type, value }) => [type, value]))
+    return `${p.year}-${p.month}-${p.day} ${p.hour}`
+  }
+  const sumRows = (rows) => rows.reduce((acc, r) => ({
+    input: acc.input + r[4],
+    cacheRead: acc.cacheRead + r[5],
+    cacheWrite: acc.cacheWrite + r[6],
+    output: acc.output + r[7],
+    calls: acc.calls + r[8],
+  }), { input: 0, cacheRead: 0, cacheWrite: 0, output: 0, calls: 0 })
+  assert.deepEqual(summary.day, sumRows(writerRows.filter(r => r[0] >= hourKey(now - 23 * 3_600_000))))
+  assert.deepEqual(summary.week, sumRows(writerRows.filter(r => r[0] >= hourKey(now - (24 * 7 - 1) * 3_600_000))))
+  assert.deepEqual(summary.month, sumRows(writerRows.filter(r => r[0] >= hourKey(now - (24 * 30 - 1) * 3_600_000))))
+  assert.deepEqual(summary.models.map(m => [m.key, m.input, m.output, m.calls]), [
+    ['deepseek/v4', 600, 65, 3],
+    ['deepseek/v4-flash', 200, 20, 1],
+  ])
 })
 
 test('a member\'s approval in a group is a notice that names the group', async (t) => {
@@ -1498,7 +1559,8 @@ test('markdown-image blocks images nested in a private Bot folder inside a share
   const { call, rt, stop } = start()
   t.after(stop)
   const { chief, writer, room } = await team(call)
-  const shared = await rt.real(mkdtempSync(join(tmpdir(), 'ds-bot-md-shared-')))
+  // Keep the old s2 marker to verify it no longer hides a shared image.
+  const shared = await rt.real(mkdtempSync(join(tmpdir(), 'ds-bot-md-shared-s2-')))
   t.after(() => rmSync(shared, { recursive: true, force: true }))
   const nestedPrivate = join(shared, 'writer-notes')
   mkdirSync(join(nestedPrivate, 'charts'), { recursive: true })

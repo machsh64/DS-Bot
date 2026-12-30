@@ -1,23 +1,23 @@
 /* DS Bot start window. Geometry in DIP of the 720 x 540 window content (52 px band on top). */
 /* tokens */
 /* Generated from the DeepSeek theme in ds-bot/src/client/themes.js, inks.js and styles.js by scripts/start-assets.mjs; do not edit. */
-:root{color-scheme:light dark;--bt-main:#fcfcfc;--bt-card:#ffffff;--bt-ink:#141414;--bt-ink-2:rgba(20,20,20,0.6);--bt-line:rgba(20,20,20,0.08);--bt-line-2:rgba(20,20,20,0.15);--bt-hover:rgba(119,119,119,.09);--bt-accent:#4d6bfe;--bt-accent-ink:#ffffff;--bt-ink-deepseek:#4D6BFE;--bt-green:#00c972;--bt-danger:#e02135}
-@media (prefers-color-scheme:dark){:root{--bt-main:#141414;--bt-card:#1f1f1f;--bt-ink:#f2f2f2;--bt-ink-2:rgba(242,242,242,0.6);--bt-line:rgba(242,242,242,0.08);--bt-line-2:rgba(242,242,242,0.15);--bt-hover:rgba(160,160,160,.12);--bt-accent:#4d6bfe;--bt-accent-ink:#ffffff;--bt-ink-deepseek:#6A84FF}}
+:root{color-scheme:light dark;--bt-main:#fcfcfc;--bt-card:#ffffff;--bt-ink:#141414;--bt-ink-2:rgba(20,20,20,0.6);--bt-line:rgba(20,20,20,0.08);--bt-line-2:rgba(20,20,20,0.15);--bt-hover:rgba(119,119,119,.09);--bt-accent:#4d6bfe;--bt-accent-ink:#ffffff;--bt-ink-deepseek:#4D6BFE;--bt-green:#158d57;--bt-danger:#e02135}
+@media (prefers-color-scheme:dark){:root{--bt-main:#141414;--bt-card:#1f1f1f;--bt-ink:#f2f2f2;--bt-ink-2:rgba(242,242,242,0.6);--bt-line:rgba(242,242,242,0.08);--bt-line-2:rgba(242,242,242,0.15);--bt-hover:rgba(160,160,160,.12);--bt-accent:#4d6bfe;--bt-accent-ink:#ffffff;--bt-ink-deepseek:#6A84FF;--bt-green:#57cb8d;--bt-danger:#ff6b72}}
 /* /tokens */
 :root{--font:-apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,sans-serif;--mono:ui-monospace,Consolas,monospace;--u:1.12px}
 /* springs */
-/* Generated from ds-bot/src/client/motion.js by scripts/start-assets.mjs; do not edit. */
+/* Generated from ds-bot/src/client/springs.js by scripts/start-assets.mjs; do not edit. */
 :root {
-  --spring-shape: linear(0.0000,0.0510,0.1692,0.3153,0.4639,0.6001,0.7163,0.8102,0.8823,0.9350,0.9717,0.9955,1.0098,1.0171,1.0198,1.0195,1.0175,1.0147,1.0117,1.0089,1.0064,1.0044,1.0028,1.0016,1.0000);
+  --spring-shape: linear(0.0000,0.0300,0.1045,0.2043,0.3153,0.4275,0.5341,0.6312,0.7163,0.7888,0.8488,0.8972,0.9350,0.9638,0.9850,0.9999,1.0098,1.0158,1.0189,1.0199,1.0195,1.0181,1.0161,1.0139,1.0117,1.0095,1.0076,1.0059,1.0044,1.0031,1.0022,1.0014,1.0000);
   --spring-shape-ms: 420ms;
-  --spring-tap: linear(0.0000,0.0541,0.1776,0.3279,0.4784,0.6141,0.7281,0.8187,0.8874,0.9369,0.9709,0.9928,1.0057,1.0124,1.0150,1.0149,1.0134,1.0112,1.0089,1.0067,1.0048,1.0033,1.0021,1.0013,1.0000);
+  --spring-tap: linear(0.0000,0.0319,0.1103,0.2140,0.3279,0.4417,0.5486,0.6447,0.7281,0.7982,0.8557,0.9014,0.9369,0.9637,0.9831,0.9967,1.0057,1.0112,1.0141,1.0151,1.0149,1.0138,1.0123,1.0106,1.0089,1.0073,1.0057,1.0044,1.0033,1.0024,1.0017,1.0011,1.0000);
   --spring-tap-ms: 290ms;
-  --spring-pop: linear(0.0000,0.0698,0.2385,0.4520,0.6677,0.8566,1.0027,1.1009,1.1539,1.1695,1.1578,1.1293,1.0931,1.0566,1.0245,0.9997,0.9830,0.9740,0.9713,0.9732,0.9781,0.9842,0.9904,0.9958,1.0000);
-  --spring-pop-ms: 430ms;
-  --spring-stretch: linear(0.0000,0.0740,0.2474,0.4594,0.6666,0.8422,0.9740,1.0602,1.1060,1.1202,1.1126,1.0924,1.0670,1.0419,1.0204,1.0042,0.9934,0.9875,0.9856,0.9863,0.9887,0.9917,0.9947,0.9974,1.0000);
-  --spring-stretch-ms: 560ms;
-  --spring-list: linear(0.0000,0.0138,0.0503,0.1030,0.1666,0.2367,0.3099,0.3836,0.4556,0.5244,0.5891,0.6489,0.7034,0.7525,0.7962,0.8347,0.8681,0.8969,0.9215,0.9421,0.9592,0.9733,0.9846,0.9936,1.0000);
-  --spring-list-ms: 190ms;
+  --spring-pop: linear(0.0000,0.0461,0.1570,0.2993,0.4491,0.5910,0.7156,0.8187,0.8993,0.9588,1.0000,1.0259,1.0401,1.0456,1.0452,1.0411,1.0349,1.0281,1.0213,1.0152,1.0101,1.0060,1.0029,1.0007,0.9992,0.9984,0.9980,0.9979,0.9980,0.9983,0.9986,0.9989,1.0000);
+  --spring-pop-ms: 470ms;
+  --spring-stretch: linear(0.0000,0.0674,0.2278,0.4277,0.6278,0.8029,0.9400,1.0355,1.0923,1.1172,1.1184,1.1044,1.0822,1.0577,1.0347,1.0156,1.0014,0.9921,0.9871,0.9855,0.9864,0.9886,0.9914,0.9944,0.9969,0.9990,1.0004,1.0013,1.0017,1.0017,1.0015,1.0012,1.0000);
+  --spring-stretch-ms: 710ms;
+  --spring-list: linear(0.0000,0.0353,0.1170,0.2193,0.3265,0.4295,0.5236,0.6067,0.6783,0.7388,0.7894,0.8311,0.8652,0.8928,0.9151,0.9330,0.9473,0.9586,0.9676,0.9747,0.9803,0.9846,0.9881,0.9907,0.9928,0.9945,0.9957,0.9967,0.9975,0.9980,0.9985,0.9988,1.0000);
+  --spring-list-ms: 360ms;
 }
 /* /springs */
 

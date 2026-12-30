@@ -109,7 +109,7 @@ test('stock DSH inlines clean-part history in the chat panel instead of mounting
     roomsById: { 'room-old': room, 'room-clean': room },
   }
   const treeFor = (sessionId, more = {}, actions = { earlier() {} }) => header(actions, {
-    sessionId, useRoster: hook(indexed), inlineCleanHistory: true, ...more,
+    sessionId, useRoster: hook(indexed), CleanHistory: module.exports.InlineCleanHistory, ...more,
   })
   const history = (sessionId, more = {}, actions = { earlier() {} }) => treeFor(sessionId, more, actions).children[1]
   assert.equal(history('clean').type.name, 'InlineCleanHistory')
@@ -121,7 +121,7 @@ test('stock DSH inlines clean-part history in the chat panel instead of mounting
   const newPills = treeFor('clean').children.find(child => child?.type?.name === 'NewMessagePills')
   assert.notEqual(history('clean').props.key, newPills?.props?.key)
   for (const id of ['a', 'latest', 'task', 'room-old', 'not-a-bot']) assert.equal(history(id), null)
-  assert.equal(history('clean', { inlineCleanHistory: false }), null)
+  assert.equal(history('clean', { CleanHistory: undefined }), null)
   assert.equal(history('clean', {}, {}), null)
   assert.equal(history('clean', { useRoster: hook(roster) }), null)
 })
@@ -314,7 +314,7 @@ test('HeaderPill + InlineCleanHistory real DOM lifecycle: isolates centers, trac
         useUi: hook({}),
         useLive: hook({}),
         actions,
-        inlineCleanHistory: true,
+        CleanHistory: localMod.exports.InlineCleanHistory,
       }))
     })
   }

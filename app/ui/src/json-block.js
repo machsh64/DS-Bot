@@ -1,5 +1,7 @@
 import { createElement as h, useMemo, useState } from 'react'
 import { t } from '../../../ds-bot/src/client/i18n.js'
+import { ChevronRightIcon } from '../../../ds-bot/src/client/icons.js'
+import { Collapse } from '../../../ds-bot/src/client/motion.js'
 
 const JSON_BLOCK_MAX_CHARS = 20_000
 
@@ -24,6 +26,8 @@ export function JsonBlock({ label, payload, defaultOpen = false, truncatedLabel 
       className: 'dsb-json-toggle',
       'aria-expanded': open,
       onClick: () => setOpen(value => !value),
-    }, `${open ? '▾' : '▸'} ${label ?? t('Content')}`),
-    open ? h('pre', { className: 'dsb-json-body' }, body) : null)
+    },
+    h('span', { className: 'dsb-json-chev', 'aria-hidden': true }, h(ChevronRightIcon)),
+    label ?? t('Content')),
+    h(Collapse, { open }, open ? h('pre', { className: 'dsb-json-body' }, body) : null))
 }

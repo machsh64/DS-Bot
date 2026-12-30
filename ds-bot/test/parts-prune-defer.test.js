@@ -266,7 +266,7 @@ test('forgetSessionParts clears deferredPrune state cleanly on dispose/forget', 
 
   // Forget s1 before the next pre-step -> deferredPrune must be cleared.
   rt.forgetSessionParts('s1')
-  const preStep = ctx.listeners.get('agent/pre-step').at(-1)
+  const preStep = ctx.listeners.get('agent/pre-step').find(fn => /guardTaskInputPreStep/.test(String(fn)))
   await preStep({ agent, step: 1, messages: [], signal: AbortSignal.timeout(5_000) }, async () => ({ kind: 'enter', messages: [] }))
   assert.equal(pruneCalls, 0, 'forgetSessionParts must clear deferredPrune so no stale prune runs')
 })
@@ -451,7 +451,7 @@ test('deferredPrune persists in state.contextParts across host restart and bypas
   // Deferred pruning runs at pre-step, drops 40k -> 38k (still >= check 36.8k), clears deferredPrune, and sets midTurnCondensed.
   const host2 = makeHost({ pruneDropTo: 38_000 })
   host2.rt.contextRuntime.setPartBase('s1', 38_000)
-  const preStep = host2.ctx.listeners.get('agent/pre-step').at(-1)
+  const preStep = host2.ctx.listeners.get('agent/pre-step').find(fn => /guardTaskInputPreStep/.test(String(fn)))
   await preStep({ agent: host2.agent, step: 1, messages: [], signal: AbortSignal.timeout(5_000) }, async () => ({ kind: 'enter', messages: [] }))
   assert.equal(host2.pruneCalls(), 1, 'persisted deferredPrune must survive host restart and fire at next open pre-step')
   assert.equal(sharedState.contextParts?.s1?.deferredPrune, undefined, 'deferredPrune clears once executed')

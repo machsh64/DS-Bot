@@ -23,6 +23,7 @@ import LocalJobRegistry from '@deepseek-ai/dsh-jobs-local'
 import { LlmAdapter } from '@deepseek-ai/dsh-llm'
 import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
 import SessionController from '@deepseek-ai/dsh-api-session-controller'
+import { readSessionEventsPage } from '../src/host/services.js'
 import { SessionReferenceResolver } from '@deepseek-ai/dsh-session-reference'
 import * as Jsonl from '@deepseek-ai/dsh-session-persistence-jsonl'
 import SqliteSessionQueryEngine from '@deepseek-ai/dsh-session-query-sqlite'
@@ -431,7 +432,7 @@ export async function readAllHistoryEvents(host, sessionId) {
   const events = []
   let beforeSeq
   for (;;) {
-    const page = await host.root.sessionController.page({
+    const page = await readSessionEventsPage(host.root.sessionController, {
       address: { kind: 'session', sessionId },
       ...(beforeSeq !== undefined ? { beforeSeq } : {}),
       maxMessages: 50,

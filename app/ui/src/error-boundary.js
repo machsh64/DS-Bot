@@ -16,6 +16,7 @@ export class ChatErrorBoundary extends Component {
     this._unmounted = false
     this.state = {
       failed: false,
+      error: null,
       resetKey: props?.resetKey,
       retryCount: 0,
       remountNonce: 0,
@@ -23,14 +24,15 @@ export class ChatErrorBoundary extends Component {
     }
   }
 
-  static getDerivedStateFromError() {
-    return { failed: true }
+  static getDerivedStateFromError(error) {
+    return { failed: true, error }
   }
 
   static getDerivedStateFromProps(props, state) {
     if (!state || props?.resetKey === state.resetKey) return null
     return {
       failed: false,
+      error: null,
       resetKey: props?.resetKey,
       retryCount: 0,
       reloadNotice: null,
@@ -45,7 +47,7 @@ export class ChatErrorBoundary extends Component {
   }
 
   componentDidUpdate() {
-    if (this.state.failed || (this.state.retryCount ?? 0) === 0) {
+    if (this.state.failed || (this.state.retryCount ?? 0) === 0 || this.props?.deferRetryReset) {
       this.clearResetTimer()
       return
     }
@@ -62,12 +64,19 @@ export class ChatErrorBoundary extends Component {
     }
   }
 
+  confirmRecovery = () => {
+    this.clearResetTimer()
+    if (this._unmounted) return
+    this.setState(prev => (!prev.failed && (prev.retryCount ?? 0) > 0 ? { retryCount: 0 } : null))
+  }
+
   componentWillUnmount() {
     this._unmounted = true
     this.clearResetTimer()
   }
 
   componentDidCatch(error, info) {
+    if (typeof this.props?.shouldCatch === 'function' && !this.props.shouldCatch(error)) return
     this.clearResetTimer()
     const name = this.props?.name || 'chat'
     console.error(`ds-bot: ${name} view failed`, error, info?.componentStack ?? '')
@@ -94,6 +103,7 @@ export class ChatErrorBoundary extends Component {
     } catch { /* ignore retry hook failure */ }
     this.setState(prev => ({
       failed: false,
+      error: null,
       retryCount: (prev?.retryCount ?? 0) + 1,
       remountNonce: (prev?.remountNonce ?? 0) + 1,
       reloadNotice: null,
@@ -115,6 +125,9 @@ export class ChatErrorBoundary extends Component {
       return (this.state.remountNonce ?? 0) > 0
         ? h(Fragment, { key: this.state.remountNonce }, this.props.children)
         : this.props.children
+    }
+    if (typeof this.props?.shouldCatch === 'function' && !this.props.shouldCatch(this.state.error)) {
+      throw this.state.error
     }
     const variant = this.props?.variant ?? 'pane'
     const needsReload = (this.state.retryCount ?? 0) >= 1

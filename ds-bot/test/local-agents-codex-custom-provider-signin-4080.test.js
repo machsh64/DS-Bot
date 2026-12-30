@@ -161,11 +161,12 @@ name = "Gateway"
   assert.equal((await probeWithHomeConfig(t, dottedForm)).signedIn, null)
 })
 
-test('built-in non-OpenAI providers skip OpenAI auth, while an undefined provider stays signed out (#4080)', async (t) => {
-  for (const provider of ['oss', 'ollama', 'lmstudio']) {
+test('built-in non-OpenAI providers skip OpenAI auth, while an undefined or wrong-case provider stays signed out (#4080)', async (t) => {
+  for (const provider of ['oss', 'ollama', 'lmstudio', 'amazon-bedrock', 'amazon-bedrock-runtime', 'gcp']) {
     assert.equal((await probeWithHomeConfig(t, `model_provider = "${provider}"\n`)).signedIn, null, provider)
   }
   assert.equal((await probeWithHomeConfig(t, 'model_provider = "nonexistent"\n')).signedIn, false)
+  assert.equal((await probeWithHomeConfig(t, 'model_providers.OpenAI = { requires_openai_auth = false }\n')).signedIn, false)
 })
 
 test('comments and multiline strings cannot spoof a custom provider (#4080)', async (t) => {

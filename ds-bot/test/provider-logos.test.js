@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { PROVIDER_LOGO_IDS, matchProviderId, providerLogoSpec, providerSvgXml } from '../src/client/provider-logo-data.js'
+import { PROVIDER_LOGO_IDS, matchProviderId, providerLogoSpec, providerSvgXml } from '../src/shared/provider-logo-data.js'
+import { agentAvatar, logoOf } from '../src/shared/agent-routes.js'
+import { ENGINES } from '../src/host/local-agents/engines.js'
 import { PROVIDER_LOGO_CSS, ProviderLogo } from '../src/client/provider-logos.js'
 import { loadClientBundle, makeStatefulReact } from './stateful-react.js'
 
@@ -272,4 +274,17 @@ test('UsagePage renders model-family logos on neutral tiles and preserves monogr
   assert.deepEqual(savedCalls[2], {
     usageModelColors: { 'openrouter/anthropic/claude-sonnet-4-5': '#12ab34' },
   })
+})
+
+test('local-grok-cli exposes Grok Build display name and vector SVG logo', () => {
+  assert.equal(ENGINES['local-grok-cli']?.name, 'Grok Build')
+  const logo = logoOf('local-grok-cli')
+  assert.equal(logo?.kind, 'path')
+  assert.equal(logo?.title, 'Grok Build')
+  assert.ok(typeof logo?.d === 'string' && logo.d.length > 50)
+  const avatar = agentAvatar('local-grok-cli')
+  assert.match(avatar?.image ?? '', /^data:image\/svg\+xml;base64,/)
+  const svg = Buffer.from(avatar.image.slice('data:image/svg+xml;base64,'.length), 'base64').toString('utf8')
+  assert.ok(svg.includes('<path d='), 'Grok Build avatar should render the vector logo instead of a text monogram')
+  assert.equal(svg.includes('>GX<'), false)
 })

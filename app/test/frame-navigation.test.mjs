@@ -438,6 +438,31 @@ test('deep-view static HTML sandbox frame allows initial trusted mount only and 
   }
 })
 
+test('a page card loads once, written into the Deep View shell, and never leaves', () => {
+  const shell = { url: `${ORIGIN}/api/bot/deep-view-html-frame.html#nonce=a1&hostNonce=b2`, origin: 'null' }
+  const byShell = { initiator: shell }
+  const fresh = { url: '', origin: 'null' }
+  const card = { url: 'about:srcdoc', origin: 'null' }
+  const cardAtLink = { url: 'about:srcdoc#end', origin: 'null' }
+  const mounting = (chain = [shell, MAIN_FRAME], frame = fresh) => mockFrame(frame, chain)
+
+  assert.equal(subframeNavigationAllowed('about:srcdoc', ORIGIN, mounting(), byShell), true)
+  assert.equal(createSubframeNavigationGuard(ORIGIN).allowRedirect('about:srcdoc', mounting(), byShell), false)
+
+  // By anyone but the shell, deeper in it, under another page, or in a frame of this origin.
+  assert.equal(subframeNavigationAllowed('about:srcdoc', ORIGIN, mounting()), false)
+  assert.equal(subframeNavigationAllowed('about:srcdoc', ORIGIN, mounting(), trustedDetails), false)
+  assert.equal(subframeNavigationAllowed('about:srcdoc', ORIGIN, mounting([fresh, shell, MAIN_FRAME]), byShell), false)
+  assert.equal(subframeNavigationAllowed('about:srcdoc', ORIGIN, mounting([shell, { url: 'https://other.example/', origin: 'https://other.example' }]), byShell), false)
+  assert.equal(subframeNavigationAllowed('about:srcdoc', ORIGIN, mounting(undefined, { url: '', origin: ORIGIN }), byShell), false)
+
+  for (const target of ['https://leak.example/?d=secret', shell.url, `${ORIGIN}/`, 'http://127.0.0.1:8734/', 'about:blank', 'data:text/html,hi']) {
+    for (const frame of [mounting(), mounting(undefined, card), mounting([card, shell, MAIN_FRAME]), mounting(undefined, cardAtLink), mounting([cardAtLink, shell, MAIN_FRAME]), mockFrame(cardAtLink, [MAIN_FRAME]), mockFrame({ url: '', origin: ORIGIN }, [cardAtLink, MAIN_FRAME]), mockFrame(shell, [MAIN_FRAME])]) {
+      assert.equal(subframeNavigationAllowed(target, ORIGIN, frame, byShell), false, target)
+    }
+  }
+})
+
 test('plugin loopback preview iframes mount as trusted direct children, stay loopback-confined, and never reach external or the app origin (#4011)', () => {
   const preview = 'http://127.0.0.1:8734/preview/index.html'
   const mountFrame = () => mockFrame({ url: '', origin: 'null' }, [MAIN_FRAME])

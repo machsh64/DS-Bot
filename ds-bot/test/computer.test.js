@@ -559,7 +559,10 @@ test('the provider mounts when the switch comes on and reports its status', asyn
   assert.deepEqual(rt.computerStatus(), { state: 'ready', name: 'fake-provider' })
   // registry + provider fibers mounted, provider with the platform config
   assert.equal(fibers.length, 2)
-  assert.deepEqual(fibers[1].config, process.platform === 'darwin' ? { agentPreset: false } : {})
+  assert.deepEqual(
+    fibers[1].config,
+    process.platform === 'linux' ? {} : { agentPreset: false, blockSystemInput: false },
+  )
   // switching off disposes the provider
   await rt.computerEndpoint('set-enabled', { enabled: false })
   assert.deepEqual(rt.computerStatus(), { state: 'off' })
@@ -591,7 +594,7 @@ test('provider status: occupied, missing, unsupported, error and retry', async (
   // the status says what to install, at the running DSH's version (#1050)
   const { install } = rt.computerStatus()
   assert.equal(install.packages.length, 1)
-  assert.match(install.packages[0], /^@deepseek-ai\/dsh-experimental-[\w-]+@\d/)
+  assert.match(install.packages[0], /^@deepseek-ai\/dsh-(?:cua-(?:macos|windows)|experimental-[\w-]+)@\d/)
   assert.equal(install.command, `pnpm add ${install.packages[0]}`)
   // without the registry both packages are missing, and the profile folder is named
   services.profileContext = { dir: '/profiles/desktop' }
@@ -2264,11 +2267,16 @@ test('computer_handoff: the hold answers done, skip and takeover', async (t) => 
   ctx.sessions = { flush: async () => {} }
   rt.resolveAgent = async () => ({ followup: message => followups.push(message), session: { id: 'w1' } })
   rt.chatOf = () => 'w1'
+  const wanted = (id, callId) => id === 'w1' && callId === 'call-9'
+  rt.callSeq = (id, callId) => (wanted(id, callId) ? 9 : undefined)
+  rt.callTime = (id, callId) => (wanted(id, callId) ? 2000 : undefined)
+  const placeOf = ({ callId, callSeq, callTime, sessionId }) => ({ callId, callSeq, callTime, sessionId })
   await handoff.execute({ reason: 'login', note: 'needs a sign-in' }, { agent: { id: 'w1' }, callId: 'call-9' })
   // the call shows the hold in the Bot's own chat
   const hold = Object.entries(rt.computerLive().holds ?? {})[0]
   assert.notEqual(hold, undefined)
   assert.equal(hold[1].fromBot, true)
+  assert.deepEqual(placeOf(hold[1]), { callId: 'call-9', callSeq: 9, callTime: 2000, sessionId: 'w1' })
   // taking over a Bot handoff preserves fromBot, id, and at until the user settles it
   await rt.computerEndpoint('hold-answer', { botId: 'w1', outcome: 'takeover' })
   const taken = rt.computerLive().holds?.w1
@@ -2276,8 +2284,12 @@ test('computer_handoff: the hold answers done, skip and takeover', async (t) => 
   assert.equal(taken?.fromBot, true)
   assert.equal(taken?.id, hold[1].id)
   assert.equal(taken?.at, hold[1].at)
+  assert.deepEqual(placeOf(taken), placeOf(hold[1]))
+  // the answer of an earlier handoff's card does not close this one
+  await assert.rejects(() => rt.computerEndpoint('hold-answer', { botId: 'w1', holdId: 'earlier', outcome: 'done' }), { code: 'bot/stale' })
+  assert.equal(rt.computerLive().holds?.w1?.id, hold[1].id)
   // done: the Bot gets the handback message and clears the hold
-  await rt.computerEndpoint('hold-answer', { botId: 'w1', outcome: 'done' })
+  await rt.computerEndpoint('hold-answer', { botId: 'w1', holdId: hold[1].id, outcome: 'done' })
   assert.equal(rt.computerLive().holds?.w1, undefined)
   const reply = JSON.parse(followups.at(-1).content[0].text)
   assert.equal(reply.kind, 'answer_to_pending_handoff')
@@ -2947,11 +2959,13 @@ test('cua-driver keeps the title-only window record', async (t) => {
   assert.equal(await pending, 'allowed')
 })
 
-test('a group-session computer app ask tags roomId, yields the room turn, and settles in place (#1623)', async (t) => {
+for (const worker of [false, true]) test(`a group-session computer app ask tags roomId and settles in place (#1623, Worker=${worker})`, async (t) => {
   const { ctx, home, rt } = setup()
   t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) })
   const yielded = []
-  rt.groupOwners = new Map([['g1-w1', { roomId: 'r1', botId: 'w1' }]])
+  const owner = new Map([['g1-w1', { roomId: 'r1', botId: 'w1' }]])
+  if (worker) rt.workerOwners = owner
+  else rt.groupOwners = owner
   rt.selfOf = id => (id === 'g1-w1' ? 'w1' : id)
   rt.isBotSession = id => id === 'w1' || id === 'g1-w1'
   rt.yieldRoomTurn = id => yielded.push(id)

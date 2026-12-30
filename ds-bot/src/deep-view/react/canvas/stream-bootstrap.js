@@ -1,4 +1,5 @@
 import { INLINE_SELF_CONTAINED_CSP } from "./bootstrap.js";
+import { CARD_LINKS } from "./card-shell.js";
 import { CANVAS_HTML_EVENT, CANVAS_HTML_PING_EVENT, CANVAS_HTML_READY_EVENT, createCaptureCode, createCaptureScript } from "./capture.js";
 import { MORPHDOM_SOURCE } from "./vendor-morphdom.js";
 const INLINE_HTML_ROOT_ID = "dvui-inline-html-root";
@@ -23,7 +24,7 @@ function createStreamingHtmlDocument(options) {
     "<\/script>"
   ].join("");
 }
-function createStaticStreamingHtmlDocument() {
+function createStaticStreamingHtmlDocument(hashExpr = 'location.hash') {
   const captureCode = createCaptureCode("__dvNonce", {
     sizing: "content",
     hostNonce: "__dvHostNonce",
@@ -39,7 +40,7 @@ function createStaticStreamingHtmlDocument() {
     INLINE_HTML_ROOT_ID,
     '"></div><script>(function(){',
     'try{window.open=function(){return null}}catch(e){}',
-    'var __p=new URLSearchParams(String(location.hash||"").replace(/^#/,""));',
+    `var __p=new URLSearchParams(String(${hashExpr}||"").replace(/^#/,""));`,
     'var __dvNonce=__p.get("nonce")||"";',
     'var __dvHostNonce=__p.get("hostNonce")||__dvNonce;',
     'if(!__dvNonce||!__dvHostNonce)return;',
@@ -224,6 +225,7 @@ function streamRuntime(nonce, hostNonce, rawNonceExpr = false) {
     'if(d.type!==htmlEvent||typeof d.html!=="string")return;',
     "schedule(d.html,d.final===true);",
     "});",
+    CARD_LINKS,
     "root.addEventListener('submit',function(ev){if(ev&&ev.preventDefault)ev.preventDefault();},true);",
     "try{window.open=function(){return null}}catch(e){}",
     "try{parent.postMessage({type:readyEvent,nonce:nonce},'*')}catch(e){}",

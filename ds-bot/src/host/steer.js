@@ -17,10 +17,18 @@ import { BACKGROUND_WAIT_MS, STEER_CUT } from './constants.js'
 import { resolveExecutionDefinition } from './dsh-tools-compat.js'
 
 const SHELL_TOOLS = ['pwsh', 'bash']
-const STEER_GRACE_MS = 1000
+const STEER_GRACE_MS = 150
 const DEFAULT_MAX_CONCURRENT_JOBS = 10
 const INLINE_OUTPUT_LIMIT = 2048
 const TERMINAL_JOB_STATUS = /\[status:\s*(?:completed|killed|failed)(?:,|\])/
+
+export function isHiddenPeerTurnFor(rt, sessionId) {
+  const botId = rt.chatOwners?.get?.(sessionId)
+  if (botId === undefined) return false
+  const entry = rt.live?.get?.(sessionId)
+  const activeInfo = entry?.info ?? entry?.pending ?? entry?.claimed?.find(item => item?.silent !== true)
+  return rt.isHiddenBotWorkTurn?.(botId, activeInfo) === true
+}
 
 const addToSetMap = (map, key, value) => {
   let set = map.get(key)
@@ -33,9 +41,11 @@ const deleteFromSetMap = (map, key, value) => {
   set.delete(value)
   if (set.size === 0) map.delete(key)
 }
-const contentText = (content) => (Array.isArray(content) ? content : [])
-  .map(block => (typeof block?.text === 'string' ? block.text : ''))
-  .join('\n')
+const contentText = (content) => typeof content === 'string'
+  ? content
+  : (Array.isArray(content) ? content : [])
+    .map(block => (typeof block?.text === 'string' ? block.text : ''))
+    .join('\n')
 
 const truncateBytes = (text, maxBytes) => {
   if (typeof text !== 'string' || Buffer.byteLength(text, 'utf8') <= maxBytes) return { text: text ?? '', truncated: false }
@@ -58,7 +68,9 @@ export function install(rt) {
   else if (ctx.get?.('jobs') !== undefined) attachJobs({ jobs: ctx.get('jobs'), effect: (execute, label) => ctx.effect(execute, label) })
 
   const privateOf = (sessionId) => sessionId !== undefined && rt.chatOwners.has(sessionId) && !rt.groupOwners.has(sessionId)
-  const liveAgent = (sessionId) => ctx.get('agents')?.get(sessionId)
+  const classicOf = (sessionId) => sessionId !== undefined && !rt.chatOwners.has(sessionId) && !rt.groupOwners.has(sessionId) && rt.agentOf?.(sessionId) !== undefined
+  const cuttableOf = (sessionId) => privateOf(sessionId) || classicOf(sessionId)
+  const liveAgent = (sessionId) => ctx.get?.('agents')?.get?.(sessionId)
 
   // Per-session state kept by the session/event listener below.
   const state = new Map()
@@ -90,10 +102,12 @@ export function install(rt) {
   }
 
   const isActiveForeground = (id, agent = liveAgent(id)) => {
-    if (id === undefined || rt.readOnly?.() !== undefined || !privateOf(id)) return false
-    if (rt.taskOwners?.has(id)) return false
-    const botId = rt.chatOwners.get(id)
-    if (botId === undefined || (typeof rt.chatOf === 'function' && rt.chatOf(botId) !== id)) return false
+    if (id === undefined || rt.readOnly?.() !== undefined || !cuttableOf(id)) return false
+    if (privateOf(id)) {
+      if (rt.taskOwners?.has(id)) return false
+      const botId = rt.chatOwners.get(id)
+      if (botId === undefined || (typeof rt.chatOf === 'function' && rt.chatOf(botId) !== id)) return false
+    }
     if (agent !== undefined && liveAgent(id) !== agent) return false
     return true
   }
@@ -138,11 +152,12 @@ export function install(rt) {
     const agent = liveAgent(id)
     if (entry === undefined || agent === undefined || !isActiveForeground(id, agent)) return
     const botId = rt.chatOwners.get(id)
-    const activeInfo = entry.info ?? entry.claimed?.find(item => item?.silent !== true)
-    if (rt.isHiddenBotWorkTurn?.(botId, activeInfo)) return
-    if (rt.isHandingOff?.(id) || rt.mustIsolateHiddenWork?.(rt.botOf(botId), id)) return
+    if (botId !== undefined) {
+      if (isHiddenPeerTurnFor(rt, id)) return
+      if (rt.isHandingOff?.(id) || rt.mustIsolateHiddenWork?.(rt.botOf(botId), id)) return
+      if ([...(rt.switchJobs?.() ?? [])].some(job => job?.botId === botId && job.roomId === undefined)) return
+    }
     if (rt.waitsForApproval?.(id)) return
-    if ([...(rt.switchJobs?.() ?? [])].some(job => job?.botId === botId && job.roomId === undefined)) return
     const track = stateOf(id)
     if (track.phase !== 'model' || track.cutting || track.folding) return
     if (entry.turn === undefined || (entry.calls?.size ?? 0) > 0 || agent.status !== 'running') return
@@ -176,10 +191,10 @@ export function install(rt) {
     if (track === undefined || !track.cutting || track.cutAnchorId === undefined || track.folding || agent === undefined) return
     if (!isActiveForeground(id, agent)) return
     const botId = rt.chatOwners.get(id)
-    const entry = rt.live.get(id)
-    const activeInfo = entry?.info ?? entry?.claimed?.find(item => item?.silent !== true)
-    if (rt.isHiddenBotWorkTurn?.(botId, activeInfo)) return
-    if (rt.isHandingOff?.(id) || rt.mustIsolateHiddenWork?.(rt.botOf(botId), id)) return
+    if (botId !== undefined) {
+      if (isHiddenPeerTurnFor(rt, id)) return
+      if (rt.isHandingOff?.(id) || rt.mustIsolateHiddenWork?.(rt.botOf(botId), id)) return
+    }
     const nextTurn = agent.inbox?.nextTurn ?? []
     const incoming = nextTurn.find(message => message?.id === messageId && message?.source?.kind === 'user')
     if (incoming === undefined) return
@@ -231,14 +246,14 @@ export function install(rt) {
     const selected = nextTurn.filter(message => kinds.has(message?.source?.kind)
       && (wanted === undefined || wanted.has(message.id)))
     if (selected.length === 0) return { steered: 0 }
-    if (rt.isHandingOff?.(id) || rt.mustIsolateHiddenWork?.(rt.botOf(botId), id)) {
-      // Let the caller fall back to per-row steering so `bot-tasks.js`
-      // foreground handoff isolates user input from hidden peer-Bot work.
-      return { steered: 0, fallback: true }
+    if (botId !== undefined) {
+      if (rt.isHandingOff?.(id) || rt.mustIsolateHiddenWork?.(rt.botOf(botId), id)) {
+        // Let the caller fall back to per-row steering so `bot-tasks.js`
+        // foreground handoff isolates user input from hidden peer-Bot work.
+        return { steered: 0, fallback: true }
+      }
+      if (isHiddenPeerTurnFor(rt, id)) return { steered: 0 }
     }
-    const entry = rt.live.get(id)
-    const activeInfo = entry?.info ?? entry?.claimed?.find(item => item?.silent !== true)
-    if (rt.isHiddenBotWorkTurn?.(botId, activeInfo)) return { steered: 0 }
     const track = stateOf(id)
     if (track.folding) return { steered: 0 }
     if (track.cutting && track.cutAnchorId !== undefined) {
@@ -558,9 +573,12 @@ export function install(rt) {
           if (first !== 'steered' && first !== 'waited') return { detached: false, value: await native }
         }
         if (steeredAt !== undefined) {
-          const remainingGrace = Math.max(0, STEER_GRACE_MS - (Date.now() - steeredAt))
+          const now = Date.now()
+          const sinceSteer = Math.max(0, STEER_GRACE_MS - (now - steeredAt))
+          const sinceStart = Math.max(0, STEER_GRACE_MS - (now - runningSince))
+          const remainingGrace = Math.min(sinceSteer, sinceStart)
           const capMs = effectiveTimeoutMs ?? (Number.isFinite(waitMs) && waitMs > 0 ? waitMs : Infinity)
-          const remainingWait = Number.isFinite(capMs) ? Math.max(0, capMs - (Date.now() - runningSince)) : Infinity
+          const remainingWait = Number.isFinite(capMs) ? Math.max(0, capMs - (now - runningSince)) : Infinity
           // If native waitOnJob will promote within the steer grace window
           // anyway, stay on the native single track instead of detaching.
           if (nativePromote && remainingWait <= remainingGrace) return { detached: false, value: await native }
@@ -611,12 +629,17 @@ export function install(rt) {
   const steerShellExecute = async (exec, next) => {
     const name = exec?.name
     if (!SHELL_TOOLS.includes(name)) return next()
+    // Nested shell calls (e.g. `tools.bash`/`tools.pwsh` inside `run_code`) are
+    // owned by the enclosing script run: CodeModeExecutor handles foreground
+    // steer-yield and `runSignal` cancellation, so steerShellExecute must never
+    // detach them, rewrite their timeout/background mode, or inject orphan notices.
+    if (exec.parent !== undefined && exec.parent !== null) return next()
     const args = exec.arguments
     // Pass malformed/non-object arguments straight to DSH's own validation path.
     if (args === null || typeof args !== 'object' || Array.isArray(args)) return next()
     const sessionId = exec.agent?.id
     if (args.run_in_background === true || jobs === undefined || sessionId === undefined
-      || !privateOf(sessionId) || rt.taskOwners?.has(sessionId)) return next()
+      || !cuttableOf(sessionId) || rt.taskOwners?.has(sessionId)) return next()
     if (exec.signal?.aborted) return next()
 
     const callerTimeout = args.timeoutMs
@@ -665,18 +688,21 @@ export function install(rt) {
     // Defer while `createRuntime` is still installing host modules so `privacy`
     // and `secrets` always register their `tools/execute` wrappers before us.
     if (rt.installed === false) return []
-    if (agent === undefined || !rt.isBotSession(agent.session?.id)) return []
+    const id = agent?.session?.id ?? agent?.id
+    if (agent === undefined || (!rt.isBotSession(id) && !classicOf(id)) || (id !== undefined && rt.taskOwners?.has(id))) return []
     if (typeof agent.ctx?.on !== 'function') return []
     if (agent.ctx.fiber?.uid === null || agent.ctx.fiber?.disposed === true) return []
     if (ownedDisposers.has(agent)) return []
-    const id = agent.session?.id ?? agent.id
     if (id !== undefined && rt.isSessionDisposing?.(id) === true) return []
     const offExecute = agent.ctx.on('tools/execute', steerShellExecute)
     ownedDisposers.add(agent)
     return [() => {
       ownedDisposers.delete(agent)
       if (typeof offExecute === 'function') offExecute()
-      if (id !== undefined && (liveAgent(id) === undefined || liveAgent(id) === agent)) {
+      const agentDisposed = agent.ctx?.fiber?.uid === null
+        || agent.ctx?.fiber?.disposed === true
+        || (id !== undefined && rt.isSessionDisposing?.(id) === true)
+      if (id !== undefined && (liveAgent(id) === undefined || (liveAgent(id) === agent && agentDisposed))) {
         state.delete(id)
       }
     }]
@@ -703,17 +729,13 @@ export function install(rt) {
       else map.delete(key)
     }
     const trackable = (id) => {
-      if (id === undefined || rt.readOnly?.() !== undefined || !privateOf(id) || rt.taskOwners?.has(id)) return false
+      if (id === undefined || rt.readOnly?.() !== undefined || !cuttableOf(id)) return false
+      if (classicOf(id)) return true
+      if (rt.taskOwners?.has(id)) return false
       const botId = rt.chatOwners.get(id)
       return botId !== undefined && (typeof rt.chatOf !== 'function' || rt.chatOf(botId) === id)
     }
-    const isHiddenPeerTurn = (id) => {
-      const botId = rt.chatOwners.get(id)
-      if (botId === undefined) return false
-      const entry = rt.live.get(id)
-      const activeInfo = entry?.info ?? entry?.claimed?.find(item => item?.silent !== true)
-      return rt.isHiddenBotWorkTurn?.(botId, activeInfo) === true
-    }
+    const isHiddenPeerTurn = (id) => isHiddenPeerTurnFor(rt, id)
     const wrappedPrompt = origPrompt === undefined ? undefined : async function (request, ...rest) {
       const id = request?.sessionId
       const isTrackableSteer = request?.mode === 'steer' && trackable(id)
@@ -766,10 +788,10 @@ export function install(rt) {
     const id = agent?.id ?? agent?.session?.id
     if (id === undefined || !isActiveForeground(id, agent) || message?.source?.kind !== 'user') return
     const botId = rt.chatOwners.get(id)
-    const entry = rt.live.get(id)
-    const activeInfo = entry?.info ?? entry?.claimed?.find(item => item?.silent !== true)
-    if (rt.isHiddenBotWorkTurn?.(botId, activeInfo)) return
-    if (rt.isHandingOff?.(id) || rt.mustIsolateHiddenWork?.(rt.botOf(botId), id)) return
+    if (botId !== undefined) {
+      if (isHiddenPeerTurnFor(rt, id)) return
+      if (rt.isHandingOff?.(id) || rt.mustIsolateHiddenWork?.(rt.botOf(botId), id)) return
+    }
     const track = state.get(id)
     if (track === undefined || !track.cutting || track.cutAnchorId === undefined || track.folding) return
     if (message.id === track.cutAnchorId && agent.inbox?.nextTurn?.[0]?.id === message.id) return
@@ -781,21 +803,90 @@ export function install(rt) {
     }
   })
 
+  ctx.on('agent/disposed', ({ agent } = {}) => {
+    const id = agent?.id ?? agent?.session?.id
+    if (id !== undefined && (liveAgent(id) === undefined || liveAgent(id) === agent)) {
+      state.delete(id)
+    }
+  })
+
   // DSH commits every claimed `user/message` before calling `live.start()`, so
   // entering `model` phase here guarantees a STEER_CUT never aborts `prepareRequest`
   // and swallows claimed messages.
   ctx.on('agent/assistant-stream', ({ agent, frame } = {}) => {
     if (frame?.type !== 'start') return
     const id = agent?.id ?? agent?.session?.id
-    if (id === undefined || !privateOf(id) || liveAgent(id) !== agent) return
+    if (id === undefined || !cuttableOf(id) || liveAgent(id) !== agent) return
     const track = stateOf(id)
     track.phase = 'model'
     if ((agent?.inbox?.nextStep ?? []).some(message => message?.source?.kind === 'user')) scheduleCut(id)
   })
 
+  const handleJobToolEvent = (track, event) => {
+    switch (event.type) {
+      case 'tool/call':
+      case 'tool/ptc-dispatch-start': {
+        if (event.data?.name === 'job_kill' || event.data?.name === 'job_output') {
+          try {
+            const rawArgs = event.data.arguments
+            const parsed = typeof rawArgs === 'string'
+              ? JSON.parse(rawArgs || '{}')
+              : (rawArgs !== null && typeof rawArgs === 'object' ? rawArgs : {})
+            const jobId = parsed?.job_id
+            if (jobId === undefined) break
+            const tracked = track.detachedJobs.has(jobId) || [...track.jobsByCall.values()].includes(jobId)
+            if (tracked) {
+              const callId = event.type === 'tool/ptc-dispatch-start'
+                ? (event.data.subCallId ?? event.data.callId)
+                : event.data.callId
+              if (event.data.name === 'job_kill') {
+                if (callId === undefined) track.killedJobs.add(jobId)
+                else {
+                  track.jobToolCalls.set(callId, { name: 'job_kill', jobId })
+                  addToSetMap(track.activeKills, jobId, callId)
+                }
+              } else if (track.detachedJobs.has(jobId) && (parsed.wait === true || track.settledJobs.has(jobId))) {
+                if (callId === undefined) track.readJobs.add(jobId)
+                else {
+                  track.jobToolCalls.set(callId, { name: 'job_output', jobId })
+                  addToSetMap(track.activeWaitReads, jobId, callId)
+                }
+              }
+            }
+          } catch { /* unparseable args carry no job target */ }
+        }
+        break
+      }
+      case 'tool/result':
+      case 'tool/ptc-dispatch': {
+        if (event.type === 'tool/result' && (event.surfaceOp === 'replace' || event.surfaceOp?.op === 'replace')) break
+        const isPtc = event.type === 'tool/ptc-dispatch'
+        const callId = isPtc ? (event.data?.subCallId ?? event.data?.callId) : event.data?.message?.toolCallId
+        const call = callId !== undefined ? track.jobToolCalls.get(callId) : undefined
+        if (call === undefined) break
+        track.jobToolCalls.delete(callId)
+        const failed = isPtc
+          ? (event.data?.isError === true || event.data?.ok === false || event.data?.error !== undefined)
+          : (event.data?.message?.isError === true || event.data?.error !== undefined)
+        if (call.name === 'job_kill') {
+          deleteFromSetMap(track.activeKills, call.jobId, callId)
+          const stillTracked = track.detachedJobs.has(call.jobId) || [...track.jobsByCall.values()].includes(call.jobId)
+          if (!failed && stillTracked) track.killedJobs.add(call.jobId)
+        } else if (call.name === 'job_output') {
+          deleteFromSetMap(track.activeWaitReads, call.jobId, callId)
+          const content = isPtc ? (event.data?.content ?? event.data?.result ?? event.data?.output) : event.data?.message?.content
+          if (!failed && TERMINAL_JOB_STATUS.test(contentText(content))) {
+            track.readJobs.add(call.jobId)
+          }
+        }
+        break
+      }
+    }
+  }
+
   ctx.on('session/event', (session, event) => {
     const id = session?.id
-    if (id === undefined || !privateOf(id)) return
+    if (id === undefined || !cuttableOf(id)) return
     const track = stateOf(id)
     switch (event.type) {
       case 'step/start':
@@ -833,63 +924,34 @@ export function install(rt) {
           }
         }
         break
-      case 'tool/call': {
-        if (event.data?.name === 'job_kill' || event.data?.name === 'job_output') {
-          try {
-            const parsed = JSON.parse(event.data.arguments ?? '{}')
-            const jobId = parsed.job_id
-            if (jobId === undefined) break
-            const tracked = track.detachedJobs.has(jobId) || [...track.jobsByCall.values()].includes(jobId)
-            if (tracked) {
-              const callId = event.data.callId
-              if (event.data.name === 'job_kill') {
-                if (callId === undefined) track.killedJobs.add(jobId)
-                else {
-                  track.jobToolCalls.set(callId, { name: 'job_kill', jobId })
-                  addToSetMap(track.activeKills, jobId, callId)
-                }
-              } else if (track.detachedJobs.has(jobId) && (parsed.wait === true || track.settledJobs.has(jobId))) {
-                if (callId === undefined) track.readJobs.add(jobId)
-                else {
-                  track.jobToolCalls.set(callId, { name: 'job_output', jobId })
-                  addToSetMap(track.activeWaitReads, jobId, callId)
-                }
-              }
-            }
-          } catch { /* unparseable args carry no job target */ }
-        }
+      case 'tool/call':
+      case 'tool/ptc-dispatch-start':
+      case 'tool/result':
+      case 'tool/ptc-dispatch':
+        handleJobToolEvent(track, event)
         break
-      }
-      case 'tool/result': {
-        const callId = event.data?.message?.toolCallId
-        const call = callId !== undefined ? track.jobToolCalls.get(callId) : undefined
-        if (call === undefined) break
-        track.jobToolCalls.delete(callId)
-        const failed = event.data?.message?.isError === true || event.data?.error !== undefined
-        if (call.name === 'job_kill') {
-          deleteFromSetMap(track.activeKills, call.jobId, callId)
-          const stillTracked = track.detachedJobs.has(call.jobId) || [...track.jobsByCall.values()].includes(call.jobId)
-          if (!failed && stillTracked) track.killedJobs.add(call.jobId)
-        } else if (call.name === 'job_output') {
-          deleteFromSetMap(track.activeWaitReads, call.jobId, callId)
-          if (!failed && TERMINAL_JOB_STATUS.test(contentText(event.data?.message?.content))) {
-            track.readJobs.add(call.jobId)
-          }
-        }
-        break
-      }
       case 'agent/inbox/spliced':
         if (isUserSteer(event)) {
           const ownerBotId = rt.chatOwners.get(id)
-          const liveEntry = rt.live.get(id)
-          const activeInfo = liveEntry?.info ?? liveEntry?.claimed?.find(item => item?.silent !== true)
-          if (rt.taskOwners?.has(id) || rt.isHandingOff?.(id)
-            || rt.isHiddenBotWorkTurn?.(ownerBotId, activeInfo)
-            || rt.mustIsolateHiddenWork?.(rt.botOf(ownerBotId), id)) break
+          if (ownerBotId !== undefined) {
+            if (rt.taskOwners?.has(id) || rt.isHandingOff?.(id)
+              || isHiddenPeerTurnFor(rt, id)
+              || rt.mustIsolateHiddenWork?.(rt.botOf(ownerBotId), id)) break
+          }
           wake(track.steerWaiters, true)
           scheduleCut(id)
         }
         break
     }
+  })
+
+  // Observe non-persisted in-process PTC dispatches from background `run_code` scripts
+  // whose originating turn/step already closed so `job_kill`/`job_output` stay tracked.
+  ctx.on('ds-bot/ptc-dispatch', (payload) => {
+    const id = payload?.sessionId
+    if (typeof id !== 'string' || id === '' || !cuttableOf(id)) return
+    if (payload.type !== 'tool/ptc-dispatch-start' && payload.type !== 'tool/ptc-dispatch') return
+    if (!payload.data || typeof payload.data !== 'object') return
+    handleJobToolEvent(stateOf(id), { type: payload.type, data: payload.data })
   })
 }

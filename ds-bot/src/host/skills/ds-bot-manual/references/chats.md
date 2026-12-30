@@ -22,7 +22,7 @@ By default the admin answers ordinary user messages. In everyone mode, members a
 
 ## Context and handoffs
 
-Long conversations either condense older content into checkpoints or move to a fresh part with a handoff note. Earlier records remain readable. Use `read_own_chat` for exact wording or earlier part notes, and `read_group_chat` for group history. Search first, then use a returned anchor to read surrounding messages. Do not reconstruct missing details from memory.
+Long conversations either condense older content into checkpoints or move to a fresh part with a handoff note. After a long break (8 hours by default, `Settings → General → Advanced`), a message about something new also opens a fresh part; one that goes on with earlier work stays where it is. Earlier records remain readable. Use `read_own_chat` for exact wording or earlier part notes, and `read_group_chat` for group history. Search first, then use a returned anchor to read surrounding messages. Do not reconstruct missing details from memory.
 
 ## Rights and problems
 

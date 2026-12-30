@@ -19,6 +19,69 @@ export function keysOf(items: ChatItem[]): string[] {
   })
 }
 
+// Fast zero-allocation structural equality for JSON-shaped ChatItem trees, replacing
+// `JSON.stringify(a) === JSON.stringify(b)` during page refresh reconciliation.
+export function deepEqual(a: unknown, b: unknown): boolean {
+  if (a === b) return true
+  if (a === null || b === null || typeof a !== 'object' || typeof b !== 'object') {
+    return Number.isNaN(a) && Number.isNaN(b)
+  }
+  if (a instanceof Date || b instanceof Date) {
+    return a instanceof Date && b instanceof Date && a.getTime() === b.getTime()
+  }
+  const aIsArr = Array.isArray(a)
+  const bIsArr = Array.isArray(b)
+  if (aIsArr !== bIsArr) return false
+  if (aIsArr) {
+    const arrA = a as unknown[]
+    const arrB = b as unknown[]
+    if (arrA.length !== arrB.length) return false
+    for (let i = 0; i < arrA.length; i += 1) {
+      if (!deepEqual(arrA[i], arrB[i])) return false
+    }
+    return true
+  }
+  const objA = a as Record<string, unknown>
+  const objB = b as Record<string, unknown>
+  let countA = 0
+  for (const key in objA) {
+    if (!Object.hasOwn(objA, key)) continue
+    const valA = objA[key]
+    if (valA === undefined) continue
+    countA += 1
+    if (!Object.hasOwn(objB, key)) return false
+    if (!deepEqual(valA, objB[key])) return false
+  }
+  let countB = 0
+  for (const key in objB) {
+    if (!Object.hasOwn(objB, key)) continue
+    if (objB[key] === undefined) continue
+    countB += 1
+  }
+  return countA === countB
+}
+
+// A refreshed page reuses the item objects that did not change, so the memoized
+// rows keep their identity and only new or changed rows render again.
+export function keepSame(prev: ChatItem[], next: ChatItem[]): ChatItem[] {
+  if (prev.length === 0 && next.length === 0) return prev
+  const prevKeys = keysOf(prev)
+  const known = new Map<string, ChatItem>()
+  for (let i = 0; i < prev.length; i += 1) known.set(prevKeys[i], prev[i])
+  const nextKeys = keysOf(next)
+  let same = prev.length === next.length
+  const merged = next.map((item, index) => {
+    const old = known.get(nextKeys[index])
+    if (old !== undefined && deepEqual(old, item)) {
+      if (prev[index] !== old) same = false
+      return old
+    }
+    same = false
+    return item
+  })
+  return same ? prev : merged
+}
+
 type Head = string | number | null | undefined
 interface OutboxWindow { head: Head; read: number; part?: number; beforeSeq?: number; singleSession?: boolean }
 

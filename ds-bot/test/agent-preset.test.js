@@ -242,7 +242,7 @@ test('nine consecutive synthesized calls add no repeat-tool reminder', async (t)
   t.after(stop)
   const listeners = []
   repeatReminder.apply({ on: (name, listener) => listeners.push([name, listener]) }, {
-    thresholds: [3, 5, 8], include: [], exclude: [], argumentsPreviewChars: 500,
+    thresholds: [3, 5, 8], include: [], exclude: [], restartCountAfter: [], argumentsPreviewChars: 500,
   })
   const observe = listeners.find(([name]) => name === 'tools/post-execute')[1]
   const agent = { id: 'room' }

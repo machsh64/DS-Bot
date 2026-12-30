@@ -173,10 +173,11 @@ test('chat layout chain locks full viewport height and pins composer to the bott
     ruleBodies(css, selector).split(';').map(s => s.trim()).filter(Boolean),
   )
 
-  // Viewport roots use overflow:clip so focus/scrollIntoView can never scroll #root/body and lift .dsb-main off the bottom.
+  // Viewport roots use overflow:clip and overscroll-behavior:none so focus/scrollIntoView/rubber-banding can never shift .dsb-main or clip the floating header pill.
   const rootDecls = declsOf(appCss, 'html,body,#root')
   assert.ok(rootDecls.has('height:100%'))
   assert.ok(rootDecls.has('overflow:clip'))
+  assert.ok(rootDecls.has('overscroll-behavior:none'))
 
   // .dsb-frame locks row 1 unconditionally to 100% so implicit extra rows can never steal vertical height from .dsb-main.
   const frameDecls = declsOf(appCss, '.dsb-frame')
@@ -197,7 +198,7 @@ test('chat layout chain locks full viewport height and pins composer to the bott
   // .dsb-conversation-seat is a real flex column (not display:contents) so Bot-switch remounts cannot collapse flex height in Chromium.
   assert.doesNotMatch(sidebarSlotsCss, /\.dsb-conversation-seat[^{]*\{[^}]*display\s*:\s*contents/)
   const seatDecls = declsOf(sidebarSlotsCss, '.dsb-conversation-seat')
-  for (const decl of ['display:flex', 'flex-direction:column', 'flex:1 1 0%', 'min-width:0', 'min-height:0', 'height:100%']) {
+  for (const decl of ['display:flex', 'flex-direction:column', 'flex:1 1 0%', 'min-width:0', 'min-height:0', 'height:100%', 'overflow:clip']) {
     assert.ok(seatDecls.has(decl), `.dsb-conversation-seat missing ${decl}`)
   }
   assert.ok(declsOf(sidebarSlotsCss, '.dsb-conversation-seat[hidden]').has('display:none'))
@@ -211,11 +212,15 @@ test('chat layout chain locks full viewport height and pins composer to the bott
   const scrollDecls = declsOf(appCss, '.dsb-scroll')
   assert.ok(scrollDecls.has('flex:1 1 0%'))
   assert.ok(scrollDecls.has('min-height:0'))
+  assert.ok(scrollDecls.has('overscroll-behavior:contain'))
   assert.ok(declsOf(appCss, '.dsb-composer-root').has('flex:none'))
   assert.ok(declsOf(appCss, '.dsb-classic-panels').has('flex:1 1 0%'))
   assert.ok(declsOf(appCss, '.dsb-classic-conversation').has('height:100%'))
 
-  // Bot-switch focus paths avoid triggering ancestor scroll.
+  // Composer and clipboard focus paths avoid triggering ancestor scroll.
+  const primitivesJs = readFileSync(new URL('../ui/src/primitives.js', import.meta.url), 'utf8')
   assert.match(appJs, /querySelector\('\[data-bt-composer-input\]'\)\?\.focus\?\.\(\{\s*preventScroll:\s*true\s*\}\)/)
   assert.match(composerAreaJs, /field\.current\?\.focus\?\.\(\{\s*preventScroll:\s*true\s*\}\)/)
+  assert.doesNotMatch(composerAreaJs, /\.focus\?\.\(\s*\)/)
+  assert.doesNotMatch(primitivesJs, /\.focus\(\s*\)/)
 })

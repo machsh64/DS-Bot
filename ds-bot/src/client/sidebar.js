@@ -1,20 +1,20 @@
 import { createElement as h, Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { createPortal } from 'react-dom'
-import { memo } from './memo.js'
+import { memo, useRosterPick } from './memo.js'
 import { FishLogo } from './dsh-primitives.js'
-import { inkFill } from './inks.js'
+import { inkFill } from '../shared/inks.js'
 import { isMainOf, sectionCollapsed } from './sources.js'
-import { currentPart, previewOf, relativeShort } from './text.js'
+import { currentPart, mainViewSessionOf, previewOf, relativeShort } from './text.js'
 import { activityTime, reorderIdList } from '../shared/conversation-order.js'
-import { orderedTeamEntries } from './sidebar-order.js'
+import { orderedTeamEntries, primaryMainBotId, teamActivityStampsJson } from './sidebar-order.js'
 import { PlusIcon, SearchIcon, SidebarIcon, GaugeIcon, ClockIcon, GearIcon, PinMarkIcon, ConnectorIcon, PlugIcon, SwitchIcon, CloudDownloadIcon, SignInIcon, SignOutIcon, SlidersIcon, ChevronRightIcon, ChevronDownIcon, DotsIcon, FolderIcon } from './icons.js'
-import { lookOf, MAIN_LOOK } from './characters.js'
+import { lookOf, MAIN_LOOK } from '../shared/characters.js'
 import { botState, dmPreparingOf, lastTurnFailed, latestTurnOf, BotMark, BotAvatar, RoomAvatar } from './mark.js'
 export { botPendingOf } from './mark.js'
 import { AgentBadge } from './agent-badge.js'
 import { reducedMotion } from './activity-row.js'
 import { Shimmer, workPhrase } from './cells.js'
-import { SPRING_GLIDE, SPRING_POP, SPRING_SHAPE, SPRING_SLIDE, SPRING_TAP, liveSprings, stepMenuFocus, useAutoHideScrollbar, useLinger, useViewport, viewBottom } from './motion.js'
+import { SPRING_GLIDE, SPRING_POP, SPRING_SHAPE, SPRING_SLIDE, SPRING_TAP, glideHome, liveSprings, stepMenuFocus, useAutoHideScrollbar, useLinger, useViewport, viewBottom } from './motion.js'
 import { hostText, t } from './i18n.js'
 import { clientErrors } from './diagnostics.js'
 import { showsDshRow } from './dsh-offer.js'
@@ -123,8 +123,9 @@ const BotRow = memo(function BotRow({ bot, roster, actions, useSessions, useBotC
   const unread = pendingInteraction || completionUnread || (marked && !active)
   const finished = completionUnread && !active
   useMarkedUnread(id, active, marked, actions)
-  const main = isMainOf(roster, id)
-  const tile = roster.mainBotId === id
+  const mainId = primaryMainBotId(roster)
+  const main = isMainOf(roster, id) || mainId === id
+  const tile = mainId === id
   // What stops this chat (an approval, a card, a hand-off) overrides what it is doing;
   // a background task's approval, a proposal or a fix shows only while it is idle.
   const asks = waitsOf(roster, { botId: id })
@@ -702,13 +703,7 @@ function useListGlide(listRef, layout, key) {
             const localDelta = delta - parentDelta
             if (isSec && Math.abs(delta) > 0.5) secDeltas.set(row, delta)
             if (Math.abs(localDelta) > 0.5) {
-              for (const running of row.getAnimations?.() ?? []) {
-                if (running.id === 'bt-list-glide') running.cancel()
-              }
-              row.animate?.(
-                [{ transform: `translateY(${localDelta}px)` }, { transform: 'none' }],
-                { duration: SPRING_GLIDE.duration, easing: SPRING_GLIDE.easing, id: 'bt-list-glide' },
-              )
+              if (row.animate) glideHome(row, localDelta, SPRING_GLIDE, y => ({ transform: `translateY(${y}px)` }), { id: 'bt-list-glide' })
             }
           }
         }
@@ -808,11 +803,16 @@ function BootFailed({ actions }) {
       : null)
 }
 
+const SIDEBAR_ROSTER_FIELDS = 'ready readOnly mainBotId mainBotIds bots rooms agents sections byId roomsById agentsById agentOf exchangeTurns secretRequests inbox botTails cloudAuth'.split(' ')
+
 export function TeamSidebar(props) {
   const { wide, useRoster, useUi, useSessions, actions } = props
   const listRef = useRef(null)
   const onListScroll = useAutoHideScrollbar()
-  const roster = useRoster(value => value)
+  // Subscribe only to sidebar-relevant roster slices so unrelated live updates
+  // (secrets, connectors, plugins, imStatus, learning, speech, releaseNotes, etc.)
+  // never re-render TeamSidebar.
+  const roster = useRosterPick(useRoster, SIDEBAR_ROSTER_FIELDS)
   const markedUnread = useUi(value => value.unread)
   const leftDrawer = useUi(value => value.leftDrawer === true)
   const details = useUi(value => value.details ?? null)
@@ -841,14 +841,7 @@ export function TeamSidebar(props) {
   const shown = mode !== 'hidden' ? mode : (heldMode ?? 'hidden')
   const leaving = mode === 'hidden' && heldMode !== null
   const wideContent = shown !== 'rail'
-  const updated = useSessions(list => {
-    const stamps = {}
-    for (const id of list.ids) {
-      const at = activityTime(list.byId[id]?.updatedAt)
-      if (at > 0) stamps[id] = at
-    }
-    return JSON.stringify(stamps)
-  })
+  const updated = useSessions(list => teamActivityStampsJson(roster, list))
   const order = useMemo(() => {
     const stamps = JSON.parse(updated)
     return orderedTeamEntries(roster, id => stamps[id])
@@ -876,7 +869,8 @@ export function TeamSidebar(props) {
     }
     return map
   }, [order, sectionSet])
-  const main = roster.byId[roster.mainBotId]
+  const mainId = primaryMainBotId(roster)
+  const main = mainId ? (roster.byId?.[mainId] ?? (roster.bots ?? []).find(bot => bot.id === mainId)) : undefined
   // In wide mode, section expand/collapse animates via CSS grid-template-rows; only
   // reorder/membership changes (and rail fold switches, which mount/unmount rows) glide.
   const glideKey = useMemo(
@@ -1617,12 +1611,12 @@ export function TeamSidebar(props) {
   }, [])
   const top = wideContent
     ? h('div', { className: 'bt-side-top' },
+        h('button', { type: 'button', className: 'bt-round bt-side-collapse', 'aria-label': t('Collapse sidebar'), title: t('Collapse sidebar'), onClick: onToggle }, h(SidebarIcon)),
         h('span', { className: 'bt-brand' }, h(BrandName)),
         h(UpdateButton, { useUpdate: props.useUpdate, actions }),
         h('button', { type: 'button', className: 'bt-round', 'aria-label': t('Search'), title: t('Search'), onClick: () => actions.openPalette() }, h(SearchIcon)),
         h(InboxEntry, { roster, open: inboxOpen, actions: rowActions }),
-        h('button', { type: 'button', className: 'bt-round', 'aria-label': t('New…'), title: t('New…'), onClick: () => actions.openNewChat('new') }, h(PlusIcon)),
-        h('button', { type: 'button', className: 'bt-round bt-side-collapse', 'aria-label': t('Collapse sidebar'), title: t('Collapse sidebar'), onClick: onToggle }, h(SidebarIcon)))
+        h('button', { type: 'button', className: 'bt-round', 'aria-label': t('New…'), title: t('New…'), onClick: () => actions.openNewChat('new') }, h(PlusIcon)))
     : h('div', { className: 'bt-rail-top' },
         h(UpdateButton, { useUpdate: props.useUpdate, actions }),
         h('button', { type: 'button', className: 'bt-round bt-side-collapse', 'aria-label': t('Collapse sidebar'), title: t('Collapse sidebar'), onClick: onToggle }, h(SidebarIcon)),
@@ -1658,6 +1652,7 @@ export function TeamSidebar(props) {
   const content = h('div', { className: wideContent ? 'bt-side' : 'bt-side bt-rail', onKeyDown: typeToSearch },
     top,
     wideContent && roster.readOnly ? h('div', { className: 'bt-hint bt-read-only', role: 'status' }, hostText(roster.readOnly)) : null,
+    wideContent ? (main ? h(BotRow, { ...rowProps, bot: main, marked: markedUnread[main.id] === true }) : roster.ready ? null : bootFailed ? h(BootFailed, { actions }) : h('div', { className: 'bt-hint' }, t('Setting up your Main Bot…'))) : null,
     h('div', {
       ref: listRef, className: 'bt-list', role: 'region', 'aria-label': t('Bot list'),
       onScroll: onListScroll,
@@ -1671,7 +1666,6 @@ export function TeamSidebar(props) {
       },
     },
       props.renderPluginRows?.(wideContent),
-      wideContent ? (main ? h(BotRow, { ...rowProps, bot: main, marked: markedUnread[main.id] === true }) : roster.ready ? null : bootFailed ? h(BootFailed, { actions }) : h('div', { className: 'bt-hint' }, t('Setting up your Main Bot…'))) : null,
       sections.length > 0 && wideContent
         ? h('div', {
             className: 'bt-sec-ungrouped',
@@ -1745,19 +1739,30 @@ function UpdateButton({ useUpdate, actions }) {
     setError('')
     void actions.installUpdate().catch(failure => setError(hostText(failure?.message ?? String(failure))))
   }
+  const startRollback = () => {
+    if (!update?.targetVersion || typeof actions.rollbackUpdate !== 'function') return
+    setError('')
+    void actions.rollbackUpdate(update.targetVersion).catch(failure => setError(hostText(failure?.message ?? String(failure))))
+  }
   const startDsh = () => {
     setDshError('')
     void actions.installDshUpdate().catch(failure => setDshError(hostText(failure?.message ?? String(failure))))
   }
-  const label = phase === 'installing' ? t('Updating DS Bot…')
-    : dshPhase === 'installing' ? t('Updating DSH…')
-      : phase === 'installed' ? t('DS Bot {version} is installed. Restart DSH to use it.', { version: update.installed ?? update.latest })
-        : phase === 'updated' ? t('DS Bot {version} is installed.', { version: update.installed ?? update.latest })
-        : dshPhase === 'installed' ? t('Restart DSH to start using DSH {version}.', { version: dsh.installed ?? dsh.verified })
-          : update?.available ? t('DS Bot {version} is available', { version: update.latest })
-            : t('DSH {version} is available', { version: dsh?.verified })
+  const isRollback = phase !== 'idle' && update?.action === 'rollback'
+  const botTargetVersion = phase === 'idle' ? update?.latest : (update?.installed ?? update?.targetVersion ?? update?.latest)
   const message = error || (phase === 'failed' ? update.error : '')
   const dshMessage = dshError || (dshPhase === 'failed' ? dsh?.error : '')
+  const label = phase === 'installing' ? (isRollback ? t('Rolling back DS Bot…') : t('Updating DS Bot…'))
+    : dshPhase === 'installing' ? t('Updating DSH…')
+      : phase === 'installed' ? t('DS Bot {version} is installed. Restart DSH to use it.', { version: botTargetVersion })
+        : phase === 'updated' ? t('DS Bot {version} is installed.', { version: botTargetVersion })
+          : dshPhase === 'installed' ? t('Restart DSH to start using DSH {version}.', { version: dsh.installed ?? dsh.verified })
+            : phase === 'failed' ? (isRollback
+                ? (botTargetVersion ? t('Could not roll back to {version}.', { version: botTargetVersion }) : t('Could not roll back.'))
+                : (message ? t('The update did not finish: {reason}', { reason: hostText(message) }) : t('DS Bot update')))
+              : dshPhase === 'failed' ? (dshMessage ? t('The update did not finish: {reason}', { reason: hostText(dshMessage) }) : t('DSH update'))
+                : update?.available ? t('DS Bot {version} is available', { version: update.latest })
+                  : dsh?.verified ? t('DSH {version} is available', { version: dsh.verified }) : t('DS Bot update')
   const dshText = dshPhase === 'installed'
     ? t('Restart DSH to start using DSH {version}.', { version: dsh.installed ?? dsh.verified })
     : dsh?.available === false && dsh?.blockedBy
@@ -1770,21 +1775,32 @@ function UpdateButton({ useUpdate, actions }) {
     }, h(CloudDownloadIcon, { done: phase === 'installed' || phase === 'updated' }), phase === 'failed' || dshPhase === 'failed' ? h('span', { className: 'bt-update-dot', 'aria-hidden': true }) : null),
     shown && box ? h(Dialog, { variant: 'anchored', dismiss: 'none', portal: true, leaving, label: update?.available || phase !== 'idle' ? t('DS Bot update') : t('DSH update'), style: box, className: 'bt-update-pop' },
       update?.available || phase !== 'idle' ? h(Fragment, null,
-        h('div', { className: 'bt-update-title' }, phase === 'installed' || phase === 'updated' ? t('Update installed') : t('DS Bot {version}', { version: update.latest })),
+        h('div', { className: 'bt-update-title' }, (phase === 'installed' || phase === 'updated') && !isRollback ? t('Update installed') : t('DS Bot {version}', { version: botTargetVersion })),
         h('div', { className: 'bt-update-text' }, phase === 'installed'
-          ? t('Restart DSH to start using DS Bot {version}.', { version: update.installed ?? update.latest })
-          : phase === 'updated' ? t('DS Bot {version} is installed.', { version: update.installed ?? update.latest })
+          ? t('Restart DSH to start using DS Bot {version}.', { version: botTargetVersion })
+          : phase === 'updated' ? t('DS Bot {version} is installed.', { version: botTargetVersion })
             : t('You have {version}.', { version: update.current })),
-        message ? h('div', { className: 'bt-update-error', role: 'alert' }, t('The update did not finish: {reason}', { reason: message })) : null,
+        message ? h('div', { className: 'bt-update-error', role: 'alert' }, isRollback ? t('The rollback did not finish: {reason}', { reason: hostText(message) }) : t('The update did not finish: {reason}', { reason: hostText(message) })) : null,
         h('div', { className: 'bt-update-actions' },
           update.notesUrl ? h('a', { className: 'bt-update-notes', href: update.notesUrl, target: '_blank', rel: 'noopener noreferrer' }, t("What's new")) : null,
-          phase === 'installed' || phase === 'updated' ? null : h('button', {
-            type: 'button', className: 'bt-update-go', disabled: phase === 'installing', onClick: start,
-          }, phase === 'installing' ? t('Updating…') : phase === 'failed' ? t('Try again') : t('Update')))) : null,
+          phase === 'installed' || phase === 'updated'
+            ? null
+            : isRollback && phase === 'failed'
+              ? (update.targetVersion && typeof actions.rollbackUpdate === 'function'
+                  ? h('button', { type: 'button', className: 'bt-update-go', onClick: startRollback }, t('Try again'))
+                  : null)
+              : h('button', {
+                  type: 'button', className: 'bt-update-go', disabled: phase === 'installing', onClick: start,
+                }, phase === 'installing' ? (isRollback ? t('Rolling back…') : t('Updating…')) : phase === 'failed' ? t('Try again') : t('Update')))) : null,
+      isRollback && phase === 'failed' && update?.available && update?.latest ? h('div', { className: 'bt-update-dsh' },
+        h('div', { className: 'bt-update-title' }, t('DS Bot {version}', { version: update.latest })),
+        h('div', { className: 'bt-update-text' }, t('You have {version}.', { version: update.current })),
+        h('div', { className: 'bt-update-actions' },
+          h('button', { type: 'button', className: 'bt-update-go', onClick: start }, t('Update')))) : null,
       dshRow ? h('div', { className: 'bt-update-dsh' },
         h('div', { className: 'bt-update-title' }, t('DSH {version}', { version: dsh.verified })),
         h('div', { className: 'bt-update-text' }, dshText),
-        dshMessage ? h('div', { className: 'bt-update-error', role: 'alert' }, t('The update did not finish: {reason}', { reason: dshMessage })) : null,
+        dshMessage ? h('div', { className: 'bt-update-error', role: 'alert' }, t('The update did not finish: {reason}', { reason: hostText(dshMessage) })) : null,
         h('div', { className: 'bt-update-actions' },
           dsh.kind === 'app' ? (dsh.available
             ? h('button', { type: 'button', className: 'bt-update-go', onClick: () => void actions.openAppUpdates(dsh.verified).catch(() => {}) }, t('Open updates'))
@@ -1988,7 +2004,7 @@ function useReportReady(drawn, roster) {
       let place
       try { place = mainAvatarPlace(roster) } catch { place = undefined }
       if (place === undefined) return app.ready()
-      const mainId = roster.mainBotId
+      const mainId = primaryMainBotId(roster)
       app.onHandoff?.((from) => { try { glideOnto(mainMarkOf(mainId), from) } catch (error) { quietly('handoff')(error) } })
       return app.ready(place)
     }).catch(quietly('app ready'))
@@ -2004,7 +2020,8 @@ function mainMarkOf(id) {
 // The Main Bot's avatar in the team column, in CSS px of the page, with the page's size.
 // Only the default look: a photo or another character would not match the start window's whale.
 function mainAvatarPlace(roster) {
-  const main = roster?.byId?.[roster.mainBotId]
+  const mainId = primaryMainBotId(roster)
+  const main = mainId ? (roster?.byId?.[mainId] ?? (roster?.bots ?? []).find(bot => bot.id === mainId)) : undefined
   if (main === undefined || main.avatar?.image || typeof document === 'undefined') return undefined
   const look = lookOf(main)
   if (look.shape !== MAIN_LOOK.shape || look.color !== MAIN_LOOK.color) return undefined
@@ -2075,7 +2092,8 @@ function glideOnto(mark, from) {
 // view. Returning a primitive key lets `useLandOnMainBot` depend on the actual landing
 // target instead of re-firing on every unrelated roster poll.
 export function landingPlan({ mainView, roster, isAgentSession, last }) {
-  if (!roster.ready || !roster.mainBotId) return { kind: 'wait', key: 'wait', nextLast: last }
+  const mainId = primaryMainBotId(roster)
+  if (!roster.ready || !mainId) return { kind: 'wait', key: 'wait', nextLast: last }
   const [id, blank] = mainView.split('|')
   const bot = id === '' ? undefined : roster.byId[id]
   if (bot !== undefined) {
@@ -2101,10 +2119,10 @@ export function landingPlan({ mainView, roster, isAgentSession, last }) {
   const lastTarget = lastOwner === undefined ? '' : (last.kind === 'room' ? (lastOwner.sessionId ?? lastOwner.id) : currentPart(lastOwner))
   return {
     kind: 'home',
-    id: roster.mainBotId,
+    id: mainId,
     last,
     delay: last ? 0 : 400,
-    key: `home:${roster.mainBotId}:${last?.id ?? ''}:${last?.sessionId ?? ''}:${lastTarget}`,
+    key: `home:${mainId}:${last?.id ?? ''}:${last?.sessionId ?? ''}:${lastTarget}`,
     nextLast: last,
   }
 }
@@ -2115,7 +2133,7 @@ export function landingPlan({ mainView, roster, isAgentSession, last }) {
 // it archived; the chat then goes on in the Bot's current part instead.
 function useLandOnMainBot(roster, useSessions, actions) {
   const mainView = useSessions((list) => {
-    const row = Object.values(list.byId).find(session => (session?.retainedBy?.mainView ?? 0) > 0)
+    const row = mainViewSessionOf(list)
     return row ? `${row.id}|${row.blank ? 1 : 0}` : ''
   })
   const lastChat = useRef(null)
@@ -2134,7 +2152,8 @@ function useLandOnMainBot(roster, useSessions, actions) {
       return undefined
     }
     if (current.kind === 'follow-room') {
-      actionsRef.current?.openSession?.(current.id)
+      if (typeof actionsRef.current?.landOn === 'function') actionsRef.current.landOn(current.id)
+      else actionsRef.current?.openSession?.(current.id)
       return undefined
     }
     if (current.kind !== 'home') return undefined
@@ -2145,12 +2164,12 @@ function useLandOnMainBot(roster, useSessions, actions) {
   }, [plan.key, canLand, canOpenSession])
 }
 
-// The Plugins icon beside the foot's account gear: it opens the shell's plugin
+// The Extensions icon beside the foot's account gear: it opens the shell's plugin
 // manager panel. Wherever that panel's navigation face is absent — such as a
 // profile the peer may not list bundles in — nothing renders.
 export function PluginsButton({ actions }) {
   if (!actions.hasPlugins?.()) return null
-  return h('button', { type: 'button', className: 'bt-account', 'aria-label': t('Plugins'), title: t('Plugins'), onClick: () => actions.openPlugins() },
+  return h('button', { type: 'button', className: 'bt-account', 'aria-label': t('Extensions'), title: t('Extensions'), onClick: () => actions.openPlugins() },
     h('span', { className: 'bt-you', 'aria-hidden': true }, h(PlugIcon)))
 }
 
@@ -2182,8 +2201,6 @@ export const RETURN_CSS = `
 .bt-return:active{transform:scale(.96)}
 .bt-return .bt-mark{display:inline-flex;flex:none;line-height:0}
 .bt-return .bt-mark svg{width:100%;height:100%;overflow:visible}
-/* Shell styles carry --bt-ink-deepseek and Agent mode withdraws them; pin it here. */
-.bt-return .bt-mark{--bt-ink-deepseek:#4D6BFE}
 .bt-return-name{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .bt-return-swap{display:inline-flex;flex:none;line-height:0;opacity:.55}
 .bt-return-swap svg{width:16px;height:16px}
@@ -2217,13 +2234,13 @@ export const SIDEBAR_CSS = `
 
 /* The update cloud springs in when a newer DS Bot shows up; its arrow drops in a
    loop while the install runs. */
-.bt-round.bt-update{position:relative;color:var(--bt-accent,#4D6BFE);animation:bt-update-in ${SPRING_SHAPE.duration}ms ${SPRING_SHAPE.easing}}
+.bt-round.bt-update{position:relative;color:var(--bt-accent);animation:bt-update-in ${SPRING_SHAPE.duration}ms ${SPRING_SHAPE.easing}}
 .bt-round.bt-update svg{width:17px;height:17px}
 .bt-round.bt-update[data-phase=installed]{color:var(--bt-ink-2)}
 @keyframes bt-update-in{from{opacity:0;transform:scale(.6);filter:var(--bt-fx-blur-4,blur(4px))}}
 .bt-update[data-phase=installing] .bt-cloud-arrow{animation:bt-cloud-drop 1.1s cubic-bezier(.45,0,.55,1) infinite}
 @keyframes bt-cloud-drop{0%{transform:translateY(-3px);opacity:0}35%{opacity:1}70%{transform:translateY(1px);opacity:1}100%{transform:translateY(2px);opacity:0}}
-.bt-update-dot{position:absolute;top:6px;right:6px;width:7px;height:7px;border-radius:50%;background:#E5484D;box-shadow:0 0 0 1.5px var(--bt-sidebar)}
+.bt-update-dot{position:absolute;top:6px;right:6px;width:7px;height:7px;border-radius:50%;background:var(--bt-danger);box-shadow:0 0 0 1.5px var(--bt-sidebar)}
 .bt-update-pop{position:fixed;z-index:var(--bt-z-popover);width:280px;padding:14px 14px 12px;border-radius:16px;background:var(--bt-glass-bg);-webkit-backdrop-filter:blur(24px) saturate(180%);backdrop-filter:blur(24px) saturate(180%);border:.5px solid var(--bt-glass-rim);box-shadow:var(--bt-glass-shadow);color:var(--bt-ink);box-sizing:border-box;transform-origin:top left;font-family:var(--bt-font);animation:bt-update-pop ${SPRING_SHAPE.duration}ms ${SPRING_SHAPE.easing}}
 .bt-update-pop[data-leaving]{animation:bt-pop-out .12s cubic-bezier(.4,0,1,1) forwards;pointer-events:none}
 @keyframes bt-update-pop{from{opacity:0;transform:scale(.96);filter:var(--bt-fx-blur-4,blur(4px))}}
@@ -2233,7 +2250,7 @@ export const SIDEBAR_CSS = `
 .bt-update-actions{display:flex;align-items:center;justify-content:flex-end;gap:10px;margin-top:12px}
 .bt-update-notes{margin-right:auto;font-size:12px;color:var(--bt-ink-2);text-decoration:none}
 .bt-update-notes:hover{color:var(--bt-ink);text-decoration:underline}
-.bt-update-go{height:30px;padding:0 14px;border:0;border-radius:999px;background:var(--bt-accent,#4D6BFE);color:var(--bt-accent-ink,#fff);font:inherit;font-size:13px;font-weight:500;cursor:pointer;transition:opacity .12s ease,transform .12s ease}
+.bt-update-go{height:30px;padding:0 14px;border:0;border-radius:999px;background:var(--bt-accent);color:var(--bt-accent-ink);font:inherit;font-size:13px;font-weight:500;cursor:pointer;transition:opacity .12s ease,transform .12s ease}
 .bt-update-go:hover:not(:disabled){opacity:.9}
 .bt-update-go:active:not(:disabled){transform:scale(.96)}
 .bt-update-go:disabled{opacity:.6;cursor:default}

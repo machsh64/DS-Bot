@@ -18,7 +18,7 @@ function directoryFor(skill, skillsDir = SKILLS_DIR) {
   return unpackedPath(join(skillsDir, skill))
 }
 
-function locatorFor(skill, skillsDir = SKILLS_DIR) {
+export function maintenanceSkillPath(skill, skillsDir = SKILLS_DIR) {
   return join(directoryFor(skill, skillsDir), 'SKILL.md')
 }
 
@@ -26,7 +26,7 @@ function resolveSkill(item, skillsDir = SKILLS_DIR) {
   if (item?.name) return SKILLS.includes(item.name) ? item.name : undefined
   if (typeof item?.locator === 'string' && item.locator) {
     const normalized = unpackedPath(item.locator.replaceAll('/', sep))
-    return SKILLS.find((skill) => locatorFor(skill, skillsDir) === item.locator || locatorFor(skill, skillsDir) === normalized)
+    return SKILLS.find((skill) => maintenanceSkillPath(skill, skillsDir) === item.locator || maintenanceSkillPath(skill, skillsDir) === normalized)
   }
   return undefined
 }
@@ -74,7 +74,7 @@ function candidate(skill, parsed, skillsDir = SKILLS_DIR) {
     source: 'bundled',
     rank: 550,
     resourceBase: { kind: 'directory', path: skillResourcePath(directoryFor(skill, skillsDir)) },
-    locator: locatorFor(skill, skillsDir),
+    locator: maintenanceSkillPath(skill, skillsDir),
   }
 }
 
@@ -83,14 +83,14 @@ export function maintenanceProvider(skillsDir = SKILLS_DIR) {
     name: PROVIDER,
     async list() {
       return SKILLS.map((skill) => {
-        const locator = locatorFor(skill, skillsDir)
+        const locator = maintenanceSkillPath(skill, skillsDir)
         return candidate(skill, parseSkill(readFileSync(locator, 'utf8'), locator), skillsDir)
       })
     },
     async get(item) {
       const skill = resolveSkill(item, skillsDir)
       if (!skill) return undefined
-      const locator = locatorFor(skill, skillsDir)
+      const locator = maintenanceSkillPath(skill, skillsDir)
       const parsed = parseSkill(readFileSync(locator, 'utf8'), locator)
       const entry = candidate(skill, parsed, skillsDir)
       return {

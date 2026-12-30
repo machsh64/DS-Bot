@@ -4,12 +4,14 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { test } from 'node:test'
 import { Context } from '@deepseek-ai/cordis'
+import { MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
 import LocalJobRegistry from '@deepseek-ai/dsh-jobs-local'
 import { bindScopeParent, createScope } from '@deepseek-ai/dsh-scope'
+import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import { ShellEnvRegistry } from '@deepseek-ai/dsh-shell-env'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import * as toolBash from '@deepseek-ai/dsh-tool-bash'
-import * as toolExecutorNative from '@deepseek-ai/dsh-tool-executor-native'
+import * as nativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
 import * as toolJobs from '@deepseek-ai/dsh-tool-jobs'
 import * as toolPwsh from '@deepseek-ai/dsh-tool-pwsh'
 import ToolRuntime, { TOOL_ABORTED } from '@deepseek-ai/dsh-tools'
@@ -706,9 +708,11 @@ test('setPrefs validates backgroundAfterSec bounds and integer requirement', asy
 // handling instead of mocking bash's internal behavior.
 async function startRealBash({ approveDelayMs = 0, maxConcurrentJobsPerOwner = 10, delayJobsPlugin = false, wireToolsChange = false, redactSecrets, shellPlugin = toolBash, toolName = 'bash', agentScoped = false, presetParent = false, beforeShadow, vaultHome, approve = () => 'allowed-once' } = {}) {
   const ctx = new Context()
+  await ctx.plugin(MemorySessionDataService)
+  await ctx.plugin(SessionProjectionRegistry)
   await ctx.plugin(SystemPrompt)
   await ctx.plugin(ToolRuntime)
-  await ctx.plugin(toolExecutorNative)
+  await ctx.plugin(nativeToolRegistry)
   const agents = new Map()
   ctx.provide('agents', agents)
   const spawned = []
@@ -825,6 +829,8 @@ async function startRealBash({ approveDelayMs = 0, maxConcurrentJobsPerOwner = 1
     session: {
       id: 'dm-a',
       header: { id: 'dm-a', cwd: '/team' },
+      readonlyView() { return this },
+      snapshotEvents(start, end) { return records.slice(start, end) },
       append(type, data) {
         const event = { type, data, seq: records.length + 1 }
         records.push(event)
@@ -1325,7 +1331,7 @@ test('real dsh-tool-bash + dsh-tool-jobs contract: steer detach still notifies a
   await new Promise(r => setTimeout(r, 30))
   const steerMsg = userMessage('hey')
   env.agent.inbox.nextStep.push(steerMsg)
-  env.ctx.emit('session/event', env.agent.session, { type: 'agent/inbox/spliced', data: { target: 'next-step', inserted: [steerMsg] } })
+  env.agent.session.append('agent/inbox/spliced', { target: 'next-step', inserted: [steerMsg] })
   const promoted = await pending
   assert.equal(promoted.kind, 'promoted')
 
@@ -1487,7 +1493,7 @@ test('real dsh-tool-bash + dsh-tool-jobs contract: in-flight job_output(wait:tru
   await new Promise(r => setTimeout(r, 30))
   const steerMsg = userMessage('hey')
   env.agent.inbox.nextStep.push(steerMsg)
-  env.ctx.emit('session/event', env.agent.session, { type: 'agent/inbox/spliced', data: { target: 'next-step', inserted: [steerMsg] } })
+  env.agent.session.append('agent/inbox/spliced', { target: 'next-step', inserted: [steerMsg] })
   const promoted = await pending
   assert.equal(promoted.kind, 'promoted')
 
@@ -1701,9 +1707,11 @@ test('createRuntime with pre-existing live agent: steerShellExecute defers until
   }))
 
   ctx = new Context()
+  await ctx.plugin(MemorySessionDataService)
+  await ctx.plugin(SessionProjectionRegistry)
   await ctx.plugin(SystemPrompt)
   await ctx.plugin(ToolRuntime)
-  await ctx.plugin(toolExecutorNative)
+  await ctx.plugin(nativeToolRegistry)
   await ctx.plugin(LocalJobRegistry, { pumpPollMs: 10 })
 
   const spawned = []
@@ -1754,6 +1762,7 @@ test('createRuntime with pre-existing live agent: steerShellExecute defers until
     session: {
       id: 'dm-a',
       header: { cwd: '/team' },
+      readonlyView() { return this },
       append(type, data) { ctx.emit('session/event', agent.session, { type, data }) },
       snapshotEvents: () => [],
     },
@@ -1857,4 +1866,243 @@ test('shell shadow: detachAfter marks promoted progress notices non-terminal and
   assert.equal(failedNotice.source.kind, 'tool-jobs')
   assert.equal(failedNotice.source.progress, undefined)
   await failedRun.stop()
+})
+
+test('shell shadow: steer on an already-running command past grace detaches immediately without stalling 1s', async () => {
+  const { emit, stop, rt, agent, shadowOf } = await start({ services: { jobs: jobsService(jobId => ({
+    job: { id: jobId, status: 'running', output: {} },
+    chunks: [{ text: 'running' }],
+  })) } })
+  await emit('dm-a', 'turn/start', { turn: 1 })
+  rt.shadowShells(agent)
+  const shadow = shadowOf()
+  const pending = shadow.execute({ command: 'sleep 30' }, execOf(agent))
+  await emit('dm-a', 'job/registered', { jobId: 'j-fast-detach', toolCall: { callId: 'c1' } })
+  // Let the command run past the short 150ms grace window before steering.
+  await new Promise(r => setTimeout(r, 180))
+  const steeredAt = Date.now()
+  await emit('dm-a', 'agent/inbox/spliced', { target: 'next-step', inserted: [userMessage('别等了先看这里')] })
+  const value = await pending
+  const detachMs = Date.now() - steeredAt
+  assert.equal(value.kind, 'promoted')
+  assert.equal(value.jobId, 'j-fast-detach')
+  assert.ok(detachMs < 150, `expected immediate detach past grace, waited ${detachMs}ms`)
+  await stop()
+})
+
+test('steer cut: Classic Agent session cuts running model turn on user steer while unknown sessions do not', async () => {
+  const classicId = 'classic-1'
+  const { emit, emitStream, stop, rt, ctx } = await start()
+  rt.agentOf = id => (id === classicId ? 'agent-1' : undefined)
+  const classicCalls = []
+  const classicAgent = {
+    id: classicId,
+    session: { id: classicId },
+    status: 'running',
+    inbox: {
+      nextStep: [],
+      nextTurn: [],
+      remove(id) {
+        for (const list of [this.nextStep, this.nextTurn]) {
+          const i = list.findIndex(m => m.id === id)
+          if (i !== -1) { list.splice(i, 1); return true }
+        }
+        return false
+      },
+      prepend(target, m) { (target === 'next-step' ? this.nextStep : this.nextTurn).unshift(m) },
+      append(target, m) { (target === 'next-step' ? this.nextStep : this.nextTurn).push(m) },
+    },
+    cancel(cause, opts) { classicCalls.push(['cancel', cause, opts]) },
+    send(msg, target, wake) {
+      classicCalls.push(['send', msg, target, wake])
+      ;(target === 'next-step' ? this.inbox.nextStep : this.inbox.nextTurn).push(msg)
+    },
+  }
+  ctx.get('agents').set(classicId, classicAgent)
+  rt.live.set(classicId, { turn: 1 })
+
+  await emit(classicId, 'turn/start', { turn: 1 })
+  await emit(classicId, 'step/start', { turn: 1, step: 1 })
+  await emitStream(classicId, { type: 'start', turn: 1, step: 1 })
+  const steer = userMessage('换个方向')
+  classicAgent.inbox.nextStep.push(steer)
+  await emit(classicId, 'agent/inbox/spliced', { target: 'next-step', inserted: [steer] })
+
+  const cancel = classicCalls.find(c => c[0] === 'cancel')
+  assert.deepEqual(cancel?.[1], { kind: 'hook', reason: STEER_CUT })
+  assert.deepEqual(cancel?.[2], { keepInbox: true })
+  assert.deepEqual(classicAgent.inbox.nextTurn.map(m => m.id), [steer.id])
+  await stop()
+})
+
+test('shell shadow: owned Classic session detaches foreground shell on user steer before native timeout', async () => {
+  const classicId = 'classic-shell-1'
+  const strangerId = 'stranger-shell-1'
+  const taskId = 'task-shell-1'
+  const groupId = 'group-shell-1'
+  const { emit, stop, rt, agentMap } = await start({ services: { jobs: jobsService(jobId => ({
+    job: { id: jobId, status: 'running', output: {} },
+    chunks: [{ text: 'classic running' }],
+  })) } })
+  const makeShellAgent = (id) => {
+    const nextStep = []
+    const nextTurn = []
+    const listeners = new Map()
+    const a = {
+      id,
+      session: { id, header: { cwd: '/team' } },
+      status: 'running',
+      agentListeners: listeners,
+      ctx: {
+        tools: { register: () => () => {}, restrict: () => () => {} },
+        on: (event, fn) => {
+          const list = listeners.get(event) ?? []
+          list.push(fn)
+          listeners.set(event, list)
+          return () => {
+            const at = list.indexOf(fn)
+            if (at !== -1) list.splice(at, 1)
+          }
+        },
+        effect: execute => execute?.(),
+      },
+      followup: () => {},
+      inject: () => {},
+      send: (msg, target) => (target === 'next-turn' ? nextTurn : nextStep).push(msg),
+      cancel: () => {},
+      inbox: { nextStep, nextTurn, prepend: (t, m) => (t === 'next-turn' ? nextTurn : nextStep).unshift(m), append: (t, m) => (t === 'next-turn' ? nextTurn : nextStep).push(m), remove: () => false },
+    }
+    agentMap.set(id, a)
+    return a
+  }
+  rt.agentOf = id => (id === classicId || id === taskId || id === groupId ? 'agent-classic-1' : undefined)
+  rt.taskOwners.set(taskId, { botId: 'bot-1' })
+  rt.groupOwners.set(groupId, 'room-1')
+
+  // Unowned non-Bot and task-owned sessions must not install shell shadow.
+  const strangerAgent = makeShellAgent(strangerId)
+  assert.deepEqual(rt.shadowShells(strangerAgent), [])
+  assert.equal((strangerAgent.agentListeners.get('tools/execute') ?? []).length, 0)
+  const taskAgent = makeShellAgent(taskId)
+  assert.deepEqual(rt.shadowShells(taskAgent), [])
+  assert.equal((taskAgent.agentListeners.get('tools/execute') ?? []).length, 0)
+  // Group-owned session must fall through steerShellExecute even if shadowed.
+  const groupAgent = makeShellAgent(groupId)
+  rt.shadowShells(groupAgent)
+  const [groupWrapper] = groupAgent.agentListeners.get('tools/execute') ?? []
+  if (typeof groupWrapper === 'function') {
+    let groupFellThrough = false
+    await groupWrapper(
+      { ...execOf(groupAgent, 'c-group-1'), arguments: { command: 'sleep 30' } },
+      async () => { groupFellThrough = true; return { isError: false, value: { kind: 'foreground', output: 'native' } } },
+    )
+    assert.equal(groupFellThrough, true, 'group-owned session must fall through steerShellExecute')
+  }
+
+  // Owned Classic session installs shell shadow and detaches on mid-turn user steer.
+  const classicAgent = makeShellAgent(classicId)
+  const disposers = rt.shadowShells(classicAgent)
+  assert.equal(disposers.length, 1)
+  const [wrapper] = classicAgent.agentListeners.get('tools/execute') ?? []
+  assert.equal(typeof wrapper, 'function')
+
+  await emit(classicId, 'turn/start', { turn: 1 })
+  let fellThrough = false
+  const pending = wrapper(
+    { ...execOf(classicAgent, 'c-classic-1'), arguments: { command: 'sleep 30' } },
+    async () => { fellThrough = true; return { isError: false, value: { kind: 'foreground', output: 'native' } } },
+  )
+  await emit(classicId, 'job/registered', { jobId: 'j-classic-detach', toolCall: { callId: 'c-classic-1' } })
+  await new Promise(r => setTimeout(r, 180))
+  const steeredAt = Date.now()
+  const steer = userMessage('先回答我')
+  classicAgent.inbox.nextStep.push(steer)
+  await emit(classicId, 'agent/inbox/spliced', { target: 'next-step', inserted: [steer] })
+
+  const result = await pending
+  const detachMs = Date.now() - steeredAt
+  assert.equal(fellThrough, false, 'Classic shell call must run through steerShellExecute, not fall through')
+  assert.equal(result.isError, false)
+  assert.equal(result.value.kind, 'promoted')
+  assert.equal(result.value.jobId, 'j-classic-detach')
+  assert.ok(detachMs < 150, `expected immediate detach past grace for Classic session, waited ${detachMs}ms`)
+  await stop()
+})
+
+test('shell shadow: tools/change, hideBotUnusedTools, and syncScopedTools keep live Classic session shadow and steer state intact', async () => {
+  const classicId = 'classic-sync-1'
+  const { emit, stop, rt, ctx, agentMap } = await start({ services: { jobs: jobsService(jobId => ({
+    job: { id: jobId, status: 'running', output: {} },
+    chunks: [{ text: 'still running' }],
+  })) } })
+  const nextStep = []
+  const nextTurn = []
+  const listeners = new Map()
+  const effectCleanups = []
+  const classicAgent = {
+    id: classicId,
+    session: { id: classicId, header: { cwd: '/team' } },
+    status: 'running',
+    agentListeners: listeners,
+    ctx: {
+      tools: { register: () => () => {}, restrict: () => () => {} },
+      on: (event, fn) => {
+        const list = listeners.get(event) ?? []
+        list.push(fn)
+        listeners.set(event, list)
+        return () => {
+          const at = list.indexOf(fn)
+          if (at !== -1) list.splice(at, 1)
+        }
+      },
+      effect: (execute) => {
+        const cleanup = execute?.()
+        if (typeof cleanup === 'function') effectCleanups.push(cleanup)
+      },
+    },
+    followup: () => {},
+    inject: () => {},
+    send: (msg, target) => (target === 'next-turn' ? nextTurn : nextStep).push(msg),
+    cancel: () => {},
+    inbox: { nextStep, nextTurn, prepend: (t, m) => (t === 'next-turn' ? nextTurn : nextStep).unshift(m), append: (t, m) => (t === 'next-turn' ? nextTurn : nextStep).push(m), remove: () => false },
+  }
+  agentMap.set(classicId, classicAgent)
+  rt.agentOf = id => (id === classicId ? 'agent-classic-sync' : undefined)
+
+  // Attach through the real tools.js path.
+  rt.hideBotUnusedTools(classicAgent)
+  const [wrapper] = listeners.get('tools/execute') ?? []
+  assert.equal(typeof wrapper, 'function')
+
+  await emit(classicId, 'turn/start', { turn: 1 })
+  let fellThrough = false
+  const pending = wrapper(
+    { ...execOf(classicAgent, 'c-classic-sync'), arguments: { command: 'sleep 30' } },
+    async () => { fellThrough = true; return { isError: false, value: { kind: 'foreground', output: 'native' } } },
+  )
+  await emit(classicId, 'job/registered', { jobId: 'j-classic-survived', toolCall: { callId: 'c-classic-sync' } })
+
+  // Trigger unrelated tools/change, shareBotTools (via hideBotUnusedTools), and syncScopedTools mid-turn.
+  for (const fn of ctx.listeners.get('tools/change') ?? []) await fn()
+  rt.hideBotUnusedTools(classicAgent)
+  rt.syncScopedTools()
+  await new Promise(r => setTimeout(r, 180))
+
+  // Shadow wrapper must still be installed and job tracking state must survive intact.
+  assert.equal((listeners.get('tools/execute') ?? []).includes(wrapper), true, 'Classic shell shadow must stay installed across syncScopedTools / tools/change')
+  const steer = userMessage('还在吗')
+  classicAgent.inbox.nextStep.push(steer)
+  await emit(classicId, 'agent/inbox/spliced', { target: 'next-step', inserted: [steer] })
+
+  const result = await pending
+  assert.equal(fellThrough, false)
+  assert.equal(result.isError, false)
+  assert.equal(result.value.kind, 'promoted')
+  assert.equal(result.value.jobId, 'j-classic-survived')
+
+  // Disposing the Classic agent effect must clean up the shadow cleanly.
+  assert.ok(effectCleanups.length > 0, 'shadow-only Classic holder must bind agent.ctx.effect cleanup')
+  for (const cleanup of effectCleanups) cleanup()
+  assert.equal((listeners.get('tools/execute') ?? []).length, 0, 'agent disposal must remove Classic shell shadow')
+  await stop()
 })

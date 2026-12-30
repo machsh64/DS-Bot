@@ -21,7 +21,7 @@ const CODE_FENCE_OPEN_RE = /^ {0,3}(`{3,}|~{3,})(.*)$/
 const QUOTE_CLAMP_LINES = 3
 const QUOTE_CLAMP_CHARS = 180
 const SESSION_REF_RE = /@\[((?:\\.|[^\]\\])*)\]\(dsh-session:([A-Za-z0-9_-]+)\)/g
-const SKILL_BOUNDARY_BEFORE_RE = /(?:^|[\s([{"'「『（【《〈,:;，。！？、])/u
+const SKILL_BOUNDARY_BEFORE_RE = /^[\s([{"'「『（【《〈,:;，。！？、]$/u
 const SKILL_BOUNDARY_AFTER_RE = /^(?:$|[\s.,;:!?)\]}"'」』）】》〉，。；：！？、])/u
 const STANDALONE_SKILL_RE = /\/([a-zA-Z][a-zA-Z0-9_-]{0,63})/g
 

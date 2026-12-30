@@ -137,3 +137,17 @@ test('tabs do not duplicate panel labels and direct viewImText tolerates malform
     items: [null, { label: 'Spec [v1]', url: 'https://example.com' }],
   }))
 })
+
+test('tables get clean blank-line separation from following blocks without adding trailing blank lines at EOF', () => {
+  const withFollower = viewImText({
+    type: 'stack',
+    children: [
+      table,
+      { type: 'text', text: 'Next | not a table row' },
+    ],
+  })
+  assert.match(withFollower, /\| worker \| Deploying \| 2 \|\n\nNext \| not a table row$/)
+
+  const alone = viewImText(table)
+  assert.ok(alone.endsWith('| worker | Deploying | 2 |'), alone)
+})

@@ -2,8 +2,9 @@
 // Preserves live interactive handoff (`HandoffCall`, `ComputerHandoffCall`) and
 // per-app consent (`AppAccessCall`) cards while giving every action a clear card
 // with action, target, screenshot thumbnail (click to enlarge), status, and panel link.
-import { createElement as h, Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef } from 'react'
+import { createElement as h, Fragment, useCallback, useEffect, useMemo, useRef } from 'react'
 import { classify } from '../../../ds-bot/src/host/computer/catalog.js'
+import { callMarks, holdIdOf, isRequestOf } from '../../../ds-bot/src/shared/closed-cards.js'
 import { AppAccessCall, ComputerHandoffCall } from '../../../ds-bot/src/client/computer.js'
 import { HandoffCall } from '../../../ds-bot/src/client/handoff-card.js'
 import { GlobeIcon, MonitorIcon } from '../../../ds-bot/src/client/icons.js'
@@ -224,14 +225,6 @@ function browserTargetOf(toolName, block, rawResult, cwd) {
   }
 }
 
-function useNoteInlineCard(actions, sessionId, callId, active) {
-  useLayoutEffect(() => {
-    if (!active || !sessionId || !callId || typeof actions?.noteCards !== 'function') return undefined
-    actions.noteCards(sessionId, [callId], 1)
-    return () => actions.noteCards(sessionId, [callId], -1)
-  }, [actions, sessionId, callId, active])
-}
-
 /**
  * Tool card for all DS Bot browser tools (`read_browser`, `browser_*`).
  */
@@ -251,13 +244,13 @@ export function BrowserToolView({
   hooks,
 }) {
   const heldCards = hooks?.useHeldCards?.(state => state[sessionId]) ?? heldCardsProp
+  const marks = { ...callMarks(block ?? {}), callId }
   const liveHold = hooks?.useBrowserHolds?.(map => (botId ? map[botId] : undefined))
   const isLiveHandoff = toolName === 'browser_handoff'
     && Boolean(botId)
     && Boolean(callId)
-    && liveHold?.callId === callId
+    && isRequestOf(liveHold, sessionId, marks)
     && typeof actions?.browserGiveBack === 'function'
-  useNoteInlineCard(actions, sessionId, callId, isLiveHandoff)
 
   const imageBlocks = useMemo(
     () => (Array.isArray(block?.content) ? block.content.filter(item => item?.type === 'image' && item.attachment) : []),
@@ -272,8 +265,8 @@ export function BrowserToolView({
     }
   }, [imageBlocks.length, disclosure])
 
-  if (isLiveHandoff && roster && !(heldCards?.[heldCardKey('handoff', callId)] > 0)) {
-    return h(HandoffCall, { sessionId, callId, roster, actions, heldCards, hooks })
+  if (isLiveHandoff && roster && !(heldCards?.[heldCardKey('handoff', holdIdOf(liveHold))] > 0)) {
+    return h(HandoffCall, { sessionId, ...marks, roster, actions, heldCards, hooks })
   }
 
   const isError = phase === 'result' && block?.isError === true
@@ -411,17 +404,17 @@ export function ComputerToolView({
   hooks,
 }) {
   const heldCards = hooks?.useHeldCards?.(state => state[sessionId]) ?? heldCardsProp
+  const marks = { ...callMarks(block ?? {}), callId }
   const liveHold = hooks?.useComputer?.(map => (botId ? map.holds?.[botId] : undefined))
-  const liveAsk = hooks?.useComputer?.(map => Object.values(map.asks ?? {}).find(item => item.callId === callId))
+  const liveAsk = hooks?.useComputer?.(map => Object.values(map.asks ?? {}).find(item => isRequestOf(item, sessionId, marks)))
   const stepApp = hooks?.useComputer?.(map => (botId ? (map.bots?.[botId]?.steps ?? []).find(step => step.callId === callId)?.app : undefined))
 
   const isLiveHandoff = toolName === 'computer_handoff'
     && Boolean(botId)
     && Boolean(callId)
-    && liveHold?.callId === callId
+    && isRequestOf(liveHold, sessionId, marks)
     && typeof actions?.computerHoldAnswer === 'function'
   const isLiveAsk = Boolean(liveAsk && botId && callId && typeof actions?.computerAppAnswer === 'function')
-  useNoteInlineCard(actions, sessionId, callId, isLiveHandoff || isLiveAsk)
 
   const parsedArgs = useMemo(() => parseRawArgsObject(block), [block])
   const info = useMemo(() => classify(toolName, parsedArgs), [toolName, parsedArgs])
@@ -455,8 +448,8 @@ export function ComputerToolView({
     return value?.dataUrl ?? null
   }, [actions])
 
-  if (isLiveHandoff && roster && !(heldCards?.[heldCardKey('handoff', callId)] > 0)) {
-    return h(ComputerHandoffCall, { sessionId, callId, roster, actions, heldCards, hooks })
+  if (isLiveHandoff && roster && !(heldCards?.[heldCardKey('handoff', holdIdOf(liveHold))] > 0)) {
+    return h(ComputerHandoffCall, { sessionId, ...marks, roster, actions, heldCards, hooks })
   }
 
   const isError = phase === 'result' && block?.isError === true
@@ -524,7 +517,7 @@ export function ComputerToolView({
   if (isLiveAsk && roster) {
     return h(Fragment, null,
       card,
-      h(AppAccessCall, { sessionId, callId, roster, actions, heldCards, hooks }))
+      h(AppAccessCall, { sessionId, ...marks, roster, actions, heldCards, hooks }))
   }
   return card
 }

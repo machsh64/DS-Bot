@@ -80,6 +80,8 @@ npm test
 
 ## Deploy (Cloudflare Workers + D1)
 
+> **Monorepo sibling dependency**: `src/oauth-pages.js` imports shared stage primitives from `../ds-bot/src/shared/oauth-stage.js` (`../../ds-bot/src/shared/oauth-stage.js` relative to `src/`). Deploy from the repository checkout with the sibling `ds-bot/src/shared/oauth-stage.js` path intact and Wrangler's default esbuild bundling enabled (do not deploy an isolated copy of `cloud-auth/` or set `no_bundle = true`).
+
 1. Copy `wrangler.example.jsonc` to a local untracked config (for example `wrangler.jsonc`) and fill in your D1 database id and route (`auth.dsbot.app`).
 2. Apply the D1 schema:
 

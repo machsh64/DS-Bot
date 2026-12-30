@@ -104,7 +104,7 @@ export const checks = {
   radii: (file, text) => [...text.matchAll(RADIUS)]
     .flatMap(match => steps(match[1] ?? match[2] ?? match[3]))
     .filter(step => !RADII.includes(step) && !step.startsWith('var(')),
-  springs: (file, text) => (file === 'motion.js' ? [] : [...text.matchAll(SPRING)].map(({ 0: call }) => squeeze(call))),
+  springs: (file, text) => (file === 'springs.js' ? [] : [...text.matchAll(SPRING)].map(({ 0: call }) => squeeze(call))),
   // Raw cubic-bezier in stylesheets; JS curves are already frozen by the
   // UI architecture guard, so this kind only scans .css files.
   curves: (file, text) => (file.endsWith('.css') ? [...text.matchAll(/\bcubic-bezier\([^)]*\)/g)].map(({ 0: call }) => squeeze(call)) : []),

@@ -92,6 +92,7 @@ function renderSidebar({
   wide = true,
   actions = noopActions,
   sectionFolds,
+  update = {},
 } = {}) {
   const byId = Object.fromEntries(bots.flatMap(bot => [[bot.id, bot], ...(bot.sessionId ? [[bot.sessionId, bot]] : [])]))
   const roomsById = Object.fromEntries(rooms.flatMap(room => [[room.id, room], ...(room.sessionId ? [[room.sessionId, room]] : [])]))
@@ -115,7 +116,7 @@ function renderSidebar({
     useRegistry: pick => pick({}),
     useSessions: pick => pick(list),
     useBotCompletions: pick => pick(botCompletions),
-    useUpdate: () => ({}),
+    useUpdate: pick => (typeof pick === 'function' ? pick(update) : update),
     useSessionStatus: pick => pick(statusMap),
     useSessionRetainInfo: (id, pick) => pick(id === activeSession ? { retainedBy: { mainView: 1 } } : {}),
     useActivity: pick => pick(activity),
@@ -958,4 +959,44 @@ test('the row keeps the engine badge next to the name and puts the role tag afte
   const [name] = walk(row, node => classes(node).includes('bt-row-name'))
   const order = walk(name, node => ['bt-row-title', 'bt-agent-badge', 'bt-tag'].some(cls => classes(node).includes(cls))).map(node => node.props.className)
   assert.deepEqual(order, ['bt-row-title', 'bt-agent-badge', 'bt-tag'])
+})
+
+test('UpdateButton aria-label and title reflect failed rollback or failed update instead of falling back to undefined DSH version', () => {
+  const buttonFor = (update) => walk(
+    renderSidebar({ update }),
+    node => node.type === 'button' && classes(node).includes('bt-update'),
+  )[0]
+
+  const rollbackFailed = buttonFor({
+    source: 'registry',
+    current: '0.4.14',
+    available: false,
+    phase: 'failed',
+    action: 'rollback',
+    targetVersion: '0.4.6',
+    error: 'network error',
+  })
+  assert.ok(rollbackFailed)
+  assert.equal(rollbackFailed.props['aria-label'], 'Could not roll back to 0.4.6.')
+  assert.equal(rollbackFailed.props.title, 'Could not roll back to 0.4.6.')
+
+  const rollbackFailedNoTarget = buttonFor({
+    source: 'registry',
+    current: '0.4.14',
+    available: false,
+    phase: 'failed',
+    action: 'rollback',
+    error: 'network error',
+  })
+  assert.equal(rollbackFailedNoTarget.props['aria-label'], 'Could not roll back.')
+
+  const updateFailed = buttonFor({
+    source: 'registry',
+    current: '0.4.14',
+    available: false,
+    phase: 'failed',
+    error: 'network timeout',
+  })
+  assert.equal(updateFailed.props['aria-label'], 'The update did not finish: network timeout')
+  assert.equal(updateFailed.props.title, 'The update did not finish: network timeout')
 })

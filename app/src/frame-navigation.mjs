@@ -99,6 +99,9 @@ function inertAboutUrl(rawUrl) {
     && parsed.search === ''
 }
 
+// A srcdoc document, also after a link within it added a `#fragment` to its address.
+const isSrcdocUrl = rawUrl => inertAboutUrl(rawUrl) && new URL(rawUrl).pathname === 'srcdoc'
+
 // The Canvas route a same-origin http(s) URL targets, or undefined when the URL is not a
 // well-formed one. Returns { layer: 'wrapper', ticket } for `/api/bot-canvas/<ticket>/<rest>`
 // and { layer: 'doc', ticket } for `/api/bot-canvas/doc/<ticket>/<rest>`, where <rest>
@@ -136,7 +139,9 @@ function canvasRouteOf(rawUrl, origin) {
 
 // Static, zero-query sandboxed Deep View HTML bootstrap route (`/api/bot/deep-view-html-frame.html`).
 // Runs in an opaque sandbox (`sandbox="allow-scripts"`) with its own `connect-src 'none'` CSP;
-// only an initial direct child mount initiated by the trusted app origin is permitted.
+// only an initial direct child mount initiated by the trusted app origin is permitted. It is
+// the shell around a page card (ds-bot/src/deep-view/react/canvas/card-shell.js): the card is
+// one `about:srcdoc` frame in it, which the srcdoc rule below then keeps where it is.
 function isDeepViewHtmlFrameUrl(rawUrl, origin) {
   if (typeof rawUrl !== 'string' || rawUrl === '' || typeof origin !== 'string' || origin === '') return false
   let parsed
@@ -201,15 +206,15 @@ export function subframeNavigationAllowed(url, origin, frame = null, details = u
 
     // Once a frame is on an untrusted srcdoc document, never allow it to navigate away
     // to any URL (including the app origin, a Canvas ticket, blob:, data:, or about:blank).
-    if (frameUrl === 'about:srcdoc') {
-      return inertAboutUrl(url) && new URL(url).pathname === 'srcdoc'
+    if (isSrcdocUrl(frameUrl)) {
+      return isSrcdocUrl(url)
     }
 
     // Anything nested inside a srcdoc preview inherits the same confinement: the preview's
     // markup is untrusted, so its descendants may reload as srcdoc but never reach the app
     // origin, a Canvas ticket, or any external URL.
-    if (chain.some(entry => entry.url === 'about:srcdoc')) {
-      return inertAboutUrl(url) && new URL(url).pathname === 'srcdoc'
+    if (chain.some(entry => isSrcdocUrl(entry.url))) {
+      return isSrcdocUrl(url)
     }
 
     // Canvas confinement: any frame with a Canvas frame anywhere in its ancestor chain —
@@ -293,8 +298,19 @@ export function subframeNavigationAllowed(url, origin, frame = null, details = u
         && initiatorOrigin === origin
     }
 
+    // The card in the Deep View HTML shell: the first load of a sandboxed frame directly in
+    // the shell, by the shell itself, with the shell directly beneath the top-level app frame.
+    if (chain.length === 2 && isDeepViewHtmlFrameUrl(chain[0].url, origin) && url === 'about:srcdoc') {
+      return !isRedirect
+        && (frameUrl === '' || frameUrl === 'about:blank')
+        && frameOrigin === 'null'
+        && chain[0].origin === 'null'
+        && chain[1].origin === origin
+        && initiatorOrigin === 'null'
+    }
+
     // Once a frame (or any ancestor) is on the Deep View HTML sandbox route, refuse every
-    // subsequent navigation fail-closed before any request can leave the frame.
+    // other navigation fail-closed before any request can leave the frame.
     if (isDeepViewHtmlFrameUrl(frameUrl, origin) || chain.some(entry => isDeepViewHtmlFrameUrl(entry.url, origin))) {
       return false
     }
@@ -337,7 +353,7 @@ export function subframeNavigationAllowed(url, origin, frame = null, details = u
     // Any other frame on an opaque sandboxed origin that is not one of the recognized
     // Canvas layers above keeps the old confinement: it may reload as srcdoc, nothing else.
     if (frameOrigin === 'null') {
-      return inertAboutUrl(url) && new URL(url).pathname === 'srcdoc'
+      return isSrcdocUrl(url)
     }
 
     // Initial mount of an inert or srcdoc preview iframe.
@@ -351,7 +367,7 @@ export function subframeNavigationAllowed(url, origin, frame = null, details = u
       if (
         frame != null
         && frameOrigin === origin
-        && frameUrl !== 'about:srcdoc'
+        && !isSrcdocUrl(frameUrl)
         && url.startsWith(blobPrefix)
         && url.length > blobPrefix.length
       ) {

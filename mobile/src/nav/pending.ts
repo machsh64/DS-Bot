@@ -120,7 +120,9 @@ function fromTeam(team: TeamState): PendingItem[] {
           ref: req.id,
           botId,
           ...(inboxOnly ? { inboxOnly: true } : req.sessionId !== undefined ? { sessionId: req.sessionId } : {}),
-          summary: req.name ? t('Asks for the secret {name}', { name: req.name }) : t('A secret is needed'),
+          summary: req.name
+            ? (req.kind === 'replace' ? t('Asks to update the secret {name}', { name: req.name }) : t('Asks for the secret {name}', { name: req.name }))
+            : t('A secret is needed'),
         })
       }
     }

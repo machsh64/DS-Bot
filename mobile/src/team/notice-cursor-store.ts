@@ -107,7 +107,7 @@ export async function recordNoticeSeen(hostDeviceId: string, boot: string | unde
 
     // If this boot was already recorded previously and is NOT the active boot, it is a delayed old-boot notice:
     // update its per-boot watermark without rolling back the active boot cursor.
-    const isStaleKnownBoot = prev !== undefined && effectiveBoot !== '' && effectiveBoot !== prev.boot && Object.prototype.hasOwnProperty.call(prevBoots, effectiveBoot)
+    const isStaleKnownBoot = prev !== undefined && effectiveBoot !== '' && effectiveBoot !== prev.boot && Object.hasOwn(prevBoots, effectiveBoot)
     const nextBoots = effectiveBoot ? trimSeenBoots({ ...prevBoots, [effectiveBoot]: seq }, isStaleKnownBoot ? prev.boot : effectiveBoot) : prevBoots
 
     const nextEntry: StoredNoticeCursor = isStaleKnownBoot

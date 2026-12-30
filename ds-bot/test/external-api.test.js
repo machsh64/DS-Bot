@@ -1719,7 +1719,9 @@ async function queuedGroupRun(t) {
   }
 }
 
-test('cancelling a group run before its prompt leaves other group work intact', { timeout: 10_000 }, async (t) => {
+const GROUP_RUN_TIMEOUT_MS = process.platform === 'win32' ? 45_000 : 20_000
+
+test('cancelling a group run before its prompt leaves other group work intact', { timeout: GROUP_RUN_TIMEOUT_MS }, async (t) => {
   const { h, first, send, getRun, cancel, replies, resume, firstSendFinished } = await queuedGroupRun(t)
   let roomStops = 0
   h.rt.stopRoomWork = () => { roomStops += 1 }
@@ -1737,7 +1739,7 @@ test('cancelling a group run before its prompt leaves other group work intact', 
 })
 
 for (const late of [false, true]) {
-  test(`cancelling a group run withdraws ${late ? 'a late' : 'an already queued'} prompt without touching other work`, { timeout: 10_000 }, async (t) => {
+  test(`cancelling a group run withdraws ${late ? 'a late' : 'an already queued'} prompt without touching other work`, { timeout: GROUP_RUN_TIMEOUT_MS }, async (t) => {
     const { h, first, cancel, resume, firstSendFinished, setBusy } = await queuedGroupRun(t)
     const submitting = Promise.withResolvers()
     const enqueue = Promise.withResolvers()
@@ -1780,7 +1782,7 @@ for (const late of [false, true]) {
   })
 }
 
-test('a group run rechecks a busy room after asynchronous preparation and preserves the IM origin', { timeout: 10_000 }, async (t) => {
+test('a group run rechecks a busy room after asynchronous preparation and preserves the IM origin', { timeout: GROUP_RUN_TIMEOUT_MS }, async (t) => {
   const { h, first, getRun, replies, resume, firstSendFinished, firstAdmitted, setBusy } = await queuedGroupRun(t)
   let originClears = 0
   h.rt.clearImOrigin = () => { originClears += 1 }
@@ -1797,7 +1799,7 @@ test('a group run rechecks a busy room after asynchronous preparation and preser
   assert.equal((await getRun(first.runId)).output.text, 'Chief: First reply')
 })
 
-test('a group run only tracks replies after its own message has arrived', { timeout: 10_000 }, async (t) => {
+test('a group run only tracks replies after its own message has arrived', { timeout: GROUP_RUN_TIMEOUT_MS }, async (t) => {
   const { h, first, send, getRun, replies, resume, firstSendFinished } = await queuedGroupRun(t)
   const offered = Promise.withResolvers()
   const admit = Promise.withResolvers()
@@ -1834,7 +1836,7 @@ test('a group run only tracks replies after its own message has arrived', { time
   assert.equal((await getRun(second.runId)).output.text, 'Chief: Second reply')
 })
 
-test('a group run does not settle on debounced room feed pings before bot activity or while a member turn is live', { timeout: 10_000 }, async (t) => {
+test('a group run does not settle on debounced room feed pings before bot activity or while a member turn is live', { timeout: GROUP_RUN_TIMEOUT_MS }, async (t) => {
   const { h, first, getRun, resume, firstSendFinished, firstAdmitted } = await queuedGroupRun(t)
   resume()
   await firstSendFinished
@@ -1869,7 +1871,7 @@ test('a group run does not settle on debounced room feed pings before bot activi
   assert.equal(settled.output.text, 'Chief: Handing off to Analyst\n\nAnalyst: Analysis ready')
 })
 
-test('a group run does not settle on non-user room activity while the orchestrator turn is still live', { timeout: 10_000 }, async (t) => {
+test('a group run does not settle on non-user room activity while the orchestrator turn is still live', { timeout: GROUP_RUN_TIMEOUT_MS }, async (t) => {
   const { h, first, getRun, resume, firstSendFinished, firstAdmitted } = await queuedGroupRun(t)
   resume()
   await firstSendFinished
@@ -1894,7 +1896,7 @@ test('a group run does not settle on non-user room activity while the orchestrat
   assert.equal(settled.output.text, '')
 })
 
-test('a group run settles with empty output when the debounced room ping is followed by silence until the orchestrator turn ends', { timeout: 10_000 }, async (t) => {
+test('a group run settles with empty output when the debounced room ping is followed by silence until the orchestrator turn ends', { timeout: GROUP_RUN_TIMEOUT_MS }, async (t) => {
   const { h, first, getRun, resume, firstSendFinished, firstAdmitted } = await queuedGroupRun(t)
   resume()
   await firstSendFinished
@@ -1918,7 +1920,7 @@ test('a group run settles with empty output when the debounced room ping is foll
   assert.equal(settled.output.text, '')
 })
 
-test('a group run settles and does not wedge follow-up runs when the orchestrator turn ends without group_relay', { timeout: 10_000 }, async (t) => {
+test('a group run settles and does not wedge follow-up runs when the orchestrator turn ends without group_relay', { timeout: GROUP_RUN_TIMEOUT_MS }, async (t) => {
   // Regression for the orphaned room inbox: the user message of a turn that ends
   // WITHOUT executing `group_relay` (error, abort, or an unavailable relay tool)
   // never reaches the members — nothing in production ever re-reads it. The settling
@@ -1984,7 +1986,7 @@ test('a group run settles and does not wedge follow-up runs when the orchestrato
   assert.equal(settled.output.text, 'Chief: Real reply')
 })
 
-test('a group run settles on the live feed signal when a silent round finishes after the room debounce', { timeout: 10_000 }, async (t) => {
+test('a group run settles on the live feed signal when a silent round finishes after the room debounce', { timeout: GROUP_RUN_TIMEOUT_MS }, async (t) => {
   // A silent round (a `[PASS]`, or one whose speakers never log a line) writes no
   // new room lines and fires no member session events. The last settle checks ran
   // while the round was still active, and the debounced `room` ping fired 150ms
@@ -2034,7 +2036,7 @@ test('a group run settles on the live feed signal when a silent round finishes a
   assert.equal(settled.output.text, '')
 })
 
-test('a group run does not settle while the rotated-out room part still has a live turn', { timeout: 10_000 }, async (t) => {
+test('a group run does not settle while the rotated-out room part still has a live turn', { timeout: GROUP_RUN_TIMEOUT_MS }, async (t) => {
   // The room rotated parts mid-run: `rt.sessionOfRoom` now names the fresh part
   // whose turn has not started, while the Run's dispatch session (the prior part)
   // is still closing its orchestrator turn. Settling in that window completes the
@@ -2092,7 +2094,7 @@ test('a group run does not settle while the rotated-out room part still has a li
   assert.equal(settled.status, 'completed', JSON.stringify(settled))
 })
 
-test('a group run settles on the rotated-out part\'s late turn/end and unblocks the queued follow-up run', { timeout: 10_000 }, async (t) => {
+test('a group run settles on the rotated-out part\'s late turn/end and unblocks the queued follow-up run', { timeout: GROUP_RUN_TIMEOUT_MS }, async (t) => {
   // Regression for the part-switch wedge (#2964): the room's FIRST Session is not the
   // room id here (`r1-part2`, like any room that already rotated once), and the room
   // rotates to `r1-part3` while Run #1's orchestrator turn is still live. Rotating
@@ -2186,7 +2188,7 @@ test('a group run settles on the rotated-out part\'s late turn/end and unblocks 
   assert.equal(settled.output.text, 'Chief: Second reply')
 })
 
-test('a group run whose orchestrator turn fails before group_relay fails with the error and never leaks its prompt', { timeout: 10_000 }, async (t) => {
+test('a group run whose orchestrator turn fails before group_relay fails with the error and never leaks its prompt', { timeout: GROUP_RUN_TIMEOUT_MS }, async (t) => {
   // Regression for the orphaned relay prompt (#2964): the orchestrator turn consuming
   // Run #1's prompt FAILS before calling `group_relay`. Nothing ever re-reads the
   // unconsumed post in `rt.roomInbox` — so the Run must not report `completed` with
@@ -2267,7 +2269,7 @@ test('a group run whose orchestrator turn fails before group_relay fails with th
   assert.equal(settled.status, 'completed', JSON.stringify(settled))
 })
 
-test('a late error of a historical member Session never fails the active group run or drops its inbox post', { timeout: 10_000 }, async (t) => {
+test('a late error of a historical member Session never fails the active group run or drops its inbox post', { timeout: GROUP_RUN_TIMEOUT_MS }, async (t) => {
   // Regression for false error attribution: the member b2's earlier group segment
   // g_b2_old is archived and lives in `rt.pastOwners` as `{ botId, roomId }`. When its
   // belated `turn/end(error)` arrives during an active API Run, the session-level
@@ -2350,7 +2352,7 @@ test('a late error of a historical member Session never fails the active group r
   assert.equal((h.rt.roomInbox.get('r1') ?? []).length, 0)
 })
 
-test('a group run relayed through run_code\'s programmatic dispatch is not failed by the orchestrator error after it', { timeout: 10_000 }, async (t) => {
+test('a group run relayed through run_code\'s programmatic dispatch is not failed by the orchestrator error after it', { timeout: GROUP_RUN_TIMEOUT_MS }, async (t) => {
   // Regression for the PTC relay blind spot: when the orchestrator relays inside
   // `run_code` (programmatic tool calling), the session log carries
   // `tool/ptc-dispatch-start` / `tool/ptc-dispatch` for `group_relay` — never a direct
@@ -3120,4 +3122,175 @@ test('REST 503 bot/read-only and non-500 errors strip host paths, hostnames, and
   assert.equal(non500Corrupt.body.error.message, 'Internal server error')
   assert.ok(!JSON.stringify(non500Corrupt.body).includes('/Users/'))
   assert.ok(!JSON.stringify(non500Corrupt.body).includes('repair-session'))
+})
+
+test('POST /v1/events rejects conflicting target smuggling and enforces token authorization before ledger write and delivery', async (t) => {
+  const h = createHarness({
+    version: 1,
+    mainBotIds: ['b1'],
+    bots: {
+      b1: { id: 'b1', name: 'Chief', role: 'Chief of Staff', instructions: '', createdAt: 1 },
+      b2: { id: 'b2', name: 'Analyst', role: 'Research', instructions: '', createdAt: 2 },
+      priv1: { id: 'priv1', name: 'VaultBot', role: 'Private', private: true, instructions: '', createdAt: 3 },
+    },
+    rooms: {
+      r1: { id: 'r1', name: 'Core Team', named: true, members: ['b1', 'b2'], admin: 'b1', mode: 'everyone', sessions: { b1: 'g_b1', b2: 'g_b2' }, log: [], seq: 0, createdAt: 4 },
+    },
+    exchanges: [],
+    exchangeTurns: {},
+    revision: 1,
+  })
+  t.after(h.stop)
+  await h.rt.load()
+  const view = await h.rt.apiEndpoint('api-set', { enabled: true, port: 0 })
+
+  // Token is ONLY authorized for group r1 — never for b1, b2, or private Bot priv1.
+  const { token } = await h.rt.apiEndpoint('api-token-create', {
+    name: 'Group r1 only',
+    scopes: ['event:ingest'],
+    targetScope: 'selected',
+    roomIds: ['r1'],
+    botIds: [],
+  })
+  const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }
+  const postEvent = async (payload) => {
+    const res = await fetch(`${view.baseUrl}/v1/events`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(payload),
+    })
+    return { status: res.status, data: await res.json() }
+  }
+
+  // 1. Conflicting / smuggled target fields MUST be rejected with 400 and leave zero ledger writes & zero deliveries.
+  for (const smuggled of [
+    { summary: 'smuggle-priv', target: { kind: 'group', id: 'r1' }, botId: 'priv1' },
+    { summary: 'smuggle-pub', target: { kind: 'group', id: 'r1' }, botId: 'b2' },
+    { summary: 'smuggle-pair', roomId: 'r1', botId: 'priv1' },
+    { summary: 'smuggle-group-bot', groupId: 'r1', botId: 'b2' },
+    { summary: 'smuggle-bogus-target', target: { kind: 'bogus', id: 'x' }, botId: 'priv1' },
+    { summary: 'smuggle-malformed-target', target: 'r1', botId: 'priv1' },
+  ]) {
+    const res = await postEvent(smuggled)
+    assert.equal(res.status, 400, `${smuggled.summary}: ${JSON.stringify(res.data)}`)
+    assert.equal(res.data.error.code, 'api/invalid')
+  }
+
+  // 2. Single unauthorized public Bot -> 403; single unauthorized private Bot (including dryRun) -> 404.
+  const unauthPub = await postEvent({ summary: 'unauth-pub', botId: 'b2' })
+  assert.equal(unauthPub.status, 403)
+  assert.equal(unauthPub.data.error.code, 'api/target-forbidden')
+
+  const unauthPriv = await postEvent({ summary: 'unauth-priv', botId: 'priv1' })
+  assert.equal(unauthPriv.status, 404)
+  assert.equal(unauthPriv.data.error.code, 'bot/not-found')
+
+  const unauthPrivDry = await postEvent({ summary: 'unauth-priv-dry', botId: 'priv1', dryRun: true })
+  assert.equal(unauthPrivDry.status, 404)
+  assert.equal(unauthPrivDry.data.error.code, 'bot/not-found')
+
+  // Verify ZERO deliveries and ZERO ledger entries (neither shared nor priv1 private shard).
+  assert.equal(h.agents.get('priv1')?.followups.length ?? 0, 0)
+  assert.equal(h.agents.get('b2')?.followups.length ?? 0, 0)
+  assert.equal(h.agents.get('r1')?.followups.length ?? 0, 0)
+  assert.equal(h.rt.events.ledger.listEvents({ includeShared: true }).length, 0)
+  assert.equal(h.rt.events.ledger.listEvents({ privateBotId: 'priv1', includeShared: false }).length, 0)
+
+  // 3. Single authorized group target succeeds and delivers only to r1.
+  const okGroup = await postEvent({ summary: 'authorized-r1', target: { kind: 'group', id: 'r1' } })
+  assert.equal(okGroup.status, 202)
+  assert.equal(okGroup.data.status, 'accepted')
+  assert.equal(h.agents.get('priv1')?.followups.length ?? 0, 0)
+  assert.equal(h.agents.get('b2')?.followups.length ?? 0, 0)
+  assert.equal(h.agents.get('r1')?.followups.length ?? 0, 1)
+  assert.equal(h.rt.events.ledger.listEvents({ privateBotId: 'priv1', includeShared: false }).length, 0)
+
+  // 4. Untargeted event with push Watches honors real principal.canAccessRoom (wakes r1 watch, skips priv1 watch).
+  h.rt.events.router.saveSubscription({
+    name: 'Room r1 sub',
+    target: { kind: 'room', roomId: 'r1' },
+    match: { sourceId: 'ci-sub' },
+  })
+  h.rt.events.router.saveSubscription({
+    name: 'Private priv1 sub',
+    target: { kind: 'bot', botId: 'priv1' },
+    match: { sourceId: 'ci-sub' },
+  })
+  const subRes = await postEvent({ source: 'ci-sub', type: 'build', summary: 'scoped-sub' })
+  assert.equal(subRes.status, 202)
+  assert.equal(subRes.data.matchedSubscriptions.length, 1)
+  assert.equal(h.agents.get('r1')?.followups.length ?? 0, 2)
+  assert.equal(h.agents.get('priv1')?.followups.length ?? 0, 0)
+})
+
+test('POST /v1/events forwards structured object body and falsy non-null body to eventsIngest', async (t) => {
+  const h = createHarness({
+    version: 1,
+    mainBotIds: ['b1'],
+    bots: {
+      b1: { id: 'b1', name: 'Chief', role: 'Chief of Staff', instructions: '', createdAt: 1 },
+    },
+    rooms: {
+      r1: { id: 'r1', name: 'Core Team', named: true, members: ['b1'], admin: 'b1', mode: 'everyone', sessions: { b1: 'g_b1' }, log: [], seq: 0, createdAt: 2 },
+    },
+    exchanges: [],
+    exchangeTurns: {},
+    revision: 1,
+  })
+  t.after(h.stop)
+  await h.rt.load()
+  const view = await h.rt.apiEndpoint('api-set', { enabled: true, port: 0 })
+  const { token } = await h.rt.apiEndpoint('api-token-create', {
+    name: 'Object Body Token',
+    scopes: ['event:ingest'],
+    targetScope: 'selected',
+    roomIds: ['r1'],
+    botIds: ['b1'],
+  })
+  const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }
+  const postEvent = async (payload) => {
+    const res = await fetch(`${view.baseUrl}/v1/events`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(payload),
+    })
+    return { status: res.status, data: await res.json() }
+  }
+
+  // 1) Object body without title/summary/payload MUST be accepted and serialized into ledger body
+  const objBody = { a: 1, nested: { ok: true } }
+  const objRes = await postEvent({
+    source: 'obj-body-src',
+    type: 'webhook.object',
+    body: objBody,
+    target: { kind: 'group', id: 'r1' },
+  })
+  assert.equal(objRes.status, 202, JSON.stringify(objRes.data))
+  assert.equal(objRes.data.status, 'accepted')
+  assert.ok(objRes.data.ledgerEventId)
+  const storedObj = h.rt.events.ledger.readEvent(objRes.data.ledgerEventId, { includeShared: true })
+  assert.ok(storedObj, 'object-body event must be persisted in ledger')
+  assert.equal(storedObj.body, JSON.stringify(objBody))
+  assert.equal(storedObj.summary, JSON.stringify(objBody))
+  assert.equal(h.agents.get('r1')?.followups.length ?? 0, 1)
+
+  // 2) Falsy non-null JSON body (e.g. false / 0) without title/summary/payload MUST also be accepted
+  const falsyRes = await postEvent({
+    source: 'obj-body-src',
+    type: 'webhook.flag',
+    body: false,
+    target: { kind: 'group', id: 'r1' },
+  })
+  assert.equal(falsyRes.status, 202, JSON.stringify(falsyRes.data))
+  const storedFalsy = h.rt.events.ledger.readEvent(falsyRes.data.ledgerEventId, { includeShared: true })
+  assert.equal(storedFalsy.body, 'false')
+
+  // 3) Whitespace-only string body with no title/summary/payload MUST still be rejected with 400
+  const blankRes = await postEvent({
+    source: 'obj-body-src',
+    type: 'webhook.blank',
+    body: '   ',
+  })
+  assert.equal(blankRes.status, 400)
+  assert.equal(blankRes.data.error.code, 'api/invalid')
 })

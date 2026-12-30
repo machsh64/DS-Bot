@@ -6,6 +6,7 @@
 // every request is pinned to `api.x.com` / `api.twitter.com`, and redirects are
 // refused so credentials never leak.
 import { createHash, randomBytes } from 'node:crypto'
+import { readBoundedText } from '../../../shared/http-bounded-text.js'
 import {
   DEFAULT_LIMIT,
   MAX_QUERY_LENGTH,
@@ -194,39 +195,6 @@ function classifyXApiHttpError(status, payload, rawText, { oauthTokenFlow = fals
   )
 }
 
-async function readBoundedText(response, maxBytes = MAX_API_BODY_BYTES) {
-  const headerLen = Number(response.headers?.get?.('content-length') ?? 0)
-  if (Number.isFinite(headerLen) && headerLen > maxBytes) {
-    try { await response.body?.cancel?.() } catch {}
-    throw Object.assign(new Error('X Platform API response exceeded the maximum size limit.'), { code: 'x/overflow' })
-  }
-  if (!response.body || typeof response.body.getReader !== 'function') {
-    const text = await response.text()
-    if (Buffer.byteLength(text, 'utf8') > maxBytes) {
-      throw Object.assign(new Error('X Platform API response exceeded the maximum size limit.'), { code: 'x/overflow' })
-    }
-    return text
-  }
-  const reader = response.body.getReader()
-  const chunks = []
-  let total = 0
-  try {
-    while (true) {
-      const { done, value } = await reader.read()
-      if (done) break
-      total += value.byteLength
-      if (total > maxBytes) {
-        try { await reader.cancel() } catch {}
-        throw Object.assign(new Error('X Platform API response exceeded the maximum size limit.'), { code: 'x/overflow' })
-      }
-      chunks.push(Buffer.from(value))
-    }
-  } finally {
-    try { reader.releaseLock() } catch {}
-  }
-  return Buffer.concat(chunks).toString('utf8')
-}
-
 async function xApiRequest(pathAndQuery, {
   method = 'GET',
   token,
@@ -288,7 +256,9 @@ async function xApiRequest(pathAndQuery, {
     throw Object.assign(new Error('Refused unexpected redirect from X Platform API.'), { code: 'x/failed' })
   }
 
-  const rawText = await readBoundedText(response)
+  const rawText = await readBoundedText(response, MAX_API_BODY_BYTES, {
+    overflowError: () => Object.assign(new Error('X Platform API response exceeded the maximum size limit.'), { code: 'x/overflow' }),
+  })
   let payload = null
   if (rawText.trim() !== '') {
     try { payload = JSON.parse(rawText) } catch { payload = null }

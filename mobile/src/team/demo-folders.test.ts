@@ -71,6 +71,9 @@ test('demo Bot writes clear on null or an empty folder, model or effort, and nev
   demoUpdateBot(bot, { id: 'b1', name: ' Boss ', role: '' }, PRESETS)
   assert.equal(bot.name, 'Boss')
   assert.equal(bot.role, '')
+  demoUpdateBot(bot, { id: 'b1', duty: { on: true } }, PRESETS)
+  demoUpdateBot(bot, { id: 'b1', duty: { text: 'Release notes' } }, PRESETS)
+  assert.deepEqual((bot as Record<string, unknown>).duty, { text: 'Release notes', on: true })
 })
 
 test('demo Bot writes refuse a null or empty permission and keep the Bot as it was, while a group may clear its own', () => {

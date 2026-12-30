@@ -1,6 +1,6 @@
 // The earlier `/btw` aside cards. Their contents are read-only; the user can
 // delete a card when it is no longer wanted.
-import { createElement as h, useEffect, useMemo, useState } from 'react'
+import { createElement as h, useEffect, useLayoutEffect, useMemo, useState } from 'react'
 import { MarkdownText } from './dsh-primitives.js'
 import { hostText, mdLabels, t } from './i18n.js'
 import { CloseIcon } from './icons.js'
@@ -79,9 +79,9 @@ export function BtwCardView({ card, compact = false, sessionId, actions, onDelet
 
 export function useTurnFacts(sessionId, actions, active = true) {
   const [facts, setFacts] = useState(() => (active ? actions.turnFacts(sessionId) : EMPTY_TURN_FACTS))
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!active) {
-      setFacts(EMPTY_TURN_FACTS)
+      setFacts(current => (current === EMPTY_TURN_FACTS ? current : EMPTY_TURN_FACTS))
       return undefined
     }
     let live = true
@@ -120,11 +120,16 @@ export function BtwTail({ ctx }) {
     h(BtwCardView, { card, compact: true, sessionId, actions })))
 }
 
-export function BtwTurnTail({ turn, sessionId, useRoster, actions }) {
+export function BtwTurnTail({ turn, sessionId, useRoster, actions, rowKey, facts: propFacts }) {
   const partCards = useSessionBtwCards(useRoster, sessionId)
-  const facts = useTurnFacts(sessionId, actions, partCards.length > 0)
+  const storeFacts = useTurnFacts(sessionId, actions, propFacts === undefined && partCards.length > 0)
+  const facts = propFacts ?? storeFacts
   const cards = partCards.length > 0 ? tailCards(partCards, turn, facts?.turns) : EMPTY_CARDS
   if (cards.length === 0) return null
-  return h('div', { className: 'bt-btw-stack' }, cards.map(card => h('div', { key: card.id, className: 'bt-q-inline' },
+  return h('div', {
+    className: 'bt-btw-stack',
+    'data-bt-row-key': rowKey || undefined,
+    'data-bt-row-session': rowKey && sessionId ? sessionId : undefined,
+  }, cards.map(card => h('div', { key: card.id, className: 'bt-q-inline' },
     h(BtwCardView, { card, sessionId, actions }))))
 }

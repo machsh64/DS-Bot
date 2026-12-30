@@ -5,16 +5,17 @@ import { readSidebar, SIDEBAR_MAX, SIDEBAR_MIN, toggledPref, writeSidebar } from
 import { createQuestionDrafts } from '../question-draft.js'
 import { migrateReactionKeys } from '../reaction-key.js'
 import { noteLeft, setUnread, sharedMap, toggleReaction } from '../shared-map.js'
-import { persistAll, restoreAll } from '../side-apps.js'
+import { persistAll, restoreAll } from '../side-apps-core.js'
 import { migrateStorage, STORAGE } from '../storage.js'
 import { readMode } from '../surface.js'
+import { deepEqual } from '../sources.js'
 import { createSource, EMPTY_ROSTER, partForRoster, seenKeyOf } from './roster.js'
 
 const NO_WORK = { bots: {}, approvals: [] }
 
 const CACHED_PREF_KEYS = [
   'theme', 'accent', 'motion', 'layout', 'effects',
-  'width', 'flatWidth', 'thinking', 'defaultBotModel', 'defaultBotPreset', 'enterToSend', 'runningEnter',
+  'width', 'flatWidth', 'thinking', 'defaultBotModel', 'defaultBotPreset', 'defaultWorkMode', 'enterToSend', 'runningEnter', 'settingsExpanded',
 ]
 
 export function readSavedPrefs(storage = globalThis.localStorage) {
@@ -72,6 +73,9 @@ export function createTeamStore({
     task: null,
     fileTabs: readFileTabs(storage),
     fileTab: null,
+    // The Worker Sessions open as panel tabs, by subject, and the one on show.
+    workerTabs: {},
+    worker: null,
     draft: null,
     taskDeck: null,
     newChat: null,
@@ -84,6 +88,7 @@ export function createTeamStore({
     pendingOpen: null,
     settings: null,
     releaseNotes: null,
+    announcements: null,
     memory: null,
     toast: null,
     signIn: null,
@@ -102,6 +107,52 @@ export function createTeamStore({
     messageJump: null,
     ...(extraUi ?? {}),
   })
+  // What the right panel held when it closed, per Bot, group or session. Every way of
+  // closing and opening it goes through `ui.set`, so none of them can lose the tabs:
+  // whichever opener brings the panel back, its workspace tabs come back with it.
+  const closedPanels = new Map()
+  const panelOwner = (id) => {
+    const snap = roster.getSnapshot()
+    return snap.byId?.[id]?.id ?? snap.roomsById?.[id]?.id ?? id
+  }
+  const stripPeek = (panel, clearCollapsed = true) => (
+    panel && (panel.peek != null || (clearCollapsed && (panel.peekFrom != null || panel.collapsedPreviewTabs?.length > 0)))
+      ? {
+        ...panel,
+        peek: null,
+        ...(clearCollapsed ? { peekFrom: null, collapsedPreviewTabs: [] } : {}),
+      }
+      : panel
+  )
+  {
+    const set = ui.set
+    ui.set = next => set((state) => {
+      const to = typeof next === 'function' ? next(state) : next
+      if (state.details && !to.details) {
+        const { view, side, worker, fileTab, rightPanel } = state
+        closedPanels.set(panelOwner(state.details), { view, side, worker, fileTab, rightPanel: stripPeek(rightPanel) })
+      } else if (!state.details && to.details) {
+        const owner = panelOwner(to.details)
+        const held = stripPeek(closedPanels.get(owner)?.rightPanel)
+        closedPanels.delete(owner)
+        if (held && !to.rightPanel) return { ...to, rightPanel: held }
+      } else if (state.details && to.details) {
+        if (panelOwner(state.details) !== panelOwner(to.details)) {
+          closedPanels.delete(panelOwner(to.details))
+        }
+        if (to.view !== 'workspace' && to.rightPanel) {
+          const cleaned = stripPeek(to.rightPanel, to.view !== 'details')
+          if (cleaned !== to.rightPanel) return { ...to, rightPanel: cleaned }
+        }
+      }
+      return to
+    })
+  }
+  const closedPanel = id => closedPanels.get(panelOwner(id))
+  const keepClosedPanel = (id, rightPanel, from) => {
+    const { view, side, worker, fileTab } = from ?? closedPanel(id) ?? {}
+    closedPanels.set(panelOwner(id), { view, side, worker, fileTab, rightPanel: stripPeek(rightPanel) })
+  }
   {
     let last = ui.getSnapshot().fileTabs
     ui.subscribe(() => {
@@ -138,16 +189,16 @@ export function createTeamStore({
   // Per Bot, its latest memory change, and `seen`: when this window first saw it, or 0
   // for a change made before the window opened, which is no news.
   const memoryNews = createSource({})
-  let memoryNewsKey
+  let lastMemoryNews
   const noteMemoryNews = (next) => {
-    const key = JSON.stringify(next)
-    if (key === memoryNewsKey) return
-    const opening = memoryNewsKey === undefined
-    memoryNewsKey = key
+    if (lastMemoryNews !== undefined && deepEqual(next, lastMemoryNews)) return false
+    const opening = lastMemoryNews === undefined
+    lastMemoryNews = next
     memoryNews.set(state => Object.fromEntries(Object.entries(next).map(([id, entry]) => [
       id,
       state[id]?.at === entry.at ? state[id] : { ...entry, seen: opening ? 0 : Date.now() },
     ])))
+    return true
   }
 
   const partFor = id => partForRoster(roster.getSnapshot(), id)
@@ -255,6 +306,8 @@ export function createTeamStore({
     savedPrefs,
     roster,
     ui,
+    closedPanel,
+    keepClosedPanel,
     activity,
     work,
     computer,

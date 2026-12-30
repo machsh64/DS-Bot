@@ -3446,11 +3446,13 @@ test('36. #3759 cold session activation awaiting agent/created shows Preparing t
   assert.equal(env.rt.activityView().worker, 'thinking')
   const visPending = env.rt.ensureCapabilities('worker', { visible: true })
   await withinBudget(visibleEntered.promise, 1000, 'visible cold agent/created mount never entered')
+  assert.equal(env.rt.capabilitiesReady('worker'), false, 'capabilitiesReady must be false while mount is in-flight')
   assert.equal(env.rt.workView().worker?.tool, 'capabilities', 'cold ensureCapabilities({ visible: true }) must show Preparing tools during agent/created')
   assert.equal(env.rt.workView().worker?.roomId, undefined, 'DM preparing takes precedence over group room work')
   assert.equal(env.rt.activityView().worker, 'working', 'DM preparing overrides group activity so avatar matches DM preparing label')
   visibleRelease.resolve()
   await withinBudget(visPending, 1000, 'visible cold ensureCapabilities never settled')
+  assert.equal(env.rt.capabilitiesReady('worker'), true, 'capabilitiesReady must be true after mount settles cleanly')
   assert.equal(env.rt.workView().worker?.roomId, 'r1', 'after DM preparing clears, group room work resumes cleanly')
   assert.equal(env.rt.activityView().worker, 'thinking', 'after DM preparing clears, group room activity resumes cleanly')
 

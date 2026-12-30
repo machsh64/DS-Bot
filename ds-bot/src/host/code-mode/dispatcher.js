@@ -25,7 +25,7 @@ export const READ_ONLY_TOOLS = new Set([
   'recall',
 ])
 
-export const MUTATING_FILE_TOOLS = new Set(['write', 'edit', 'apply_patch'])
+export const MUTATING_FILE_TOOLS = new Set(['write', 'edit', 'str_replace_editor', 'apply_patch'])
 
 const PATCH_PATH_HEADER_RE = /^\*\*\*\s+(?:Add File|Update File|Delete File|Move to):\s*(.+)$/gm
 
@@ -61,10 +61,11 @@ function canonicalizePath(targetPath, cwd) {
 export function extractMutatedPaths(toolName, args, cwd = process.cwd()) {
   if (!MUTATING_FILE_TOOLS.has(toolName)) return []
   const rawPaths = []
-  if (toolName === 'write' || toolName === 'edit') {
+  if (toolName === 'str_replace_editor' && args?.command === 'view') return []
+  if (toolName !== 'apply_patch') {
     const filePath = args?.path ?? args?.file_path
     if (typeof filePath === 'string' && filePath.trim()) rawPaths.push(filePath.trim())
-  } else if (toolName === 'apply_patch') {
+  } else {
     const patchText = typeof args === 'string' ? args : args?.input
     if (typeof patchText === 'string') {
       for (const match of patchText.matchAll(PATCH_PATH_HEADER_RE)) {

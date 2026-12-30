@@ -5,10 +5,10 @@ Remote access talks to the team running on the host computer. It does not move t
 ## Phone and browser pairing
 
 1. On the computer open **Settings → Connect → Phone**.
-2. Enable phone access. Under **Pair a phone**, choose **Show QR code** (or **Turn on & pair** while offline) and scan it with the phone app.
+2. In **Official relay** mode, sign in with your DS Bot account to authorize the computer on the official relay (`dsh.r2049.cn`), or switch to **Custom relay**, **Tailscale**, or **SSH tunnel**. Enable phone access, then under **Pair a phone** choose **Show QR code** (or **Turn on & pair** while offline) and scan it with the phone app.
 3. Review paired devices under **Phones**. Use **Remove** to revoke one.
 
-For browser remote, show a pairing code and use **Open in a browser** or **Copy browser link**. The Relay Server must serve the exported mobile web build. Use HTTPS/WSS outside localhost. Browser remote is preview functionality; its relay deployment must support the web page before the link works.
+For browser remote (available with a **Custom relay** server that serves the exported mobile web build), show a pairing code and use **Open in a browser** or **Copy browser link**. Use HTTPS/WSS outside localhost. Browser remote is preview functionality; its relay deployment must support the web page before the link works.
 
 Pairing is a user security action. There is no Bot configuration tool for enabling phone access or silently pairing a device. A Bot can explain the steps and continue work through the user's connected client. Do not copy pairing material into public chats.
 

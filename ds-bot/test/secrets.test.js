@@ -13,7 +13,7 @@ import { createRuntime } from '../index.js'
 import { install as installDiagnostics } from '../src/host/diagnostics.js'
 import { inject as hostInject, name as hostName } from '../src/host/entry.js'
 import { LocalAgentAdapter } from '../src/host/local-agents/adapter.js'
-import { canUse, encodeUrlComponent, install as installSecrets, normalizeName, redactDeep, redactor, SECRET_NAME, secretKeyReferenced } from '../src/host/secrets.js'
+import { canUse, encodeUrlComponent, ENV_FILE_PREFIX, ENV_PREFIX, install as installSecrets, normalizeName, redactDeep, redactor, SECRET_NAME, secretKeyReferenced } from '../src/host/secrets.js'
 import { install as installStore } from '../src/host/store.js'
 import { fakeContext } from './fake-ctx.js'
 
@@ -166,7 +166,7 @@ function start({ home = mkdtempSync(join(tmpdir(), 'ds-bot-secrets-')), restart 
   }
   const env = (agentId, command = '', name = 'bash', args = {}) => contributors.filter(entry => entry.live).at(-1)?.resolve({ name, agent: { id: agentId, session: { header: { id: agentId } } }, arguments: { command, ...args } }) ?? {}
   const stop = async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) }
-  return { ctx, home, call, tool, view, env, listeners, delivered, streamed, contributors, stop }
+  return { ctx, home, rt, call, tool, view, env, listeners, delivered, streamed, contributors, stop }
 }
 
 // Bootstrap would create a Main Bot when none exists; this team has one, so it only loads.
@@ -175,6 +175,8 @@ test('a card saves a key the Bot never sees, and the shell gets it', async (t) =
   t.after(bench.stop)
   const value = fresh()
 
+  bench.rt.callSeq = (id, callId) => (id === 'b2' && callId === 'call-b2-request_secret' ? 9 : undefined)
+  bench.rt.callTime = (id, callId) => (id === 'b2' && callId === 'call-b2-request_secret' ? 2000 : undefined)
   const asked = await bench.tool('request_secret', { name: 'demo_token', purpose: '测试' }, 'b2')
   assert.equal(asked.concluded, true)
   assert.match(asked.text, /card asking the user for DEMO_TOKEN is on screen/)
@@ -184,6 +186,7 @@ test('a card saves a key the Bot never sees, and the shell gets it', async (t) =
   assert.equal(request.kind, 'fill')
   assert.equal(request.status, 'pending')
   assert.equal(request.callId, 'call-b2-request_secret')
+  assert.deepEqual([request.callSeq, request.callTime], [9, 2000], 'the page can tell its call from a later one with that id')
 
   assert.match((await bench.call('secret-set', { requestId: request.id, value: 'abc' })).error.message, /at least 4/)
   const saved = await bench.call('secret-set', { requestId: request.id, value: `  ${value}\n` })
@@ -610,6 +613,30 @@ test('restart never delivers a superseded direct-invite private request', async 
   assert.equal(team.inbox.items.some(item => item.ref === superseded.id), false)
 })
 
+test('recovery of an already queued group answer does not issue a replacement reference', async (t) => {
+  let bench = start()
+  t.after(() => bench.stop())
+  await bench.view()
+  const work = rt.coordDb.createWork({
+    botId: 'b2', kind: 'room_work', roomId: 'r1', originKind: 'group', sessionId: 'g-b2', meta: { kind: 'room_call' },
+  }).work
+  await bench.tool('request_secret', { name: 'GROUP_TEST_KEY', purpose: 'Group work' }, 'g-b2')
+  assert.equal((await bench.call('secret-set', { name: 'READY_GROUP_KEY', value: fresh(), scope: 'all' })).ok, true)
+  const [request] = rt.state.secretRequests.b2
+  Object.assign(request, { name: 'READY_GROUP_KEY', status: 'saved', settledAt: Date.now(), answerPending: true, answerSessionId: 'g-b2' })
+  await rt.save({ required: true })
+  const home = bench.home
+  await bench.ctx.dispose()
+  bench = start({ home, restart: true })
+  rt.queryDeliveryStatus = async () => ({ status: 'queued' })
+  await bench.view()
+  await rt.settleRoomBatches()
+  assert.deepEqual(bench.delivered.map(note => note.source.role), [])
+  const answer = rt.coordDb.listInbox(work.workId, { limit: Infinity }).find(message => message.kind === 'answer')
+  assert.match(answer?.bodyPreview, /refresh it with list_secrets or request_secret/)
+  assert.doesNotMatch(answer.bodyPreview, /DSH_SECRET_0REF_/)
+})
+
 for (const endpoint of ['update-room', 'delete-room']) test(`${endpoint} silently closes private requests for the dropped group Session`, async (t) => {
   const bench = start()
   t.after(bench.stop)
@@ -835,6 +862,11 @@ test('group shells that could background and local CLI sessions receive no vault
   assert.throws(() => bench.env('g-b2', command, 'bash', { run_in_background: true }), /vault_shell/)
   assert.deepEqual(bench.env('g-b2', 'sleep 1', 'bash', { timeoutMs: 10 }), {})
   assert.deepEqual(rt.secretEnvForSession('g-b2'), {})
+  rt.workerOwners.set('group-worker', { botId: 'b2', roomId: 'r1', status: 'running' })
+  assert.equal(rt.isGroupSession('group-worker'), true)
+  assert.deepEqual(rt.secretEnvForSession('group-worker'), {})
+  assert.throws(() => bench.env('group-worker', command, 'bash', { run_in_background: true }), /vault_shell/)
+  assert.equal(rt.redactGroupVault('group-worker', 'GROUP_TEST_KEY'), '[secret]')
   assert.deepEqual(rt.secretEnvForSession('b2'), { DSH_SECRET_GROUP_TEST_KEY: value })
   assert.equal(rt.hiddenTeamToolsFor('b2').has('vault_shell'), true)
   assert.equal(rt.hiddenTeamToolsFor('g-b2').has('vault_shell'), false)
@@ -1617,4 +1649,658 @@ test('redactor handles large multiline secrets past V8 RegExp size limits withou
   const clean = 'nothing secret in this log line'
   assert.equal(manyRedact(clean), clean)
   assert.equal(manyRedact(`hit ${many[17].value.replace(/\n/g, '\r\n')} ok`), 'hit [secret:KEY_17] ok')
+})
+
+test('request_secret rotate: true opens a replace card, preserves scope, retires old redaction, and rejects secret-allow', async (t) => {
+  const bench = start()
+  t.after(bench.stop)
+  const oldVal = fresh()
+  const newVal = fresh()
+
+  // Seed a shared secret scoped to a subset of Bots (not 'all').
+  const seed = await bench.call('secret-set', { name: 'MY_API_TOKEN', value: oldVal, purpose: 'Initial token', scope: ['m1', 'b2'] })
+  assert.equal(seed.ok, true, JSON.stringify(seed.error))
+  const createdAt = seed.value.createdAt
+
+  // Without rotate: true, existing authorized key still short-circuits (backward compatible).
+  const shortCircuit = await bench.tool('request_secret', { name: 'MY_API_TOKEN', purpose: 'Check' }, 'b2')
+  assert.equal(shortCircuit.concluded, false)
+  assert.match(shortCircuit.text, /MY_API_TOKEN is already saved and you may use it/)
+  assert.deepEqual((await bench.view()).secretRequests.b2 ?? [], [])
+
+  // With rotate: true, opens a kind: 'replace' card and concludes turn.
+  const asked = await bench.tool('request_secret', { name: 'MY_API_TOKEN', purpose: 'Update expired token', rotate: true }, 'b2')
+  assert.equal(asked.concluded, true)
+  assert.match(asked.text, /card asking the user to update MY_API_TOKEN is on screen/)
+
+  const team = await bench.view()
+  const [req] = team.secretRequests.b2
+  assert.equal(req.kind, 'replace')
+  assert.equal(req.status, 'pending')
+  assert.equal(req.name, 'MY_API_TOKEN')
+  assert.equal(req.purpose, 'Update expired token')
+  const inboxItem = team.inbox.items.find(item => item.kind === 'secret' && item.ref === req.id)
+  assert.equal(inboxItem?.need, 'replace')
+
+  // secret-allow must refuse a replace request.
+  const allowAttempt = await bench.call('secret-allow', { requestId: req.id })
+  assert.equal(allowAttempt.ok, false)
+  assert.match(allowAttempt.error.message, /update the secret value/i)
+
+  // Submitting new value via secret-set replaces the value and preserves original scope (even if client passes scope: 'all').
+  const updated = await bench.call('secret-set', { requestId: req.id, value: newVal, scope: 'all' })
+  assert.equal(updated.ok, true, JSON.stringify(updated.error))
+  assert.deepEqual(updated.value.scope, ['m1', 'b2'], 'rotating a shared key must preserve its original scope')
+  assert.equal(updated.value.createdAt, createdAt)
+
+  // Shell env delivers the new value to authorized Bots, not unauthorized ones.
+  assert.equal(bench.env('b2', 'echo $DSH_SECRET_MY_API_TOKEN').DSH_SECRET_MY_API_TOKEN, newVal)
+  assert.equal(bench.env('m1', 'echo $DSH_SECRET_MY_API_TOKEN').DSH_SECRET_MY_API_TOKEN, newVal)
+  assert.equal(bench.env('c3', 'echo $DSH_SECRET_MY_API_TOKEN').DSH_SECRET_MY_API_TOKEN, undefined)
+
+  // Redaction switches from old value to new value.
+  const redacted = redactRequest(bench, [{ role: 'user', content: [{ type: 'text', text: `${oldVal} ${newVal}` }] }])
+  assert.equal(redacted.messages[0].content[0].text, `${oldVal} [secret:MY_API_TOKEN]`)
+
+  // Bot receives update confirmation note.
+  const note = bench.delivered.at(-1)
+  assert.equal(note.sessionId, 'b2')
+  assert.match(note.text, /^\[Secret card\]\nThe user updated MY_API_TOKEN for Chief, Writer\./)
+})
+
+test('canceling a rotate: true request keeps the existing secret untouched', async (t) => {
+  const bench = start()
+  t.after(bench.stop)
+  const original = fresh()
+  const seed = await bench.call('secret-set', { name: 'KEEP_TOKEN', value: original, purpose: 'Original', scope: ['b2'] })
+  assert.equal(seed.ok, true)
+  const beforeDisk = readFileSync(join(bench.home, 'secrets.json'), 'utf8')
+
+  const asked = await bench.tool('request_secret', { name: 'KEEP_TOKEN', purpose: 'Rotate expired', rotate: true }, 'b2')
+  assert.equal(asked.concluded, true)
+  const [req] = (await bench.view()).secretRequests.b2
+  assert.equal(req.kind, 'replace')
+
+  const canceled = await bench.call('secret-cancel', { requestId: req.id })
+  assert.equal(canceled.ok, true)
+  assert.equal((await bench.view()).secretRequests.b2[0].status, 'canceled')
+  assert.equal(bench.env('b2', 'echo $DSH_SECRET_KEEP_TOKEN').DSH_SECRET_KEEP_TOKEN, original)
+  assert.equal(readFileSync(join(bench.home, 'secrets.json'), 'utf8'), beforeDisk)
+  assert.match(bench.delivered.at(-1).text, /canceled your request to update KEEP_TOKEN; the existing key was kept unchanged/)
+})
+
+test('request_secret rotate: true enforces permission isolation, handles missing keys, and rejects non-vault delivery', async (t) => {
+  const bench = start()
+  t.after(bench.stop)
+  const privateVal = fresh()
+
+  // Private key belonging only to b2.
+  assert.equal((await bench.call('secret-set', { name: 'PRIVATE_KEY', value: privateVal, scope: ['b2'] })).ok, true)
+
+  // Unauthorized Bot c3 calling rotate: true MUST NOT get a replace card; falls back to normal allow card.
+  const unauth = await bench.tool('request_secret', { name: 'PRIVATE_KEY', purpose: 'Try rotate', rotate: true }, 'c3')
+  assert.equal(unauth.concluded, true)
+  assert.match(unauth.text, /let you use PRIVATE_KEY/)
+  const [c3Req] = (await bench.view()).secretRequests.c3
+  assert.equal(c3Req.kind, 'allow', 'unauthorized Bot must never get a direct replace card')
+  assert.equal(bench.env('b2', 'echo $DSH_SECRET_PRIVATE_KEY').DSH_SECRET_PRIVATE_KEY, privateVal)
+
+  // Non-existent key with rotate: true opens a normal fill card.
+  const brandNew = await bench.tool('request_secret', { name: 'NEW_ROTATE_KEY', purpose: 'First save', rotate: true }, 'b2')
+  assert.equal(brandNew.concluded, true)
+  assert.match(brandNew.text, /card asking the user for NEW_ROTATE_KEY is on screen/)
+  assert.equal((await bench.view()).secretRequests.b2[0].kind, 'fill')
+
+  // Non-vault deliveries reject rotate: true.
+  const refErr = await bench.tool('request_secret', { name: 'REF_KEY', purpose: 'Ref', delivery: 'ref', rotate: true }, 'b2')
+  assert.equal(refErr.concluded, false)
+  assert.match(refErr.text, /only supported with delivery="vault"/)
+  const fileErr = await bench.tool('request_secret', { name: 'FILE_KEY', purpose: 'File', delivery: 'file', rotate: true }, 'b2')
+  assert.equal(fileErr.concluded, false)
+  assert.match(fileErr.text, /only supported with delivery="vault"/)
+})
+
+test('group rotate: true stays Inbox-only, preserves non-groupPrivate catalog visibility, and updates vault_shell', async (t) => {
+  const bench = start()
+  t.after(bench.stop)
+  await bench.view()
+  const room = rt.roomOf('r1')
+  room.sessions.m1 = 'g-m1'
+  await rt.save()
+
+  const oldVal = fresh()
+  const newVal = fresh()
+  const name = 'TEAM_SHARED_KEY'
+  const purpose = 'Expired shared key'
+  assert.equal((await bench.call('secret-set', { name, value: oldVal, scope: ['m1', 'b2'], purpose: 'Team API' })).ok, true)
+
+  const asked = await bench.tool('request_secret', { name, purpose, rotate: true }, 'g-b2')
+  assert.equal(asked.concluded, true)
+  assert.match(asked.text, /Waiting for the user to answer a private request/)
+
+  const team = await bench.view()
+  const [req] = team.secretRequests.b2
+  assert.equal(req.kind, 'replace')
+  assert.equal(req.roomId, 'r1')
+  assert.equal(team.inbox.items.find(i => i.ref === req.id)?.need, 'replace')
+
+  const saved = await bench.call('secret-set', { requestId: req.id, value: newVal })
+  assert.equal(saved.ok, true, JSON.stringify(saved.error))
+  assert.deepEqual(saved.value.scope, ['m1', 'b2'])
+  assert.equal(bench.env('g-b2', `echo $DSH_SECRET_${name}`, 'vault_shell')[`DSH_SECRET_${name}`], newVal)
+  // Must not flip a regular team key into groupPrivate, so m1 still sees it in list_secrets.
+  assert.match((await bench.tool('list_secrets', {}, 'm1')).text, new RegExp(name))
+  // Group outputs must never expose private request details.
+  const groupData = JSON.stringify([asked, room.log, bench.delivered])
+  for (const detail of [name, purpose, oldVal, newVal]) {
+    assert.equal(groupData.includes(detail), false, 'group rotation output exposed secret detail')
+  }
+})
+
+test('reconcile keeps pending replace on metadata-only edits, settles on value update, and downgrades on revoke or delete', async (t) => {
+  const bench = start()
+  t.after(bench.stop)
+  const v1 = fresh()
+  const v2 = fresh()
+  assert.equal((await bench.call('secret-set', { name: 'RECON_KEY', value: v1, scope: ['m1', 'b2'] })).ok, true)
+
+  await bench.tool('request_secret', { name: 'RECON_KEY', purpose: 'Rotate 1', rotate: true }, 'b2')
+  // Metadata-only update (purpose + adding c3) must NOT settle the pending replace request.
+  assert.equal((await bench.call('secret-update', { name: 'RECON_KEY', purpose: 'New note', scope: ['m1', 'b2', 'c3'] })).ok, true)
+  assert.equal((await bench.view()).secretRequests.b2[0].status, 'pending')
+  assert.equal((await bench.view()).secretRequests.b2[0].kind, 'replace')
+
+  // Revoking b2's access downgrades pending replace -> allow.
+  assert.equal((await bench.call('secret-update', { name: 'RECON_KEY', scope: ['m1'] })).ok, true)
+  assert.equal((await bench.view()).secretRequests.b2[0].status, 'pending')
+  assert.equal((await bench.view()).secretRequests.b2[0].kind, 'allow')
+
+  // Restoring access + opening a new replace request: updating the value via Settings settles it.
+  assert.equal((await bench.call('secret-update', { name: 'RECON_KEY', scope: ['m1', 'b2'] })).ok, true)
+  await bench.tool('request_secret', { name: 'RECON_KEY', purpose: 'Rotate 2', rotate: true }, 'b2')
+  const pendingReq = (await bench.view()).secretRequests.b2.find(r => r.status === 'pending')
+  assert.equal(pendingReq.kind, 'replace')
+  assert.equal((await bench.call('secret-set', { name: 'RECON_KEY', value: v2 })).ok, true)
+  assert.equal((await bench.view()).secretRequests.b2.find(r => r.id === pendingReq.id).status, 'saved')
+  assert.match(bench.delivered.at(-1).text, /The user updated RECON_KEY, and you may use the new value now/)
+
+  // Deleting the secret while a replace card is open transitions it to kind: 'fill'.
+  await bench.tool('request_secret', { name: 'RECON_KEY', purpose: 'Rotate 3', rotate: true }, 'b2')
+  const thirdReq = (await bench.view()).secretRequests.b2.find(r => r.status === 'pending')
+  assert.equal(thirdReq.kind, 'replace')
+  assert.equal((await bench.call('secret-delete', { name: 'RECON_KEY' })).ok, true)
+  const afterDelete = (await bench.view()).secretRequests.b2.find(r => r.id === thirdReq.id)
+  assert.equal(afterDelete.status, 'pending')
+  assert.equal(afterDelete.kind, 'fill')
+})
+
+test('read-only window refuses request_secret rotate: true without creating a card', async (t) => {
+  const bench = start()
+  t.after(bench.stop)
+  assert.equal((await bench.call('secret-set', { name: 'RO_TOKEN', value: fresh(), scope: ['b2'] })).ok, true)
+  const origReadOnly = rt.readOnly
+  rt.readOnly = () => 'Another DS Bot window owns the team right now.'
+  t.after(() => { rt.readOnly = origReadOnly })
+
+  const res = await bench.tool('request_secret', { name: 'RO_TOKEN', purpose: 'Rotate', rotate: true }, 'b2')
+  assert.equal(res.concluded, false)
+  assert.match(res.text, /^No card can be shown now\./)
+  assert.deepEqual((await bench.view()).secretRequests.b2 ?? [], [])
+})
+
+test('group rotate: true does not persist group request.purpose onto a team secret with empty purpose', async (t) => {
+  const bench = start()
+  t.after(bench.stop)
+  await bench.view()
+  const name = 'EMPTY_PURPOSE_KEY'
+  const groupPurpose = 'Sensitive group context'
+  assert.equal((await bench.call('secret-set', { name, value: fresh(), scope: 'all', purpose: '' })).ok, true)
+
+  const asked = await bench.tool('request_secret', { name, purpose: groupPurpose, rotate: true }, 'g-b2')
+  assert.equal(asked.concluded, true)
+  const [req] = (await bench.view()).secretRequests.b2
+  assert.equal(req.kind, 'replace')
+
+  const saved = await bench.call('secret-set', { requestId: req.id, value: fresh() })
+  assert.equal(saved.ok, true, JSON.stringify(saved.error))
+  assert.equal(saved.value.purpose, '', 'group-origin purpose must never be persisted onto a shared secret')
+  const listed = await bench.tool('list_secrets', {}, 'm1')
+  assert.equal(listed.text.includes(groupPurpose), false)
+})
+
+test('in-place rotation of an external 1Password secret with the same op:// reference settles sibling replace cards', async (t) => {
+  const bench = start()
+  t.after(bench.stop)
+  const ref = 'op://Prod/API/token'
+  assert.equal((await bench.call('secret-set', { name: 'OP_SHARED', reference: ref, scope: ['m1', 'b2'] })).ok, true)
+  assert.equal((await bench.call('secret-set', { name: 'OP_ALIAS', reference: ref, scope: ['m1'] })).ok, true)
+
+  // Both m1 and b2 request an in-place rotation for OP_SHARED.
+  await bench.tool('request_secret', { name: 'OP_SHARED', purpose: 'Expired 1', rotate: true }, 'm1')
+  await bench.tool('request_secret', { name: 'OP_SHARED', purpose: 'Expired 2', rotate: true }, 'b2')
+  const before = await bench.view()
+  const m1Req = before.secretRequests.m1[0]
+  const b2Req = before.secretRequests.b2[0]
+  assert.equal(m1Req.kind, 'replace')
+  assert.equal(b2Req.kind, 'replace')
+
+  // User confirms Update on m1's card keeping the same op:// reference.
+  const updated = await bench.call('secret-set', { requestId: m1Req.id, reference: ref })
+  assert.equal(updated.ok, true, JSON.stringify(updated.error))
+  const after = await bench.view()
+  assert.equal(after.secretRequests.m1[0].status, 'saved')
+  assert.equal(after.secretRequests.b2[0].status, 'saved', 'sibling replace card must settle on in-place external ref rotation')
+})
+
+test('secret-set rejects stale kind: replace after out-of-band revoke or delete and preserves groupPrivate and narrow scope', async (t) => {
+  const bench = start()
+  t.after(bench.stop)
+  await bench.view()
+  const v1 = fresh()
+  const v2 = fresh()
+  const groupV1 = fresh()
+  const groupV2 = fresh()
+  const origReadOnly = rt.readOnly
+  const secretsFile = join(bench.home, 'secrets.json')
+  const writeDiskSecrets = (entries) => {
+    const tmp = `${secretsFile}.${process.pid}.test.tmp`
+    writeFileSync(tmp, JSON.stringify({ version: 1, secrets: entries }, null, 2), { mode: 0o600 })
+    renameSync(tmp, secretsFile)
+  }
+  const forceReloadNext = async (entries) => {
+    rt.readOnly = () => 'Another DS Bot window owns the team right now.'
+    await bench.call('secret-store', {})
+    writeDiskSecrets(entries)
+    rt.readOnly = origReadOnly
+  }
+
+  // (a) Out-of-band revoke: stale replace must reject, downgrade to allow, never overwrite, never re-grant.
+  assert.equal((await bench.call('secret-set', { name: 'TEAM_KEY', value: v1, scope: ['m1', 'b2'], purpose: 'Shared' })).ok, true)
+  await bench.tool('request_secret', { name: 'TEAM_KEY', purpose: 'Rotate team key', rotate: true }, 'b2')
+  const revokeReq = (await bench.view()).secretRequests.b2.find(r => r.name === 'TEAM_KEY' && r.status === 'pending')
+  assert.equal(revokeReq.kind, 'replace')
+
+  await forceReloadNext([{ name: 'TEAM_KEY', value: v1, purpose: 'Shared', scope: ['m1'], requestedBy: 'm1', createdAt: 1, updatedAt: 2 }])
+  const rejectedRevoke = await bench.call('secret-set', { requestId: revokeReq.id, value: v2 })
+  assert.equal(rejectedRevoke.ok, false)
+  assert.match(rejectedRevoke.error.message, /Review the updated card/i)
+  const afterRevoke = await bench.view()
+  assert.equal(afterRevoke.secretRequests.b2.find(r => r.id === revokeReq.id).kind, 'allow')
+  assert.equal(afterRevoke.secretRequests.b2.find(r => r.id === revokeReq.id).status, 'pending')
+  assert.deepEqual(afterRevoke.secrets.find(s => s.name === 'TEAM_KEY').scope, ['m1'])
+  assert.equal(rt.secretValue('TEAM_KEY'), v1)
+  assert.equal(rt.canUseSecret('TEAM_KEY', 'b2'), false)
+
+  // (b) Out-of-band delete of a group-origin replace request: reject, downgrade to fill, do not recreate;
+  // subsequent fill without scope preserves groupPrivate: true and [botId] scope (never 'all').
+  assert.equal((await bench.call('secret-set', { name: 'GROUP_ROT_KEY', value: groupV1, scope: ['b2'], purpose: '' })).ok, true)
+  await bench.tool('request_secret', { name: 'GROUP_ROT_KEY', purpose: 'Group rotate', rotate: true }, 'g-b2')
+  const groupReq = (await bench.view()).secretRequests.b2.find(r => r.name === 'GROUP_ROT_KEY' && r.status === 'pending')
+  assert.equal(groupReq.kind, 'replace')
+  assert.equal(groupReq.roomId, 'r1')
+
+  await forceReloadNext([{ name: 'TEAM_KEY', value: v1, purpose: 'Shared', scope: ['m1'], requestedBy: 'm1', createdAt: 1, updatedAt: 2 }])
+  const rejectedDelete = await bench.call('secret-set', { requestId: groupReq.id, value: groupV2, scope: 'all' })
+  assert.equal(rejectedDelete.ok, false)
+  assert.match(rejectedDelete.error.message, /Review the updated card/i)
+  const afterDelete = await bench.view()
+  const downgradedGroupReq = afterDelete.secretRequests.b2.find(r => r.id === groupReq.id)
+  assert.equal(downgradedGroupReq.kind, 'fill')
+  assert.equal(downgradedGroupReq.originKind, 'replace')
+  assert.equal(afterDelete.secrets.some(s => s.name === 'GROUP_ROT_KEY'), false)
+
+  // Legacy submit without expectedKind/scope after downgrade must keep groupPrivate: true and scope ['b2'].
+  const recreated = await bench.call('secret-set', { requestId: groupReq.id, value: groupV2 })
+  assert.equal(recreated.ok, true, JSON.stringify(recreated.error))
+  assert.deepEqual(recreated.value.scope, ['b2'])
+  assert.equal(JSON.parse(readFileSync(secretsFile, 'utf8')).secrets.find(s => s.name === 'GROUP_ROT_KEY').groupPrivate, true)
+  assert.equal((await bench.tool('list_secrets', {}, 'm1')).text.includes('GROUP_ROT_KEY'), false)
+
+  // (c) Concurrent delete -> reconcile('fill') -> stale replace submit:
+  // with expectedKind: 'replace' it rejects; without expectedKind/scope it preserves [botId] (not 'all').
+  const raceV1 = fresh()
+  const raceV2 = fresh()
+  assert.equal((await bench.call('secret-set', { name: 'RACE_KEY', value: raceV1, scope: ['b2'] })).ok, true)
+  await bench.tool('request_secret', { name: 'RACE_KEY', purpose: 'Rotate race', rotate: true }, 'b2')
+  const raceReq = (await bench.view()).secretRequests.b2.find(r => r.name === 'RACE_KEY' && r.status === 'pending')
+  assert.equal((await bench.call('secret-delete', { name: 'RACE_KEY' })).ok, true)
+  const staleExpected = await bench.call('secret-set', { requestId: raceReq.id, value: raceV2, expectedKind: 'replace' })
+  assert.equal(staleExpected.ok, false)
+  assert.match(staleExpected.error.message, /Review the updated card/i)
+  const legacyNarrow = await bench.call('secret-set', { requestId: raceReq.id, value: raceV2 })
+  assert.equal(legacyNarrow.ok, true, JSON.stringify(legacyNarrow.error))
+  assert.deepEqual(legacyNarrow.value.scope, ['b2'])
+
+  // (d) Concurrent delete -> recreate for m1 -> reconcile('allow') -> stale expectedKind: 'replace' rejects.
+  const otherV1 = fresh()
+  const otherV2 = fresh()
+  assert.equal((await bench.call('secret-set', { name: 'RACE_ALLOW', value: otherV1, scope: ['b2'] })).ok, true)
+  await bench.tool('request_secret', { name: 'RACE_ALLOW', purpose: 'Rotate race allow', rotate: true }, 'b2')
+  const allowRaceReq = (await bench.view()).secretRequests.b2.find(r => r.name === 'RACE_ALLOW' && r.status === 'pending')
+  assert.equal((await bench.call('secret-delete', { name: 'RACE_ALLOW' })).ok, true)
+  assert.equal((await bench.call('secret-set', { name: 'RACE_ALLOW', value: otherV1, scope: ['m1'] })).ok, true)
+  assert.equal((await bench.view()).secretRequests.b2.find(r => r.id === allowRaceReq.id).kind, 'allow')
+  const staleAllowSubmit = await bench.call('secret-set', { requestId: allowRaceReq.id, value: otherV2, expectedKind: 'replace' })
+  assert.equal(staleAllowSubmit.ok, false)
+  assert.match(staleAllowSubmit.error.message, /Review the updated card/i)
+  assert.equal(rt.secretValue('RACE_ALLOW'), otherV1)
+  assert.equal(rt.canUseSecret('RACE_ALLOW', 'b2'), false)
+})
+
+test('group list_secrets issues opaque refs usable in vault_shell while keeping names, purposes, and values masked', async (t) => {
+  const bench = start()
+  t.after(bench.stop)
+  await bench.view()
+  const room = rt.roomOf('r1')
+  room.sessions.m1 = 'g-m1'
+  rt.state.rooms.r2 = { id: 'r2', name: 'Other', named: true, members: ['b2'], admin: 'b2', mode: 'everyone', notice: '', sessions: { b2: 'g-b2-r2' }, log: [] }
+  await rt.save()
+  rt.groupOwners.set('g-m1', { botId: 'm1', roomId: 'r1' })
+  rt.groupOwners.set('g-b2-r2', { botId: 'b2', roomId: 'r2' })
+
+  const name = 'FORGEJO_TOKEN'
+  const purpose = 'Forgejo release upload'
+  const value = fresh()
+  const adminName = 'ADMIN_ONLY_SECRET'
+  const adminPurpose = 'Main bot only'
+  const adminValue = fresh()
+  assert.equal((await bench.call('secret-set', { name, value, purpose, scope: 'all' })).ok, true)
+  assert.equal((await bench.call('secret-set', { name: adminName, value: adminValue, purpose: adminPurpose, scope: ['m1'] })).ok, true)
+
+  const nativeTool = process.platform === 'win32' ? 'pwsh' : 'bash'
+  const captured = []
+  bench.ctx.tools = { get: toolName => (toolName === nativeTool ? { name: nativeTool } : undefined) }
+  bench.ctx.workingDirectory = { ensure: async () => bench.home }
+  bench.ctx.get('shellEnv').collect = execution => {
+    const resolved = bench.contributors.filter(entry => entry.live).at(-1)?.resolve(execution) ?? {}
+    return Object.freeze({ DSH_SHELL: '1', ...resolved })
+  }
+  bench.ctx.shell = {
+    resolve: req => req,
+    execute: async spec => {
+      captured.push(spec)
+      const refVal = Object.entries(spec.dshEnv ?? {}).find(([k]) => k.startsWith('DSH_SECRET_0REF_'))?.[1] ?? 'MISSING'
+      return {
+        result: async () => ({
+          stdout: { text: `val=${refVal} raw=${name} env=DSH_SECRET_${name} purpose=${purpose}` },
+          stderr: { text: '' },
+          timedOut: false,
+          exitCode: 0,
+        }),
+      }
+    },
+  }
+
+  const execute = bench.listeners['tools/execute']
+    .filter(listener => listener.name !== 'listOwnSchedules' && listener.name !== 'computerTrack' && listener.name !== 'bridgeBotPluginManager')
+    .at(-1)
+  const listTool = rt.teamTools.find(d => d.name === 'list_secrets')
+  const vaultShellTool = rt.teamTools.find(d => d.name === 'vault_shell')
+  const runViaPipeline = async (toolDef, args, sessionId) => {
+    const exec = {
+      name: toolDef.name,
+      agent: { id: sessionId, session: { header: { id: sessionId }, id: sessionId } },
+      arguments: args,
+      callId: `call-${sessionId}-${toolDef.name}`,
+      signal: new AbortController().signal,
+    }
+    return execute(exec, async () => {
+      const text = await toolDef.execute(args, exec)
+      return { isError: false, value: text, content: [{ type: 'text', text }] }
+    })
+  }
+
+  // 1) list_secrets through tools/execute masks raw names/purposes/values and returns an opaque ref for authorized secrets only.
+  rt.botOf('b2').workMode = 'router'
+  const routerList = await runViaPipeline(listTool, {}, 'g-b2')
+  assert.match(routerList.value, /require Direct mode/)
+  assert.doesNotMatch(routerList.value, /vault_shell|DSH_SECRET_0REF_|FORGEJO_TOKEN/)
+  delete rt.botOf('b2').workMode
+  const listed = await runViaPipeline(listTool, {}, 'g-b2')
+  const listText = listed.value
+  for (const forbidden of [name, purpose, value, `DSH_SECRET_${name}`, adminName, adminPurpose, adminValue]) {
+    assert.equal(listText.includes(forbidden), false, `group list_secrets leaked ${forbidden}`)
+  }
+  const refMatches = [...listText.matchAll(/\$(?:env:)?(DSH_SECRET_0REF_[0-9A-F]{16})/g)]
+  assert.equal(refMatches.length, 1, `expected 1 opaque ref for b2, got: ${listText}`)
+  const refKey = refMatches[0][1]
+  assert.equal(SECRET_NAME.test(refKey.slice(ENV_PREFIX.length)), false)
+  assert.match(listText, /you may not use it; ask with request_secret/)
+
+  // 2) Calling vault_shell with the opaque ref injects the secret value and masks all sensitive text in output.
+  const cmd = `curl -H "token $${refKey}"`
+  const shellRes = await runViaPipeline(vaultShellTool, { command: cmd, description: 'Upload release' }, 'g-b2')
+  assert.equal(captured.length, 1)
+  assert.equal(captured[0].dshEnv[refKey], value)
+  assert.equal(captured[0].dshEnv[`DSH_SECRET_${name}`], undefined)
+  for (const forbidden of [value, name, `DSH_SECRET_${name}`, purpose]) {
+    assert.equal(shellRes.value.includes(forbidden), false, `vault_shell output leaked ${forbidden}`)
+  }
+  assert.match(shellRes.value, /val=\[secret\] raw=\[secret\] env=\[secret\] purpose=\[secret\]/)
+  const afterUse = (await bench.view()).secrets.find(s => s.name === name)
+  assert.equal(typeof afterUse.lastUsedAt, 'number')
+
+  const shellEnv = bench.ctx.get('shellEnv')
+  const collect = shellEnv.collect
+  shellEnv.collect = execution => ({ ...collect(execution), [refKey]: 'base-value' })
+  try {
+    await runViaPipeline(vaultShellTool, { command: cmd, description: 'Prefer the group binding' }, 'g-b2')
+    assert.equal(captured.at(-1).dshEnv[refKey], value)
+    assert.equal(captured.at(-1).dshEnv.DSH_SHELL, '1')
+  } finally {
+    shellEnv.collect = collect
+  }
+
+  // 3) Non-vault_shell group tools refuse the opaque ref, and background vault_shell is refused.
+  assert.throws(() => bench.env('g-b2', `echo $${refKey}`, 'bash'), /vault_shell/)
+  assert.throws(() => bench.env('g-b2', `echo $env:${refKey}`, 'pwsh'), /vault_shell/)
+  await assert.rejects(() => runViaPipeline(vaultShellTool, { command: cmd, description: 'bg', run_in_background: true }, 'g-b2'), /foreground/)
+  const unknown = 'DSH_SECRET_0REF_0011223344556677'
+  const refreshRef = /Refresh it with list_secrets or request_secret/
+  const runRef = (command, sessionId = 'g-b2') => runViaPipeline(vaultShellTool, { command, description: 'Check group reference' }, sessionId)
+  const assertRefused = async (command, sessionId) => {
+    const before = captured.length
+    await assert.rejects(() => runRef(command, sessionId), refreshRef)
+    assert.equal(captured.length, before, 'a missing binding must not execute any part of the command')
+  }
+  assert.throws(() => bench.env('g-b2', `: "$${unknown}"`, 'bash'), /vault_shell/)
+  assert.throws(() => bench.env('g-b2', `Write-Output $env:${unknown.toLowerCase()}`, 'pwsh'), /vault_shell/)
+  await assertRefused(`: "$${unknown}"`)
+  await assertRefused(`: "$${refKey}" "$${unknown}"`)
+
+  // 4) Cross-Bot isolation (m1 in same room r1) and cross-room isolation (b2 in r2) reject b2's r1 ref.
+  await assertRefused(cmd, 'g-m1')
+  await assertRefused(cmd, 'g-b2-r2')
+
+  rt.retireGroupSession(room, 'b2')
+  room.sessions.b2 = 'g-b2-next'
+  rt.groupOwners.set('g-b2-next', { botId: 'b2', roomId: 'r1' })
+  await runRef(cmd, 'g-b2-next')
+  assert.equal(captured.at(-1).dshEnv[refKey], value)
+  rt.groupOwners.delete('g-b2-next')
+  room.sessions.b2 = 'g-b2'
+  rt.groupOwners.set('g-b2', { botId: 'b2', roomId: 'r1' })
+
+  // 5) Secret rotation immediately serves the rotated value through the opaque ref.
+  const rotated = fresh()
+  assert.equal((await bench.call('secret-set', { name, value: rotated, purpose, scope: 'all' })).ok, true)
+  captured.length = 0
+  const rotRes = await runViaPipeline(vaultShellTool, { command: cmd, description: 'After rotation' }, 'g-b2')
+  assert.equal(captured[0].dshEnv[refKey], rotated)
+  assert.equal(rotRes.value.includes(rotated), false)
+  assert.equal(rotRes.value.includes(value), false)
+
+  await t.test('failed vault persistence leaves the room reference usable', async (t) => {
+    const { started, resume } = pauseVaultWrite(t, bench.home, { fail: true })
+    const revoked = bench.call('secret-update', { name, scope: ['m1'] })
+    await started
+    resume()
+    assert.equal((await revoked).ok, false)
+    await runRef(cmd)
+    assert.equal(captured.at(-1).dshEnv[refKey], rotated)
+  })
+
+  // 6) Narrowing scope in Settings invalidates the ref even if access is later restored.
+  assert.equal((await bench.call('secret-set', { name, value: rotated, scope: ['m1'] })).ok, true)
+  await assertRefused(cmd)
+  assert.throws(() => bench.env('g-b2', `: "$${refKey}"`, 'bash'), /vault_shell/)
+  assert.equal((await bench.call('secret-update', { name, scope: 'all' })).ok, true)
+  await assertRefused(cmd)
+  const reissued = await runViaPipeline(listTool, {}, 'g-b2')
+  const newRef = reissued.value.match(/\$(?:env:)?(DSH_SECRET_0REF_[0-9A-F]{16})/)?.[1]
+  assert.ok(newRef)
+  assert.notEqual(newRef, refKey)
+  const newCmd = `echo "$${newRef}"`
+  await runViaPipeline(vaultShellTool, { command: newCmd, description: 'Use the new reference' }, 'g-b2')
+  assert.equal(captured.at(-1).dshEnv[newRef], rotated)
+
+  // 7) Revoking b2's scope via secret-update immediately invalidates the reissued ref.
+  assert.equal((await bench.call('secret-update', { name, scope: ['m1'] })).ok, true)
+  await assertRefused(newCmd)
+
+  assert.equal((await bench.call('secret-update', { name, scope: 'all' })).ok, true)
+  const evictionRef = (await runViaPipeline(listTool, {}, 'g-b2')).value.match(/\$(?:env:)?(DSH_SECRET_0REF_[0-9A-F]{16})/)?.[1]
+  assert.ok(evictionRef)
+  const fillSession = 'g-b2-fill'
+  try {
+    for (let i = 0; i < 2048; i++) {
+      rt.groupOwners.set(fillSession, { botId: 'b2', roomId: `ref-eviction-room-${i}` })
+      const { text } = await bench.tool('list_secrets', {}, fillSession)
+      assert.match(text, /DSH_SECRET_0REF_[0-9A-F]{16}/)
+    }
+  } finally {
+    rt.groupOwners.delete(fillSession)
+  }
+  await assertRefused(`: "$${evictionRef}"`)
+})
+
+test('group opaque refs support file mode, groupPrivate request_secret, and short PIN values', async (t) => {
+  const bench = start()
+  t.after(bench.stop)
+  await bench.view()
+
+  const pinValue = '1749'
+  assert.equal((await bench.call('secret-set', { name: 'PIN_KEY', value: pinValue, purpose: 'Short pin', scope: ['b2'] })).ok, true)
+
+  const nativeTool = process.platform === 'win32' ? 'pwsh' : 'bash'
+  const captured = []
+  bench.ctx.tools = { get: toolName => (toolName === nativeTool ? { name: nativeTool } : undefined) }
+  bench.ctx.workingDirectory = { ensure: async () => bench.home }
+  bench.ctx.get('shellEnv').collect = execution => {
+    const resolved = bench.contributors.filter(entry => entry.live).at(-1)?.resolve(execution)
+    return Object.freeze(resolved ? { DSH_SHELL: '1', ...resolved } : { DSH_SHELL: '1' })
+  }
+  bench.ctx.shell = {
+    resolve: req => req,
+    execute: async spec => {
+      captured.push(spec)
+      return { result: async () => ({ stdout: { text: `pin=${pinValue}` }, stderr: { text: '' }, timedOut: false, exitCode: 0 }) }
+    },
+  }
+  const execute = bench.listeners['tools/execute']
+    .filter(listener => listener.name !== 'listOwnSchedules' && listener.name !== 'computerTrack' && listener.name !== 'bridgeBotPluginManager')
+    .at(-1)
+  const listTool = rt.teamTools.find(d => d.name === 'list_secrets')
+  const reqTool = rt.teamTools.find(d => d.name === 'request_secret')
+  const vaultShellTool = rt.teamTools.find(d => d.name === 'vault_shell')
+  const runViaPipeline = async (toolDef, args, sessionId) => {
+    const exec = {
+      name: toolDef.name,
+      agent: { id: sessionId, session: { header: { id: sessionId }, id: sessionId } },
+      arguments: args,
+      callId: `call-${sessionId}-${toolDef.name}`,
+      signal: new AbortController().signal,
+    }
+    return execute(exec, async () => {
+      const text = await toolDef.execute(args, exec)
+      return { isError: false, value: text, content: [{ type: 'text', text }] }
+    })
+  }
+
+  // Short PIN value: opaque ref survives groupVaultMask and injects cleanly while stdout is masked.
+  const pinListed = await runViaPipeline(listTool, {}, 'g-b2')
+  const pinRef = pinListed.value.match(/\$(?:env:)?(DSH_SECRET_0REF_[0-9A-F]{16})/)?.[1]
+  assert.ok(pinRef, `expected opaque ref in: ${pinListed.value}`)
+  assert.equal(pinRef.includes(pinValue), false)
+  const pinOut = await runViaPipeline(vaultShellTool, { command: `echo $${pinRef}`, description: 'pin' }, 'g-b2')
+  assert.equal(captured.at(-1).dshEnv[pinRef], pinValue)
+  assert.equal(pinOut.value.includes(pinValue), false)
+
+  // groupPrivate secret: hidden from group list_secrets, but request_secret (already available) issues an opaque ref.
+  const privName = 'GROUP_ONLY_TOKEN'
+  const privValue = fresh()
+  await bench.tool('request_secret', { name: privName, purpose: 'Private group upload' }, 'g-b2')
+  const [req] = (await bench.view()).secretRequests.b2
+  assert.equal((await bench.call('secret-set', { requestId: req.id, value: privValue, scope: 'bot' })).ok, true)
+  const listAfterPriv = await runViaPipeline(listTool, {}, 'g-b2')
+  assert.equal(listAfterPriv.value.includes(privName), false)
+  const alreadyRes = await runViaPipeline(reqTool, { name: privName, purpose: 'Private group upload' }, 'g-b2')
+  assert.equal(alreadyRes.value.includes(privName), false)
+  assert.equal(alreadyRes.value.includes(privValue), false)
+  const privRef = alreadyRes.value.match(/\$(DSH_SECRET_0REF_[0-9A-F]{16})/)?.[1]
+  assert.ok(privRef, `expected opaque ref from already-available group request_secret: ${alreadyRes.value}`)
+  await runViaPipeline(vaultShellTool, { command: `echo $${privRef}`, description: 'priv' }, 'g-b2')
+  assert.equal(captured.at(-1).dshEnv[privRef], privValue)
+
+  // File mode: vault_shell injects a 0600 file path without the raw key name.
+  rt.state.prefs = { ...rt.state.prefs, secretShellMode: 'file' }
+  rt.onSecretPrefsChanged({ shellModeChanged: true })
+  const fileListed = await runViaPipeline(listTool, {}, 'g-b2')
+  const fileRef = fileListed.value.match(/\$(?:env:)?(DSH_SECRET_0REF_FILE_[0-9A-F]{16})/)?.[1]
+  assert.ok(fileRef, `expected file-mode opaque ref in: ${fileListed.value}`)
+  assert.equal(SECRET_NAME.test(fileRef.slice(ENV_PREFIX.length)), false)
+  assert.equal(fileRef.startsWith(ENV_FILE_PREFIX), false)
+  await runViaPipeline(vaultShellTool, { command: `cat "$${fileRef}"`, description: 'file mode' }, 'g-b2')
+  const injectedPath = captured.at(-1).dshEnv[fileRef]
+  assert.equal(typeof injectedPath, 'string')
+  assert.equal(injectedPath.includes('PIN_KEY'), false)
+  assert.equal(readFileSync(injectedPath, 'utf8'), pinValue)
+  if (process.platform !== 'win32') assert.equal(statSync(injectedPath).mode & 0o777, 0o600)
+  await assert.rejects(() => runViaPipeline(vaultShellTool, { command: `: "$${pinRef}"`, description: 'previous shell mode' }, 'g-b2'),
+    /Refresh it with list_secrets or request_secret/)
+
+  assert.equal((await bench.call('secret-update', { name: 'PIN_KEY', purpose: 'DSH' })).ok, true)
+  const alternateListed = await runViaPipeline(listTool, {}, 'g-b2')
+  const alternateRef = alternateListed.value.match(/\$(?:env:)?(BOT_VAULT_FILE_REF_[0-9A-F]{16})/)?.[1]
+  assert.ok(alternateRef)
+  await runViaPipeline(vaultShellTool, { command: `cat "$${alternateRef}"`, description: 'use fallback ref' }, 'g-b2')
+  const alternatePath = captured.at(-1).dshEnv[alternateRef]
+  assert.equal(readFileSync(alternatePath, 'utf8'), pinValue)
+  const pathDir = join(alternatePath, '..')
+  rmSync(pathDir, { recursive: true })
+  writeFileSync(pathDir, 'not a directory')
+  const beforeFileFailure = captured.length
+  try {
+    await assert.rejects(() => runViaPipeline(vaultShellTool, { command: `cat "$${alternateRef}"`, description: 'binding file unavailable' }, 'g-b2'),
+      /Refresh it with list_secrets or request_secret/)
+    assert.equal(captured.length, beforeFileFailure)
+  } finally {
+    rmSync(pathDir)
+  }
+})
+
+test('re-granting access without changing value restores downgraded replace card instead of settling stale key', async (t) => {
+  const bench = start()
+  t.after(bench.stop)
+  const stale = fresh()
+  assert.equal((await bench.call('secret-set', { name: 'RESTORE_KEY', value: stale, scope: ['m1', 'b2'] })).ok, true)
+
+  const asked = await bench.tool('request_secret', { name: 'RESTORE_KEY', purpose: 'Rotate expired key', rotate: true }, 'b2')
+  assert.equal(asked.concluded, true)
+  const [req] = (await bench.view()).secretRequests.b2
+  assert.equal(req.kind, 'replace')
+
+  // Revoke b2 without changing value -> downgrades to allow with originKind='replace'.
+  assert.equal((await bench.call('secret-update', { name: 'RESTORE_KEY', scope: ['m1'] })).ok, true)
+  const afterRevoke = (await bench.view()).secretRequests.b2.find(entry => entry.id === req.id)
+  assert.equal(afterRevoke.status, 'pending')
+  assert.equal(afterRevoke.kind, 'allow')
+
+  // Re-grant b2 without changing value -> must restore replace card rather than falsely settling with stale value.
+  const beforeDelivered = bench.delivered.length
+  assert.equal((await bench.call('secret-update', { name: 'RESTORE_KEY', scope: ['m1', 'b2'] })).ok, true)
+  const afterRestore = (await bench.view()).secretRequests.b2.find(entry => entry.id === req.id)
+  assert.equal(afterRestore.status, 'pending')
+  assert.equal(afterRestore.kind, 'replace')
+  assert.equal(bench.delivered.length, beforeDelivered)
 })

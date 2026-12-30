@@ -274,3 +274,193 @@ test('Gmail preserves plain text and renders ordinary HTML using the shared fall
   const fallback = await session.read({ uid: 'html' })
   assert.equal(fallback.messages[0].text, 'Menu\nSoup & salad')
 })
+
+test('Gmail search fetches metadata with bounded concurrency and preserves order', async () => {
+  const total = 15
+  const ids = Array.from({ length: total }, (_, index) => `msg-${index + 1}`)
+  let inFlight = 0
+  let maxInFlight = 0
+  const session = connectGmail(account, {
+    token: () => 'fixture',
+    fetch: async (url) => {
+      const parsed = new URL(url)
+      if (parsed.pathname.endsWith('/messages')) {
+        return Response.json({ messages: ids.map(id => ({ id })) })
+      }
+      const id = parsed.pathname.split('/').at(-1)
+      const num = Number(id.replace('msg-', ''))
+      assert.equal(parsed.searchParams.get('format'), 'metadata')
+      assert.deepEqual(parsed.searchParams.getAll('metadataHeaders'), ['Subject', 'From', 'To', 'Date'])
+      inFlight += 1
+      if (inFlight > maxInFlight) maxInFlight = inFlight
+      try {
+        // Reverse delays so later messages resolve before earlier ones.
+        await new Promise(resolve => setTimeout(resolve, (total - num + 1) * 4))
+        return Response.json({
+          id,
+          labelIds: num % 2 === 0 ? ['INBOX', 'STARRED'] : ['INBOX', 'UNREAD'],
+          payload: {
+            headers: [
+              { name: 'From', value: `sender-${num}@example.invalid` },
+              { name: 'To', value: 'reader@example.invalid' },
+              { name: 'Subject', value: `Subject ${num}` },
+              { name: 'Date', value: `2026-01-${String(num).padStart(2, '0')}T00:00:00Z` },
+            ],
+          },
+        })
+      } finally {
+        inFlight -= 1
+      }
+    },
+  })
+
+  const rows = await session.search({ limit: total })
+  assert.equal(maxInFlight, 6)
+  assert.equal(rows.length, total)
+  assert.deepEqual(rows.map(row => row.uid), ids)
+  assert.deepEqual(rows[0], {
+    uid: 'msg-1',
+    folder: 'gmail',
+    from: 'sender-1@example.invalid',
+    to: 'reader@example.invalid',
+    subject: 'Subject 1',
+    date: '2026-01-01T00:00:00Z',
+    seen: false,
+    flagged: false,
+  })
+  assert.deepEqual(rows[1], {
+    uid: 'msg-2',
+    folder: 'gmail',
+    from: 'sender-2@example.invalid',
+    to: 'reader@example.invalid',
+    subject: 'Subject 2',
+    date: '2026-01-02T00:00:00Z',
+    seen: true,
+    flagged: true,
+  })
+})
+
+test('Gmail search aborts in-flight peer fetches and stops queueing on the first failure', async () => {
+  const ids = Array.from({ length: 12 }, (_, index) => `msg-${index + 1}`)
+  const requested = []
+  const aborted = []
+  const batchStarted = Promise.withResolvers()
+  const session = connectGmail(account, {
+    token: () => 'fixture',
+    fetch: async (url, init) => {
+      const parsed = new URL(url)
+      if (parsed.pathname.endsWith('/messages')) {
+        return Response.json({ messages: ids.map(id => ({ id })) })
+      }
+      const id = parsed.pathname.split('/').at(-1)
+      requested.push(id)
+      if (requested.length === 6) batchStarted.resolve()
+      if (id === 'msg-3') {
+        await batchStarted.promise
+        return new Response('boom', { status: 500 })
+      }
+      return await new Promise((_, reject) => {
+        const onAbort = () => {
+          aborted.push(id)
+          reject(init.signal.reason ?? new Error('aborted'))
+        }
+        if (init.signal.aborted) onAbort()
+        else init.signal.addEventListener('abort', onAbort, { once: true })
+      })
+    },
+  })
+
+  await assert.rejects(() => session.search({ limit: 12 }), /Gmail answered 500/)
+  assert.equal(requested.length, 6)
+  assert.deepEqual(aborted.sort(), ['msg-1', 'msg-2', 'msg-4', 'msg-5', 'msg-6'])
+})
+
+test('Gmail search returns an empty array without fetching metadata when no messages match', async () => {
+  let calls = 0
+  const session = connectGmail(account, {
+    token: () => 'fixture',
+    fetch: async () => {
+      calls += 1
+      return Response.json({})
+    },
+  })
+
+  const rows = await session.search({ from: 'nobody@example.invalid' })
+  assert.deepEqual(rows, [])
+  assert.equal(calls, 1)
+})
+
+test('Gmail search finishes faster than sequential metadata fetches under simulated latency', async () => {
+  const total = 12
+  const latencyMs = 40
+  const ids = Array.from({ length: total }, (_, index) => `msg-${index + 1}`)
+  const session = connectGmail(account, {
+    token: () => 'fixture',
+    fetch: async (url) => {
+      const parsed = new URL(url)
+      if (parsed.pathname.endsWith('/messages')) {
+        return Response.json({ messages: ids.map(id => ({ id })) })
+      }
+      const id = parsed.pathname.split('/').at(-1)
+      await new Promise(resolve => setTimeout(resolve, latencyMs))
+      return Response.json({ id, payload: { headers: [{ name: 'Subject', value: id }] } })
+    },
+  })
+
+  const startedAt = performance.now()
+  const rows = await session.search({ limit: total })
+  const elapsedMs = performance.now() - startedAt
+  assert.equal(rows.length, total)
+  assert.deepEqual(rows.map(row => row.uid), ids)
+  // Sequential execution would take at least 12 * 40ms = 480ms; 6 workers need 2 batches (~80ms).
+  assert.ok(elapsedMs < total * latencyMs * 0.6, `expected concurrent search < ${total * latencyMs * 0.6}ms, got ${elapsedMs.toFixed(1)}ms`)
+})
+
+test('A3-P2-2: Gmail search coalesces concurrent and staggered 401 token refreshes into a single deps.refresh() call', async () => {
+  const ids = Array.from({ length: 8 }, (_, index) => `msg-${index + 1}`)
+  let currentToken = 'expired-token'
+  let refreshCalls = 0
+  let firstBatch401Count = 0
+  const allFirstBatchHit401 = Promise.withResolvers()
+  const releaseLateWorker = Promise.withResolvers()
+
+  const session = connectGmail(account, {
+    token: () => currentToken,
+    refresh: async () => {
+      refreshCalls += 1
+      await new Promise(resolve => setTimeout(resolve, 25))
+      currentToken = 'fresh-token'
+      return true
+    },
+    fetch: async (url, init) => {
+      const parsed = new URL(url)
+      if (parsed.pathname.endsWith('/messages')) {
+        return Response.json({ messages: ids.map(id => ({ id })) })
+      }
+      const id = parsed.pathname.split('/').at(-1)
+      const auth = init.headers?.Authorization
+      if (auth === 'Bearer expired-token') {
+        firstBatch401Count += 1
+        if (firstBatch401Count === 5) allFirstBatchHit401.resolve()
+        if (id === 'msg-6') {
+          // Simulate a staggered worker whose 401 lands AFTER the first refresh already finished.
+          await releaseLateWorker.promise
+          return new Response('unauthorized', { status: 401 })
+        }
+        await allFirstBatchHit401.promise
+        return new Response('unauthorized', { status: 401 })
+      }
+      assert.equal(auth, 'Bearer fresh-token')
+      if (id === 'msg-1') releaseLateWorker.resolve()
+      return Response.json({
+        id,
+        payload: { headers: [{ name: 'Subject', value: `Refreshed ${id}` }] },
+      })
+    },
+  })
+
+  const rows = await session.search({ limit: ids.length })
+  assert.equal(refreshCalls, 1, 'all 6 concurrent/staggered 401 workers must coalesce into a single refresh() call')
+  assert.equal(rows.length, ids.length)
+  assert.deepEqual(rows.map(r => r.subject), ids.map(id => `Refreshed ${id}`))
+})

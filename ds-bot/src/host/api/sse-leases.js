@@ -107,7 +107,7 @@ export function createSseLeaseManager({ maxSseConnections = DEFAULT_MAX_SSE_CONN
       // never emit the lifecycle events below, so the lease ends here. The
       // same goes for a dead connection socket, a prematurely destroyed
       // request, or an already-aborted dispatch signal.
-      const socket = res.socket ?? res.connection ?? req?.socket ?? req?.connection ?? null
+      const socket = res.socket ?? req?.socket ?? null
       const reqDiedPrematurely = req != null
         && (req.destroyed === true || req.closed === true)
         && req.readableEnded !== true
@@ -194,7 +194,7 @@ export function createSseLeaseManager({ maxSseConnections = DEFAULT_MAX_SSE_CONN
 // responses on the same connection is inherent to the protocol.
 export function destroyResponseAndSocket(res, req) {
   try { res.destroy?.() } catch { /* already gone */ }
-  const socket = res.socket ?? res.connection ?? req?.socket ?? req?.connection ?? null
+  const socket = res.socket ?? req?.socket ?? null
   if (socket && socket !== res) {
     try { socket.destroy?.() } catch { /* already gone */ }
   }
@@ -215,8 +215,8 @@ export function createSseEnder({ res, req, lease, isCurrent, graceMs = SSE_DESTR
   let watchingAttach = false
   let ended = false
   let checkingAttach = false
-  const pipelinedUnattached = () => (res.socket ?? res.connection ?? null) === null
-    && (req?.socket ?? req?.connection ?? null) !== null
+  const pipelinedUnattached = () => (res.socket ?? null) === null
+    && (req?.socket ?? null) !== null
   const isPreFlush = () => checkingAttach || pipelinedUnattached()
   const onSocketAttach = () => {
     watchingAttach = false
@@ -233,7 +233,7 @@ export function createSseEnder({ res, req, lease, isCurrent, graceMs = SSE_DESTR
       checkingAttach = true
       let allowed = true
       try {
-        allowed = isCurrent()
+        allowed = isCurrent({ force: true })
       } finally {
         checkingAttach = false
       }
@@ -281,8 +281,8 @@ export function createSseEnder({ res, req, lease, isCurrent, graceMs = SSE_DESTR
   const watchAttach = () => {
     if (watchingAttach || fallback !== null) return
     if (res.writableFinished === true || res.destroyed === true || res.closed === true) return
-    if ((res.socket ?? res.connection ?? null) !== null) {
-      if (typeof isCurrent === 'function' && !isCurrent()) {
+    if ((res.socket ?? null) !== null) {
+      if (typeof isCurrent === 'function' && !isCurrent({ force: true })) {
         cancel()
         destroyResponseAndSocket(res, req)
         lease?.release()

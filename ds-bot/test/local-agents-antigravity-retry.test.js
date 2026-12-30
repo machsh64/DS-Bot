@@ -8,7 +8,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { test } from 'node:test'
+import { after, test } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { LocalAgentAdapter } from '../src/host/local-agents/adapter.js'
 import { AcpEngine } from '../src/host/local-agents/acp.js'
@@ -20,9 +20,21 @@ const FAKE_ACP = FIXTURE('fake-acp.mjs')
 
 const user = (id, text) => ({ id, role: 'user', content: [{ type: 'text', text }], source: { kind: 'user' } })
 
+const trackedCwdDirs = new Set()
+const rmTempDir = (dir) => {
+  try {
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
+    trackedCwdDirs.delete(dir)
+  } catch {}
+}
+after(() => {
+  for (const dir of trackedCwdDirs) rmTempDir(dir)
+})
+
 // An adapter wired to the fake ACP CLI, minimal edition of the one in
 // local-agents.test.js: every engine route spawns `node fake-acp.mjs`.
 function makeAdapter({ idleCloseMs, idleSessionCloseMs, activeToolCloseMs, turnIdleGraceMs, acpArgs = [], cwdFor, setTimeout, clearTimeout } = {}) {
+  const ownedCwds = []
   const adapter = new LocalAgentAdapter({
     rt: { warn: () => {} },
     idleCloseMs,
@@ -40,10 +52,28 @@ function makeAdapter({ idleCloseMs, idleSessionCloseMs, activeToolCloseMs, turnI
     record: () => undefined,
     saveRecord: () => {},
     presetFor: () => 'workspace-write',
-    cwdFor: cwdFor ?? (async () => mkdtempSync(join(tmpdir(), 'dsb-cwd-'))),
-    probeCwd: () => mkdtempSync(join(tmpdir(), 'dsb-probe-')),
+    cwdFor: cwdFor ?? (async () => {
+      const dir = mkdtempSync(join(tmpdir(), 'dsb-cwd-'))
+      trackedCwdDirs.add(dir)
+      ownedCwds.push(dir)
+      return dir
+    }),
+    probeCwd: () => {
+      const dir = mkdtempSync(join(tmpdir(), 'dsb-probe-'))
+      trackedCwdDirs.add(dir)
+      ownedCwds.push(dir)
+      return dir
+    },
     toolsFor: () => [],
   })
+  const origDispose = adapter.dispose.bind(adapter)
+  adapter.dispose = async (...disposeArgs) => {
+    try {
+      return await origDispose(...disposeArgs)
+    } finally {
+      for (const dir of ownedCwds.splice(0)) rmTempDir(dir)
+    }
+  }
   return adapter
 }
 

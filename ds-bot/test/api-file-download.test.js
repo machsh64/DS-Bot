@@ -15,7 +15,29 @@ import { contentDispositionAttachment, createApiRoutes, httpError, sendError } f
 
 function apiHarness(t, { downloads, descriptors, mobileEndpointImpl } = {}) {
   const home = mkdtempSync(join(tmpdir(), 'dsb-api-files-'))
-  t.after(() => rmSync(home, { recursive: true, force: true }))
+  let auth
+  let routes
+  let server
+  // Node's t.after hooks run FIFO: close the server and await async routes/auth
+  // disposal (active uploads, auditQueue, usageQueue) before removing `home` so
+  // background writes never race rmSync (ENOTEMPTY on Linux CI).
+  t.after(async () => {
+    try {
+      if (server?.listening) {
+        await new Promise((resolve) => {
+          server.closeAllConnections?.()
+          server.close(() => resolve())
+        })
+      }
+      try {
+        await routes?.dispose()
+      } finally {
+        await auth?.dispose()
+      }
+    } finally {
+      rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
+    }
+  })
   const bots = { b1: { id: 'b1', name: 'Chief', private: false } }
   const rooms = { r1: { id: 'r1', name: 'Core', members: ['b1'], mode: 'everyone' } }
   const rt = {
@@ -34,14 +56,14 @@ function apiHarness(t, { downloads, descriptors, mobileEndpointImpl } = {}) {
       return entry
     }),
   }
-  const auth = createApiAuth(rt)
+  auth = createApiAuth(rt)
   const runs = { getFileDescriptor: ref => descriptors?.[ref] }
-  const routes = createApiRoutes(rt, { auth, runs, sseClients: new Set() })
+  routes = createApiRoutes(rt, { auth, runs, sseClients: new Set() })
   const audit = {}
 
   // Mirrors src/host/api/index.js onRequest: authenticate, dispatch, and turn a
   // thrown error into a sendError response before headers are sent.
-  const server = createServer((req, res) => {
+  server = createServer((req, res) => {
     void (async () => {
       try {
         const url = new URL(req.url || '/', `http://${req.headers.host || '127.0.0.1'}`)
@@ -57,14 +79,6 @@ function apiHarness(t, { downloads, descriptors, mobileEndpointImpl } = {}) {
         else if (!res.writableEnded) res.end()
       }
     })()
-  })
-  t.after(async () => {
-    await routes.dispose()
-    await auth.dispose()
-    await new Promise((resolve) => {
-      server.closeAllConnections?.()
-      server.close(() => resolve())
-    })
   })
 
   return {

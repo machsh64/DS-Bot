@@ -15,6 +15,25 @@ test('a model without a window counts as the default, and odd settings fall back
   assert.equal(linesFor({ window: 0 }).window, DEFAULT_WINDOW)
   // A reply that would take the whole window still leaves half of it.
   assert.equal(linesFor({ window: 100_000, reserve: 200_000 }).usable, 50_000)
+  assert.equal(linesFor({ window: 100_000, reserve: 99_500 }).usable, 50_000)
+  // Small windows (< 1024) with zero output reserve keep their full declared size.
+  assert.equal(linesFor({ window: 512, reserve: 0 }).usable, 512)
+  // A large reserve (> window / 2) that still leaves usable input room is subtracted
+  // in full so check/hard stay below the real input cliff (#3491).
+  assert.deepEqual(
+    linesFor({ window: 200_000, reserve: 128_000, checkRatio: 0.86 }),
+    { window: 200_000, usable: 72_000, hard: 68_400, check: 61_920 },
+  )
+  assert.deepEqual(
+    linesFor({ window: 500_000, reserve: 384_000, checkRatio: 0.86 }),
+    { window: 500_000, usable: 116_000, hard: 110_200, check: 99_760 },
+  )
+  // An explicit inputCeiling tightens usable/hard/check monotonically without inflating them.
+  assert.deepEqual(
+    linesFor({ window: 128_000, reserve: 0, checkRatio: 0.86, inputCeiling: 103_500 }),
+    { window: 128_000, usable: 103_500, hard: 98_325, check: 89_010 },
+  )
+  assert.equal(linesFor({ window: 128_000, reserve: 0, checkRatio: 0.8, inputCeiling: 200_000 }).usable, 128_000)
   for (const checkRatio of [0, 1, 1.5, -1, 'x', undefined]) {
     assert.equal(linesFor({ window: 100_000, reserve: 0, checkRatio }).check, 80_000, String(checkRatio))
   }

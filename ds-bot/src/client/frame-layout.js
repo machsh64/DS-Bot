@@ -5,7 +5,7 @@
 // the chat. These rules are pure so tests can drive them; the DOM side lives in
 // frame-watch.js.
 import { STORAGE } from './storage.js'
-import { PANEL_MINIMUMS, panelMinWidthOf } from './side-apps.js'
+import { PANEL_MINIMUMS, panelMinWidthOf } from './side-apps-core.js'
 
 export const MIN_CHAT = 420
 export const RAIL_WIDTH = 88

@@ -1,6 +1,6 @@
 import { createElement as h, useEffect, useId, useMemo, useRef, useState } from 'react'
 import { useTurnFacts } from './btw.js'
-import { agentEditRows, answerFailure, lineDiff, proposalCards, proposalPlacement, withoutEntry } from './learning-card-model.js'
+import { agentEditRows, lineDiff, proposalCards, proposalPlacement } from '../shared/learning-card-model.js'
 import { currentPart } from './text.js'
 import { t } from './i18n.js'
 import { CheckIcon, MemoryIcon, PencilIcon } from './icons.js'
@@ -9,7 +9,7 @@ import { useEscape } from './overlay-hooks.js'
 import { DeepView } from './ui/deep-view.js'
 import { DeepViewActions, DeepViewDiff, useCardAction } from './ui/deep-view-blocks.js'
 import { IslandPanel, IslandPod } from './ui/island.js'
-import { clearFailedAnswer, failedAnswerError, failedAnswers, recordFailedAnswer, usePendingLearning } from './learning-state.js'
+import { clearFailedAnswer, failedAnswerError, failedAnswers, recordFailedAnswer, useFailedAnswersVersion, usePendingLearning } from './learning-state.js'
 export { usePendingLearning }
 
 // Learning proposals rendered as a native pod + panel inside DynamicIsland.
@@ -83,8 +83,9 @@ export function ProposalCard({ proposal, initialError = '', onFailure, onResolve
     },
   )
   const update = proposal.action === 'update'
+  const retire = proposal.action === 'retire'
   const agents = proposal.kind === 'agents'
-  const rows = useMemo(() => lineDiff(update ? proposal.previous?.content : '', proposal.content), [update, proposal.previous?.content, proposal.content])
+  const rows = useMemo(() => lineDiff(update || retire ? proposal.previous?.content : '', retire ? '' : proposal.content), [update, retire, proposal.previous?.content, proposal.content])
   const diffFiles = agents
     ? [{
         key: 'agents',
@@ -98,12 +99,12 @@ export function ProposalCard({ proposal, initialError = '', onFailure, onResolve
         key: 'skill',
         name: 'SKILL.md',
         path: `skills/${proposal.name}`,
-        state: update ? 'Updated' : 'Added',
+        state: retire ? 'Removed' : update ? 'Updated' : 'Added',
         blocks: [rows],
         why: proposal.why || null,
       }]
   const change = h(DeepViewDiff, { files: diffFiles })
-  const kind = t(agents ? 'AGENTS.md update' : update ? 'Skill update' : 'New skill')
+  const kind = t(agents ? 'AGENTS.md update' : retire ? 'Retire skill' : update ? 'Skill update' : 'New skill')
   if (outcome) {
     const what = agents ? proposal.folder : proposal.name
     return h(DeepView, {
@@ -121,6 +122,7 @@ export function ProposalCard({ proposal, initialError = '', onFailure, onResolve
       showBody: open,
     }, change)
   }
+  const blocked = proposal.approvalBlocked === true
   const oldDetail = update && typeof proposal.previous?.description === 'string' && proposal.previous.description !== proposal.description ? proposal.previous.description : undefined
   return h(DeepView, {
     wide: true,
@@ -133,37 +135,39 @@ export function ProposalCard({ proposal, initialError = '', onFailure, onResolve
     detail: agents ? null : kind,
     headMeta: agents ? null : [
       oldDetail ? h('p', { key: 'old', className: 'bt-learning-description bt-learning-old' }, h('del', null, oldDetail)) : null,
-      proposal.description ? h('p', { key: 'desc', className: 'bt-learning-description' }, proposal.description) : null,
+      proposal.description ? h('p', { key: 'desc', className: retire ? 'bt-learning-description bt-learning-old' : 'bt-learning-description' }, retire ? h('del', null, proposal.description) : proposal.description) : null,
+      blocked ? h('p', { key: 'blocked', className: 'bt-learning-description' }, t('This Bot cannot edit this skill. Decline the update or retry after access is restored.')) : null,
     ],
-    badge: h('span', { className: 'bt-q-badge bt-learning-status' }, h('span', { className: 'bt-learning-dot', 'aria-hidden': true }), t('Awaiting approval')),
+    badge: h('span', { className: 'bt-q-badge bt-learning-status' }, h('span', { className: 'bt-learning-dot', 'aria-hidden': true }), blocked ? t('Read-only') : t('Awaiting approval')),
     footer: h(DeepViewActions, {
       actions: [
         { key: 'decline', label: t('Decline'), variant: 'secondary', className: 'bt-learning-decline', disabled: busy, onClick: () => void runAnswer(false) },
-        { key: 'approve', label: t('Approve'), icon: h(CheckIcon), variant: 'primary', className: 'bt-learning-approve', disabled: busy, onClick: () => void runAnswer(true) },
+        { key: 'approve', label: t('Approve'), icon: h(CheckIcon), variant: 'primary', className: 'bt-learning-approve', disabled: busy || blocked, onClick: () => void runAnswer(true) },
       ],
     }),
   }, change)
 }
 
-function LearningProposals({ turn, dock, sessionId, useRoster, actions }) {
+function LearningProposals({ turn, dock, sessionId, useRoster, actions, rowKey, facts: propFacts }) {
   const roster = useRoster(value => value)
-  const facts = useTurnFacts(sessionId, actions)
-  const [failed, setFailed] = useState({})
+  const storeFacts = useTurnFacts(sessionId, actions, propFacts === undefined)
+  const facts = propFacts ?? storeFacts
+  useFailedAnswersVersion()
   const bot = roster.byId?.[sessionId]
-  // A proposal answered in another window or turn takes its failure with it, so this map
-  // holds only the answers still waiting for another try (#1339).
+  // A proposal answered in another window or turn takes its failure with it, so the shared
+  // failedAnswers store holds only the answers still waiting for another try (#1339).
   const settledIds = (bot === undefined ? [] : roster.learningSettled?.[bot.id] ?? []).map(entry => entry.id)
   useEffect(() => {
     if (settledIds.length === 0) return
-    for (const id of settledIds) failedAnswers.delete(id)
-    setFailed(current => settledIds.reduce((next, id) => withoutEntry(next, id), current))
+    for (const id of settledIds) clearFailedAnswer(id)
   }, [settledIds.join('|')])
   if (!bot || currentPart(bot) !== sessionId) return null
   const proposals = roster.learning?.[bot.id] ?? []
   // Answered cards stay in place, read-only; a waiting copy of the same card wins.
   const settled = roster.learningSettled?.[bot.id] ?? []
-  const remembered = Object.fromEntries([...failedAnswers.values(), ...Object.values(failed)]
-    .filter(entry => entry.proposal.botId === bot.id)
+  const settledIdSet = settledIds.length > 0 ? new Set(settledIds) : null
+  const remembered = Object.fromEntries(Array.from(failedAnswers.values())
+    .filter(entry => entry.proposal.botId === bot.id && !settledIdSet?.has(entry.proposal.id))
     .map(entry => [entry.proposal.id, entry]))
   const visible = proposalCards({ proposals, settled, failures: remembered })
   const cards = visible.filter(proposal => {
@@ -174,20 +178,16 @@ function LearningProposals({ turn, dock, sessionId, useRoster, actions }) {
   // An answer the host no longer knows (`bot/stale`) drops the card: the proposal is gone,
   // so a retry cannot work and leaving it up only pins a dead card. Every other failure —
   // network, a host error, a skill of that name already existing — keeps it for another go.
-  const onFailure = (proposal, failure) => {
-    recordFailedAnswer(proposal, failure)
-    setFailed(current => answerFailure(current, proposal, failure))
-  }
-  const onResolved = id => setFailed(current => {
-    clearFailedAnswer(id)
-    return withoutEntry(current, id)
-  })
-  return h('div', { className: 'bt-learning-stack' }, cards.map(proposal => h('div', { className: 'bt-q-inline', key: proposal.id },
+  return h('div', {
+    className: 'bt-learning-stack',
+    'data-bt-row-key': !dock && rowKey ? rowKey : undefined,
+    'data-bt-row-session': !dock && rowKey && sessionId ? sessionId : undefined,
+  }, cards.map(proposal => h('div', { className: 'bt-q-inline', key: proposal.id },
     h(ProposalCard, {
       proposal,
-      initialError: failed[proposal.id]?.error ?? failedAnswerError(proposal.id),
-      onFailure,
-      onResolved,
+      initialError: failedAnswerError(proposal.id),
+      onFailure: recordFailedAnswer,
+      onResolved: clearFailedAnswer,
       actions,
     }))))
 }

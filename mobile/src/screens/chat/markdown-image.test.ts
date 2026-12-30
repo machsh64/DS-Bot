@@ -3,7 +3,17 @@ import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
 import { runInNewContext } from 'node:vm'
 import ts from 'typescript'
-import { clearAllImageCaches, markdownImageCache, photoFromCachedImage, type CachedImage } from '../../team/image-cache.ts'
+import {
+  clearAllImageCaches,
+  fetchMarkdownImage as realFetchMarkdownImage,
+  getImageCacheGeneration,
+  isImageCacheInvalidatedError,
+  markdownImageCache,
+  photoFromCachedImage,
+  retainImageEntry as realRetainImageEntry,
+  subscribeImageCacheGeneration,
+  type CachedImage,
+} from '../../team/image-cache.ts'
 import { MAX_PHOTO_BYTES, photoFromDataUri, photoUri } from '../../team/photo-bytes.ts'
 
 const source = (file: string) => readFileSync(new URL(file, import.meta.url), 'utf8')
@@ -123,7 +133,10 @@ function mountMarkdownImage(options?: {
     styles: { imgFallback: {}, imgFrame: {}, imgViewer: {}, imgBackdrop: {}, imgClose: {}, actions: {}, row: {}, action: {}, label: {}, status: {} },
     t: (key: string) => key,
     markdownImageCache,
-    retainImageEntry: () => () => {},
+    getImageCacheGeneration,
+    subscribeImageCacheGeneration,
+    isImageCacheInvalidatedError,
+    retainImageEntry: realRetainImageEntry,
     fetchMarkdownImage: options?.fetchMarkdownImage ?? (async () => { throw new Error('no computer call in this test') }),
     photoFromCachedImage,
     canSaveToGallery: () => true,
@@ -152,6 +165,12 @@ function mountMarkdownImage(options?: {
     },
     // The tap on the image in the text, which opens the viewer.
     open: (tree: unknown) => elementsOf(tree).find(node => node.props.accessibilityRole === 'imagebutton')!.props.onPress(),
+    unmount: () => {
+      for (const store of stores.values()) {
+        for (const effect of store.effects) effect?.cleanup?.()
+      }
+      stores.clear()
+    },
   }
 }
 
@@ -311,4 +330,290 @@ test('an image behind a link is shown as the link, and says the phone cannot kee
   assert.deepEqual(imagesOf(tree).map(node => node.props.source.uri), [href, href])
   assert.deepEqual(chat.saved, [])
   assert.deepEqual(chat.shared, [])
+})
+
+test('MarkdownImage recovers cleanly when clearAllImageCaches() races in-flight preview and lightbox fetches', async () => {
+  clearAllImageCaches()
+  let previewCalls = 0
+  let fullCalls = 0
+  let releaseStalePreview!: () => void
+  let releaseStaleFull!: () => void
+  const previewBytes = Buffer.from('PREVIEW_IMG').toString('base64')
+  const fullBytes = Buffer.from('FULL_IMG').toString('base64')
+
+  const chat = mountMarkdownImage({
+    fetchMarkdownImage: (_call, _callBinary, params, cacheKey) =>
+      realFetchMarkdownImage(
+        async (_ep, payload) => {
+          const req = payload as { preview?: boolean }
+          if (req.preview === true) {
+            previewCalls += 1
+            if (previewCalls === 1) await new Promise<void>(resolve => { releaseStalePreview = resolve })
+            return { mime: 'image/png', preview: true, rev: `rev-p-${previewCalls}`, bytes: previewBytes }
+          }
+          fullCalls += 1
+          if (fullCalls === 1) await new Promise<void>(resolve => { releaseStaleFull = resolve })
+          return { mime: 'image/png', preview: false, rev: `rev-f-${fullCalls}`, bytes: fullBytes }
+        },
+        undefined,
+        { sessionId: 's-race', path: params.path, preview: params.preview },
+        cacheKey,
+      ),
+  })
+
+  const href = 'charts/recover.png'
+  // 1. Start preview fetch; clearAllImageCaches() fires while request #1 is in flight.
+  chat.render(href, { sessionId: 's-race' })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(previewCalls, 1)
+
+  clearAllImageCaches()
+  releaseStalePreview()
+  await new Promise(resolve => setImmediate(resolve))
+  await new Promise(resolve => setImmediate(resolve))
+
+  // Re-render picks up updated cacheGen -> retries cleanly instead of sticking on fallback.
+  chat.render(href, { sessionId: 's-race' })
+  await new Promise(resolve => setImmediate(resolve))
+  await new Promise(resolve => setImmediate(resolve))
+  const recovered = chat.render(href, { sessionId: 's-race' })
+  assert.equal(previewCalls, 2, 'MarkdownImage must retry preview fetch after cacheGen advances')
+  assert.ok(imagesOf(recovered).length >= 1, 'MarkdownImage must render recovered image instead of permanent fallback')
+  assert.ok(imagesOf(recovered).every(img => img.props.source.uri === `data:image/png;base64,${previewBytes}`))
+
+  // 2. Open lightbox -> full-res fetch #1 starts -> clearAllImageCaches() fires mid-flight -> retries cleanly!
+  chat.open(recovered)
+  chat.render(href, { sessionId: 's-race' })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(fullCalls, 1)
+
+  clearAllImageCaches()
+  releaseStaleFull()
+  await new Promise(resolve => setImmediate(resolve))
+  await new Promise(resolve => setImmediate(resolve))
+
+  // Re-render processes bumped cacheGen for both preview and open lightbox full-res effect.
+  chat.render(href, { sessionId: 's-race' })
+  await new Promise(resolve => setImmediate(resolve))
+  await new Promise(resolve => setImmediate(resolve))
+  const lightboxRecovered = chat.render(href, { sessionId: 's-race' })
+  assert.ok(fullCalls >= 2, 'lightbox must re-fetch full-resolution image after cacheGen advances')
+  assert.equal(button(lightboxRecovered, 'Save to gallery')!.props.disabled, false, 'recovered full-res image must re-enable Save to gallery')
+  chat.unmount()
+  clearAllImageCaches()
+})
+
+test('MarkdownImage synchronously retains Web Blob URLs in .then() before handoff drains and releases on unmount', async () => {
+  clearAllImageCaches()
+  const prevDoc = (globalThis as Record<string, unknown>).document
+  const origCreate = URL.createObjectURL
+  const origRevoke = URL.revokeObjectURL
+  let seq = 0
+  const revoked: string[] = []
+  ;(globalThis as Record<string, unknown>).document = {}
+  URL.createObjectURL = () => `blob:md-sync-${++seq}`
+  URL.revokeObjectURL = (url: string) => { revoked.push(url) }
+
+  const origSet = markdownImageCache.set.bind(markdownImageCache)
+  let flooding = false
+  let evictedPreview = false
+  let evictedFull = false
+  ;(markdownImageCache as { set: typeof markdownImageCache.set }).set = (k, v) => {
+    origSet(k, v)
+    if (!flooding && (k === 's-web::charts/live.png' || k === 's-web::charts/live.png:full')) {
+      flooding = true
+      for (let i = 1; i <= 64; i += 1) {
+        origSet(`s-web::flood-${k}-${i}.png`, {
+          uri: `blob:md-flood-${k}-${i}`,
+          mime: 'image/png',
+          bytes: 16,
+          objectUrl: true,
+          isPreview: false,
+          at: Date.now(),
+        })
+      }
+      if (k.endsWith(':full')) evictedFull = v.evicted === true
+      else evictedPreview = v.evicted === true
+      flooding = false
+    }
+  }
+
+  try {
+    const chat = mountMarkdownImage({
+      platform: 'web',
+      fetchMarkdownImage: (_call, _callBinary, params, cacheKey) =>
+        realFetchMarkdownImage(
+          async (_ep, payload) => {
+            const req = payload as { preview?: boolean }
+            return {
+              mime: 'image/png',
+              preview: req.preview === true,
+              rev: req.preview === true ? 'rev-web:p' : 'rev-web',
+              bytes: Buffer.from(req.preview === true ? 'WEB_PREVIEW' : 'WEB_FULL').toString('base64'),
+            }
+          },
+          undefined,
+          { sessionId: 's-web', path: params.path, preview: params.preview },
+          cacheKey,
+        ),
+    })
+
+    const href = 'charts/live.png'
+    // 1. Mount & let fetchMarkdownImage resolve + LRU evict + handoff microtasks completely drain
+    //    BEFORE React re-renders or commits any subsequent effects!
+    chat.render(href, { sessionId: 's-web' })
+    await new Promise(resolve => setTimeout(resolve, 15))
+    assert.equal(evictedPreview, true, 'preview entry must be LRU-evicted immediately after cache.set')
+    assert.equal(revoked.includes('blob:md-sync-1'), false, 'synchronous .then() retain must keep evicted preview Blob URL alive after handoff drains')
+
+    const renderedPreview = chat.render(href, { sessionId: 's-web' })
+    assert.ok(imagesOf(renderedPreview).some(img => img.props.source.uri === 'blob:md-sync-1'), 'rendered preview must bind live Blob URL')
+
+    // 2. Open lightbox -> full-res fetch resolves + LRU evicts + handoff drains BEFORE re-render.
+    chat.open(renderedPreview)
+    chat.render(href, { sessionId: 's-web' })
+    await new Promise(resolve => setTimeout(resolve, 15))
+    assert.equal(evictedFull, true, 'full-res entry must be LRU-evicted immediately after cache.set')
+    assert.equal(revoked.includes('blob:md-sync-2'), false, 'synchronous .then() retain must keep evicted full-res Blob URL alive after handoff drains')
+
+    const renderedFull = chat.render(href, { sessionId: 's-web' })
+    assert.ok(imagesOf(renderedFull).some(img => img.props.source.uri === 'blob:md-sync-2'), 'lightbox must bind live full-res Blob URL')
+
+    // 3. Unmounting releases BOTH synchronous holds and revokes the already-evicted Blob URLs cleanly (refCount -> 0).
+    chat.unmount()
+    assert.equal(revoked.includes('blob:md-sync-1'), true, 'unmount must release preview hold and revoke evicted Blob URL')
+    assert.equal(revoked.includes('blob:md-sync-2'), true, 'unmount must release full-res hold and revoke evicted Blob URL')
+  } finally {
+    ;(markdownImageCache as { set: typeof markdownImageCache.set }).set = origSet
+    URL.createObjectURL = origCreate
+    URL.revokeObjectURL = origRevoke
+    if (prevDoc === undefined) delete (globalThis as Record<string, unknown>).document
+    else (globalThis as Record<string, unknown>).document = prevDoc
+    clearAllImageCaches()
+  }
+})
+
+test('MarkdownImage clears failed state after replacement fetch succeeds and never binds unretained Web Blob URL on initial state', async () => {
+  clearAllImageCaches()
+  const prevDoc = (globalThis as Record<string, unknown>).document
+  const origRevoke = URL.revokeObjectURL
+  const revoked: string[] = []
+  ;(globalThis as Record<string, unknown>).document = {}
+  URL.revokeObjectURL = (url: string) => { revoked.push(url) }
+
+  try {
+    // 1. Pre-populate markdownImageCache with a Web Blob URL entry (refCount === 0).
+    //    First synchronous render before effects retain must NOT bind an unretained Blob URL;
+    //    after effect retains it, cacheGen clear must release the old hold when key is absent.
+    const key = 's-init::charts/cached.png'
+    const blobEntry: CachedImage = {
+      uri: 'blob:initial-unretained',
+      mime: 'image/png',
+      rev: 'r1',
+      isPreview: false,
+      bytes: 16,
+      objectUrl: true,
+      at: Date.now(),
+    }
+    markdownImageCache.set(key, blobEntry)
+    let callCount = 0
+    const okEntry: CachedImage = {
+      uri: 'data:image/png;base64,T0s=',
+      mime: 'image/png',
+      rev: 'r2',
+      isPreview: false,
+      bytes: 2,
+      objectUrl: false,
+      at: Date.now(),
+    }
+    const chat = mountMarkdownImage({
+      platform: 'web',
+      fetchMarkdownImage: async () => {
+        callCount += 1
+        if (callCount === 1) throw Object.assign(new Error('not found'), { code: 'bot/not-found' })
+        return okEntry
+      },
+    })
+    // Initial render runs useState (null for Web objectUrl) then runs useEffect which retains blobEntry & sets loaded.
+    const firstRender = chat.render('charts/cached.png', { sessionId: 's-init' })
+    assert.equal(imagesOf(firstRender).length, 0, 'initial frame before useEffect must not bind unretained Web Blob URL')
+    assert.equal(blobEntry.refCount, 1, 'effect must retain cached Web Blob URL')
+
+    // Clearing caches bumps cacheGen: effect re-runs, releases old evicted blobEntry (revoking it!), and fetches -> fails first time.
+    clearAllImageCaches()
+    chat.render('charts/cached.png', { sessionId: 's-init' })
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(revoked.includes('blob:initial-unretained'), true, 'cacheGen advance must release stale held Web Blob URL when absent from fresh cache')
+    const failedTree = chat.render('charts/cached.png', { sessionId: 's-init' })
+    assert.equal(imagesOf(failedTree).length, 0, 'first fetch failure renders fallback')
+
+    // Next cacheGen triggers replacement fetch which succeeds -> must clear `failed` and render recovered image!
+    clearAllImageCaches()
+    chat.render('charts/cached.png', { sessionId: 's-init' })
+    await new Promise(resolve => setImmediate(resolve))
+    const recoveredTree = chat.render('charts/cached.png', { sessionId: 's-init' })
+    assert.ok(imagesOf(recoveredTree).some(img => img.props.source.uri === okEntry.uri), 'successful replacement fetch must clear failed state')
+    chat.unmount()
+  } finally {
+    URL.revokeObjectURL = origRevoke
+    if (prevDoc === undefined) delete (globalThis as Record<string, unknown>).document
+    else (globalThis as Record<string, unknown>).document = prevDoc
+    clearAllImageCaches()
+  }
+})
+
+test('MarkdownImage lightbox passes cached knownRev when reopened for conditional revalidation', async () => {
+  clearAllImageCaches()
+  const fullCalls: Array<{ preview: boolean; knownRev?: string }> = []
+  const previewEntry: CachedImage = {
+    uri: 'data:image/png;base64,UFJF',
+    mime: 'image/png',
+    rev: 'rev-1',
+    isPreview: true,
+    bytes: 3,
+    objectUrl: false,
+    at: Date.now(),
+  }
+  const fullEntry: CachedImage = {
+    uri: 'data:image/png;base64,RlVMTA==',
+    mime: 'image/png',
+    rev: 'rev-1',
+    isPreview: false,
+    bytes: 4,
+    objectUrl: false,
+    at: Date.now(),
+  }
+  const chat = mountMarkdownImage({
+    fetchMarkdownImage: async (_call, _callBinary, params: { preview: boolean; path: string; knownRev?: string }, key) => {
+      if (!params.preview) {
+        fullCalls.push({ preview: params.preview, knownRev: params.knownRev })
+        markdownImageCache.set(key, fullEntry)
+        return fullEntry
+      }
+      markdownImageCache.set(key, previewEntry)
+      return previewEntry
+    },
+  })
+  const first = chat.render('charts/reopen.png', { sessionId: 's-reopen' })
+  await new Promise(resolve => setImmediate(resolve))
+  const loadedTree = chat.render('charts/reopen.png', { sessionId: 's-reopen' })
+  chat.open(loadedTree)
+  const opened1 = chat.render('charts/reopen.png', { sessionId: 's-reopen' })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(fullCalls, [{ preview: false, knownRev: undefined }])
+
+  // Close and reopen the lightbox: second full fetch must send cached knownRev!
+  const doneBtn = button(opened1, 'Done')
+  assert.ok(doneBtn, 'lightbox must expose Done button')
+  doneBtn!.props.onPress()
+  const closedTree = chat.render('charts/reopen.png', { sessionId: 's-reopen' })
+  chat.open(closedTree)
+  chat.render('charts/reopen.png', { sessionId: 's-reopen' })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(fullCalls, [
+    { preview: false, knownRev: undefined },
+    { preview: false, knownRev: 'rev-1' },
+  ], 'reopening lightbox must send cached full image knownRev for conditional revalidation')
+  chat.unmount()
+  clearAllImageCaches()
 })

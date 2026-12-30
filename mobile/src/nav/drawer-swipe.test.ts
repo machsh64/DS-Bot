@@ -19,6 +19,14 @@ test('drawer swipe is a non-overlay ancestor and only opens for deliberate right
   assert.match(shell, /edgeEnabled=\{top === 'Chat'\}/)
 })
 
+// The drawer once held every touch until its closing spring had come to rest, seconds
+// after it was out of sight, so the first taps in the chat just picked went nowhere.
+test('the page takes touches again as soon as the drawer starts to close', () => {
+  const source = readFileSync(new URL('./Drawer.tsx', import.meta.url), 'utf8')
+  assert.match(source, /const opening = to === 0\s+isOpenRef\.current = opening\s+setHoldsTouch\(opening\)/)
+  assert.match(source, /pointerEvents=\{holdsTouch \? 'auto' : 'none'\}/)
+})
+
 test('message scrollers keep native scroll priority without activating on touch-down', () => {
   for (const file of ['markdown.tsx', 'view.tsx']) {
     const source = readFileSync(new URL(`../screens/chat/${file}`, import.meta.url), 'utf8')

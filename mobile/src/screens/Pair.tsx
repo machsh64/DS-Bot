@@ -1,8 +1,9 @@
 import { PairCamera } from './PairCamera'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { ActivityIndicator, KeyboardAvoidingView, Linking, Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native'
+import * as Clipboard from 'expo-clipboard'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
-import { parsePhonePairingInput, parseWebPairingInput } from '../team/pair-input.ts'
+import { parsePhonePairingInput, parseWebPairingInput, resolvePairSignInCard } from '../team/pair-input.ts'
 import {
   beginCloudSignIn,
   CLOUD_AUTH_PROVIDERS,
@@ -19,7 +20,21 @@ import {
   type PendingCloudSignIn,
   type StoredCloudSession,
 } from '../team/cloud-auth.ts'
+import {
+  beginDshSignIn,
+  cancelDshSignIn,
+  DEFAULT_DSH_SERVER,
+  getLastDshAuthError,
+  isDshComputer,
+  loadDshSession,
+  loadPendingDshSignIn,
+  onDshAuthUiChange,
+  signOutDshAuth,
+  type PendingDshSignIn,
+  type StoredDshSession,
+} from '../team/dsh-auth.ts'
 import { openLink } from '../connection.ts'
+import { phoneName } from '../phone-name.ts'
 import { addComputer, type PhoneIdentity, type SavedComputer } from '../store.ts'
 import { errorText } from '../team/link.ts'
 import { t } from '../ui/i18n.ts'
@@ -40,6 +55,13 @@ export function Pair({ identity, offer, onPaired, onCancel }: { identity: PhoneI
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [needsSignIn, setNeedsSignIn] = useState(false)
+  const [dshNeedsSignIn, setDshNeedsSignIn] = useState(false)
+  const [dshServer, setDshServer] = useState<string>(DEFAULT_DSH_SERVER)
+  const [dshSession, setDshSession] = useState<StoredDshSession | null>(null)
+  const [dshPending, setDshPending] = useState<PendingDshSignIn | null>(null)
+  const [dshCopied, setDshCopied] = useState(false)
+  const dshCopiedTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  useEffect(() => () => { if (dshCopiedTimer.current !== null) clearTimeout(dshCopiedTimer.current) }, [])
   const [authIssuer, setAuthIssuer] = useState<string>(DEFAULT_CLOUD_AUTH_ISSUER)
   const [providers, setProviders] = useState<{ id: CloudAuthProviderId; label: string }[]>(
     () => CLOUD_AUTH_PROVIDERS.map(id => ({ id, label: PROVIDER_LABELS[id] })),
@@ -50,36 +72,59 @@ export function Pair({ identity, offer, onPaired, onCancel }: { identity: PhoneI
   const busyRef = useRef(false)
   const startingRef = useRef(false)
   const needsSignInRef = useRef(false)
+  const dshNeedsSignInRef = useRef(false)
+  const dshServerRef = useRef(dshServer)
   const reloadSeqRef = useRef(0)
   const linkRef = useRef(link)
   const lastOfferRef = useRef<string | null>(null)
   const isWeb = Platform.OS === 'web'
   needsSignInRef.current = needsSignIn
+  dshNeedsSignInRef.current = dshNeedsSignIn
+  dshServerRef.current = dshServer
   linkRef.current = link
 
   const pair = useCallback(async (uri: string) => {
     if (busyRef.current) return
     busyRef.current = true; setBusy(true); setError(null)
     let parsedServer: string | undefined
+    let parsedIsDsh = false
     try {
       const parsedOffer = Platform.OS === 'web' ? parseWebPairingInput(uri) : parsePhonePairingInput(uri)
       parsedServer = parsedOffer.server
+      parsedIsDsh = isDshComputer(parsedOffer)
       lastOfferRef.current = uri
+      if (parsedIsDsh) setDshServer(parsedOffer.server)
       const client = await openLink(parsedOffer, identity, parsedOffer.code)
       await client.close()
       needsSignInRef.current = false
+      dshNeedsSignInRef.current = false
       setNeedsSignIn(false)
+      setDshNeedsSignIn(false)
       onPaired(await addComputer(parsedOffer))
     } catch (failure) {
       if (isAccountAuthError(failure)) {
         lastOfferRef.current = uri
         if (linkRef.current.trim() === '') setLink(uri)
-        needsSignInRef.current = true
-        setNeedsSignIn(true)
-        if (parsedServer) {
-          void fetchRelayAuthInfo(parsedServer).then(info => {
-            if (info.authIssuer) setAuthIssuer(info.authIssuer)
-          })
+        const failureDshServer = typeof (failure as { dshServer?: unknown })?.dshServer === 'string'
+          ? (failure as { dshServer: string }).dshServer
+          : (parsedIsDsh ? parsedServer : undefined)
+        if (failureDshServer) {
+          setDshServer(failureDshServer)
+          dshServerRef.current = failureDshServer
+          dshNeedsSignInRef.current = true
+          setDshNeedsSignIn(true)
+          needsSignInRef.current = false
+          setNeedsSignIn(false)
+        } else {
+          dshNeedsSignInRef.current = false
+          setDshNeedsSignIn(false)
+          needsSignInRef.current = true
+          setNeedsSignIn(true)
+          if (parsedServer) {
+            void fetchRelayAuthInfo(parsedServer).then(info => {
+              if (info.authIssuer) setAuthIssuer(info.authIssuer)
+            })
+          }
         }
       }
       setError(errorText(failure))
@@ -120,6 +165,58 @@ export function Pair({ identity, offer, onPaired, onCancel }: { identity: PhoneI
     const off = onCloudAuthUiChange(reload)
     return () => { active = false; off() }
   }, [isWeb, pair])
+
+  useEffect(() => {
+    let active = true
+    const reloadDsh = () => {
+      void loadDshSession(dshServerRef.current).then(nextSession => {
+        if (!active) return
+        const nextPending = loadPendingDshSignIn(dshServerRef.current)
+        setDshSession(nextSession)
+        setDshPending(nextSession ? null : nextPending)
+        const dshErr = getLastDshAuthError()
+        if (dshErr) {
+          setError(t(dshErr))
+        } else if (nextSession && dshNeedsSignInRef.current) {
+          dshNeedsSignInRef.current = false
+          setDshNeedsSignIn(false)
+          setError(null)
+          const pendingUri = linkRef.current.trim() || lastOfferRef.current || nextPending?.pendingOffer || ''
+          if (pendingUri !== '') void pair(pendingUri)
+        }
+      })
+    }
+    reloadDsh()
+    const off = onDshAuthUiChange(reloadDsh)
+    return () => { active = false; off() }
+  }, [dshServer, pair])
+
+  const startDshSignIn = useCallback(async () => {
+    if (startingRef.current) return
+    startingRef.current = true
+    setStartingSignIn(true)
+    setError(null)
+    try {
+      const resolvedOffer = link.trim() || lastOfferRef.current || offer || null
+      const pending = await beginDshSignIn({
+        serverUrl: dshServerRef.current,
+        identity,
+        deviceName: phoneName(Platform.OS, Platform.constants as Parameters<typeof phoneName>[1]),
+        platform: Platform.OS,
+        pendingOffer: resolvedOffer,
+      })
+      try {
+        await Linking.openURL(pending.scanUrl)
+      } catch {
+        setError(t('Could not open the browser automatically. Copy the sign-in link and open it in your browser.'))
+      }
+    } catch (failure) {
+      setError(errorText(failure))
+    } finally {
+      startingRef.current = false
+      setStartingSignIn(false)
+    }
+  }, [identity, link, offer])
 
   useEffect(() => {
     if (!needsSignIn && pendingSignIn === null) return
@@ -176,10 +273,21 @@ export function Pair({ identity, offer, onPaired, onCancel }: { identity: PhoneI
     if (offer === null || offer === undefined) return
     needsSignInRef.current = false
     setNeedsSignIn(false)
+    dshNeedsSignInRef.current = false
+    setDshNeedsSignIn(false)
     lastOfferRef.current = offer
     setLink(offer)
     void pair(offer)
   }, [offer, pair])
+
+  const signInCard = resolvePairSignInCard({
+    isWeb,
+    dshNeedsSignIn,
+    hasDshPending: dshPending !== null,
+    needsSignIn,
+    hasCloudSession: cloudSession !== null,
+    hasCloudPending: pendingSignIn !== null,
+  })
 
   return (
     <KeyboardAvoidingView behavior={Platform.OS === 'ios' ? 'padding' : 'height'} style={{ flex: 1, backgroundColor: p.main }}>
@@ -199,7 +307,66 @@ export function Pair({ identity, offer, onPaired, onCancel }: { identity: PhoneI
         </View>
         {busy ? <ActivityIndicator style={{ marginTop: 20 }} color={p.accent} /> : null}
         {error ? <Text style={[typeScale.settingsRow, { color: p.danger, marginTop: 12, textAlign: 'center' }]} accessibilityRole="alert">{error}</Text> : null}
-        {needsSignIn || cloudSession !== null || (!isWeb && pendingSignIn !== null) ? (
+        {signInCard === 'dsh' ? (
+          <View style={[styles.cloudCard, { backgroundColor: p.hover }]}>
+            <Text style={[typeScale.small, { color: p.ink2, fontWeight: '600' }]}>{t('DS Bot')}</Text>
+            {dshSession ? (
+              <View style={styles.cloudRow}>
+                <Text style={[typeScale.settingsRow, { color: p.ink, flex: 1 }]} numberOfLines={1}>
+                  {dshSession.account}
+                </Text>
+                <Pressable accessibilityRole="button" onPress={() => void signOutDshAuth(dshServer)} style={[styles.cloudBtn, { backgroundColor: p.main }]}>
+                  <Text style={[typeScale.small, { color: p.ink }]}>{t('Sign out')}</Text>
+                </Pressable>
+              </View>
+            ) : dshPending ? (
+              <>
+                <Text style={[typeScale.small, { color: p.ink2 }]}>{t('Complete sign-in in your browser')}</Text>
+                <View style={styles.cloudProviders}>
+                  <Pressable
+                    accessibilityRole="button"
+                    onPress={() => { void Linking.openURL(dshPending.scanUrl).catch(() => {}) }}
+                    style={[styles.cloudBtn, { backgroundColor: p.accent }]}
+                  >
+                    <Text style={[typeScale.small, { color: p.accentInk, fontWeight: '600' }]}>{t('Open browser')}</Text>
+                  </Pressable>
+                  <Pressable
+                    accessibilityRole="button"
+                    onPress={() => {
+                      void Clipboard.setStringAsync(dshPending.scanUrl).then(() => {
+                        setDshCopied(true)
+                        if (dshCopiedTimer.current !== null) clearTimeout(dshCopiedTimer.current)
+                        dshCopiedTimer.current = setTimeout(() => { dshCopiedTimer.current = null; setDshCopied(false) }, 2_000)
+                      }).catch(() => {})
+                    }}
+                    style={[styles.cloudBtn, { backgroundColor: p.main }]}
+                  >
+                    <Text style={[typeScale.small, { color: p.ink }]}>{dshCopied ? t('Copied to clipboard') : t('Copy link')}</Text>
+                  </Pressable>
+                  <Pressable
+                    accessibilityRole="button"
+                    onPress={() => cancelDshSignIn()}
+                    style={[styles.cloudBtn, { backgroundColor: p.main }]}
+                  >
+                    <Text style={[typeScale.small, { color: p.ink }]}>{t('Cancel')}</Text>
+                  </Pressable>
+                </View>
+              </>
+            ) : (
+              <View style={styles.cloudProviders}>
+                <Pressable
+                  accessibilityRole="button"
+                  disabled={startingSignIn}
+                  onPress={() => void startDshSignIn()}
+                  style={[styles.cloudBtn, { backgroundColor: p.accent, opacity: startingSignIn ? 0.5 : 1 }]}
+                >
+                  <Text style={[typeScale.small, { color: p.accentInk, fontWeight: '600' }]}>{t('Sign in with DS Bot')}</Text>
+                </Pressable>
+              </View>
+            )}
+          </View>
+        ) : null}
+        {signInCard === 'cloud' ? (
           <View style={[styles.cloudCard, { backgroundColor: p.hover }]}>
             <Text style={[typeScale.small, { color: p.ink2, fontWeight: '600' }]}>{t('DS Bot')}</Text>
             {cloudSession ? (

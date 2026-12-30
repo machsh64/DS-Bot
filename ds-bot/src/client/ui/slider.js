@@ -3,9 +3,9 @@
 // Supports both continuous numeric ranges (Appearance settings: font size, bubble width,
 // blur, opacity) and discrete snapped stops (Model thinking level `EffortBar`), sharing
 // one tactile track, pointer drag, keyboard navigation, and spring feedback.
-import { createElement as h, useEffect, useRef, useState } from 'react'
+import { createElement as h, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { ResetIcon } from '../icons.js'
-import { SPRING_SHAPE, SPRING_TAP, spring } from '../motion.js'
+import { SPRING_TAP, liveSprings, reducedMotion, spring } from '../motion.js'
 import { t } from '../i18n.js'
 
 function clamp(value, min, max) {
@@ -46,6 +46,48 @@ function useRestingValue(value, onCommit, delay) {
     timer.current = setTimeout(flush, delay)
   }
   return [shown, pick]
+}
+
+// Where the knob is drawn: at `ratio`, plus what is left of the last jump. A drag moves the
+// ratio 1:1 under the pointer; every other change (a press on the track, a key, a snap to a
+// stop) goes into the remainder, which springs to zero while the drag carries on.
+function useKnobGlide(track, ratio, dragging, inset) {
+  const own = useRef(null)
+  if (own.current === null) {
+    const state = { ratio, dragging, left: 0, span: 1, paint: null, springs: null }
+    state.paint = () => track.current?.style?.setProperty?.('--bt-effort-p', clamp(state.ratio + state.left / state.span, 0, 1))
+    state.springs = liveSprings(({ x }) => { state.left = x; state.paint() })
+    own.current = state
+  }
+  useLayoutEffect(() => {
+    const state = own.current
+    const follows = dragging && state.dragging
+    const jump = state.ratio - ratio
+    state.ratio = ratio
+    state.dragging = dragging
+    if (jump === 0) return
+    const span = (track.current?.offsetWidth ?? 0) - inset * 2
+    if (span <= 0 || reducedMotion()) {
+      state.left = 0
+      state.springs.seed({ x: 0 })
+    } else {
+      const by = (follows ? 0 : jump * span) + state.left * (span / state.span - 1)
+      state.span = span
+      if (by !== 0) {
+        state.left += by
+        state.springs.shift('x', by, SPRING_TAP)
+      }
+    }
+    state.paint()
+  }, [ratio, dragging])
+  useEffect(() => () => own.current.springs.stop(), [])
+  // A knob taken on its way loses its speed, or it would run on from under the pointer.
+  return () => {
+    const { left, springs } = own.current
+    if (left === 0) return
+    springs.seed({ x: left })
+    springs.shift('x', 0, SPRING_TAP)
+  }
 }
 
 // Unified continuous or discrete stepped Slider.
@@ -103,11 +145,12 @@ export function Slider({
     ? (count <= 1 ? 1 : safeIndex / (count - 1))
     : (max > min ? clamp((shownContinuous - min) / (max - min), 0, 1) : 0)
   const ratio = dragRatio ?? restRatio
+  const inset = isStepped ? 11 : 8
+  const arrest = useKnobGlide(track, ratio, dragRatio !== null, inset)
 
   const ratioAt = (clientX) => {
     const rect = track.current?.getBoundingClientRect()
     if (!rect || rect.width <= 0) return restRatio
-    const inset = isStepped ? 11 : 8
     const span = Math.max(1, rect.width - inset * 2)
     return clamp((clientX - rect.left - inset) / span, 0, 1)
   }
@@ -132,16 +175,23 @@ export function Slider({
     event.currentTarget.focus?.({ preventScroll: true })
     try { event.currentTarget.setPointerCapture?.(event.pointerId) } catch {}
     onDragChange?.(true)
-    const r = ratioAt(event.clientX)
-    const val = updateFromRatio(r, false)
-    drag.current = { id: event.pointerId, startX: event.clientX, moved: false, value: val }
+    // A press on the knob holds it where it was taken, so it does not hop under the pointer.
+    const rect = track.current?.getBoundingClientRect()
+    // Still gliding, it is not yet at its value.
+    const shown = Number.parseFloat(track.current?.style?.getPropertyValue?.('--bt-effort-p'))
+    const off = rect ? rect.left + inset + (Number.isFinite(shown) ? shown : restRatio) * (rect.width - inset * 2) - event.clientX : 0
+    const held = rect && Math.hypot(off, rect.top + rect.height / 2 - event.clientY) <= 9
+    const grab = held ? off : 0
+    if (held) arrest()
+    const val = updateFromRatio(ratioAt(event.clientX + grab), false)
+    drag.current = { id: event.pointerId, startX: event.clientX, grab, moved: false, value: val }
   }
 
   const onPointerMove = (event) => {
     const state = drag.current
     if (!state || state.id !== event.pointerId) return
     if (!state.moved && Math.abs(event.clientX - state.startX) > 2) state.moved = true
-    const r = ratioAt(event.clientX)
+    const r = ratioAt(event.clientX + state.grab)
     state.value = updateFromRatio(r, state.moved)
   }
 
@@ -255,9 +305,8 @@ export const SLIDER_CSS = `
 :where(.bt-slider-track-slim)::before{content:"";position:absolute;left:0;right:0;top:50%;height:4px;transform:translateY(-50%);border-radius:999px;background:var(--bt-active)}
 :where(.bt-slider-track-slim:focus-visible){outline:2px solid var(--bt-accent);outline-offset:2px}
 :where(.bt-slider-track-slim[aria-disabled=true]){opacity:.45;cursor:default}
-:where(.bt-slider-fill-slim){position:absolute;left:0;top:50%;height:4px;transform:translateY(-50%);width:calc(8px + (100% - 16px) * var(--bt-effort-p,0));border-radius:999px;background:var(--bt-accent);pointer-events:none;transition:${spring(SPRING_SHAPE, 'width')}}
-:where(.bt-slider-knob-slim){position:absolute;top:50%;left:calc(8px + (100% - 16px) * var(--bt-effort-p,0));width:16px;height:16px;transform:translate(-50%,-50%);border-radius:50%;corner-shape:round;background:var(--bt-knob);box-shadow:0 1px 4px rgba(0,0,0,.24),0 0 0 .5px var(--bt-line-2);pointer-events:none;transition:${spring(SPRING_SHAPE, 'left')},${spring(SPRING_TAP, 'scale')}}
-:where(.bt-slider-track-slim[data-dragging] .bt-slider-fill-slim,.bt-slider-track-slim[data-dragging] .bt-slider-knob-slim){transition:none}
+:where(.bt-slider-fill-slim){position:absolute;left:0;top:50%;height:4px;transform:translateY(-50%);width:calc(8px + (100% - 16px) * var(--bt-effort-p,0));border-radius:999px;background:var(--bt-accent);pointer-events:none}
+:where(.bt-slider-knob-slim){position:absolute;top:50%;left:calc(8px + (100% - 16px) * var(--bt-effort-p,0));width:16px;height:16px;transform:translate(-50%,-50%);border-radius:50%;corner-shape:round;background:var(--bt-knob);box-shadow:0 1px 4px rgba(0,0,0,.24),0 0 0 .5px var(--bt-line-2);pointer-events:none;transition:${spring(SPRING_TAP, 'scale')}}
 :where(.bt-slider-track-slim:hover .bt-slider-knob-slim,.bt-slider-track-slim[data-dragging] .bt-slider-knob-slim){scale:1.12}
-@media (prefers-reduced-motion:reduce){:where(.bt-slider-fill-slim,.bt-slider-knob-slim){transition:none}}
+@media (prefers-reduced-motion:reduce){:where(.bt-slider-knob-slim){transition:none}}
 `

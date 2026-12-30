@@ -1,7 +1,8 @@
-import { createElement as h, useEffect, useRef, useState } from 'react'
+import { createElement as h, useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { CheckIcon } from './icons.js'
 import { hostText, t } from './i18n.js'
 import { openPage, reserveWindow } from './open-window.js'
+import { autoCopyCode, codeCopies, copyCode, watchCopies } from './clipboard.js'
 
 const STATE_TEXT = {
   'signed-out': 'Sign in to use your SpaceXSI plan',
@@ -102,8 +103,8 @@ export function XaiPlanSettings({ actions, apply, provider }) {
         retry: () => actions.xaiPlan(),
       })[kind]()
       if (win) {
-        if (windowRef.current === win) windowRef.current = null
         if (!live.current || version !== generation.current) {
+          if (windowRef.current === win) windowRef.current = null
           win.close()
         } else {
           const target = next?.pending?.kind === 'device'
@@ -111,8 +112,17 @@ export function XaiPlanSettings({ actions, apply, provider }) {
             : next?.pending?.kind === 'browser'
               ? next.pending.url
               : ''
-          if (target) win.go(target)
-          else win.close()
+          if (next?.pending?.kind === 'device' && next.pending.userCode) {
+            await autoCopyCode(next.pending.userCode).catch(() => false)
+          }
+          if (windowRef.current === win) windowRef.current = null
+          if (!live.current || version !== generation.current) {
+            win.close()
+          } else if (target) {
+            win.go(target)
+          } else {
+            win.close()
+          }
         }
       }
       if (live.current && version === generation.current) {
@@ -169,7 +179,6 @@ export function XaiPlanSettings({ actions, apply, provider }) {
 }
 
 export function XaiPlanControls({ status, pending = null, error = '', notice = '', models = [], showEmptyModels = true, operate }) {
-  const [copiedCode, setCopiedCode] = useState('')
   const [pasting, setPasting] = useState(false)
   const [pasteInput, setPasteInput] = useState('')
   const state = status?.state
@@ -177,6 +186,8 @@ export function XaiPlanControls({ status, pending = null, error = '', notice = '
   const flow = status?.pending
   const working = pending !== null
   const isBrowserSigningIn = state === 'signing-in' && flow?.kind === 'browser'
+  const deviceCode = state === 'signing-in' && flow?.kind === 'device' ? (flow.userCode ?? '') : ''
+  const codeCopyCount = useSyncExternalStore(watchCopies, () => (deviceCode ? codeCopies.get(deviceCode) ?? 0 : 0))
 
   useEffect(() => {
     if (!isBrowserSigningIn) {
@@ -185,9 +196,20 @@ export function XaiPlanControls({ status, pending = null, error = '', notice = '
     }
   }, [isBrowserSigningIn])
 
+  useEffect(() => {
+    if (!deviceCode) return undefined
+    void autoCopyCode(deviceCode)
+    if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return undefined
+    const onFocus = () => {
+      if ((codeCopies.get(deviceCode) ?? 0) === 0) void autoCopyCode(deviceCode)
+    }
+    window.addEventListener('focus', onFocus)
+    return () => { window.removeEventListener('focus', onFocus) }
+  }, [deviceCode])
+
   const copyUserCode = (code) => {
     if (!code) return
-    void navigator?.clipboard?.writeText?.(code).then(() => setCopiedCode(code), () => {})
+    void copyCode(code)
   }
 
   const button = (label, kind, body, disabled = working, extraClass = '') => h('button', {
@@ -249,8 +271,8 @@ export function XaiPlanControls({ status, pending = null, error = '', notice = '
         h('div', { className: 'bt-connector-device' },
           h('code', { className: 'bt-connector-code' }, flow.userCode),
           h('button', { type: 'button', className: 'bt-soft bt-soft-sm', onClick: () => copyUserCode(flow.userCode) }, t('Copy')),
-          copiedCode === flow.userCode ? h('span', { className: 'bt-connector-copied', role: 'status' },
-            h('span', { className: 'bt-connector-copied-text' }, h(CheckIcon), t('Copied to clipboard'))) : null)) : null,
+          codeCopyCount > 0 ? h('span', { className: 'bt-connector-copied', role: 'status' },
+            h('span', { key: codeCopyCount, className: 'bt-connector-copied-text' }, h(CheckIcon), t('Copied to clipboard'))) : null)) : null,
       isBrowserSigningIn ? h('div', { className: 'bt-xai-plan-sub' },
         pasting
           ? h('div', { className: 'bt-connector-form-row' },

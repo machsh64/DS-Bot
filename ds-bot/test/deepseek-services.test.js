@@ -15,8 +15,8 @@ function setup({ keys = {}, profile, directory, env, fs, attachments, speechToTe
   const ctx = {
     get: name => ({
       credentials: {
-        describe: async ref => values[ref] === undefined ? { configured: false, writable: true } : { configured: true, writable: true },
-        resolve: async ref => values[ref] === undefined ? undefined : { value: values[ref], source: 'test' },
+        describe: async ref => values[ref] === undefined ? { configured: false, writable: true, source: 'file' } : { configured: true, writable: true, source: 'file' },
+        resolve: async ref => values[ref] === undefined ? undefined : { value: values[ref], source: 'file' },
       },
       settings: {
         describe: () => profile === undefined ? [] : [{ ns: 'llm-deepseek-api-key', value: profile }],
@@ -1048,4 +1048,215 @@ test('servicesStatus keeps speech.ready synchronized with key changes and pre-ab
   ctl.abort(new Error('cancelled'))
   await assert.rejects(() => rt.deepseekEndpoint('deepseek-synthesize', { text: 'hi' }, ctl.signal), /cancelled/)
   assert.equal(calls.length, 0)
+})
+
+test('read_document reads received attachments by path and attachment_id for root Bot and native subagents, while blocking unreceived and leaf-symlink paths', async (t) => {
+  const { lstatSync, mkdirSync, realpathSync, statSync, symlinkSync, writeFileSync } = await import('node:fs')
+  const { resolve } = await import('node:path')
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'ds-bot-ocr-att-')))
+  t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }))
+  const dshHome = join(root, 'dsh')
+  const fileDir = join(dshHome, 'attachments', 'v1', 'files', 'aa', 'aa11')
+  mkdirSync(fileDir, { recursive: true })
+  const receivedPath = join(fileDir, 'scan.pdf')
+  const unreceivedPath = join(fileDir, 'secret.pdf')
+  writeFileSync(receivedPath, 'pdf-body')
+  writeFileSync(unreceivedPath, 'secret-body')
+  const leafLink = join(fileDir, 'link.pdf')
+  let hasSymlink = false
+  try {
+    symlinkSync(receivedPath, leafLink, 'file')
+    hasSymlink = true
+  } catch {}
+
+  const rootSession = {
+    id: 'bot1',
+    header: {},
+    surface: { nodes: [1] },
+    eventAt: () => ({ type: 'user/message', data: { content: [{ type: 'file', attachment: { attachmentId: 'sha256:aa11', name: 'scan.pdf' } }] } }),
+    deriveEventMessage: ev => ev?.data,
+  }
+  const subSession = {
+    id: 'sub-1',
+    header: { parentSession: 'bot1' },
+    surface: { nodes: [] },
+    eventAt: () => undefined,
+    deriveEventMessage: () => undefined,
+  }
+
+  const fakeFs = {
+    resolve: async (raw, { cwd } = {}) => {
+      const full = resolve(cwd ?? root, raw)
+      return { displayPath: full }
+    },
+    processPath: target => target.displayPath,
+    stat: async (target) => {
+      try {
+        const s = statSync(target.displayPath)
+        return { type: s.isFile() ? 'file' : 'dir' }
+      } catch {
+        return undefined
+      }
+    },
+    lstat: async (raw) => {
+      try {
+        const s = lstatSync(resolve(raw))
+        return { type: s.isSymbolicLink() ? 'symlink' : (s.isFile() ? 'file' : 'dir') }
+      } catch {
+        return undefined
+      }
+    },
+    readBytes: async () => { throw new Error('must read via attachments service, not fs.readBytes') },
+  }
+  const attachments = {
+    fileHostPath: ref => (ref?.attachmentId === 'sha256:aa11' ? receivedPath : undefined),
+    async* readFileStream(ref) {
+      if (ref?.attachmentId === 'sha256:aa11') yield new TextEncoder().encode('pdf-body')
+    },
+  }
+
+  const { rt } = setup({
+    keys: { DEEPSEEK_API_KEY: 'sk-1' },
+    prefs: { deepseekServices: { ocr: true } },
+    sessions: { bot1: 'bot1' },
+    bots: { bot1: { id: 'bot1', name: 'Chief' } },
+    fs: fakeFs,
+    attachments,
+  })
+  rt.dshHome = dshHome
+  rt.inData = async path => path.startsWith(dshHome)
+  rt.liveAgent = id => (id === 'bot1' ? { id: 'bot1', session: rootSession } : undefined)
+
+  const calls = stubFetch(t, () => json({ page_count: 1, pages: [{ index: 1, text: 'hello ocr' }] }))
+
+  const byPath = await readTool(rt).execute({ path: receivedPath }, exec(rootSession))
+  assert.match(byPath, /hello ocr/)
+
+  const subByPath = await readTool(rt).execute({ path: receivedPath }, { agent: { id: 'sub-1', session: subSession }, callId: 'c2' })
+  assert.match(subByPath, /hello ocr/)
+
+  const subById = await readTool(rt).execute({ attachment_id: 'sha256:aa11' }, { agent: { id: 'sub-1', session: subSession }, callId: 'c3' })
+  assert.match(subById, /hello ocr/)
+
+  assert.equal(calls.length, 3)
+
+  await assert.rejects(
+    () => readTool(rt).execute({ path: unreceivedPath }, exec(rootSession)),
+    /inside DeepSeek Harness or team data/,
+  )
+  await assert.rejects(
+    () => readTool(rt).execute({ path: ` ${receivedPath} ` }, exec(rootSession)),
+    /inside DeepSeek Harness or team data|no file/,
+  )
+  if (hasSymlink) {
+    await assert.rejects(
+      () => readTool(rt).execute({ path: leafLink }, exec(rootSession)),
+      /inside DeepSeek Harness or team data/,
+    )
+  }
+
+  // When attachments service is absent, non-attachment data paths still raise invalid data-fence refusal, not unavailable.
+  const statePath = join(dshHome, 'state.json')
+  writeFileSync(statePath, '{}')
+  const { rt: rtNoAtt } = setup({
+    keys: { DEEPSEEK_API_KEY: 'sk-1' },
+    prefs: { deepseekServices: { ocr: true } },
+    sessions: { bot1: 'bot1' },
+    bots: { bot1: { id: 'bot1', name: 'Chief' } },
+    fs: fakeFs,
+    attachments: undefined,
+  })
+  rtNoAtt.dshHome = dshHome
+  rtNoAtt.inData = async path => path.startsWith(dshHome)
+  await assert.rejects(
+    () => readTool(rtNoAtt).execute({ path: statePath }, exec(rootSession)),
+    error => error.code === 'bot/invalid' && /inside DeepSeek Harness or team data/.test(error.message),
+  )
+})
+
+test('read_document fails closed on >32-hop, cyclic, and pre-aborted subagent chains while preserving <=32-hop and non-Bot behavior', async (t) => {
+  const { realpathSync, statSync, writeFileSync } = await import('node:fs')
+  const { resolve } = await import('node:path')
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'ds-bot-ocr-caller-')))
+  t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }))
+  const docPath = join(root, 'doc.pdf')
+  writeFileSync(docPath, 'pdf-body')
+
+  const fakeFs = {
+    resolve: async raw => ({ displayPath: resolve(raw) }),
+    processPath: target => target.displayPath,
+    stat: async (target) => {
+      try {
+        return { type: statSync(target.displayPath).isFile() ? 'file' : 'dir' }
+      } catch {
+        return undefined
+      }
+    },
+    readBytes: async () => new TextEncoder().encode('pdf-body'),
+  }
+  const { rt } = setup({
+    keys: { DEEPSEEK_API_KEY: 'sk-1' },
+    prefs: { deepseekServices: { ocr: true } },
+    sessions: { bot1: 'bot1' },
+    bots: { bot1: { id: 'bot1', name: 'Chief' } },
+    fs: fakeFs,
+  })
+  const headers = new Map()
+  const buildChain = (prefix, hops, rootParent) => {
+    for (let i = 1; i <= hops; i += 1) {
+      headers.set(`${prefix}-${i}`, {
+        id: `${prefix}-${i}`,
+        origin: 'subagent',
+        parentSession: i === 1 ? rootParent : `${prefix}-${i - 1}`,
+      })
+    }
+    const leafId = `${prefix}-${hops}`
+    return { id: leafId, session: { id: leafId, header: headers.get(leafId) } }
+  }
+  headers.set('cyc-a', { id: 'cyc-a', parentSession: 'cyc-b' })
+  headers.set('cyc-b', { id: 'cyc-b', parentSession: 'cyc-a' })
+  headers.set('user-root', { id: 'user-root', cwd: root })
+  headers.set('user-sub', { id: 'user-sub', origin: 'subagent', parentSession: 'user-root' })
+  rt.readSessionHeader = async id => headers.get(id)
+
+  const calls = stubFetch(t, () => json({ page_count: 1, pages: [{ index: 1, text: 'recognized text' }] }))
+
+  // >32-hop chain (33 hops) must reject (fail closed) with zero OCR calls.
+  const deepAgent = buildChain('deep', 33, 'bot1')
+  await assert.rejects(
+    () => readTool(rt).execute({ path: docPath }, { agent: deepAgent, callId: 'c-deep' }),
+    error => error.code === 'bot/refused' && error.reason === 'depth',
+  )
+
+  // Cyclic parent chain must reject (fail closed).
+  await assert.rejects(
+    () => readTool(rt).execute({ path: docPath }, { agent: { id: 'cyc-a', session: { id: 'cyc-a', header: headers.get('cyc-a') } }, callId: 'c-cyc' }),
+    error => error.code === 'bot/refused' && error.reason === 'cycle',
+  )
+
+  // Pre-aborted subagent must reject (fail closed).
+  const abortedCtl = new AbortController()
+  abortedCtl.abort()
+  const sub1 = buildChain('sub', 1, 'bot1')
+  await assert.rejects(
+    () => readTool(rt).execute({ path: docPath }, { agent: sub1, callId: 'c-abort', signal: abortedCtl.signal }),
+    error => error.code === 'bot/refused' && error.reason === 'aborted',
+  )
+
+  // Genuine non-Bot callers (direct and subagent of a genuine non-Bot root) keep the non-Bot reply.
+  assert.equal(
+    await readTool(rt).execute({ path: docPath }, { agent: { id: 'user-root', session: { id: 'user-root', header: headers.get('user-root') } }, callId: 'c-u1' }),
+    'Only Bots on the team can use read_document.',
+  )
+  assert.equal(
+    await readTool(rt).execute({ path: docPath }, { agent: { id: 'user-sub', session: { id: 'user-sub', header: headers.get('user-sub') } }, callId: 'c-u2' }),
+    'Only Bots on the team can use read_document.',
+  )
+  assert.equal(calls.length, 0)
+
+  // Exact 32-hop subagent of bot1 still resolves and succeeds.
+  const ok32Agent = buildChain('ok32', 32, 'bot1')
+  const okText = await readTool(rt).execute({ path: docPath }, { agent: ok32Agent, callId: 'c-ok32' })
+  assert.match(okText, /recognized text/)
+  assert.equal(calls.length, 1)
 })

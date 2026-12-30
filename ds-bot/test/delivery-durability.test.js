@@ -9,7 +9,7 @@ import { format } from 'node:util'
 import { Context } from '@deepseek-ai/cordis'
 import { LlmAdapter } from '@deepseek-ai/dsh-llm'
 import { SessionId } from '@deepseek-ai/dsh-session'
-import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { createTestAgent, mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { createRuntime } from '../index.js'
 import { SOURCE_KIND } from '../src/host/constants.js'
 import { openCoordinationDb } from '../src/host/coordination-db.js'
@@ -232,7 +232,7 @@ async function createRealAgentRig(t, { streamHandler, team = makeTeam(), hasDshC
   const agents = new Map()
   let nextCreated = 0
   const registerSession = async (sid) => {
-    const agent = await root.agentLoop.create(SessionId(sid), {
+    const agent = await createTestAgent(root, SessionId(sid), {
       provider: 'test',
       model: 'mock',
       cwd: workDir,
@@ -574,7 +574,7 @@ test('F6 (real ReactLoopAgent + durability): pre-step orders silent notes before
   await rig.tool('note_bot', { to: 'Writer', note: 'CRITICAL_NOTE_FIRST' }, 'dm-a')
   // Silent note persists unread in SQLite inbox(kind='note') without waking Turn 1!
   assert.equal(rig.rt.coordDb.listInbox('fg:b', { unreadOnly: true }).some(m => m.kind === 'note' && (m.payload?.text ?? '').includes('CRITICAL_NOTE_FIRST')), true, 'silent note must persist unread in SQLite before Turn 2')
-  await rig.tool('delegate_work', { to: 'Writer', goal: 'QUEUED_WORK_SECOND', when: 'queue' }, 'dm-a')
+  await rig.tool('delegate_work', { to: 'Writer', goal: 'QUEUED_WORK_SECOND', when: 'queue', deliver_to: 'me' }, 'dm-a')
   finishTurn1()
 
   await settle(() => turn2Messages !== undefined, 4000, 'Turn 2 must run and receive both messages')
@@ -662,7 +662,7 @@ test('F6 (real ReactLoopAgent + durability): pre-step orders silent notes before
 
   // 3) cancel_work stops an active delegation work cleanly.
   const host3 = await startHost(t, { team: makeTeam() })
-  await host3.tool('delegate_work', { to: 'Reviewer', goal: 'work to cancel' }, 'dm-a')
+  await host3.tool('delegate_work', { to: 'Reviewer', goal: 'work to cancel', deliver_to: 'me' }, 'dm-a')
   const openDelegation = host3.rt.coordDb.listWorks({ botId: 'c', limit: 20 }).find(w => w.kind === 'task' && !['done', 'failed', 'stopped'].includes(w.status))
   assert.ok(openDelegation, 'delegation work created')
   await host3.tool('cancel_work', { target: 'Reviewer', reason: 'no longer needed' }, 'dm-a')

@@ -105,3 +105,82 @@ test('wait names join once each, and a wait without a known name is left out', (
   const facts = statusFacts(bots[0], { waiting: { waits: [{ id: 'w3', to: 'gone' }] } }, rosterOf())
   assert.deepEqual(facts, [])
 })
+
+test('useMinuteNow pauses its shared minute interval when document is hidden and refreshes on visibilitychange', () => {
+  let clock = 1_000_000
+  let hidden = false
+  const visListeners = new Set()
+  const visTimers = new Map()
+  let visTimerId = 1
+  const visSubs = []
+  let getSnap = null
+  const FakeDate = { now: () => clock }
+  const visReact = {
+    ...react,
+    useSyncExternalStore: (subscribe, getSnapshot) => {
+      visSubs.push(subscribe)
+      getSnap = getSnapshot
+      return getSnapshot()
+    },
+  }
+  const visDoc = {
+    body: {},
+    documentElement: { hasAttribute: () => false },
+    querySelector: () => null,
+    get hidden() { return hidden },
+    addEventListener(type, fn) { if (type === 'visibilitychange') visListeners.add(fn) },
+    removeEventListener(type, fn) { if (type === 'visibilitychange') visListeners.delete(fn) },
+  }
+  const emitVisibility = (nextHidden) => {
+    hidden = nextHidden
+    for (const fn of Array.from(visListeners)) fn()
+  }
+  const visMod = { exports: {} }
+  runInNewContext(outputFiles[0].text, {
+    module: visMod,
+    exports: visMod.exports,
+    window: { innerWidth: 1280 },
+    Date: FakeDate,
+    document: visDoc,
+    setInterval: (fn) => { const id = visTimerId++; visTimers.set(id, fn); return id },
+    clearInterval: (id) => visTimers.delete(id),
+    require: name => (name === 'react' ? visReact : name === 'react-dom' ? { createPortal: child => child } : {}),
+  })
+
+  visMod.exports.useMinuteNow()
+  let notified = 0
+  const off = visSubs[0](() => { notified += 1 })
+  assert.equal(visTimers.size, 1, 'visible subscriber arms one minute interval')
+  assert.equal(visListeners.size, 1)
+
+  // Hiding stops the interval immediately.
+  emitVisibility(true)
+  assert.equal(visTimers.size, 0, 'hidden document clears minute interval')
+
+  // Unhiding after 2 minutes immediately refreshes now, notifies subscribers, and restarts interval.
+  clock += 2 * MIN
+  emitVisibility(false)
+  assert.equal(notified, 1, 'unhiding notifies subscribers with refreshed timestamp')
+  assert.equal(getSnap(), clock)
+  assert.equal(visTimers.size, 1, 'unhiding resumes minute interval')
+
+  // Unsubscribing cleans up both interval and visibilitychange listener.
+  off()
+  assert.equal(visTimers.size, 0)
+  assert.equal(visListeners.size, 0)
+
+  // Subscribing while already hidden arms zero intervals until visibility returns.
+  hidden = true
+  visSubs.length = 0
+  visMod.exports.useMinuteNow()
+  const offHidden = visSubs[0](() => { notified += 1 })
+  assert.equal(visTimers.size, 0, 'mounting while hidden must not arm minute interval')
+  assert.equal(visListeners.size, 1)
+  clock += MIN
+  emitVisibility(false)
+  assert.equal(visTimers.size, 1, 'becoming visible starts minute interval')
+  assert.equal(getSnap(), clock)
+  offHidden()
+  assert.equal(visTimers.size, 0)
+  assert.equal(visListeners.size, 0)
+})

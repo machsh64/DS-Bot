@@ -1,7 +1,7 @@
 import { createElement as h, Fragment, useEffect, useState } from 'react'
 import { FishLogo } from './dsh-primitives.js'
 import { isMainOf } from './sources.js'
-import { currentPart, stripHeader } from './text.js'
+import { currentPart, promptOf, stripHeader } from './text.js'
 import { activityTime } from '../shared/conversation-order.js'
 import { PlusIcon, SearchIcon, PeopleIcon, CloseIcon, GearIcon, FolderIcon, GlobeIcon, KeyboardIcon, SwitchIcon, UnreadIcon } from './icons.js'
 import { BotAvatar, RoomAvatar } from './mark.js'
@@ -39,7 +39,7 @@ export function CommandPalette({ start, token, roster, actions, useSessions }) {
         const entry = outline[index]
         if (hidden.includes(entry.turn)) continue
         for (const role of ['response', 'prompt']) {
-          const text = stripHeader(entry[role] ?? '').replace(/\s+/g, ' ').trim()
+          const text = stripHeader(role === 'prompt' ? promptOf(entry) : entry.response ?? '').replace(/\s+/g, ' ').trim()
           const at = text.toLowerCase().indexOf(wanted)
           if (at < 0) continue
           const from = Math.max(0, at - 24)

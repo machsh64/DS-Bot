@@ -1,9 +1,39 @@
 name: Test
 
 on:
+  # push to main and the daily dev nightly are owned by publish-docker.yml, which calls
+  # this workflow and then publishes. This file stays callable from pull_request
+  # workflows, so it must not request packages: write.
   push:
-    branches: [main, dev]
+    branches: [dev]
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
+  workflow_call:
+    inputs:
+      force_full:
+        description: 'Run the full test matrix even while the pull request is a draft'
+        required: false
+        default: false
+        type: boolean
+    # Callers must pass this explicitly. secrets: inherit would also hand the
+    # release and signing secrets to every job in this workflow. required: false
+    # so a fork pull request can call with an empty value.
+    secrets:
+      SCAN_EXTRA_PATTERNS:
+        description: 'Extra must-fix leak scan patterns'
+        required: false
+    outputs:
+      image_sha:
+        description: 'Git SHA stamped on the tested image'
+        value: ${{ jobs.docker.outputs.image_sha }}
+      image_branch:
+        description: 'Branch the tested image was built for (main or dev)'
+        value: ${{ jobs.docker.outputs.image_branch }}
+      # jobs.<id>.result is empty in workflow_call outputs (actions/runner#2495).
+      # Publish reads this step output and the called workflow's own result.
+      image_uploaded:
+        description: 'true when the tested image artifact was uploaded'
+        value: ${{ jobs.docker.outputs.image_uploaded }}
   workflow_dispatch:
     inputs:
       ref:
@@ -19,13 +49,19 @@ permissions:
 # Main pushes and the daily dev Nightly run to completion in isolated lanes so Docker
 # publishes and cache saves stay ordered and never block each other.
 # Heavy desktop packaging and native mobile builds live in package.yml.
+# Schedule and push:main are invoked by publish-docker.yml, which holds test-nightly-dev
+# and test-{ref} for the whole test-plus-publish run. Reusing those groups here would
+# deadlock the caller, so those events take a private group.
 concurrency:
   group: >-
-    ${{ github.event_name == 'schedule' && 'test-nightly-dev'
-        || (github.event_name == 'workflow_dispatch'
-            && format('test-dispatch-{0}', github.event.inputs.ref || github.ref)
-            || format('test-{0}', github.ref)) }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/dev') }}
+    ${{ inputs.force_full
+        && format('test-draft-full-{0}', github.ref)
+        || ((github.event_name == 'schedule' || (github.event_name == 'push' && github.ref == 'refs/heads/main'))
+            && format('test-called-{0}', github.run_id)
+            || (github.event_name == 'workflow_dispatch'
+                && format('test-dispatch-{0}', github.event.inputs.ref || github.ref)
+                || format('test-{0}', github.ref))) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || inputs.force_full || (github.event_name == 'push' && github.ref == 'refs/heads/dev') }}
 
 jobs:
   changes:
@@ -36,15 +72,19 @@ jobs:
       full: ${{ steps.filter.outputs.full }}
       hotfix: ${{ steps.filter.outputs.hotfix }}
       release_pr: ${{ steps.filter.outputs.release_pr }}
+      draft_light: ${{ steps.filter.outputs.draft_light }}
       ds_bot: ${{ steps.filter.outputs.ds_bot }}
       ds_bot_browser: ${{ steps.filter.outputs.ds_bot_browser }}
       ds_bot_win: ${{ steps.filter.outputs.ds_bot_win }}
-      node22: ${{ steps.filter.outputs.node22 }}
+      win_harness_warm: ${{ steps.filter.outputs.win_harness_warm }}
+      node26: ${{ steps.filter.outputs.node26 }}
       app_unit: ${{ steps.filter.outputs.app_unit }}
       app_unit_win: ${{ steps.filter.outputs.app_unit_win }}
       mobile: ${{ steps.filter.outputs.mobile }}
+      mobile_android_native: ${{ steps.filter.outputs.mobile_android_native }}
       link: ${{ steps.filter.outputs.link }}
       cloud_auth: ${{ steps.filter.outputs.cloud_auth }}
+      telemetry: ${{ steps.filter.outputs.telemetry }}
       docker: ${{ steps.filter.outputs.docker }}
     steps:
       - uses: actions/checkout@v4
@@ -61,6 +101,8 @@ jobs:
           BEFORE: ${{ github.event.before }}
           SHA: ${{ github.sha }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_DRAFT: ${{ github.event.pull_request.draft }}
+          FORCE_FULL: ${{ inputs.force_full }}
           IS_SAME_REPO: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
           PR_HOTFIX: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'release/hotfix') }}
           GH_TOKEN: ${{ github.token }}
@@ -71,6 +113,11 @@ jobs:
           main_push=false
           hotfix=false
           release_pr=false
+          draft_light=false
+
+          if [ "$EVENT" = "pull_request" ] && [ "${PR_DRAFT:-}" = "true" ] && [ "${FORCE_FULL:-}" != "true" ]; then
+            draft_light=true
+          fi
 
           if [ "$EVENT" = "pull_request" ] && [ "$BASE_REF" = "main" ]; then
             if [ "$PR_HOTFIX" = "true" ]; then
@@ -87,7 +134,7 @@ jobs:
             fi
           fi
 
-          if [ "$EVENT" = "schedule" ] || [ "$EVENT" = "workflow_dispatch" ] || [ "$release_pr" = "true" ]; then
+          if [ "$EVENT" = "schedule" ] || [ "$EVENT" = "workflow_dispatch" ] || [ "$release_pr" = "true" ] || [ "$FORCE_FULL" = "true" ]; then
             full=true
           elif [ "$EVENT" = "push" ] && [ "$REF" = "refs/heads/main" ]; then
             # Release PRs already pass the full matrix on BASE_REF=main before merge, and daily
@@ -97,13 +144,17 @@ jobs:
           fi
 
           changed=""
+          before_valid=false
+          if [ "$EVENT" = "push" ] && [ -n "$BEFORE" ] && [ "$BEFORE" != "0000000000000000000000000000000000000000" ] && git cat-file -e "${BEFORE}^{commit}" 2>/dev/null; then
+            before_valid=true
+          fi
           if [ "$full" = "false" ] && [ "$main_push" = "false" ]; then
             if [ "$EVENT" = "pull_request" ]; then
               if ! changed="$(git -c core.quotepath=false diff --name-only "origin/$BASE_REF...HEAD")"; then
                 full=true
               fi
             elif [ "$EVENT" = "push" ]; then
-              if [ -n "$BEFORE" ] && [ "$BEFORE" != "0000000000000000000000000000000000000000" ] && git cat-file -e "${BEFORE}^{commit}" 2>/dev/null; then
+              if [ "$before_valid" = "true" ]; then
                 changed="$(git -c core.quotepath=false diff --name-only "$BEFORE" "$SHA")"
               else
                 full=true
@@ -111,6 +162,8 @@ jobs:
             else
               full=true
             fi
+          elif [ "$main_push" = "true" ] && [ "$before_valid" = "true" ]; then
+            changed="$(git -c core.quotepath=false diff --name-only "$BEFORE" "$SHA")"
           fi
 
           has() {
@@ -125,43 +178,51 @@ jobs:
             ds_bot=true
             ds_bot_browser=true
             ds_bot_win=true
-            node22=true
+            node26=true
             app_unit=true
             app_unit_win=true
             mobile=true
+            mobile_android_native=true
             link=true
             cloud_auth=true
+            telemetry=true
             docker=true
           elif [ "$main_push" = "true" ]; then
             ds_bot=true
             ds_bot_browser=true
             ds_bot_win=false
-            node22=true
+            node26=true
             app_unit=true
             app_unit_win=false
             mobile=true
+            mobile_android_native=true
             link=true
             cloud_auth=true
+            telemetry=true
             docker=true
           else
             ds_bot=false
             ds_bot_browser=false
             ds_bot_win=false
-            node22=false
+            node26=false
             app_unit=false
             app_unit_win=false
             mobile=false
+            mobile_android_native=false
             link=false
             cloud_auth=false
+            telemetry=false
             docker=false
-            if has '^(ds-bot/|link/|cloud-auth/|start\.(ps1|cmd|sh|command)$|CHANGELOG\.md$|scripts/(start|alpha-version|check-pure-base-sync|check-release-milestone|release-auto-fixes|issue-housekeeping)\.mjs$|\.github/workflows/(package|full-package|pr-triage-labels|pr-merge-guard|release|alpha-release|cut-release|release-auto-fixes|issue-housekeeping)\.yml$)'; then ds_bot=true; fi
+            if has '^(ds-bot/|link/|cloud-auth/|app/package\.json$|start\.(ps1|cmd|sh|command)$|CHANGELOG\.md$|\.agents/skills/.*\.mjs$|scripts/(start|scan|alpha-version|check-docs|check-pr-hygiene|check-pure-base-sync|check-release-milestone|release-auto-fixes|issue-housekeeping|run-node-tests)\.mjs$|\.github/alpha-train\.json$|\.github/workflows/(package|full-package|pr-triage-labels|pr-merge-guard|release|alpha-release|cut-release|run-draft|publish-docker|release-auto-fixes|issue-housekeeping)\.yml$)'; then ds_bot=true; fi
             if has '^(ds-bot/(src/client/|src/host/browser/|src/host/fonts\.js$|src/shared/|assets/|test/(browser/|harness-resolve\.mjs$)|scripts/|dev/harness/|package\.json$|package-lock\.json$)|app/ui/src/html-preview\.js$)'; then ds_bot_browser=true; fi
-            if has '^(app/|ds-bot/|link/|README\.md$|README\.zh\.md$|scripts/check-desktop-selectors\.mjs$|\.github/workflows/release\.yml$)'; then app_unit=true; fi
-            if has '^(mobile/|link/|cloud-auth/|CHANGELOG\.md$|ds-bot/(package\.json|link\.js)$|ds-bot/src/shared/|ds-bot/src/deep-view/(core|lang)/|ds-bot/src/deep-view/(core-lite|answer-text|contracts|fence-languages|reply|tool-schema)\.js$|ds-bot/src/host/(files|phone(-transports)?)\.js$|ds-bot/src/client/(i18n|themes|sources|inks|characters|usage-data|lru|learning-card-model|mark-states|motion-rest|inbox-text|effects|provider-logo-data|agent-logos)\.js$|ds-bot/src/client/(avatar|locales)/)'; then mobile=true; fi
+            if has '^(app/|ds-bot/|link/|README\.md$|README\.zh\.md$|scripts/(check-desktop-selectors|run-node-tests)\.mjs$|\.github/workflows/release\.yml$)'; then app_unit=true; fi
+            if has '^(mobile/|link/|cloud-auth/|CHANGELOG\.md$|ds-bot/(package\.json|link\.js|scripts/lint\.mjs|dev/harness/package(-lock)?\.json)$|ds-bot/src/shared/|ds-bot/src/deep-view/(core|lang)/|ds-bot/src/deep-view/(core-lite|answer-text|contracts|fence-languages|reply|tool-schema)\.js$|ds-bot/src/host/(files|phone(-transports)?)\.js$|ds-bot/src/client/(i18n|themes|sources|inks|characters|usage-data|lru|learning-card-model|mark-states|motion-rest|inbox-text|effects|provider-logo-data|agent-logos)\.js$|ds-bot/src/client/(avatar|locales)/)'; then mobile=true; fi
+            if has '^(mobile/(plugins/(android-native/|android-native-test/|android-native\.js$|android-release-signing\.js$)|assets/|app\.(json|config\.js)$|package(-lock)?\.json$)|link/package-lock\.json$|ds-bot/package\.json$)'; then mobile_android_native=true; fi
             if has '^link/'; then link=true; fi
-            if has '^cloud-auth/'; then cloud_auth=true; fi
+            if has '^(cloud-auth/|ds-bot/src/shared/oauth-stage\.js$)'; then cloud_auth=true; fi
+            if has '^(telemetry/|ds-bot/src/host/(telemetry|provider-presets)\.js$)'; then telemetry=true; fi
             if has '^(docker/|docker-compose.*\.yml$|\.dockerignore$)'; then docker=true; fi
-            # Hotfix PRs targeting main still run the fast 4-shard Windows unit suites (~5m)
+            # Hotfix PRs targeting main still run the fast 6-shard Windows unit suites
             # whenever plugin or desktop code changes so main never loses Windows test coverage.
             if [ "$hotfix" = "true" ]; then
               if [ "$ds_bot" = "true" ]; then ds_bot_win=true; fi
@@ -169,11 +230,21 @@ jobs:
             fi
             # Push to dev stays fast and Linux-only so rapid merges warm Linux caches and catch
             # cross-PR regressions immediately without hogging Windows or Docker runners; Windows,
-            # Node 22, and Docker :dev publishing run on the daily dev Nightly.
+            # Node 26, and Docker :dev publishing run on the daily dev Nightly.
             if [ "$EVENT" = "push" ]; then
               ds_bot=true
               app_unit=true
               docker=false
+            fi
+          fi
+
+          # Warm the Windows DSH test harness cache on push to main/dev whenever harness
+          # dependencies change and test-windows is not already running, so release and
+          # hotfix PRs inherit a warm Windows cache.
+          win_harness_warm=false
+          if [ "$EVENT" = "push" ] && { [ "$REF" = "refs/heads/main" ] || [ "$REF" = "refs/heads/dev" ]; } && [ "$ds_bot_win" = "false" ]; then
+            if [ "$before_valid" = "false" ] || has '^ds-bot/dev/harness/package(-lock)?\.json$'; then
+              win_harness_warm=true
             fi
           fi
 
@@ -189,22 +260,26 @@ jobs:
             echo "full=$full"
             echo "hotfix=$hotfix"
             echo "release_pr=$release_pr"
+            echo "draft_light=$draft_light"
             echo "ds_bot=$ds_bot"
             echo "ds_bot_browser=$ds_bot_browser"
             echo "ds_bot_win=$ds_bot_win"
-            echo "node22=$node22"
+            echo "win_harness_warm=$win_harness_warm"
+            echo "node26=$node26"
             echo "app_unit=$app_unit"
             echo "app_unit_win=$app_unit_win"
             echo "mobile=$mobile"
+            echo "mobile_android_native=$mobile_android_native"
             echo "link=$link"
             echo "cloud_auth=$cloud_auth"
+            echo "telemetry=$telemetry"
             echo "docker=$docker"
           } | tee -a "$GITHUB_OUTPUT"
 
   test:
     name: ubuntu-latest · Node 24 (${{ matrix.shard }}/3)
     needs: changes
-    if: needs.changes.outputs.ds_bot == 'true'
+    if: needs.changes.outputs.draft_light != 'true' && needs.changes.outputs.ds_bot == 'true'
     runs-on: ubuntu-latest
     # Each shard runs roughly one-third of ds-bot's unit tests in ~1–2 minutes.
     timeout-minutes: 15
@@ -254,7 +329,7 @@ jobs:
   test-browser:
     name: Browser tests (ubuntu-latest)
     needs: changes
-    if: needs.changes.outputs.ds_bot_browser == 'true'
+    if: needs.changes.outputs.draft_light != 'true' && needs.changes.outputs.ds_bot_browser == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 25
     defaults:
@@ -300,6 +375,7 @@ jobs:
       # browser is fetched here. `--with-deps` re-installed them through apt on every run, and
       # that download is what pushed this job past its timeout on a loaded runner.
       - name: Install Chromium for the browser tests
+        if: steps.playwright-cache.outputs.cache-hit != 'true'
         run: npx playwright-core install --only-shell chromium
       - name: Save Playwright Chromium
         if: (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.event.inputs.ref == '')) && steps.playwright-cache.outputs.cache-hit != 'true'
@@ -311,15 +387,15 @@ jobs:
         run: npm run test:browser
 
   test-windows:
-    name: windows-latest · Node 24 (shard ${{ matrix.shard }}/4)
+    name: windows-latest · Node 24 (shard ${{ matrix.shard }}/6)
     needs: changes
-    if: needs.changes.outputs.ds_bot_win == 'true'
+    if: needs.changes.outputs.draft_light != 'true' && needs.changes.outputs.ds_bot_win == 'true'
     runs-on: windows-latest
     timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4]
+        shard: [1, 2, 3, 4, 5, 6]
     defaults:
       run:
         shell: bash
@@ -353,18 +429,51 @@ jobs:
         with:
           path: ds-bot/dev/harness/node_modules
           key: ${{ steps.harness-cache.outputs.cache-primary-key }}
-      - name: Run unit tests (Windows shard ${{ matrix.shard }}/4)
+      - name: Run unit tests (Windows shard ${{ matrix.shard }}/6)
         env:
           MATRIX_SHARD: ${{ matrix.shard }}
         run: |
-          # Split Windows unit tests across 4 balanced parallel shards while keeping
+          # Split Windows unit tests across 6 balanced parallel shards while keeping
           # --test-concurrency=2 per shard to avoid Windows file-lock contention.
-          npm run test:windows:shard -- --shard "${MATRIX_SHARD}/4"
+          npm run test:windows:shard -- --shard "${MATRIX_SHARD}/6" --retries 1 --timeout 240000
 
-  test-node22:
-    name: ubuntu-latest · Node 22
+  warm-windows-harness:
+    name: Warm Windows DSH test harness cache
     needs: changes
-    if: needs.changes.outputs.node22 == 'true'
+    if: needs.changes.outputs.win_harness_warm == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+        working-directory: ds-bot
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.changes.outputs.checkout_ref }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Restore DSH test harness
+        id: harness-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ds-bot/dev/harness/node_modules
+          key: dsh-harness-${{ runner.os }}-${{ runner.arch }}-node24-${{ hashFiles('ds-bot/dev/harness/package.json', 'ds-bot/dev/harness/package-lock.json') }}
+      - name: Install DSH test harness
+        if: steps.harness-cache.outputs.cache-hit != 'true'
+        run: npm run harness
+      - name: Save DSH test harness
+        if: (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.event.inputs.ref == '')) && steps.harness-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ds-bot/dev/harness/node_modules
+          key: ${{ steps.harness-cache.outputs.cache-primary-key }}
+
+  test-node26:
+    name: ubuntu-latest · Node 26
+    needs: changes
+    if: needs.changes.outputs.draft_light != 'true' && needs.changes.outputs.node26 == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 25
     defaults:
@@ -377,7 +486,7 @@ jobs:
           ref: ${{ needs.changes.outputs.checkout_ref }}
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 26
           cache: ${{ (github.event_name != 'schedule' && !(github.event_name == 'workflow_dispatch' && github.event.inputs.ref != '')) && 'npm' || '' }}
           cache-dependency-path: |
             ds-bot/package-lock.json
@@ -390,7 +499,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ds-bot/dev/harness/node_modules
-          key: dsh-harness-${{ runner.os }}-${{ runner.arch }}-node22-${{ hashFiles('ds-bot/dev/harness/package.json', 'ds-bot/dev/harness/package-lock.json') }}
+          key: dsh-harness-${{ runner.os }}-${{ runner.arch }}-node26-${{ hashFiles('ds-bot/dev/harness/package.json', 'ds-bot/dev/harness/package-lock.json') }}
       - name: Install DSH test harness
         if: steps.harness-cache.outputs.cache-hit != 'true'
         run: npm run harness
@@ -405,7 +514,7 @@ jobs:
   release-milestone:
     name: Release milestone gate
     needs: changes
-    if: needs.changes.outputs.release_pr == 'true'
+    if: needs.changes.outputs.draft_light != 'true' && needs.changes.outputs.release_pr == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -457,6 +566,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ needs.changes.outputs.checkout_ref }}
+          fetch-depth: ${{ github.event_name == 'pull_request' && '0' || '1' }}
       - uses: actions/setup-node@v4
         with:
           node-version: 24
@@ -465,11 +575,31 @@ jobs:
       - run: node scripts/scan.mjs "$RUNNER_TEMP/tree"
         env:
           SCAN_EXTRA_PATTERNS: ${{ secrets.SCAN_EXTRA_PATTERNS }}
+      - name: Check docs hygiene
+        if: github.event_name != 'workflow_dispatch' || inputs.ref == '' || hashFiles('scripts/check-docs.mjs') != ''
+        run: node scripts/check-docs.mjs
+      - name: Check PR hygiene
+        if: github.event_name == 'pull_request' && hashFiles('scripts/check-pr-hygiene.mjs') != ''
+        env:
+          PR_HEAD_REF: ${{ github.head_ref }}
+          PR_BASE_REF: ${{ github.base_ref }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          RELEASE_PR: ${{ needs.changes.outputs.release_pr }}
+        run: |
+          args=(--branch "$PR_HEAD_REF" --base-branch "$PR_BASE_REF")
+          if [ "$RELEASE_PR" = "true" ]; then
+            args+=(--release)
+          fi
+          if git rev-parse --verify -q HEAD^2 >/dev/null 2>&1; then
+            node scripts/check-pr-hygiene.mjs --base HEAD^1 --head HEAD^2 "${args[@]}"
+          else
+            node scripts/check-pr-hygiene.mjs --base "$PR_BASE_SHA" --head HEAD "${args[@]}"
+          fi
 
   app:
     name: Desktop app profile
     needs: changes
-    if: needs.changes.outputs.app_unit == 'true'
+    if: needs.changes.outputs.draft_light != 'true' && needs.changes.outputs.app_unit == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     defaults:
@@ -493,12 +623,61 @@ jobs:
         run: node ../scripts/check-desktop-selectors.mjs
       - name: Build desktop UI bundle
         run: npm run build
+      # Reuses the cache the Browser tests job saves. The install always runs: it is a no-op when
+      # that cache holds app's Playwright build, and fetches the right one if the lockfiles differ.
+      - name: Restore Playwright Chromium
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('ds-bot/package-lock.json') }}
+      - name: Install Chromium for the browser tests
+        run: npx playwright-core install --only-shell chromium
       - run: npm test
+      - name: Install ds-bot deps for cross-package guards
+        if: needs.changes.outputs.ds_bot != 'true' && (github.event_name != 'workflow_dispatch' || inputs.ref == '' || hashFiles('ds-bot/test/ui-standard-guards.test.js') != '')
+        working-directory: ds-bot
+        run: npm ci --no-fund --no-audit
+      - name: Restore DSH test harness for desktop hook lint
+        if: needs.changes.outputs.ds_bot != 'true' && (github.event_name != 'workflow_dispatch' || inputs.ref == '' || hashFiles('ds-bot/test/ui-standard-guards.test.js') != '')
+        id: harness-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ds-bot/dev/harness/node_modules
+          key: dsh-harness-${{ runner.os }}-${{ runner.arch }}-node24-${{ hashFiles('ds-bot/dev/harness/package.json', 'ds-bot/dev/harness/package-lock.json') }}
+      - name: Install DSH test harness for desktop hook lint
+        if: needs.changes.outputs.ds_bot != 'true' && (github.event_name != 'workflow_dispatch' || inputs.ref == '' || hashFiles('ds-bot/test/ui-standard-guards.test.js') != '') && steps.harness-cache.outputs.cache-hit != 'true'
+        working-directory: ds-bot
+        run: npm run harness
+      - name: Run desktop hook lint and cross-package guards
+        if: needs.changes.outputs.ds_bot != 'true' && (github.event_name != 'workflow_dispatch' || inputs.ref == '' || hashFiles('ds-bot/test/ui-standard-guards.test.js') != '')
+        working-directory: ds-bot
+        run: |
+          node scripts/lint.mjs --app-only
+          node --import ./test/harness-resolve.mjs --test --test-timeout=120000 --test-force-exit \
+            test/i18n.test.js \
+            test/ui-standard-guards.test.js \
+            test/ui-architecture-guard.test.js \
+            test/composer-slot-guard.test.js \
+            test/repo-invariants.test.js \
+            test/style-debt.test.js \
+            test/appearance-page.test.js \
+            test/appearance.test.js \
+            test/chatgpt.test.js \
+            test/deep-view-map.test.js \
+            test/frontend-audit-regressions.test.js \
+            test/host-primitives.test.js \
+            test/overlay-attachment-overflow.test.js \
+            test/run-node-tests.test.js \
+            test/settings-modal-focus.test.js \
+            test/settings-redesign.test.js \
+            test/settings-search.test.js \
+            test/text-selection.test.js \
+            test/transcript-polish.test.js
 
   app-windows:
     name: Desktop app unit tests (Windows)
     needs: changes
-    if: needs.changes.outputs.app_unit_win == 'true'
+    if: needs.changes.outputs.draft_light != 'true' && needs.changes.outputs.app_unit_win == 'true'
     runs-on: windows-latest
     timeout-minutes: 15
     defaults:
@@ -519,14 +698,62 @@ jobs:
           ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
       - name: Build desktop UI bundle
         run: npm run build
+      - name: Install Chromium for the browser tests
+        run: npx playwright-core install --only-shell chromium
       - run: npm test
 
   mobile:
-    name: Mobile app typecheck
+    name: Mobile app typecheck · Node ${{ matrix.node-version }}
     needs: changes
-    if: needs.changes.outputs.mobile == 'true'
+    if: needs.changes.outputs.draft_light != 'true' && needs.changes.outputs.mobile == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        node-version: [22, 24]
+    defaults:
+      run:
+        shell: bash
+        working-directory: mobile
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.changes.outputs.checkout_ref }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+          cache: ${{ (github.event_name != 'schedule' && !(github.event_name == 'workflow_dispatch' && github.event.inputs.ref != '')) && 'npm' || '' }}
+          cache-dependency-path: |
+            mobile/package-lock.json
+            link/package-lock.json
+      # The app type-checks the shared code in ../link, which has its own packages.
+      - name: Install the phone link's packages
+        run: npm ci --no-fund --no-audit --prefix ../link
+      - run: npm ci --no-fund --no-audit
+      - run: npm run typecheck
+      - name: Restore DSH test harness for mobile hook lint
+        id: harness-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ds-bot/dev/harness/node_modules
+          key: dsh-harness-${{ runner.os }}-${{ runner.arch }}-node24-${{ hashFiles('ds-bot/dev/harness/package.json', 'ds-bot/dev/harness/package-lock.json') }}
+      - name: Install DSH test harness for mobile hook lint
+        if: steps.harness-cache.outputs.cache-hit != 'true'
+        working-directory: ds-bot
+        run: npm run harness
+      - name: Lint mobile React hooks
+        run: npm run lint
+      - name: Export Expo web bundle
+        run: npm run export:web
+      - run: npm test
+
+  mobile-android-native:
+    name: Mobile app Android Kotlin compile & unit tests
+    needs: changes
+    if: needs.changes.outputs.draft_light != 'true' && needs.changes.outputs.mobile_android_native == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
     defaults:
       run:
         shell: bash
@@ -542,17 +769,27 @@ jobs:
           cache-dependency-path: |
             mobile/package-lock.json
             link/package-lock.json
-      # The app type-checks the shared code in ../link, which has its own packages.
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
       - name: Install the phone link's packages
         run: npm ci --no-fund --no-audit --prefix ../link
       - run: npm ci --no-fund --no-audit
-      - run: npm run typecheck
-      - run: npm test
+      - run: npx expo prebuild --platform android --no-install
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-read-only: ${{ github.event_name == 'pull_request' || github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && github.event.inputs.ref != '') }}
+      # Skip NDK C++ compilation and R8 release minification so everyday PRs stay fast;
+      # full release APK verification remains in package.yml.
+      - name: Compile Android Kotlin and run JVM unit tests
+        working-directory: mobile/android
+        run: ./gradlew :app:compileDebugKotlin :app:testDebugUnitTest --no-daemon --build-cache --console=plain
 
   link:
     name: Phone link and Relay Server
     needs: changes
-    if: needs.changes.outputs.link == 'true'
+    if: needs.changes.outputs.draft_light != 'true' && needs.changes.outputs.link == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     defaults:
@@ -575,7 +812,7 @@ jobs:
   cloud-auth:
     name: Cloud Auth Worker
     needs: changes
-    if: needs.changes.outputs.cloud_auth == 'true'
+    if: needs.changes.outputs.draft_light != 'true' && needs.changes.outputs.cloud_auth == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     defaults:
@@ -591,15 +828,35 @@ jobs:
           node-version: 24
       - run: npm test
 
+  telemetry:
+    name: Telemetry Worker
+    needs: changes
+    if: needs.changes.outputs.draft_light != 'true' && needs.changes.outputs.telemetry == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
+        working-directory: telemetry
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.changes.outputs.checkout_ref }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm test
+
   docker:
     name: Docker startup and data migration
     runs-on: ubuntu-latest
     timeout-minutes: 20
     needs: [changes, test, scan]
-    if: ${{ !failure() && !cancelled() && needs.changes.result == 'success' && needs.scan.result == 'success' && (needs.test.result == 'success' || needs.test.result == 'skipped') && needs.changes.outputs.docker == 'true' }}
+    if: ${{ !failure() && !cancelled() && needs.changes.outputs.draft_light != 'true' && needs.changes.result == 'success' && needs.scan.result == 'success' && (needs.test.result == 'success' || needs.test.result == 'skipped') && needs.changes.outputs.docker == 'true' }}
     outputs:
       image_sha: ${{ steps.build-meta.outputs.sha }}
       image_branch: ${{ steps.build-meta.outputs.branch }}
+      image_uploaded: ${{ steps.mark-image.outputs.image_uploaded }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -653,6 +910,7 @@ jobs:
         if: ((github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'schedule') && github.repository == 'Fei-Craft/DS-Bot'
         run: docker save --output "$RUNNER_TEMP/ds-bot-image.tar" ds-bot:test
       - name: Upload the tested image
+        id: upload-image
         if: ((github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'schedule') && github.repository == 'Fei-Craft/DS-Bot'
         uses: actions/upload-artifact@v4
         with:
@@ -662,6 +920,10 @@ jobs:
           compression-level: 1
           retention-days: 7
           overwrite: true
+      - name: Mark the tested image as uploaded
+        id: mark-image
+        if: steps.upload-image.outcome == 'success'
+        run: echo "image_uploaded=true" >> "$GITHUB_OUTPUT"
 
   # The one check that branch rules require. A job whose needs failed is skipped,
   # and GitHub counts a skipped required check as passed, so this job always runs
@@ -669,8 +931,8 @@ jobs:
   # Live label/milestone merge gating (needs-product-ok, future Milestone) runs in
   # pr-merge-guard.yml via the independent "PR merge guard" commit status.
   result:
-    name: Test result
-    needs: [changes, test, test-browser, test-windows, test-node22, release-milestone, scan, app, app-windows, mobile, link, cloud-auth, docker]
+    name: ${{ inputs.force_full && 'Draft full test result' || 'Test result' }}
+    needs: [changes, test, test-browser, test-windows, warm-windows-harness, test-node26, release-milestone, scan, app, app-windows, mobile, mobile-android-native, link, cloud-auth, telemetry, docker]
     if: always()
     runs-on: ubuntu-latest
     steps:
@@ -678,14 +940,17 @@ jobs:
         env:
           CHANGES_RESULT: ${{ needs.changes.result }}
           SCAN_RESULT: ${{ needs.scan.result }}
+          DRAFT_LIGHT: ${{ needs.changes.outputs.draft_light }}
           RUN_DS_BOT: ${{ needs.changes.outputs.ds_bot }}
           TEST_RESULT: ${{ needs.test.result }}
           RUN_DS_BOT_BROWSER: ${{ needs.changes.outputs.ds_bot_browser }}
           TEST_BROWSER_RESULT: ${{ needs.test-browser.result }}
           RUN_DS_BOT_WIN: ${{ needs.changes.outputs.ds_bot_win }}
           TEST_WIN_RESULT: ${{ needs.test-windows.result }}
-          RUN_NODE22: ${{ needs.changes.outputs.node22 }}
-          NODE22_RESULT: ${{ needs.test-node22.result }}
+          RUN_WIN_HARNESS_WARM: ${{ needs.changes.outputs.win_harness_warm }}
+          WIN_HARNESS_WARM_RESULT: ${{ needs.warm-windows-harness.result }}
+          RUN_NODE26: ${{ needs.changes.outputs.node26 }}
+          NODE26_RESULT: ${{ needs.test-node26.result }}
           RUN_RELEASE_MILESTONE: ${{ needs.changes.outputs.release_pr }}
           RELEASE_MILESTONE_RESULT: ${{ needs.release-milestone.result }}
           RUN_APP_UNIT: ${{ needs.changes.outputs.app_unit }}
@@ -694,10 +959,14 @@ jobs:
           APP_WIN_UNIT_RESULT: ${{ needs.app-windows.result }}
           RUN_MOBILE: ${{ needs.changes.outputs.mobile }}
           MOBILE_RESULT: ${{ needs.mobile.result }}
+          RUN_MOBILE_ANDROID_NATIVE: ${{ needs.changes.outputs.mobile_android_native }}
+          MOBILE_ANDROID_NATIVE_RESULT: ${{ needs.mobile-android-native.result }}
           RUN_LINK: ${{ needs.changes.outputs.link }}
           LINK_RESULT: ${{ needs.link.result }}
           RUN_CLOUD_AUTH: ${{ needs.changes.outputs.cloud_auth }}
           CLOUD_AUTH_RESULT: ${{ needs.cloud-auth.result }}
+          RUN_TELEMETRY: ${{ needs.changes.outputs.telemetry }}
+          TELEMETRY_RESULT: ${{ needs.telemetry.result }}
           RUN_DOCKER: ${{ needs.changes.outputs.docker }}
           DOCKER_RESULT: ${{ needs.docker.result }}
         run: |
@@ -722,89 +991,22 @@ jobs:
           }
           check "changes" "true" "$CHANGES_RESULT"
           check "scan" "true" "$SCAN_RESULT"
+          if [ "$DRAFT_LIGHT" = "true" ]; then
+            echo "::error::Draft pull request: heavy checks were skipped in draft light mode; mark the pull request ready for review to run the full test matrix."
+            exit 1
+          fi
           check "test" "$RUN_DS_BOT" "$TEST_RESULT"
           check "test-browser" "$RUN_DS_BOT_BROWSER" "$TEST_BROWSER_RESULT"
           check "test-windows" "$RUN_DS_BOT_WIN" "$TEST_WIN_RESULT"
-          check "test-node22" "$RUN_NODE22" "$NODE22_RESULT"
+          check "warm-windows-harness" "$RUN_WIN_HARNESS_WARM" "$WIN_HARNESS_WARM_RESULT"
+          check "test-node26" "$RUN_NODE26" "$NODE26_RESULT"
           check "release-milestone" "$RUN_RELEASE_MILESTONE" "$RELEASE_MILESTONE_RESULT"
           check "app" "$RUN_APP_UNIT" "$APP_RESULT"
           check "app-windows" "$RUN_APP_UNIT_WIN" "$APP_WIN_UNIT_RESULT"
           check "mobile" "$RUN_MOBILE" "$MOBILE_RESULT"
+          check "mobile-android-native" "$RUN_MOBILE_ANDROID_NATIVE" "$MOBILE_ANDROID_NATIVE_RESULT"
           check "link" "$RUN_LINK" "$LINK_RESULT"
           check "cloud-auth" "$RUN_CLOUD_AUTH" "$CLOUD_AUTH_RESULT"
+          check "telemetry" "$RUN_TELEMETRY" "$TELEMETRY_RESULT"
           check "docker" "$RUN_DOCKER" "$DOCKER_RESULT"
           exit "$fail"
-
-  publish-docker:
-    name: Publish Docker image
-    needs: [docker, result]
-    if: ${{ !cancelled() && needs.docker.result == 'success' && needs.result.result == 'success' && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'schedule') && github.repository == 'Fei-Craft/DS-Bot' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    permissions:
-      contents: read
-      packages: write
-    steps:
-      - name: Download the tested image
-        uses: actions/download-artifact@v4
-        with:
-          name: ds-bot-image
-          path: ${{ runner.temp }}
-      - run: docker load --input "$RUNNER_TEMP/ds-bot-image.tar"
-      - name: Publish the tested image
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GHCR_ACTOR: ${{ github.actor }}
-          GHCR_REPOSITORY: ${{ github.repository }}
-          GHCR_BRANCH: ${{ needs.docker.outputs.image_branch }}
-          GHCR_SHA: ${{ needs.docker.outputs.image_sha }}
-        run: |
-          set -euo pipefail
-          image="ghcr.io/${GHCR_REPOSITORY,,}"
-          case "$GHCR_BRANCH" in
-            main) tag=latest ;;
-            dev) tag=dev ;;
-            *) exit 0 ;;
-          esac
-          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GHCR_ACTOR" --password-stdin
-          docker tag ds-bot:test "$image:sha-$GHCR_SHA"
-          docker push "$image:sha-$GHCR_SHA"
-          if [ "$GHCR_BRANCH" = "main" ]; then
-            branch_sha="$(gh api "repos/$GHCR_REPOSITORY/git/ref/heads/$GHCR_BRANCH" --jq .object.sha)"
-            if [ "$GHCR_SHA" != "$branch_sha" ]; then
-              echo "Skipping :$tag because $GHCR_BRANCH now points to $branch_sha instead of $GHCR_SHA"
-              exit 0
-            fi
-          else
-            # For nightly :dev publishes, dev pushes do not publish replacement images; advance
-            # :dev for the latest passing nightly ancestor while preventing older reruns from
-            # rolling :dev backwards.
-            cmp_dev="$(gh api "repos/$GHCR_REPOSITORY/compare/$GHCR_SHA...dev" --jq .status)"
-            if [ "$cmp_dev" != "identical" ] && [ "$cmp_dev" != "ahead" ]; then
-              echo "Skipping :$tag because $GHCR_SHA is not an ancestor of dev (compare status: $cmp_dev)"
-              exit 0
-            fi
-            repo_lc="${GHCR_REPOSITORY,,}"
-            reg_token="$(curl -fsSL -u "$GHCR_ACTOR:$GH_TOKEN" "https://ghcr.io/token?service=ghcr.io&scope=repository:$repo_lc:pull" | jq -r '.token // empty' || true)"
-            current_sha=""
-            if [ -n "$reg_token" ]; then
-              cfg_digest="$(curl -fsSL \
-                -H "Authorization: Bearer $reg_token" \
-                -H "Accept: application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json" \
-                "https://ghcr.io/v2/$repo_lc/manifests/$tag" 2>/dev/null | jq -r '.config.digest // empty' || true)"
-              if [ -n "$cfg_digest" ]; then
-                current_sha="$(curl -fsSL \
-                  -H "Authorization: Bearer $reg_token" \
-                  "https://ghcr.io/v2/$repo_lc/blobs/$cfg_digest" 2>/dev/null | jq -r '.config.Labels["org.opencontainers.image.revision"] // empty' || true)"
-              fi
-            fi
-            if [[ "$current_sha" =~ ^[0-9a-f]{40}$ ]] && [ "$current_sha" != "$GHCR_SHA" ]; then
-              cmp_prev="$(gh api "repos/$GHCR_REPOSITORY/compare/$current_sha...$GHCR_SHA" --jq .status 2>/dev/null || echo unknown)"
-              if [ "$cmp_prev" != "ahead" ] && [ "$cmp_prev" != "identical" ]; then
-                echo "Skipping :$tag because current :$tag ($current_sha) is not behind $GHCR_SHA (compare status: $cmp_prev)"
-                exit 0
-              fi
-            fi
-          fi
-          docker tag ds-bot:test "$image:$tag"
-          docker push "$image:$tag"

@@ -1,31 +1,11 @@
-import { createContext, createElement as h, Fragment, useContext, useEffect, useRef, useState } from 'react'
+import { createElement as h, Fragment, useCallback, useContext, useEffect, useRef, useState } from 'react'
 import { call } from '../../../ds-bot/src/client/api.js'
 import { t } from '../../../ds-bot/src/client/i18n.js'
 import { ImageIcon } from '../../../ds-bot/src/client/icons.js'
 import { buildImageUrl, imageSizeCache, previewImageCache } from './image-cache.js'
 import { ImageContextMenu, ImageLightbox, defaultImageFilename } from './image-lightbox.js'
-
-export const MarkdownImageSession = createContext(null)
-
-export function normalizeMarkdownImageContext(value) {
-  if (typeof value === 'string') {
-    const sessionId = value.trim()
-    return sessionId ? { sessionId, botId: undefined, baseDir: undefined } : null
-  }
-  if (!value || typeof value !== 'object') return null
-  const sessionId = typeof value.sessionId === 'string' ? value.sessionId.trim() : ''
-  if (!sessionId) return null
-  const botId = typeof value.botId === 'string' && value.botId.trim() !== '' ? value.botId.trim() : undefined
-  const baseDir = typeof value.baseDir === 'string' && value.baseDir.trim() !== '' ? value.baseDir.trim() : undefined
-  return { sessionId, botId, baseDir }
-}
-
-export function isLocalMarkdownImage(src) {
-  let path = src?.trim().split(/[?#]/, 1)[0]
-  if (!path || /^[/\\]{2}/.test(path)) return false
-  try { path = decodeURIComponent(path) } catch { /* keep raw if malformed % */ }
-  return /^(?:file:\/\/|[a-z]:[/\\])/i.test(path) || !/^[a-z][a-z\d+.-]*:/i.test(path)
-}
+import { MarkdownImageSession, isLocalMarkdownImage, normalizeMarkdownImageContext } from './markdown-image-context.js'
+export { MarkdownImageSession, isLocalMarkdownImage, normalizeMarkdownImageContext }
 
 function isAbsoluteOrHomePath(path) {
   return /^(?:file:\/\/|\/|\\|~(?:[/\\]|$)|[a-z]:[/\\])/i.test(path)
@@ -108,24 +88,33 @@ function ImageFallback({ alt, path, loading = false, inLink = false, onRetry }) 
 
 // A reply image opens the shared lightbox on click, like images the model returns.
 // Inside a link the link keeps the click, so the image stays plain.
-function ZoomableImage({ src, alt, downloadName, dimKey, inLink = false, onError, onLoad, ...props }) {
+function ZoomableImage({ src, alt, downloadName, dimKey, dimRev, dimGen, inLink = false, onError, onLoad, ...props }) {
   const [open, setOpen] = useState(false)
   const [failedSrc, setFailedSrc] = useState(null)
   const [loadedSrc, setLoadedSrc] = useState(null)
   const [ctxMenu, setCtxMenu] = useState(null)
   const imgRef = useRef(null)
   const sizeKey = dimKey || (typeof src === 'string' && !src.startsWith('data:') ? `md-url:${src}` : null)
-  const savedDims = sizeKey ? imageSizeCache.peek(sizeKey) : null
+  const rawDims = sizeKey ? imageSizeCache.peek(sizeKey) : null
+  const savedDims = rawDims && (dimRev === undefined || imageSizeCache.peekRev(sizeKey) === dimRev)
+    ? rawDims
+    : null
   const failed = Boolean(src) && failedSrc === src
   const loaded = Boolean(src) && loadedSrc === src
+  const saveDims = useCallback((w, h) => {
+    if (!sizeKey) return
+    if (dimGen !== undefined && previewImageCache.getGen(sizeKey) !== dimGen) return
+    if (dimRev !== undefined && previewImageCache.has(sizeKey) && previewImageCache.peekRev(sizeKey) !== dimRev) return
+    imageSizeCache.set(sizeKey, w, h, dimRev)
+  }, [sizeKey, dimRev, dimGen])
   useEffect(() => {
     const img = imgRef.current
     if (!src || !img) return
     if (img.complete && img.naturalWidth > 0) {
-      if (sizeKey) imageSizeCache.set(sizeKey, img.naturalWidth, img.naturalHeight)
+      saveDims(img.naturalWidth, img.naturalHeight)
       setLoadedSrc(src)
     }
-  }, [src, sizeKey])
+  }, [src, saveDims])
   const fail = (event) => {
     if (!dimKey && sizeKey) imageSizeCache.delete(sizeKey)
     setFailedSrc(src)
@@ -133,7 +122,7 @@ function ZoomableImage({ src, alt, downloadName, dimKey, inLink = false, onError
   }
   const handleLoad = (event) => {
     setLoadedSrc(src)
-    if (sizeKey) imageSizeCache.set(sizeKey, event?.currentTarget?.naturalWidth, event?.currentTarget?.naturalHeight)
+    saveDims(event?.currentTarget?.naturalWidth, event?.currentTarget?.naturalHeight)
     onLoad?.(event)
   }
   if (!src) return h('img', { ...props, alt, onError, src: undefined })
@@ -193,7 +182,7 @@ function WorkspaceImage({ sessionId, botId, path, alt, inLink = false, ...props 
   const cacheKey = `md-img:${sessionId}:${botId ?? ''}:${path}`
   const [state, setState] = useState(() => {
     const cached = previewImageCache.peek(cacheKey)
-    return cached ? { status: 'ready', src: cached } : { status: 'loading', src: undefined }
+    return cached ? { status: 'ready', src: cached, gen: previewImageCache.getGen(cacheKey) } : { status: 'loading', src: undefined, gen: undefined }
   })
   const [attempt, setAttempt] = useState(0)
   const effectReleaseRef = useRef(() => {})
@@ -203,53 +192,125 @@ function WorkspaceImage({ sessionId, botId, path, alt, inLink = false, ...props 
       effectReleaseRef.current()
       effectReleaseRef.current = fn
     }
+    const unsubInvalidation = previewImageCache.subscribeInvalidation(cacheKey, () => {
+      if (controller.signal.aborted) return
+      setRelease(() => {})
+      setState(prev => (prev.status === 'error' && !prev.src ? prev : { status: 'error', src: undefined, gen: undefined }))
+    })
     const payload = { sessionId, path, ...(botId ? { botId } : {}) }
-    const bindResult = (result, evictOnInvalid, expectedRev) => {
+    const syncToLive = () => {
+      const live = previewImageCache.get(cacheKey)
+      if (!live) return false
+      const liveGen = previewImageCache.getGen(cacheKey)
+      setRelease(previewImageCache.acquire(cacheKey, live))
+      setState(prev => (prev.status === 'ready' && prev.src === live && prev.gen === liveGen ? prev : { status: 'ready', src: live, gen: liveGen }))
+      return true
+    }
+    const isValidImageResult = (result) => {
+      const { mime, bytes } = result ?? {}
+      return /^image\/[a-z\d.+-]+$/i.test(mime) && typeof bytes === 'string' && bytes !== ''
+    }
+    const bindResult = (result, evictOnInvalid, expectedRev, expectedGen) => {
+      if (expectedGen !== undefined && previewImageCache.getGen(cacheKey) !== expectedGen) {
+        if (!syncToLive()) {
+          if (!evictOnInvalid || !isValidImageResult(result) || previewImageCache.isInvalidated(cacheKey)) {
+            setRelease(() => {})
+            setState({ status: 'error', src: undefined, gen: undefined })
+          }
+        }
+        return
+      }
       const { mime, bytes, rev } = result ?? {}
-      if (/^image\/[a-z\d.+-]+$/i.test(mime) && typeof bytes === 'string' && bytes !== '') {
-        const prevRev = previewImageCache.peekRev(cacheKey)
+      if (isValidImageResult(result)) {
         const nextRev = typeof rev === 'string' && rev !== '' ? rev : null
+        // Drop a stale revalidation response if a newer live generation already landed for this key.
+        if (expectedRev && nextRev === expectedRev && previewImageCache.has(cacheKey)) {
+          const liveRev = previewImageCache.peekRev(cacheKey)
+          if (liveRev && liveRev !== expectedRev) return
+        }
+        const recordedRev = imageSizeCache.peekRev(cacheKey)
+        const prevRev = recordedRev !== undefined
+          ? recordedRev
+          : (previewImageCache.has(cacheKey) ? previewImageCache.peekRev(cacheKey) : null)
         const url = previewImageCache.set(cacheKey, { ...buildImageUrl(mime, bytes, { blob: false }), rev })
-        // Keep cached intrinsic dimensions when revalidation returned the same revision
-        // (e.g. a peer without knownRev support returning full bytes), avoiding a stuck pending box.
-        if (evictOnInvalid && (!nextRev || prevRev !== nextRev)) imageSizeCache.delete(cacheKey)
+        const nextGen = previewImageCache.getGen(cacheKey)
+        // Keep cached intrinsic dimensions only when provenance proves the same revision
+        // (including cold-cache loads replacing stale dims from a previously evicted revision).
+        if ((recordedRev !== undefined && (!nextRev || recordedRev !== nextRev))
+          || (evictOnInvalid && (!nextRev || prevRev !== nextRev))) {
+          imageSizeCache.delete(cacheKey)
+        }
         setRelease(previewImageCache.acquire(cacheKey, url))
-        setState(prev => (prev.status === 'ready' && prev.src === url ? prev : { status: 'ready', src: url }))
+        setState(prev => (prev.status === 'ready' && prev.src === url && prev.gen === nextGen ? prev : { status: 'ready', src: url, gen: nextGen }))
       } else {
         const sameRev = previewImageCache.peekRev(cacheKey) === expectedRev
         if (!expectedRev || sameRev || !previewImageCache.has(cacheKey)) {
           if (evictOnInvalid) {
-            if (sameRev) previewImageCache.delete(cacheKey)
+            if (sameRev || !previewImageCache.has(cacheKey)) previewImageCache.invalidate(cacheKey)
             imageSizeCache.delete(cacheKey)
             setRelease(() => {})
           }
-          setState({ status: 'error', src: undefined })
+          setState({ status: 'error', src: undefined, gen: undefined })
         }
       }
     }
     if (attempt === 0) {
       const cached = previewImageCache.get(cacheKey)
       if (cached) {
+        const reqGen = previewImageCache.getGen(cacheKey)
         setRelease(previewImageCache.acquire(cacheKey, cached))
-        setState(prev => (prev.status === 'ready' && prev.src === cached ? prev : { status: 'ready', src: cached }))
+        setState(prev => (prev.status === 'ready' && prev.src === cached && prev.gen === reqGen ? prev : { status: 'ready', src: cached, gen: reqGen }))
         const knownRev = previewImageCache.peekRev(cacheKey, cached)
         if (knownRev) {
           void call('markdown-image', { ...payload, knownRev }, controller.signal).then(result => {
-            if (!controller.signal.aborted && result?.unchanged !== true) bindResult(result, true, knownRev)
+            if (controller.signal.aborted) return
+            if (result?.unchanged === true) {
+              if (previewImageCache.getGen(cacheKey) !== reqGen && !syncToLive() && previewImageCache.isInvalidated(cacheKey)) {
+                setRelease(() => {})
+                setState({ status: 'error', src: undefined, gen: undefined })
+              }
+              return
+            }
+            bindResult(result, true, knownRev, reqGen)
           }).catch((error) => {
-            if (!controller.signal.aborted && isAccessRevokedError(error)) bindResult(null, true, knownRev)
+            if (controller.signal.aborted || !isAccessRevokedError(error)) return
+            // Access revocation on warm revalidation is path-scoped, not revision-scoped:
+            // fail closed even if a newer sibling revision landed before this 403/404 arrived,
+            // unless a newer invalidation tombstone already superseded this request cohort.
+            if (previewImageCache.getInvalidatedGen(cacheKey) <= reqGen) {
+              const sameGen = previewImageCache.getGen(cacheKey) === reqGen
+              previewImageCache.invalidate(cacheKey)
+              if (sameGen) imageSizeCache.delete(cacheKey)
+              setRelease(() => {})
+              setState({ status: 'error', src: undefined, gen: undefined })
+              return
+            }
+            if (!syncToLive()) {
+              setRelease(() => {})
+              setState({ status: 'error', src: undefined, gen: undefined })
+            }
           })
         }
-        return () => { controller.abort(); setRelease(() => {}) }
+        return () => { unsubInvalidation(); controller.abort(); setRelease(() => {}) }
       }
     }
-    setState({ status: 'loading', src: undefined })
+    const reqGen = previewImageCache.getGen(cacheKey)
+    setState({ status: 'loading', src: undefined, gen: undefined })
     void call('markdown-image', payload, controller.signal).then(result => {
-      if (!controller.signal.aborted) bindResult(result, false)
-    }).catch(() => {
-      if (!controller.signal.aborted) setState({ status: 'error', src: undefined })
+      if (!controller.signal.aborted) bindResult(result, false, undefined, reqGen)
+    }).catch((error) => {
+      if (controller.signal.aborted) return
+      // Fail closed on cold-load access revocation unless a newer invalidation tombstone already
+      // superseded this request cohort (so a sibling's earlier positive load cannot mask 403/404).
+      if (isAccessRevokedError(error) && previewImageCache.getInvalidatedGen(cacheKey) <= reqGen) {
+        previewImageCache.invalidate(cacheKey)
+        imageSizeCache.delete(cacheKey)
+      } else if (syncToLive()) {
+        return
+      }
+      setState({ status: 'error', src: undefined, gen: undefined })
     })
-    return () => { controller.abort(); setRelease(() => {}) }
+    return () => { unsubInvalidation(); controller.abort(); setRelease(() => {}) }
   }, [cacheKey, sessionId, botId, path, attempt])
 
   if (state.status === 'loading') {
@@ -263,6 +324,8 @@ function WorkspaceImage({ sessionId, botId, path, alt, inLink = false, ...props 
     alt,
     downloadName: defaultImageFilename(path, alt),
     dimKey: cacheKey,
+    dimRev: previewImageCache.peekRev(cacheKey, state.src),
+    dimGen: state.gen,
     inLink,
     src: state.src,
     onError: (event) => {
@@ -270,8 +333,10 @@ function WorkspaceImage({ sessionId, botId, path, alt, inLink = false, ...props 
       if (cur === state.src || cur === null) {
         effectReleaseRef.current()
         effectReleaseRef.current = () => {}
-        if (cur === state.src) previewImageCache.delete(cacheKey)
-        imageSizeCache.delete(cacheKey)
+        if (cur === state.src || (state.gen !== undefined && previewImageCache.getGen(cacheKey) === state.gen)) {
+          previewImageCache.invalidate(cacheKey)
+          imageSizeCache.delete(cacheKey)
+        }
       }
       props.onError?.(event)
     },

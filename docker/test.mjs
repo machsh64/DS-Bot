@@ -151,16 +151,18 @@ JS
   `
   const deadline = Date.now() + 45_000
   let ready = false
+  let loginUrl
   while (Date.now() < deadline) {
-    if (docker(['exec', server, 'node', '--input-type=module', '-e', probe], { allowFailure: true }).status === 0) {
-      ready = true
-      break
+    if (!ready) ready = docker(['exec', server, 'node', '--input-type=module', '-e', probe], { allowFailure: true }).status === 0
+    if (ready) {
+      // DSH announces the login URL after its startup audit, which can outlast HTTP readiness.
+      const logs = docker(['logs', server])
+      loginUrl = (logs.stdout + logs.stderr).match(/http:\/\/127\.0\.0\.1:3080\/\?token=[^\s]+/)?.[0]
+      if (loginUrl) break
     }
     await setTimeout(300)
   }
   assert.ok(ready, 'web server must answer HTTP after ownership migration')
-  const logs = docker(['logs', server])
-  const loginUrl = (logs.stdout + logs.stderr).match(/http:\/\/127\.0\.0\.1:3080\/\?token=[^\s]+/)?.[0]
   assert.ok(loginUrl, 'web server must provide a login URL')
   docker(['exec', server, 'node', '--input-type=module', '-e', `
     import assert from 'node:assert/strict'

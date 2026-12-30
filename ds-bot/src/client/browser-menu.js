@@ -1,9 +1,10 @@
 // Shared right-panel menu and tab icon primitives extracted from browser-pane.js
 // so details-drawer.js and browser-pane.js stay strictly acyclic.
 import { createElement as h, useEffect, useLayoutEffect, useRef, useState } from 'react'
-import { CheckIcon, FileIcon, FolderIcon, SideIcon, TerminalIcon } from './icons.js'
+import { CheckIcon, FileIcon, FolderIcon, LayersIcon, SideIcon, TerminalIcon } from './icons.js'
 import { stepMenuFocus, useLinger } from './motion.js'
 import { ESCAPE_PRIORITY, useEscape } from './overlay-hooks.js'
+import { NEW_WORKER } from './side-model.js'
 import { menuSideApps } from './side-apps.js'
 import { t } from './i18n.js'
 
@@ -89,6 +90,7 @@ export function menuItemFor(key, actions, subject) {
     case 'browser': return { key, icon: GlobeIcon, label: t('Browser'), onPick: report(() => actions.openBrowser(subject)) }
     case 'new-tab': return { key, icon: PlusTabIcon, label: t('New browser tab'), onPick: report(() => actions.browserNewTab(subject)) }
     case 'side': return { key, icon: SideIcon, label: t('Side chat'), onPick: report(() => actions.newSideChat(subject)) }
+    case 'worker': return { key, icon: LayersIcon, label: t('New Worker Session'), onPick: report(() => actions.openWorker(subject, { id: NEW_WORKER, title: t('New Worker Session') })) }
     case 'terminal': return { key, icon: TerminalIcon, label: t('Terminal'), onPick: report(() => actions.newTerminal()) }
     case 'files': return { key, icon: FolderIcon, label: t('Files'), onPick: report(() => actions.openFiles()) }
     case 'start': return { key, icon: PanelStartIcon, label: t('Start page'), onPick: report(() => actions.openRightStart()) }

@@ -108,9 +108,15 @@ export function BackgroundJobPanel({ sessionId, jobId, feed, readOnly = false, i
   const [unavailable, setUnavailable] = useState(false)
   const offsetRef = useRef(0)
   const statusRef = useRef(initialStatus)
+  const initialStatusRef = useRef(initialStatus)
+  initialStatusRef.current = initialStatus
   const busyRef = useRef(false)
   const dirtyRef = useRef(false)
   const mountedRef = useRef(true)
+  const requestSeqRef = useRef(0)
+  const activeTargetRef = useRef({ sessionId, jobId })
+  activeTargetRef.current = { sessionId, jobId }
+  const refreshRef = useRef(null)
   const onStatusRef = useRef(onStatusChange)
   onStatusRef.current = onStatusChange
   const onUnavailableRef = useRef(onUnavailable)
@@ -118,7 +124,10 @@ export function BackgroundJobPanel({ sessionId, jobId, feed, readOnly = false, i
 
   useEffect(() => {
     mountedRef.current = true
-    return () => { mountedRef.current = false }
+    return () => {
+      mountedRef.current = false
+      requestSeqRef.current += 1
+    }
   }, [])
 
   const refresh = useCallback(async () => {
@@ -127,10 +136,17 @@ export function BackgroundJobPanel({ sessionId, jobId, feed, readOnly = false, i
       dirtyRef.current = true
       return
     }
+    const seq = ++requestSeqRef.current
+    const isCurrent = () => (
+      mountedRef.current
+      && seq === requestSeqRef.current
+      && activeTargetRef.current.sessionId === sessionId
+      && activeTargetRef.current.jobId === jobId
+    )
     busyRef.current = true
     try {
       const res = await call('job-read', { sessionId, jobId, from: offsetRef.current })
-      if (!mountedRef.current) return
+      if (!isCurrent()) return
       if (res?.job) {
         setJob(res.job)
         const nextStatus = res.job.status ?? ''
@@ -162,45 +178,87 @@ export function BackgroundJobPanel({ sessionId, jobId, feed, readOnly = false, i
       }
       setUnavailable(false)
     } catch (error) {
-      if (!mountedRef.current) return
+      if (!isCurrent()) return
       if (error?.code === 'bot/not-found' || error?.code === 'bot/refused') {
         setUnavailable(true)
         statusRef.current = 'unknown'
         onUnavailableRef.current?.(true)
       }
     } finally {
-      busyRef.current = false
-      if (dirtyRef.current && mountedRef.current) {
-        dirtyRef.current = false
-        void refresh()
+      if (seq === requestSeqRef.current) {
+        busyRef.current = false
+        if (dirtyRef.current && isCurrent()) {
+          dirtyRef.current = false
+          void refreshRef.current?.()
+        }
       }
     }
   }, [sessionId, jobId])
+  refreshRef.current = refresh
 
   const status = job?.status || initialStatus || 'running'
   const active = !unavailable && (status === 'running' || status === 'stopping')
+  const endedAt = Number.isFinite(job?.finishedAt) ? job.finishedAt : job?.endedAt
+  const pollActive = Boolean(sessionId && jobId && active && !TERMINAL_JOB_STATUSES.has(job?.status))
+  const clockActive = active
+    && Number.isFinite(job?.startedAt)
+    && !Number.isFinite(endedAt)
+    && !TERMINAL_JOB_STATUSES.has(job?.status)
 
   useEffect(() => {
+    requestSeqRef.current += 1
+    busyRef.current = false
+    dirtyRef.current = false
     offsetRef.current = 0
     setSegments([])
     setJob(null)
     setLossy(false)
     setUnavailable(false)
-    statusRef.current = initialStatus
+    statusRef.current = initialStatusRef.current
     if (!sessionId || !jobId) return undefined
-    void refresh()
+    void refreshRef.current?.()
     return undefined
-  }, [sessionId, jobId, initialStatus, refresh])
+  }, [sessionId, jobId])
 
   useEffect(() => {
-    if (!sessionId || !jobId || !active) return undefined
-    const timer = setInterval(() => {
-      if (TERMINAL_JOB_STATUSES.has(statusRef.current) || statusRef.current === 'unknown') return
-      if (typeof document !== 'undefined' && document.hidden) return
-      void refresh()
-    }, JOB_POLL_MS)
-    return () => clearInterval(timer)
-  }, [sessionId, jobId, active, refresh])
+    if (!pollActive) return undefined
+    let timer = 0
+    const doc = typeof document === 'undefined' ? null : document
+    const stop = () => {
+      if (timer) {
+        clearInterval(timer)
+        timer = 0
+      }
+    }
+    const start = () => {
+      if (timer) return
+      timer = setInterval(() => {
+        if (TERMINAL_JOB_STATUSES.has(statusRef.current) || statusRef.current === 'unknown') {
+          stop()
+          return
+        }
+        if (doc?.hidden === true) {
+          stop()
+          return
+        }
+        void refresh()
+      }, JOB_POLL_MS)
+    }
+    const onVisibility = () => {
+      if (doc?.hidden === true) {
+        stop()
+      } else if (!TERMINAL_JOB_STATUSES.has(statusRef.current) && statusRef.current !== 'unknown') {
+        void refresh()
+        start()
+      }
+    }
+    if (doc?.hidden !== true) start()
+    doc?.addEventListener?.('visibilitychange', onVisibility)
+    return () => {
+      doc?.removeEventListener?.('visibilitychange', onVisibility)
+      stop()
+    }
+  }, [pollActive, refresh])
 
   useEffect(() => {
     if (!feed || !sessionId || !jobId || !active) return undefined
@@ -213,12 +271,44 @@ export function BackgroundJobPanel({ sessionId, jobId, feed, readOnly = false, i
   }, [feed, sessionId, jobId, active, refresh])
 
   useEffect(() => {
-    if (!active || !Number.isFinite(job?.startedAt)) return undefined
-    const timer = setInterval(() => setNow(Date.now()), 1000)
-    return () => clearInterval(timer)
-  }, [active, job?.startedAt])
+    if (!clockActive) return undefined
+    let timer = 0
+    const doc = typeof document === 'undefined' ? null : document
+    const stop = () => {
+      if (timer) {
+        clearInterval(timer)
+        timer = 0
+      }
+    }
+    const start = () => {
+      if (timer) return
+      timer = setInterval(() => {
+        if (doc?.hidden === true || TERMINAL_JOB_STATUSES.has(statusRef.current) || statusRef.current === 'unknown') {
+          stop()
+          return
+        }
+        setNow(Date.now())
+      }, 1000)
+    }
+    const onVisibility = () => {
+      if (doc?.hidden === true) {
+        stop()
+      } else if (!TERMINAL_JOB_STATUSES.has(statusRef.current) && statusRef.current !== 'unknown') {
+        setNow(Date.now())
+        start()
+      }
+    }
+    if (doc?.hidden !== true) {
+      setNow(Date.now())
+      start()
+    }
+    doc?.addEventListener?.('visibilitychange', onVisibility)
+    return () => {
+      doc?.removeEventListener?.('visibilitychange', onVisibility)
+      stop()
+    }
+  }, [clockActive])
 
-  const endedAt = Number.isFinite(job?.finishedAt) ? job.finishedAt : job?.endedAt
   const elapsed = Number.isFinite(job?.startedAt)
     ? elapsedLabel(Math.max(0, (Number.isFinite(endedAt) ? endedAt : now) - job.startedAt))
     : ''

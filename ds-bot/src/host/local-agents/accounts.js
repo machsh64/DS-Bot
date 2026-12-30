@@ -8,7 +8,7 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { StringDecoder } from 'node:string_decoder'
 import { cleanEnv, findExecutable, launchOf, probeSignIn, processGroupAlive, runProbeCommand, signalProcessGroup, spawnAgent, terminateChild } from './discover.js'
-import { ENGINES, ensureSecureSocketDir, grokSocketIsolationAvailable, MIN_GROK_SOCKET_VERSION, signedInFor, splitProfileRoute, supportsProfiles } from './engines.js'
+import { ENGINES, antigravityUnifiedLoginAvailable, ensureSecureSocketDir, grokSocketIsolationAvailable, MIN_GROK_SOCKET_VERSION, signedInFor, splitProfileRoute, supportsProfiles } from './engines.js'
 
 const LOGIN_TIMEOUT_MS = 10 * 60_000
 // Terminal states linger so the polling UI sees how the login ended; after this
@@ -426,11 +426,17 @@ export class CliAccountAdapter {
     return typeof path === 'string' && path !== '' ? path : undefined
   }
 
-  loginArgs(spec) {
+  loginArgs(spec, { version } = {}) {
     if (this.loginFlow === undefined) return undefined
     if (this.id === 'antigravity' && spec?.profile === true) {
       if (typeof spec.profileDir !== 'string' || spec.profileDir.trim() === '') return undefined
+      // `agy login` cannot target `--gemini-dir`/`--app-data-dir`. Profiles force
+      // file-token storage, under which `acp --login` remains the isolated flow
+      // even when the host's global account already uses a unified session.
       return ['acp', '--gemini-dir', spec.profileDir, '--app-data-dir', ANTIGRAVITY_APP_DATA_DIR, '--login']
+    }
+    if (this.id === 'antigravity') {
+      return antigravityUnifiedLoginAvailable(version) ? ['login', '--no-browser'] : ['acp', '--login']
     }
     const args = [...this.loginFlow.args]
     const socket = this.leaderSocketOf(spec)
@@ -529,7 +535,7 @@ export class AccountManager {
   // deps: {
   //   findExecutable, scan(), specForRoute(route), executableForBase(baseRoute),
   //   invalidateRoute(route, outcome), holdRoute(route) → release(), warn(...), now(),
-  //   versionForBase(baseRoute), loginTimeoutMs, probeSignIn, spawnCommand
+  //   versionForBase(baseRoute), ensureVersionForBase(baseRoute, { fresh }), loginTimeoutMs, probeSignIn, spawnCommand
   // }
   constructor(deps) {
     this.deps = deps
@@ -716,7 +722,18 @@ export class AccountManager {
         }
       }
       const adapter = this.adapterFor(spec)
-      const args = adapter?.loginArgs(spec)
+      const baseRoute = splitProfileRoute(clean)?.baseRoute ?? clean
+      let version
+      if ((spec.id === 'antigravity' && spec.profile !== true)
+        || (spec.id === 'grok-cli' && spec.profile === true)) {
+        // Version-gated logins require a live version answer so a failed or
+        // inconclusive probe never bypasses fail-closed isolation or login flags.
+        version = typeof this.deps.ensureVersionForBase === 'function'
+          ? await this.deps.ensureVersionForBase(baseRoute, { fresh: true }).catch(() => undefined)
+          : this.deps.versionForBase?.(baseRoute)
+        if (this.disposed) throw Object.assign(new Error('the account manager is disposed'), { code: 'bot/invalid' })
+      }
+      const args = adapter?.loginArgs(spec, { version })
       if (adapter === undefined || args === undefined) {
         throw Object.assign(
           new Error(`${spec.name} has no guided login flow yet; use its manual sign-in command instead`),
@@ -724,7 +741,6 @@ export class AccountManager {
         )
       }
       if (spec.id === 'grok-cli' && spec.profile === true) {
-        const version = this.deps.versionForBase?.(spec.baseRoute)
         if (!grokSocketIsolationAvailable(version)) {
           throw Object.assign(
             new Error(`Signing in to a named Grok account needs Grok ${MIN_GROK_SOCKET_VERSION} or newer; this installation cannot isolate the leader socket a profile depends on`),
@@ -756,6 +772,7 @@ export class AccountManager {
         id: `login-${++this.nextRunId}`,
         route: clean,
         spec,
+        version,
         configFingerprint: this.fingerprintOf(spec),
         adapter,
         executable,
@@ -1112,7 +1129,10 @@ export class AccountManager {
         // route, and the next login or logout is what retries the cleanup.
         let cleanupError = null
         try {
-          await this.invalidateIdentity(run.route, { signedIn: sameConfig && !run.cancelled && !run.done && probe !== false ? true : undefined })
+          await this.invalidateIdentity(run.route, {
+            signedIn: sameConfig && !run.cancelled && !run.done && probe !== false ? true : undefined,
+            ...(run.spec.id === 'antigravity' && run.spec.profile !== true ? { version: run.version } : {}),
+          })
         } catch (error) {
           cleanupError = error
         }
@@ -1163,7 +1183,13 @@ export class AccountManager {
 
   probeSignIn(run) {
     const platform = this.deps.platform ?? process.platform
-    const check = signedInFor(run.spec, run.executable, { platform })
+    const baseRoute = typeof run.route === 'string'
+      ? splitProfileRoute(run.route)?.baseRoute ?? run.route
+      : run.spec?.baseRoute ?? (run.spec?.id === undefined ? undefined : `local-${run.spec.id}`)
+    const version = Object.hasOwn(run, 'version')
+      ? run.version
+      : (baseRoute === undefined ? undefined : this.deps.versionForBase?.(baseRoute))
+    const check = signedInFor(run.spec, run.executable, { platform, version })
     if (check === undefined) return Promise.resolve(null)
     const probe = this.deps.probeSignIn ?? probeSignIn
     return probe(run.executable, withoutCodexCustomProvider(check), {
@@ -1514,7 +1540,20 @@ export class AccountManager {
     if (executable === undefined) {
       return { ...base, state: 'unavailable', error: `${spec.name} is not installed` }
     }
-    const probe = await this.probeSignIn({ spec, executable }).catch(() => null)
+    const isGlobalAntigravity = spec.id === 'antigravity' && spec.profile !== true
+    let version
+    if (isGlobalAntigravity) {
+      const baseRoute = splitProfileRoute(clean)?.baseRoute ?? clean
+      version = typeof this.deps.ensureVersionForBase === 'function'
+        ? await this.deps.ensureVersionForBase(baseRoute, { fresh: Boolean(force) }).catch(() => undefined)
+        : this.deps.versionForBase?.(baseRoute)
+      if (this.disposed) throw Object.assign(new Error('the account manager is disposed'), { code: 'bot/invalid' })
+    }
+    const probe = await this.probeSignIn({
+      spec,
+      executable,
+      ...(isGlobalAntigravity ? { version } : {}),
+    }).catch(() => null)
     const view = {
       ...base,
       state: probe === true ? 'signed-in' : probe === false ? 'signed-out' : 'unknown',

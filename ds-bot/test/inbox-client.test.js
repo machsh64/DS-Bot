@@ -5,6 +5,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { createSource } from '../src/client/sources.js'
 import { teamActions } from '../src/client/team-actions.js'
+import { createBrowserController, createTeamStore } from '../src/client/team-core/index.js'
 import { openHost, team } from './inbox-team.js'
 import { loadClientBundle, makeStatefulReact } from './stateful-react.js'
 
@@ -371,6 +372,7 @@ test('Take over on a handoff card closes the inbox and focuses the Bot panel; ap
     openSession: id => events.push(`openSession:${id}`),
     openBrowser: id => events.push(`openBrowser:${id}`),
     browserTakeover: async id => { events.push(`takeover:${id}`) },
+    browserGiveBack: async () => {},
     answerApproval: () => { answerCalls += 1; return new Promise((resolve, reject) => { resolveAnswer = resolve; rejectAnswer = reject }) },
     reportError: (err) => { reported.push(err) },
   }
@@ -413,6 +415,132 @@ test('Take over on a handoff card closes the inbox and focuses the Bot panel; ap
   button(rowOf(tree, 'handoff:bh-1'), 'Take over').props.onClick()
   await sleep(10)
   assert.deepEqual(events, ['takeover:writer', 'openSession:writer', 'closeInbox', 'openBrowser:writer'])
+})
+
+test('browser handoff in the inbox answers the host when the desktop bridge has no views', async (t) => {
+  const restore = withDom()
+  const { harness, InboxPane } = await load()
+  t.after(() => { harness.unmount(); restore() })
+  const storage = new Map()
+  const store = createTeamStore({
+    storage: {
+      getItem: key => (storage.has(key) ? storage.get(key) : null),
+      setItem: (key, value) => { storage.set(key, String(value)) },
+      removeItem: (key) => { storage.delete(key) },
+    },
+  })
+  const calls = []
+  const reported = []
+  // DSH Desktop 0.4.0-rc.1 exposes acquire, release and onOpenRequested only.
+  const bridge = {
+    acquire: async key => ({ partition: `persist:${key}` }),
+    release: async () => {},
+    onOpenRequested: () => () => {},
+  }
+  const controller = createBrowserController({
+    call: async (endpoint, body) => {
+      calls.push([endpoint, body])
+      return true
+    },
+    store,
+    bridge,
+  })
+  const actions = {
+    ...controller.actions,
+    closeInbox: () => {},
+    openSession: () => {},
+    reportError: (error, where) => { reported.push([where, error.message]) },
+  }
+  const writer = { id: 'writer', name: 'Writer', sessionId: 'writer', createdAt: 1 }
+  const hold = { by: 'bot', id: 'hold-1', reason: 'login', note: 'Sign in', callId: 'bh-1' }
+  const draw = () => harness.render(harness.React.createElement(InboxPane, {
+    paneLeft: 280,
+    roster: {
+      bots: [writer], rooms: [], byId: { writer }, roomsById: {},
+      inbox: {
+        count: 1, counts: { decide: 1, fix: 0, suggest: 0 },
+        items: [{ id: 'handoff:bh-1', kind: 'handoff', group: 'decide', ref: 'bh-1', at: 10, botId: 'writer', sessionId: 'writer', surface: 'browser', text: 'Sign in' }],
+      },
+    },
+    actions,
+    useWork: pick => pick({ approvals: [], paused: [] }),
+    useComputer: pick => pick({ asks: {}, holds: {} }),
+    useBrowserHolds: pick => pick({ writer: hold }),
+    useBrowserTabs: pick => pick({ writer: { active: 'tab-1' } }),
+    useBrowserPages: pick => pick({ 'tab-1': { url: 'https://shop.example.com/login', title: 'Sign in', loading: false } }),
+    useSessionStatus: pick => pick(new Map()),
+    useBotCompletions: pick => pick({}),
+  }))
+
+  button(rowOf(draw(), 'handoff:bh-1'), "I'm done").props.onClick()
+  await sleep(10)
+  assert.deepEqual(calls, [['browser-give-back', { botId: 'writer', callId: 'bh-1', holdId: 'hold-1', outcome: 'done' }]])
+  assert.deepEqual(reported, [])
+
+  calls.length = 0
+  button(rowOf(draw(), 'handoff:bh-1'), 'Take over').props.onClick()
+  await sleep(10)
+  assert.deepEqual(calls, [['browser-takeover', { botId: 'writer' }]])
+  assert.deepEqual(reported, [])
+})
+
+test('browser handoff in the inbox offers no handoff buttons when the client has no browser bridge', async (t) => {
+  const restore = withDom()
+  const { harness, InboxPane } = await load()
+  t.after(() => { harness.unmount(); restore() })
+  const storage = new Map()
+  const store = createTeamStore({
+    storage: {
+      getItem: key => (storage.has(key) ? storage.get(key) : null),
+      setItem: (key, value) => { storage.set(key, String(value)) },
+      removeItem: (key) => { storage.delete(key) },
+    },
+  })
+  const calls = []
+  const controller = createBrowserController({
+    call: async (endpoint, body) => {
+      calls.push([endpoint, body])
+      return true
+    },
+    store,
+    bridge: null,
+  })
+  const opened = []
+  const actions = {
+    ...controller.actions,
+    openSession: id => opened.push(id),
+    openBrowser: id => opened.push(`browser:${id}`),
+    closeInbox: () => {},
+    reportError: (error, where) => { calls.push(['error', { where, message: error.message }]) },
+  }
+  const writer = { id: 'writer', name: 'Writer', sessionId: 'writer', createdAt: 1 }
+  const hold = { by: 'bot', id: 'hold-1', reason: 'login', note: 'Sign in', callId: 'bh-1' }
+  const draw = () => harness.render(harness.React.createElement(InboxPane, {
+    paneLeft: 280,
+    roster: {
+      bots: [writer], rooms: [], byId: { writer }, roomsById: {},
+      inbox: {
+        count: 1, counts: { decide: 1, fix: 0, suggest: 0 },
+        items: [{ id: 'handoff:bh-1', kind: 'handoff', group: 'decide', ref: 'bh-1', at: 10, botId: 'writer', sessionId: 'writer', surface: 'browser', text: 'Sign in' }],
+      },
+    },
+    actions,
+    useWork: pick => pick({ approvals: [], paused: [] }),
+    useComputer: pick => pick({ asks: {}, holds: {} }),
+    useBrowserHolds: pick => pick({ writer: hold }),
+    useBrowserTabs: pick => pick({}),
+    useBrowserPages: pick => pick({}),
+    useSessionStatus: pick => pick(new Map()),
+    useBotCompletions: pick => pick({}),
+  }))
+
+  const row = rowOf(draw(), 'handoff:bh-1')
+  assert.equal(button(row, 'Skip'), undefined)
+  assert.equal(button(row, 'Take over'), undefined)
+  assert.equal(button(row, "I'm done"), undefined)
+  button(row, 'Open in chat').props.onClick()
+  assert.deepEqual(opened, ['writer'])
+  assert.deepEqual(calls, [])
 })
 
 test('Inbox suppresses bare option letter shortcuts across mixed question/view cards and respects defaultPrevented arrow keys', async (t) => {
@@ -1061,4 +1189,195 @@ test('Inbox scrubs SecretCard on settle, keeps cards mounted across filter switc
   }))
   const manualRow = rowOf(manualTree, 'handoff:bh-9')
   assert.equal(all(manualRow, node => node.type === 'button' && textOf(node) === 'Open in chat').length, 1, 'manual hold without callId falls back to single Open in chat card')
+})
+
+test('event-alert items render Dismiss cleanly, settle via dismiss-event-alert, respect read-only, and support Dismiss all', async (t) => {
+  const { draw, rt, roster, refresh, call } = await openPage(t)
+  const watchRes = await call('events-watch-save', {
+    watch: {
+      name: 'CI Watch',
+      kind: 'push',
+      mode: 'notify',
+      target: { kind: 'bot', botId: 'chief' },
+      config: { match: { sourceId: 'ci-alert' }, fastPath: { coalesceMs: 0 } },
+    },
+  })
+  assert.equal(watchRes.ok, true, JSON.stringify(watchRes.error))
+  const watch = watchRes.value.watch
+
+  // Emit two notify alerts (group: 'suggest') and one pause alert (group: 'fix').
+  const ev1 = await rt.events.acceptEvent({
+    source: { kind: 'push', id: 'ci-alert', name: 'CI' },
+    eventType: 'ci.fail',
+    title: 'Build red',
+    summary: 'Main build failed',
+  })
+  const ev2 = await rt.events.acceptEvent({
+    source: { kind: 'push', id: 'ci-alert', name: 'CI' },
+    eventType: 'ci.warn',
+    title: 'Slow tests',
+    summary: 'Duration exceeded 5m',
+  })
+  rt.events.pauseAlerts.unshift({
+    kind: 'event-alert',
+    group: 'fix',
+    ref: watch.id,
+    at: Date.now(),
+    botId: 'chief',
+    sessionId: 'chief',
+    text: 'Watch "CI Watch" paused: rate_limit',
+  })
+  rt.inboxChanged()
+  await refresh()
+
+  let tree = draw()
+  const pauseRow = rowOf(tree, `event-alert:${watch.id}`)
+  const notifyRow1 = rowOf(tree, `event-alert:${ev1.event.id}`)
+  const notifyRow2 = rowOf(tree, `event-alert:${ev2.event.id}`)
+  assert.ok(pauseRow, 'pause event-alert renders')
+  assert.ok(notifyRow1 && notifyRow2, 'notify event-alerts render')
+  assert.equal(textOf(all(pauseRow, node => hasClass(node, 'bt-ib-kind'))[0]), 'Alert')
+  assert.match(textOf(pauseRow), /Watch "CI Watch" paused: rate_limit/)
+  assert.ok(button(pauseRow, 'Dismiss'), 'event-alert renders a direct Dismiss button')
+  assert.equal(all(pauseRow, node => node.type === 'button' && textOf(node) === 'Open in chat').length, 1, 'header keeps a single Open in chat link')
+
+  // Clicking Dismiss on the pause alert clears it via dismiss-event-alert and transitions to Handled.
+  button(pauseRow, 'Dismiss').props.onClick()
+  for (let tries = 0; roster.getSnapshot().inbox.items.some(item => item.id === `event-alert:${watch.id}`); tries += 1) {
+    assert.ok(tries < 200, 'client roster settled the dismissed pause alert')
+    await sleep(10)
+  }
+  assert.equal(rt.events.pauseAlerts.length, 0)
+  tree = draw()
+  tree = draw()
+  assert.equal(rowOf(tree, `event-alert:${watch.id}`)?.props['data-gone'], true)
+  assert.match(textOf(rowOf(tree, `event-alert:${watch.id}`)), /Handled/)
+
+  // Suggestions section with 2 notify event-alerts renders Dismiss all and clears both in one click.
+  const suggestSection = all(tree, node => hasClass(node, 'bt-ib-sec'))
+    .find(sec => textOf(all(sec, node => node.type === 'h3')[0]).startsWith('Suggestions'))
+  assert.ok(suggestSection)
+  const dismissAllSuggest = button(suggestSection, 'Dismiss all')
+  assert.ok(dismissAllSuggest, 'Suggestions shows Dismiss all for 2+ event-alerts')
+  dismissAllSuggest.props.onClick()
+  for (let tries = 0; roster.getSnapshot().inbox.items.some(item => item.kind === 'event-alert'); tries += 1) {
+    assert.ok(tries < 200, 'Dismiss all cleared all event-alerts')
+    await sleep(10)
+  }
+  assert.equal(rt.events.router.inboxItems().length, 0)
+})
+
+test('read-only windows disable Dismiss on event-alert cards and targetless event-alerts omit Open in chat', async (t) => {
+  const restore = withDom()
+  const { harness, InboxPane } = await load()
+  t.after(() => { harness.unmount(); restore() })
+  const called = []
+  const roTree = harness.render(harness.React.createElement(InboxPane, {
+    paneLeft: 280,
+    roster: {
+      readOnly: 'Opened in another window',
+      bots: [{ id: 'chief', name: 'Chief', sessionId: 'chief', createdAt: 1 }],
+      rooms: [],
+      byId: { chief: { id: 'chief', name: 'Chief', sessionId: 'chief', createdAt: 1 } },
+      roomsById: {},
+      inbox: {
+        count: 2,
+        counts: { decide: 0, fix: 2, suggest: 0 },
+        items: [
+          { id: 'event-alert:w-1', kind: 'event-alert', group: 'fix', ref: 'w-1', at: 10, botId: 'chief', sessionId: 'chief', text: 'Watch paused' },
+          { id: 'event-alert:w-2', kind: 'event-alert', group: 'fix', ref: 'w-2', at: 20, text: 'Global alert' },
+        ],
+      },
+    },
+    actions: {
+      closeInbox: () => {},
+      openSession: () => {},
+      dismissEventAlert: arg => called.push(arg),
+      reportError: (err) => { throw err },
+    },
+    useWork: pick => pick({ approvals: [], paused: [] }),
+    useComputer: pick => pick({ asks: {}, holds: {} }),
+    useBrowserHolds: pick => pick({}),
+    useSessionStatus: pick => pick(new Map()),
+    useBotCompletions: pick => pick({}),
+  }))
+  const roBtn = button(rowOf(roTree, 'event-alert:w-1'), 'Dismiss')
+  assert.equal(roBtn.props.disabled, true)
+  roBtn.props.onClick()
+  assert.deepEqual(called, [])
+  assert.equal(button(rowOf(roTree, 'event-alert:w-2'), 'Open in chat'), undefined, 'targetless event-alert omits Open in chat')
+})
+
+test('mixed-section Dismiss all waits for all in-flight requests via allSettled and surfaces every rejection', async (t) => {
+  const restore = withDom()
+  const { harness, InboxPane } = await load()
+  t.after(() => { harness.unmount(); restore() })
+
+  let blockedCalls = 0
+  let alertCalls = 0
+  let rejectAlert
+  const reported = []
+  const roster = {
+    bots: [{ id: 'chief', name: 'Chief', sessionId: 'chief', createdAt: 1 }],
+    rooms: [],
+    byId: { chief: { id: 'chief', name: 'Chief', sessionId: 'chief', createdAt: 1 } },
+    roomsById: {},
+    inbox: {
+      count: 2,
+      counts: { decide: 0, fix: 2, suggest: 0 },
+      items: [
+        { id: 'blocked:chief', kind: 'blocked', group: 'fix', ref: 'chief', at: 10, botId: 'chief', sessionId: 'chief', text: 'QUOTA' },
+        { id: 'event-alert:w-1', kind: 'event-alert', group: 'fix', ref: 'w-1', at: 20, botId: 'chief', sessionId: 'chief', text: 'Watch paused' },
+      ],
+    },
+  }
+  const actions = {
+    closeInbox: () => {},
+    openSession: () => {},
+    dismissBlocked: () => {
+      blockedCalls += 1
+      return Promise.reject(new Error('blocked dismiss failed'))
+    },
+    dismissEventAlert: () => {
+      alertCalls += 1
+      return new Promise((_resolve, reject) => { rejectAlert = reject })
+    },
+    reportError: (error, scope) => { reported.push([scope, error.message]) },
+  }
+  const draw = () => harness.render(harness.React.createElement(InboxPane, {
+    paneLeft: 280, roster, actions,
+    useWork: pick => pick({ approvals: [], paused: [] }),
+    useComputer: pick => pick({ asks: {}, holds: {} }),
+    useBrowserHolds: pick => pick({}),
+    useSessionStatus: pick => pick(new Map()),
+    useBotCompletions: pick => pick({}),
+  }))
+
+  let tree = draw()
+  const dismissAllBtn = button(tree, 'Dismiss all')
+  assert.ok(dismissAllBtn, 'mixed fix section shows Dismiss all')
+  assert.equal(dismissAllBtn.props.disabled, false)
+
+  // Click Dismiss all: dismissBlocked rejects immediately, while dismissEventAlert is still pending.
+  dismissAllBtn.props.onClick()
+  await sleep(15)
+  tree = draw()
+  assert.equal(button(tree, 'Dismiss all').props.disabled, true, 'Dismiss all stays disabled while sibling request is still in flight')
+  assert.deepEqual(reported, [], 'does not finish prematurely before sibling settles')
+
+  // Duplicate click while sibling is still in flight is ignored.
+  button(tree, 'Dismiss all').props.onClick()
+  await sleep(0)
+  assert.equal(blockedCalls, 1)
+  assert.equal(alertCalls, 1)
+
+  // Once the sibling settles with its own rejection, button unlocks and BOTH errors are reported.
+  rejectAlert(new Error('alert dismiss failed'))
+  await sleep(15)
+  tree = draw()
+  assert.equal(button(tree, 'Dismiss all').props.disabled, false, 'Dismiss all unlocks once all requests settle')
+  assert.deepEqual(reported, [
+    ['inbox', 'blocked dismiss failed'],
+    ['inbox', 'alert dismiss failed'],
+  ])
 })

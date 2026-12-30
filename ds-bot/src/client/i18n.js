@@ -416,6 +416,9 @@ export function localeKey() {
   return `${active}:${rev}:${loadedPacks.size}`
 }
 
+// Simplified wording that has no dictionary entry, in the script the reader chose.
+export const inReaderScript = (text, active = language()) => (resolveLangKey(active) === 'zh-TW' && zhTwTools?.toTraditional ? zhTwTools.toTraditional(text) : text)
+
 export const dateLocale = () => DATE_LOCALES[resolveLangKey(language())] ?? 'en-US'
 
 // MarkdownText re-parses when `labels` changes identity, and a streaming message starts

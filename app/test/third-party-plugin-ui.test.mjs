@@ -152,7 +152,7 @@ function makeFakeDocument() {
         if (idx >= 0) styles.splice(idx, 1)
       },
     }
-    return el
+    return el.tagName === 'SCRIPT' ? Object.assign(new EventTarget(), el) : el
   }
   const head = {
     append: (el) => { if (el.tagName === 'STYLE') styles.push(el) },
@@ -374,6 +374,253 @@ test('third-party DSH plugin renders settings.section + icon + reactive hooks + 
   mod.resetExternalUiPluginsForTest()
 })
 
+test('a manifest replacement restores DSH factory and chunk styles and a stable manifest reuses them (#4849)', async () => {
+  const { mod, sandbox, fakeDoc } = loadBundleModule()
+  const runtime = mod.createPluginRuntime({ slots: mod.createSlotRegistry() })
+  const descriptor = { id: 'dsh:gallery', kind: 'dsh-client', packageName: 'gallery', url: '/gallery/client.js' }
+  const inject = text => {
+    const el = fakeDoc.createElement('style')
+    el.textContent = text
+    fakeDoc.head.append(el)
+  }
+  let loads = 0
+  const dshLoader = mod.createDshClientLoader({
+    targetGlobal: sandbox,
+    scriptLoader: async () => {
+      loads += 1
+      sandbox.__ModuleLoader__.load({
+        id: 'gallery', chunk: 'client.tiles.js',
+        factory: () => { inject('.tiles{}'); return {} },
+      })
+      sandbox.__ModuleLoader__.load({
+        id: 'gallery', meta: { stylesheets: { sheet: '.sheet{}' } },
+        factory: require => {
+          require('./client.tiles.js')
+          inject('.gallery{}')
+          return { apply() {} }
+        },
+      })
+    },
+  })
+  const styles = () => fakeDoc.styles.filter(el => el.getAttribute('data-plugin') === 'gallery').map(el => el.textContent)
+  const sync = async (plugins, forceReload = false) => {
+    await mod.syncExternalUiPlugins(runtime, {
+      dshLoader, forceReload, fetchImpl: async () => ({ ok: true, json: async () => ({ plugins }) }),
+    })
+    await new Promise(resolve => setImmediate(resolve))
+    if (plugins.length) assert.equal(runtime.getSnapshot().find(p => p.id === descriptor.id)?.status, 'active')
+  }
+  const expected = ['.tiles{}', '.gallery{}', '.sheet{}']
+  await sync([descriptor])
+  assert.deepEqual(styles(), expected)
+  const approved = { ...descriptor, gateStatus: 'approved' }
+  await sync([approved])
+  assert.deepEqual(styles(), expected)
+  await sync([approved])
+  assert.equal(loads, 2)
+  await sync([approved], true)
+  assert.equal(loads, 3)
+  assert.deepEqual(styles(), expected)
+  await sync([])
+  assert.deepEqual(styles(), [])
+  await sync([approved])
+  assert.deepEqual(styles(), expected)
+  const withdraw = runtime.provide('galleryHost', {})
+  await sync([{ ...approved, inject: ['galleryHost'] }])
+  const before = loads
+  withdraw()
+  assert.equal(runtime.getSnapshot()[0].status, 'waiting')
+  assert.deepEqual(styles(), [])
+  runtime.provide('galleryHost', {})
+  assert.equal(runtime.getSnapshot()[0].status, 'active')
+  assert.deepEqual(styles(), expected)
+  assert.equal(loads, before)
+  await sync([])
+  assert.deepEqual(styles(), [])
+  assert.ok(fakeDoc.head.querySelector('style[data-dsb-dsh-tokens]'))
+})
+
+// Exercise the default dynamic import and <script> loader. Keep execution and
+// the load event under test control so old and new bundles can finish in either order.
+function pendingDshScripts() {
+  const { mod, sandbox, fakeDoc } = loadBundleModule()
+  const runtime = mod.createPluginRuntime({ slots: mod.createSlotRegistry() })
+  const descriptor = { id: 'dsh:gallery', kind: 'dsh-client', packageName: 'gallery', url: '/gallery/client.js' }
+  const scripts = []
+  const append = fakeDoc.head.append
+  fakeDoc.head.append = el => {
+    if (el.tagName === 'SCRIPT') scripts.push(el)
+    else append(el)
+  }
+  const flush = () => new Promise(resolve => setImmediate(resolve))
+  const sync = async (plugins) => {
+    await mod.syncExternalUiPlugins(runtime, {
+      fetchImpl: async () => ({ ok: true, json: async () => ({ plugins }) }),
+    })
+    await flush()
+  }
+  const finish = (script, registration) => {
+    fakeDoc.currentScript = script
+    try {
+      sandbox.__ModuleLoader__.load({ id: 'gallery', ...registration })
+    } finally {
+      fakeDoc.currentScript = null
+    }
+    script.dispatchEvent(new Event('load'))
+    return flush()
+  }
+  const styles = () => fakeDoc.styles.filter(el => el.getAttribute('data-plugin') === 'gallery').map(el => el.textContent)
+  return { mod, runtime, descriptor, scripts, flush, sync, finish, styles, fakeDoc }
+}
+
+test('retiring a descriptor during the default bridge import never requests its script (#4849)', async () => {
+  const { mod, runtime, descriptor, sync, scripts, flush } = pendingDshScripts()
+  await sync([{ ...descriptor, pages: ['gallery'] }])
+  runtime.enterPage('gallery')
+  assert.equal(runtime.getSnapshot()[0].status, 'loading')
+  mod.resetExternalUiPluginsForTest()
+  await flush()
+  assert.equal(scripts.length, 0)
+})
+
+test('a removed DSH bundle cannot run its factory or satisfy a later load (#4849)', async () => {
+  const { descriptor, scripts, sync, finish, styles } = pendingDshScripts()
+  let ran = false
+  await sync([descriptor])
+  await sync([])
+  await finish(scripts[0], {
+    meta: { stylesheets: { sheet: '.old{}' } },
+    factory: () => { ran = true; return { apply() {} } },
+  })
+  assert.equal(ran, false)
+  assert.deepEqual(styles(), [])
+  await sync([descriptor])
+  assert.equal(scripts.length, 2)
+  await finish(scripts[1], { factory: () => ({ apply() {} }) })
+  await sync([])
+})
+
+test('same-URL replacement loads its own entry even when the old script finishes first (#4849)', async () => {
+  const { runtime, descriptor, scripts, sync, finish, styles } = pendingDshScripts()
+  const applied = []
+  const bundle = name => ({
+    meta: { stylesheets: { sheet: '.' + name + '{}' } },
+    factory: () => ({ apply() { applied.push(name) } }),
+  })
+  await sync([descriptor])
+  await sync([{ ...descriptor, contentHash: 'new' }])
+  assert.equal(scripts.length, 2)
+  assert.notEqual(scripts[0].src, scripts[1].src)
+  for (const script of scripts) assert.equal(script.src.split('?')[0], descriptor.url)
+  await finish(scripts[0], bundle('old'))
+  assert.deepEqual(styles(), [])
+  await finish(scripts[1], bundle('new'))
+  assert.equal(runtime.getSnapshot()[0].status, 'active')
+  assert.deepEqual(applied, ['new'])
+  assert.deepEqual(styles(), ['.new{}'])
+  await sync([])
+  assert.deepEqual(styles(), [])
+})
+
+test('a late DSH chunk cannot replace a new factory or clear the active styles (#4849)', async () => {
+  const { descriptor, scripts, sync, finish, styles, flush } = pendingDshScripts()
+  let fetchChunk
+  const bundle = {
+    meta: { stylesheets: { sheet: '.entry{}' } },
+    factory: req => ({ apply() { fetchChunk = () => req.async('./client.tiles.js') } }),
+  }
+  await sync([descriptor])
+  await finish(scripts[0], bundle)
+  const old = assert.rejects(fetchChunk(), { name: 'AbortError' })
+  await sync([{ ...descriptor, contentHash: 'new' }])
+  await finish(scripts[2], bundle)
+  let staleRuns = 0
+  await finish(scripts[1], {
+    chunk: 'client.tiles.js',
+    factory: () => { staleRuns++; throw new Error('obsolete chunk') },
+  })
+  await old
+  assert.equal(staleRuns, 0)
+  assert.deepEqual(styles(), ['.entry{}'])
+  const current = fetchChunk()
+  await flush()
+  assert.equal(scripts.length, 4)
+  await finish(scripts[3], { chunk: 'client.tiles.js', factory: () => 'current' })
+  assert.equal(await current, 'current')
+  await sync([])
+  assert.deepEqual(styles(), [])
+})
+
+test('a failing lazy chunk removes only its own partial styles (#4849)', async () => {
+  const { descriptor, scripts, sync, finish, styles, fakeDoc, flush } = pendingDshScripts()
+  let load
+  await sync([descriptor])
+  await finish(scripts[0], {
+    meta: { stylesheets: { sheet: '.entry{}' } },
+    factory: req => ({ apply() { load = () => req.async('./client.broken.js') } }),
+  })
+  const failed = assert.rejects(load(), /broken chunk/)
+  await flush()
+  await finish(scripts[1], {
+    chunk: 'client.broken.js',
+    factory() {
+      const el = fakeDoc.createElement('style')
+      el.textContent = '.partial{}'
+      fakeDoc.head.append(el)
+      throw new Error('broken chunk')
+    },
+  })
+  await failed
+  assert.deepEqual(styles(), ['.entry{}'])
+  assert.ok(!fakeDoc.styles.some(el => el.textContent === '.partial{}'))
+  await sync([])
+  assert.deepEqual(styles(), [])
+})
+
+test('invalidating a DSH entry while resolving seeds skips its script (#4849)', async () => {
+  const { mod, sandbox } = loadBundleModule()
+  const slots = Promise.withResolvers()
+  let requests = 0
+  const loader = mod.createDshClientLoader({
+    targetGlobal: sandbox,
+    seedLoaders: { '@deepseek-ai/dsh-client-ui-slots': () => slots.promise },
+    scriptLoader: async () => {
+      requests++
+      sandbox.__ModuleLoader__.load({ id: 'gallery', factory: () => ({ apply() {} }) })
+    },
+  })
+  const loading = loader.loadDshClientPlugin({ packageName: 'gallery', url: '/gallery/client.js' })
+  loader.invalidate('gallery')
+  slots.resolve({ SlotCore: class {} })
+  await loading
+  assert.equal(requests, 0)
+})
+
+test('a late DSH disposer cannot remove the replacement plugin styles (#4849)', async () => {
+  const { mod, sandbox, fakeDoc } = loadBundleModule()
+  const loader = mod.createDshClientLoader({
+    targetGlobal: sandbox,
+    scriptLoader: async () => sandbox.__ModuleLoader__.load({
+      id: 'gallery', meta: { stylesheets: { sheet: '.gallery{}' } }, factory: () => ({ apply() {} }),
+    }),
+  })
+  const mount = async () => {
+    const apply = await loader.loadDshClientPlugin({ packageName: 'gallery', url: '/gallery/client.js' })
+    const cleanups = []
+    apply({ effect: run => cleanups.push(run()) })
+    return () => { for (const cleanup of cleanups.reverse()) cleanup?.() }
+  }
+  const old = await mount()
+  loader.invalidate('gallery')
+  const current = await mount()
+  const styles = () => fakeDoc.styles.filter(el => el.getAttribute('data-plugin') === 'gallery')
+  assert.equal(styles().length, 1)
+  old()
+  assert.equal(styles().length, 1)
+  current()
+  assert.equal(styles().length, 0)
+})
+
 test('third-party DSH plugin renders sidebar.panellist, main panel, sidebar.entry, footer action, and layout service', async () => {
   const { mod, sandbox } = loadBundleModule()
   const h = mod.React.createElement
@@ -592,6 +839,100 @@ test('third-party dsh-ui markdown fence renders inside MarkdownText and falls ba
   assert.match(inputHtml, /data-input-right="sess-99"/)
 
   mod.resetExternalUiPluginsForTest()
+})
+
+test('Desktop isolates a DSH client requiring configForms before apply and cleans up on retry and unload', async () => {
+  const { mod, sandbox, fakeDoc } = loadBundleModule()
+  const slots = mod.createSlotRegistry()
+  const runtime = mod.createPluginRuntime({ slots })
+  const applied = []
+  const disposed = []
+  let needsForms = true
+  const dshLoader = mod.createDshClientLoader({
+    targetGlobal: sandbox,
+    scriptLoader: async (url) => {
+      const id = url.includes('editor') ? 'editor' : 'summary'
+      sandbox.__ModuleLoader__.load({
+        id,
+        meta: { stylesheets: { main: '.sample { display: block }' } },
+        factory: (req) => ({
+          title: 'Sample editor',
+          inject: id === 'editor' && needsForms ? ['slots', 'configForms'] : ['slots'],
+          apply(ctx) {
+            applied.push(id)
+            if (!ctx.get('configForms')) {
+              ctx.slots.register({
+                name: 'settings.section', id, options: { label: () => req('editor').title },
+              }, () => null)
+            }
+            return () => { disposed.push(id) }
+          },
+        }),
+      })
+    },
+  })
+  const plugins = ['editor', 'summary'].map(id => ({
+    id, packageName: id, kind: 'dsh-client', url: `/${id}/client.js`,
+    dshInject: ['@deepseek-ai/dsh-client-ui-settings'],
+  }))
+  const fetchImpl = async () => ({ ok: true, json: async () => ({ plugins }) })
+  const sections = () => Array.from(slots.list('settings.section'), entry => entry.id)
+  const styles = () => fakeDoc.styles.map(el => el.getAttribute('data-plugin')).filter(Boolean)
+
+  await mod.syncExternalUiPlugins(runtime, { dshLoader, fetchImpl })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(applied, ['summary'])
+  const editor = runtime.getSnapshot().find(entry => entry.id === 'editor')
+  assert.equal(editor.status, 'error')
+  assert.match(editor.error, /configForms/)
+  assert.deepEqual(sections(), ['summary'])
+  assert.equal(slots.list('settings.section')[0].options.label(), 'Sample editor')
+  assert.deepEqual(styles(), ['summary'])
+
+  needsForms = false
+  await mod.reloadExternalUiPlugins(runtime, { dshLoader, fetchImpl, onlyId: 'editor' })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(applied, ['summary', 'editor'])
+  assert.deepEqual(sections().sort(), ['editor', 'summary'])
+  assert.deepEqual(styles().sort(), ['editor', 'summary'])
+  mod.resetExternalUiPluginsForTest()
+  assert.deepEqual(disposed.sort(), ['editor', 'summary'])
+  assert.deepEqual(sections(), [])
+  assert.deepEqual(styles(), [])
+})
+
+test('Desktop skips only DSH child scopes requiring configForms and disposes supported siblings', async () => {
+  const { mod, sandbox } = loadBundleModule()
+  const slots = mod.createSlotRegistry()
+  const runtime = mod.createPluginRuntime({ slots })
+  const events = []
+  const loader = mod.createDshClientLoader({
+    targetGlobal: sandbox,
+    scriptLoader: async () => sandbox.__ModuleLoader__.load({
+      id: 'sample',
+      factory: () => ({
+        apply(ctx) {
+          const skipped = ctx.inject(['slots', 'configForms'], () => events.push('form'))
+          const child = ctx.plugin({ default: { inject: { configForms: null }, apply: () => events.push('editor') } })
+          skipped.dispose()
+          child.dispose()
+          ctx.inject({ slots: null }, () => {
+            events.push('summary')
+            return () => events.push('stop summary')
+          })
+          ctx.plugin({ inject: ['theme'], apply() {
+            events.push('theme')
+            return () => events.push('stop theme')
+          } })
+        },
+      }),
+    }),
+  })
+  const apply = await loader.loadDshClientPlugin({ packageName: 'sample', url: '/sample.js' }, { runtime })
+  const dispose = runtime.use({ id: 'sample', apply })
+  assert.deepEqual(events, ['summary', 'theme'])
+  dispose()
+  assert.deepEqual(events, ['summary', 'theme', 'stop theme', 'stop summary'])
 })
 
 test('a DSH client plugin can use session services from inject and shell.overlay', async () => {
@@ -891,5 +1232,144 @@ test('external UI plugin sync awaits and retries setExternalServicePreparer befo
     sessions: 'svc-sessions',
     workspaces: 'svc-workspaces',
   }])
+  mod.resetExternalUiPluginsForTest()
+})
+
+test('DSH 0.3 client seeds materialize inline chunks and stylesheets and keep OwnPrimitives when the bundle is only a host stub', async () => {
+  const { mod, sandbox, fakeDoc } = loadBundleModule()
+  const h = mod.React.createElement
+  const slots = mod.createSlotRegistry()
+  const runtime = mod.createPluginRuntime({ slots })
+  const dshLoader = mod.createDshClientLoader({
+    targetGlobal: sandbox,
+    seedLoaders: {
+      '@deepseek-ai/dsh-client-ui-primitives': async ({ targetGlobal }) => {
+        targetGlobal.__ModuleLoader__.load({
+          id: '@deepseek-ai/dsh-client-ui-primitives',
+          chunk: 'client.rolldown-runtime.js',
+          factory: () => ({ marker: 'runtime' }),
+        })
+        targetGlobal.__ModuleLoader__.load({
+          id: '@deepseek-ai/dsh-client-ui-primitives',
+          meta: () => ({
+            stylesheets: {
+              'demo.css': {
+                text: ctx => `.demo{background:url(${ctx.asset('plugins/@deepseek-ai/dsh-client-ui-primitives/assets/demo.woff2')})}`,
+              },
+            },
+          }),
+          factory: (require) => ({
+            Button: 'from-client',
+            runtime: require('./client.rolldown-runtime.js').marker,
+          }),
+        })
+        return { apply() {} }
+      },
+      '@deepseek-ai/dsh-client-ui-slots': async () => ({ apply() {} }),
+    },
+    scriptLoader: async () => {
+      sandbox.__ModuleLoader__.load({
+        id: 'needs-primitives',
+        factory: (req) => {
+          const ui = req('@deepseek-ai/dsh-client-ui-primitives')
+          return {
+            apply(ctx) {
+              ctx.slots.register({
+                name: 'sidebar.entry',
+                id: 'needs-primitives',
+                component: () => h('span', { 'data-prim': `${ui.Button}:${ui.runtime}` }),
+              })
+            },
+          }
+        },
+      })
+    },
+  })
+
+  await mod.syncExternalUiPlugins(runtime, {
+    dshLoader,
+    fetchImpl: async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        plugins: [{
+          id: 'dsh:needs-primitives',
+          name: 'Needs Primitives',
+          source: 'dsh-bundle',
+          kind: 'dsh-client',
+          packageName: 'needs-primitives',
+          url: '/api/ui-plugins/files/needs-primitives/client.js',
+          assetsBase: '/api/ui-plugins/files/needs-primitives/',
+        }],
+      }),
+    }),
+  })
+  await new Promise(resolve => setTimeout(resolve, 25))
+  const html = mod.renderToStaticMarkup(h(mod.SidebarSlotRows, {
+    registry: slots,
+    wide: true,
+    activePanel: null,
+    onSelectPanel: () => {},
+  }))
+  assert.match(html, /data-prim="from-client:runtime"/)
+  const sheet = fakeDoc.styles.find(el => el.getAttribute('data-plugin') === '@deepseek-ai/dsh-client-ui-primitives')
+  assert.ok(sheet, 'meta().stylesheets must be mounted for the primitives seed')
+  assert.match(sheet.textContent, /\/api\/ui-plugins\/files\/%40deepseek-ai%2Fdsh-client-ui-primitives\/assets\/demo\.woff2/)
+  mod.resetExternalUiPluginsForTest()
+
+  const fallbackSandbox = { document: fakeDoc }
+  fallbackSandbox.window = fallbackSandbox
+  fallbackSandbox.globalThis = fallbackSandbox
+  const fallbackSlots = mod.createSlotRegistry()
+  const fallbackLoader = mod.createDshClientLoader({
+    targetGlobal: fallbackSandbox,
+    seedLoaders: {
+      '@deepseek-ai/dsh-client-ui-primitives': async () => ({ apply() {} }),
+      '@deepseek-ai/dsh-client-ui-slots': async () => ({ apply() {} }),
+    },
+    scriptLoader: async () => {
+      fallbackSandbox.__ModuleLoader__.load({
+        id: 'stub-only',
+        factory: (req) => {
+          const ui = req('@deepseek-ai/dsh-client-ui-primitives')
+          return {
+            apply(ctx) {
+              ctx.slots.register({
+                name: 'sidebar.entry',
+                id: 'stub-only',
+                component: () => h('span', { 'data-fallback': typeof ui.MarkdownText }),
+              })
+            },
+          }
+        },
+      })
+    },
+  })
+  const fallbackRuntime = mod.createPluginRuntime({ slots: fallbackSlots })
+  await mod.syncExternalUiPlugins(fallbackRuntime, {
+    dshLoader: fallbackLoader,
+    fetchImpl: async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        plugins: [{
+          id: 'dsh:stub-only',
+          name: 'Stub Only',
+          source: 'dsh-bundle',
+          kind: 'dsh-client',
+          packageName: 'stub-only',
+          url: '/api/ui-plugins/files/stub-only/client.js',
+        }],
+      }),
+    }),
+  })
+  await new Promise(resolve => setTimeout(resolve, 25))
+  const fallbackHtml = mod.renderToStaticMarkup(h(mod.SidebarSlotRows, {
+    registry: fallbackSlots,
+    wide: true,
+    activePanel: null,
+    onSelectPanel: () => {},
+  }))
+  assert.doesNotMatch(fallbackHtml, /data-fallback="undefined"/, 'a host stub must leave OwnPrimitives in place')
   mod.resetExternalUiPluginsForTest()
 })

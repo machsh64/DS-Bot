@@ -81,7 +81,7 @@ test('check validates the bot token and names the account', async () => {
   await fake.close()
 })
 
-test('a DM is direct, a guild message is a mention when the bot is in mentions', async (t) => {
+test('a DM is direct, a guild message is a mention when the bot is in mentions, and unmentioned guild messages are skipped early', async (t) => {
   const fake = await fakeDiscord()
   const messages = []
   const handle = discord.connect({ token: 'tok' }, env(fake), { onMessage: async (msg) => { messages.push(msg) }, onAction: () => {}, onStatus: () => {} })
@@ -90,13 +90,22 @@ test('a DM is direct, a guild message is a mention when the bot is in mentions',
   await until(() => fake.packets.some(packet => packet.op === 2))
   fake.push(ws, { op: 0, t: 'MESSAGE_CREATE', s: 2, d: { id: '10', channel_id: 'dm1', content: 'hello', author: { id: 'u1', username: 'Fei' } } })
   fake.push(ws, { op: 0, t: 'MESSAGE_CREATE', s: 3, d: { id: '11', channel_id: 'g1', guild_id: 'w1', content: 'hey <@81> ping', author: { id: 'u2', username: 'Yan' }, mentions: [{ id: '81' }] } })
-  fake.push(ws, { op: 0, t: 'MESSAGE_CREATE', s: 4, d: { id: '12', channel_id: 'g1', guild_id: 'w1', content: 'noise', author: { id: 'u2', username: 'Yan' }, mentions: [] } })
-  await until(() => messages.length === 3)
+  fake.push(ws, {
+    op: 0, t: 'MESSAGE_CREATE', s: 4,
+    d: {
+      id: '12', channel_id: 'g-unmentioned', guild_id: 'w1', content: 'noise',
+      author: { id: 'u2', username: 'Yan' }, mentions: [],
+      attachments: [{ url: `${fake.api}/should-not-download.png`, filename: 'noise.png', content_type: 'image/png' }],
+    },
+  })
+  await until(() => messages.length === 2)
+  await new Promise(done => setTimeout(done, 120))
+  assert.equal(messages.length, 2, 'unmentioned guild message is dropped early')
   assert.equal(messages[0].chat.kind, 'direct')
   assert.equal(messages[1].chat.kind, 'group')
   assert.equal(messages[1].mentioned, true)
   assert.equal(messages[1].text, 'hey  ping')
-  assert.equal(messages[2].mentioned, false)
+  assert.equal(fake.calls.some(c => c.path.includes('g-unmentioned') || c.path.includes('should-not-download')), false, 'unmentioned guild messages trigger zero channelTitle or attachment requests')
 })
 
 test('stop and card commands pass through direct messages and mentioned group messages alike', async (t) => {
@@ -129,9 +138,9 @@ test('a conversation is titled by its channel, a DM by the person', async (t) =>
   const ws = await until(() => fake.sockets[0])
   await until(() => fake.packets.some(packet => packet.op === 2))
   fake.push(ws, { op: 0, t: 'MESSAGE_CREATE', s: 2, d: { id: '20', channel_id: 'dm1', content: 'hi', author: { id: 'u1', username: 'Fei' } } })
-  fake.push(ws, { op: 0, t: 'MESSAGE_CREATE', s: 3, d: { id: '21', channel_id: 'g1', guild_id: 'w1', content: 'x', author: { id: 'u2', username: 'Yan' }, mentions: [] } })
-  fake.push(ws, { op: 0, t: 'MESSAGE_CREATE', s: 4, d: { id: '22', channel_id: 'g2', guild_id: 'w1', content: 'y', author: { id: 'u2', username: 'Yan' }, mentions: [] } })
-  fake.push(ws, { op: 0, t: 'MESSAGE_CREATE', s: 5, d: { id: '23', channel_id: 'g1', guild_id: 'w1', content: 'z', author: { id: 'u2', username: 'Yan' }, mentions: [] } })
+  fake.push(ws, { op: 0, t: 'MESSAGE_CREATE', s: 3, d: { id: '21', channel_id: 'g1', guild_id: 'w1', content: '<@81> x', author: { id: 'u2', username: 'Yan' }, mentions: [{ id: '81' }] } })
+  fake.push(ws, { op: 0, t: 'MESSAGE_CREATE', s: 4, d: { id: '22', channel_id: 'g2', guild_id: 'w1', content: '<@81> y', author: { id: 'u2', username: 'Yan' }, mentions: [{ id: '81' }] } })
+  fake.push(ws, { op: 0, t: 'MESSAGE_CREATE', s: 5, d: { id: '23', channel_id: 'g1', guild_id: 'w1', content: '<@81> z', author: { id: 'u2', username: 'Yan' }, mentions: [{ id: '81' }] } })
   await until(() => messages.length === 4)
   const byId = id => messages.find(msg => msg.messageId === id)
   assert.equal(byId('20').chat.title, 'Fei', 'a DM is titled by the person')
@@ -171,6 +180,21 @@ test('send chunks long text, buttons go on the last chunk, edit patches', async 
   assert.equal(messageId, '900')
   await handle.edit({ key: 'dm1', kind: 'direct' }, '55', { text: 'done', buttons: [] })
   assert.ok(fake.calls.some(call => call.method === 'PATCH' && /messages\/55$/.test(call.path)))
+})
+
+test('replayed Worker deliveries use the same Discord nonce for each distinct chunk', async t => {
+  const fake = await fakeDiscord()
+  const handle = discord.connect({ token: 'tok' }, env(fake), { onMessage() {}, onAction() {}, onStatus() {} })
+  t.after(() => { handle.stop(); fake.close() })
+  await until(() => fake.sockets[0])
+  for (let i = 0; i < 2; i++) {
+    await handle.send({ key: 'g1', kind: 'group' }, { text: 'x'.repeat(3000), deliveryKey: '7bfa0446-cfb9-4d09-ab2b-3a49984a8e05' })
+  }
+  const bodies = fake.calls.filter(call => call.path.endsWith('/messages')).map(call => call.params)
+  assert.equal(bodies.length, 4)
+  assert.ok(bodies.every(body => body.enforce_nonce && body.nonce.length <= 25))
+  assert.notEqual(bodies[0].nonce, bodies[1].nonce)
+  assert.deepEqual(bodies.slice(0, 2), bodies.slice(2))
 })
 
 test('a chunk of emoji fits Discord\'s 2000-unit limit', async (t) => {
@@ -365,4 +389,271 @@ test('a CRLF card ending in a code block closes the fence again', async (t) => {
   const keptCrlf = body.slice(0, -'\n— Yes'.length)
   assert.equal((keptCrlf.match(/```/g) ?? []).length % 2, 0, 'the fence is closed again')
   assert.ok(keptCrlf.includes('git status'), 'the command the card asks about stays whole')
+})
+
+test('Discord resolves non-self mentions, emits inbound quote, validates attachment URLs/magic bytes/filenames, and chunks up to 25 buttons', async (t) => {
+  assert.equal(discord.quote, true)
+  assert.equal(discord.imageMaxBytes, 10 * 1024 * 1024)
+  assert.equal(discord.fileMaxBytes, 10 * 1024 * 1024)
+  const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+  const evilFetches = []
+  const fake = await fakeDiscord()
+  const baseFetch = globalThis.fetch
+  const customFetch = async (url, init) => {
+    const href = String(url)
+    if (href.includes('evil.example')) {
+      evilFetches.push(href)
+      return new Response(PNG, { status: 200 })
+    }
+    if (href === 'https://cdn.discordapp.com/attachments/ok.png') {
+      return new Response(PNG, { status: 200 })
+    }
+    if (href === 'https://cdn.discordapp.com/attachments/bad.svg') {
+      return new Response('<svg></svg>', { status: 200 })
+    }
+    return baseFetch(url, init)
+  }
+  const messages = []
+  const handle = discord.connect({ token: 'tok' }, { ...env(fake), fetch: customFetch }, {
+    onMessage: msg => messages.push(msg),
+    onAction: () => {},
+    onStatus: () => {},
+  })
+  t.after(() => { handle.stop(); fake.close() })
+  const ws = await until(() => fake.sockets[0])
+  await until(() => fake.packets.some(p => p.op === 2))
+
+  fake.push(ws, {
+    op: 0, t: 'MESSAGE_CREATE', s: 2,
+    d: {
+      id: '30',
+      channel_id: 'g1',
+      guild_id: 'w1',
+      content: '<@81> ask <@u2> and <@!u3>',
+      author: { id: 'u1', username: 'Fei' },
+      mentions: [
+        { id: '81', username: 'fakebot' },
+        { id: 'u2', username: 'Alice' },
+        { id: 'u3', username: 'Bob' },
+      ],
+      referenced_message: { id: '29', content: 'original question' },
+      attachments: [
+        { url: 'https://evil.example/steal.png', filename: 'evil.png', content_type: 'image/png' },
+        { url: 'https://cdn.discordapp.com/attachments/ok.png', filename: 'ok.jpg', content_type: 'image/jpeg' },
+        { url: 'https://cdn.discordapp.com/attachments/bad.svg', filename: '../../bad\r\n.svg', content_type: 'image/svg+xml' },
+      ],
+    },
+  })
+  // Reference-only reply (referenced_message absent) still passes ids for host sent-store lookup.
+  fake.push(ws, {
+    op: 0, t: 'MESSAGE_CREATE', s: 3,
+    d: {
+      id: '31',
+      channel_id: 'dm1',
+      content: 'follow up',
+      author: { id: 'u1', username: 'Fei' },
+      message_reference: { message_id: '900' },
+    },
+  })
+
+  // Guild reply directly to the bot with @OFF (empty mentions) still delivers as addressed with quote.
+  fake.push(ws, {
+    op: 0, t: 'MESSAGE_CREATE', s: 4,
+    d: {
+      id: '32',
+      channel_id: 'g1',
+      guild_id: 'w1',
+      content: 'quiet reply to bot',
+      author: { id: 'u1', username: 'Fei' },
+      mentions: [],
+      referenced_message: { id: '28', author: { id: '81', username: 'fakebot' }, content: 'bot answer' },
+    },
+  })
+
+  await until(() => messages.length === 3)
+  const gm = messages.find(m => m.messageId === '30')
+  const dm = messages.find(m => m.messageId === '31')
+  const silentReply = messages.find(m => m.messageId === '32')
+  assert.ok(gm && dm && silentReply)
+  assert.equal(silentReply.text, 'quiet reply to bot')
+  assert.equal(silentReply.mentioned, true, 'replying directly to the bot in a guild counts as addressed')
+  assert.deepEqual(silentReply.quote, { ids: ['28'], text: 'bot answer' })
+  assert.equal(evilFetches.length, 0, 'untrusted attachment URL is never fetched')
+  assert.equal(gm.text, 'ask @Alice and @Bob', 'non-self mentions resolve to @username')
+  assert.deepEqual(gm.quote, { ids: ['29'], text: 'original question' })
+  assert.equal(gm.images.length, 1)
+  assert.equal(gm.images[0].mediaType, 'image/png', 'MIME type sniffed from magic bytes')
+  assert.equal(gm.files.length, 1, 'unsupported image format downgrades to files[]')
+  assert.equal(gm.files[0].name, 'bad.svg', 'filename is sanitized')
+  assert.deepEqual(dm.quote, { ids: ['900'], text: '' })
+
+  // 28 buttons -> capped at 25 across 5 ActionRows (5 per row) with non-empty label fallback.
+  const buttons = Array.from({ length: 28 }, (_, i) => ({ data: `b${i}`, label: i === 0 ? '  ' : `Btn ${i}` }))
+  const sent = await handle.send({ key: 'dm1', kind: 'direct' }, { text: 'pick one', buttons })
+  assert.deepEqual(sent.parts, [{ ids: ['900'], text: 'pick one' }])
+  const post = fake.calls.find(c => c.method === 'POST' && /messages$/.test(c.path))
+  assert.equal(post.params.components.length, 5, '25 buttons split across 5 ActionRows')
+  assert.ok(post.params.components.every(row => row.type === 1 && row.components.length === 5))
+  assert.equal(post.params.components[0].components[0].label, 'Option 1')
+})
+
+test('Discord sendFile uploads multipart with sanitized filename and enforces 10 MiB cap, and typing is throttled per channel', async (t) => {
+  const received = []
+  const wss = await fakeWsServer({ onSocket() {} })
+  const server = createServer((req, res) => {
+    const chunks = []
+    req.on('data', c => chunks.push(c))
+    req.on('end', () => {
+      received.push({ method: req.method, path: req.url, body: Buffer.concat(chunks).toString('latin1') })
+      res.writeHead(200, { 'content-type': 'application/json' })
+      if (req.url.endsWith('/gateway/bot')) { res.end(JSON.stringify({ url: wss.url })); return }
+      res.end(JSON.stringify({ id: 'file-msg-1' }))
+    })
+  })
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  const api = `http://127.0.0.1:${server.address().port}/api/v10`
+  const handle = discord.connect({ token: 'tok' }, {
+    fetch: globalThis.fetch,
+    WebSocket: globalThis.WebSocket,
+    config: { api, gateway: wss.url },
+    runtime: { get: () => ({}), set: () => {} },
+    log: { warn() {} },
+  }, { onMessage: () => {}, onAction: () => {}, onStatus: () => {} })
+  t.after(() => { handle.stop(); wss.close(); server.closeAllConnections?.(); server.close() })
+
+  const sent = await handle.sendFile({ key: 'ch1', kind: 'group' }, {
+    name: '../summary\r\n.txt',
+    data: Buffer.from('hello discord'),
+    mediaType: 'text/plain',
+  })
+  assert.equal(sent.messageId, 'file-msg-1')
+  const upload = received.find(r => r.path === '/api/v10/channels/ch1/messages')
+  assert.ok(upload.body.includes('filename="summary.txt"'))
+  await assert.rejects(() => handle.sendFile({ key: 'ch1', kind: 'group' }, { name: 'empty.txt', data: Buffer.alloc(0) }), err => err.permanent === true)
+  await assert.rejects(() => handle.sendFile({ key: 'ch1', kind: 'group' }, { name: 'big.bin', data: Buffer.alloc(discord.fileMaxBytes + 1) }), err => err.permanent === true)
+
+  // Typing throttled within ~8s per channel, independent across channels.
+  await handle.typing({ key: 'ch1', kind: 'group' })
+  await handle.typing({ key: 'ch1', kind: 'group' })
+  await handle.typing({ key: 'ch2', kind: 'group' })
+  assert.equal(received.filter(r => r.path === '/api/v10/channels/ch1/typing').length, 1, 'second typing call on ch1 within 8s is throttled')
+  assert.equal(received.filter(r => r.path === '/api/v10/channels/ch2/typing').length, 1, 'separate channel ch2 is not throttled by ch1')
+})
+
+test('Discord marks pre-headers TCP reset on send as unknown: true while keeping ECONNREFUSED retryable', async (t) => {
+  const fake = await fakeDiscord()
+  const resetServer = createServer((req) => {
+    req.resume()
+    req.on('end', () => req.socket.destroy())
+  })
+  await new Promise(resolve => resetServer.listen(0, '127.0.0.1', resolve))
+  const resetUrl = `http://127.0.0.1:${resetServer.address().port}/reset`
+  t.after(() => { resetServer.close(); fake.close() })
+
+  const base = env(fake)
+  let mode = 'reset'
+  const fetchImpl = async (url, init) => {
+    if (String(url).endsWith('/channels/ch1/messages')) {
+      if (mode === 'reset') return globalThis.fetch(resetUrl, init)
+      if (mode === 'refused') {
+        throw Object.assign(new TypeError('fetch failed'), {
+          cause: Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:1'), { code: 'ECONNREFUSED' }),
+        })
+      }
+    }
+    return base.fetch(url, init)
+  }
+  const handle = discord.connect({ token: 'tok' }, { ...base, fetch: fetchImpl }, { onMessage: () => {}, onAction: () => {}, onStatus: () => {} })
+  t.after(() => handle.stop())
+  await until(() => fake.sockets.length === 1)
+
+  await assert.rejects(
+    () => handle.send({ key: 'ch1', kind: 'group' }, { text: 'hello' }),
+    error => error.unknown === true && error.cause !== undefined,
+  )
+  mode = 'refused'
+  await assert.rejects(
+    () => handle.send({ key: 'ch1', kind: 'group' }, { text: 'hello' }),
+    error => error.unknown !== true && error.permanent !== true,
+  )
+})
+
+test('Discord send() and edit() enforce stop() at entry and between multi-chunk posts', async (t) => {
+  const fake = await fakeDiscord()
+  t.after(() => fake.close())
+  const base = env(fake)
+  let postCalls = 0
+  let patchCalls = 0
+  let handle
+  handle = discord.connect({ token: 'tok' }, {
+    ...base,
+    fetch: async (url, init) => {
+      if (String(url).includes('/channels/ch1/messages')) {
+        if (init?.method === 'PATCH') {
+          patchCalls += 1
+        } else {
+          postCalls += 1
+          if (postCalls === 1) {
+            handle.stop()
+            return new Response(JSON.stringify({ id: 'm-chunk-1' }), { status: 200, headers: { 'content-type': 'application/json' } })
+          }
+        }
+      }
+      return base.fetch(url, init)
+    },
+  }, { onMessage: () => {}, onAction: () => {}, onStatus: () => {} })
+  await until(() => fake.sockets.length === 1)
+
+  const longMessage = { text: `${'a'.repeat(1800)}\n${'b'.repeat(600)}` }
+  await assert.rejects(
+    () => handle.send({ key: 'ch1', kind: 'group' }, longMessage),
+    err => err.stopped !== true && err.unknown !== true && Array.isArray(err.parts) && err.parts.length === 1,
+  )
+  assert.equal(postCalls, 1, 'stopped Discord adapter must not post chunk 1')
+
+  // Subsequent calls after stop() reject with stopped: true without touching Discord REST.
+  await assert.rejects(() => handle.send({ key: 'ch1', kind: 'group' }, { text: 'after stop' }), err => err.stopped === true)
+  await assert.rejects(() => handle.edit({ key: 'ch1', kind: 'group' }, 'm-chunk-1', { text: 'after stop' }), err => err.stopped === true)
+  assert.equal(postCalls, 1)
+  assert.equal(patchCalls, 0)
+
+  // Cleanly closed HTTP 200 with invalid JSON or missing message id on delivery must mark unknown: true without advancing count.
+  const badHandle = discord.connect({ token: 'tok' }, {
+    ...base,
+    fetch: async (url, init) => {
+      if (String(url).endsWith('/channels/ch1/messages')) {
+        return new Response('{"id":"1', { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      return base.fetch(url, init)
+    },
+  }, { onMessage: () => {}, onAction: () => {}, onStatus: () => {} })
+  t.after(() => badHandle.stop())
+  await assert.rejects(() => badHandle.send({ key: 'ch1', kind: 'group' }, { text: 'bad json' }), err => err.unknown === true)
+  await assert.rejects(() => badHandle.sendFile({ key: 'ch1', kind: 'group' }, { name: 'a.txt', data: Buffer.from('x') }), err => err.unknown === true)
+
+  // An in-flight sendFile upload is not aborted mid-POST by stop(), avoiding duplicate attachment replays on restart.
+  let releaseUpload
+  const uploadInFlight = new Promise(resolve => { releaseUpload = resolve })
+  let uploadEntered
+  const uploadStarted = new Promise(resolve => { uploadEntered = resolve })
+  let uploadAborted = false
+  const inFlightHandle = discord.connect({ token: 'tok' }, {
+    ...base,
+    fetch: async (url, init) => {
+      if (String(url).endsWith('/channels/ch1/messages')) {
+        uploadEntered()
+        init?.signal?.addEventListener('abort', () => { uploadAborted = true }, { once: true })
+        await uploadInFlight
+        return new Response(JSON.stringify({ id: 'm-upload-ok' }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      return base.fetch(url, init)
+    },
+  }, { onMessage: () => {}, onAction: () => {}, onStatus: () => {} })
+  const uploading = inFlightHandle.sendFile({ key: 'ch1', kind: 'group' }, { name: 'doc.txt', data: Buffer.from('hello') })
+  await uploadStarted
+  inFlightHandle.stop()
+  releaseUpload()
+  const uploaded = await uploading
+  assert.equal(uploadAborted, false, 'stop() must not abort an in-flight Discord attachment POST')
+  assert.equal(uploaded.messageId, 'm-upload-ok')
 })

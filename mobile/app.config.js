@@ -7,7 +7,7 @@ function versionCode(text) {
   const match = /^(\d+)\.(\d+)\.(\d+)(?:-[a-z]+\.(\d+))?$/.exec(text)
   if (match === null) throw new Error(`app.config: cannot make an Android versionCode from ${text}`)
   const [, major, minor, patch, pre] = match.map(Number)
-  if (minor > 999 || patch > 999 || pre > 98) throw new Error(`app.config: ${text} is out of the versionCode range`)
+  if (major > 20 || minor > 999 || patch > 999 || pre > 98) throw new Error(`app.config: ${text} is out of the versionCode range`)
   return ((major * 1000 + minor) * 1000 + patch) * 100 + (match[4] === undefined ? 99 : pre)
 }
 

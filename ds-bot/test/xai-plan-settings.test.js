@@ -39,6 +39,7 @@ function bench(overrides = {}, { withWindow = false, denyBlankWindow = false } =
       return [cells[index], value => { cells[index] = typeof value === 'function' ? value(cells[index]) : value }]
     },
     useRef(initial) { const index = cursor++; return cells[index] ??= { current: initial } },
+    useSyncExternalStore: (_subscribe, getSnapshot) => getSnapshot(),
     useEffect(effect, deps) {
       const index = cursor++
       const slot = cells[index]

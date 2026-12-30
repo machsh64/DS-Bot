@@ -50,6 +50,7 @@ async function startRealContract({ config = {}, services = {}, profileName = 'de
 
   const rt = createRuntime(root, {
     home,
+    browserExecutablePath: process.execPath,
     pluginFetch: async () => { throw new Error('offline in test') },
     ...config,
   })
@@ -75,7 +76,7 @@ async function startRealContract({ config = {}, services = {}, profileName = 'de
     return response.json()
   }
 
-  const toolNames = () => root.tools.schemas(agent).map(schema => schema.name)
+  const toolNames = () => (typeof root.tools.schemas === 'function' ? root.tools.schemas(agent) : root.tools.getAll(agent)).map(schema => schema.name)
 
   const stop = async () => {
     scope.dispose()

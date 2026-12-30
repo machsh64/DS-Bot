@@ -4,9 +4,10 @@
 export const SPRINGS = {
   shape: { stiffness: 400, damping: 31.2 },
   tap: { stiffness: 900, damping: 48 },
-  list: { stiffness: 484, damping: 35.2 },
+  // Critically damped (ω=26, ζ=1): rows that change places never bob past their new one.
+  list: { stiffness: 676, damping: 52 },
   stretch: { stiffness: 320, damping: 20 },
-  pop: { stiffness: 500, damping: 22 },
+  pop: { stiffness: 500, damping: 31.3 },
   // A thumb's two edges: the front runs the fast spring (ω=28), the back the slower
   // one (ω=17), so the thumb stretches into the move and settles behind it.
   lead: { stiffness: 784, damping: 48.2 },

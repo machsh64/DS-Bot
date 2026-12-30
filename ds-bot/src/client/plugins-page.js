@@ -7,18 +7,18 @@ import { createElement as h, useCallback, useEffect, useMemo, useRef, useState }
 import { Switch } from './bot-settings.js'
 import { writeClipboard } from './dsh-primitives.js'
 import { BotAvatar } from './mark.js'
-import { ExtensionsClusterMark, PluginMark, browserMetaFor } from './plugin-marks.js'
+import { PluginMark, browserMetaFor } from './plugin-marks.js'
 import { isExternalBrowserPlugin } from './browser-plugin-mode.js'
-import { isBlockedEngineBundle } from '../shared/engine-bundles.js'
 import {
-  CheckIcon, ChevronLeftIcon, ChevronRightIcon, CopyIcon,
+  CheckIcon, ChevronDownIcon, ChevronLeftIcon, ChevronRightIcon, CopyIcon,
   PlusIcon, SearchIcon, SpinnerIcon, TrashIcon,
 } from './icons.js'
 import { Segmented } from './motion.js'
-import { hostText, language, t } from './i18n.js'
+import { hostText, t } from './i18n.js'
+import { isReservedCuaPlugin, isUnsupportedPlatform, pluginText as localizedField, shownPlugins } from './plugin-text.js'
 import { DelayedLoading } from './delayed-loading.js'
 
-const PREVIEW_COUNT = 6
+const DISCOVER_PAGE_SIZE = 24
 
 const CATEGORIES = [
   ['all', 'All'],
@@ -46,17 +46,19 @@ const SLOT_CHOICES = [
 ]
 
 // Allow only safe npm / GitHub / plain path specs without spaces or shell metacharacters
-// (safe across POSIX shells, PowerShell, and Windows Command Prompt).
+// (safe across POSIX shells, PowerShell, and Windows Command Prompt). Pinned GitHub
+// subpath specs (`github:owner/repo#<sha>&path:...`) allow `&` strictly in the `&path:`
+// suffix (no `..`, `$`, backtick, backslash, `"`, `!`, or `%`) and use double quotes
+// so `&` is safely escaped across POSIX shells, PowerShell, and Windows cmd.exe.
 const SAFE_CLI_SPEC_RE = /^[A-Za-z0-9@._/:#+-]+$/
+const SAFE_QUOTED_CLI_SPEC_RE = /^[A-Za-z0-9@._/:#+-]+&path:[A-Za-z0-9._/-]+$/
 
-function isHiddenEngineBundle(plugin, { ownWindow = false } = {}) {
-  if (plugin.slot) return false
-  if (plugin.sourceId === 'installed' && !plugin.installed && !plugin.error && !plugin.enabled) return true
-  const pkg = String(plugin.packageName ?? (String(plugin.id ?? '').startsWith('dsh:') ? String(plugin.id).slice(4) : '')).trim()
-  if (!pkg) return false
-  return isBlockedEngineBundle(pkg, { desktop: ownWindow, enabled: Boolean(plugin.enabled || plugin.active || plugin.error) })
+function pluginErrorText(raw) {
+  if (!raw) return ''
+  const text = String(raw).trim()
+  if (text === 'unsupported-platform') return t('Not supported on this platform.')
+  return hostText(text)
 }
-
 function safeExternalUrl(raw) {
   if (typeof raw !== 'string') return null
   const text = raw.trim()
@@ -71,22 +73,46 @@ function safeExternalUrl(raw) {
 }
 
 function installCommandFor(plugin) {
+  if (plugin.installRegistry) return null
   const value = String(plugin.installSpec || plugin.packageName || '').trim()
-  if (!value || !SAFE_CLI_SPEC_RE.test(value)) return null
-  return `dsh plugin add ${value}`
+  if (!value || value.startsWith('-')) return null
+  if (SAFE_CLI_SPEC_RE.test(value)) return `dsh plugin add ${value}`
+  if (SAFE_QUOTED_CLI_SPEC_RE.test(value)) {
+    const subpath = value.slice(value.indexOf('&path:') + 6)
+    const segs = subpath.split('/')
+    if (segs.every(seg => seg && seg !== '.' && seg !== '..')) {
+      return `dsh plugin add "${value}"`
+    }
+  }
+  return null
 }
 
-function localizedField(plugin, field) {
-  const lang = String(language?.() ?? 'en').toLowerCase()
-  const locales = plugin.locales
-  if (locales && typeof locales === 'object') {
-    const exact = locales[lang]?.[field]
-    if (exact) return exact
-    const base = lang.split('-')[0]
-    const primary = locales[base]?.[field]
-    if (primary) return primary
-  }
-  return plugin[field] ?? ''
+function sourceKeyOf(plugin) {
+  if (!plugin) return 'official'
+  if (plugin.sourceId === 'official') return 'official'
+  if (plugin.sourceId === 'bundled') return plugin.featured === true ? 'official' : 'bundled-community'
+  if (plugin.sourceId === 'builtin' || plugin.sourceId === 'installed' || plugin.sourceId === 'runtime' || plugin.sourceId === 'custom') return null
+  return plugin.sourceId || null
+}
+
+function isRecommendedPlugin(plugin) {
+  return plugin?.featured === true && (plugin.sourceId === 'official' || plugin.sourceId === 'bundled')
+}
+
+function pluginMatchesQuery(plugin, needle) {
+  if (!needle) return true
+  const hay = [
+    localizedField(plugin, 'name'),
+    localizedField(plugin, 'description'),
+    plugin.name,
+    plugin.description,
+    plugin.author,
+    plugin.packageName,
+    plugin.id,
+    plugin.sourceName,
+    ...(plugin.tags ?? []),
+  ].filter(Boolean).join(' ').toLowerCase()
+  return hay.includes(needle)
 }
 
 function pluginKindLabel(kind) {
@@ -94,23 +120,6 @@ function pluginKindLabel(kind) {
   if (kind === 'mcp') return 'MCP'
   if (kind === 'provider') return t('Native')
   return 'DSH'
-}
-
-function pluginMatches(plugin, query, category) {
-  if (category !== 'all' && plugin.category !== category && plugin.slot !== category) return false
-  const q = query.trim().toLowerCase()
-  if (!q) return true
-  const haystack = [
-    plugin.id,
-    plugin.name,
-    plugin.description,
-    localizedField(plugin, 'name'),
-    localizedField(plugin, 'description'),
-    plugin.packageName,
-    plugin.author,
-    ...(plugin.tags ?? []),
-  ].filter(Boolean).join(' ').toLowerCase()
-  return haystack.includes(q)
 }
 
 function parseKeyValueLines(text) {
@@ -178,63 +187,92 @@ function PluginIcon({ plugin, size = 36 }) {
   }, h(PluginMark, { plugin }))
 }
 
-function BrowserStage({ plugin, slotStatus, isOff = false, onToggle = null, toggleDisabled = false, onOpen }) {
+function BrowserStage({ plugin, slotStatus, slotError = null, isOff = false, onToggle = null, managerAvailable = false, busyId = null, readOnly = false, onActivateSlot = null, onInstall = null, onCopy = null, onConsent = null, toggleDisabled = false, onRetry = null, onUseBotBrowser = null, retryDisabled = false, onOpen }) {
   const fresh = useJustSwitched(isOff ? 'off' : (plugin?.id ?? ''))
   if (!plugin) return null
   const name = localizedField(plugin, 'name') || plugin.name || plugin.id
   const desc = localizedField(plugin, 'description') || plugin.description || ''
   const meta = browserMetaFor(plugin)
-  const statusTone = slotStatus === 'error' || slotStatus === 'unavailable' || plugin.error
-    ? 'error'
-    : slotStatus === 'restart-required' || plugin.status === 'restart-required'
-      ? 'warn'
-      : isOff
-        ? 'off'
-        : 'ready'
-  const statusLabel = statusTone === 'error'
-    ? t('Unavailable')
-    : statusTone === 'warn'
-      ? t('Restart required')
-      : statusTone === 'off'
-        ? t('Off')
-        : t('In use')
+  const modeTrait = meta.traits[0] ? t(meta.traits[0]) : ''
+  const unsupportedBlocked = isUnsupportedPlatform(plugin) && !plugin.enabled && !plugin.active
+  const showConsent = Boolean(plugin.consentRequired && !plugin.killed && plugin.status !== 'unverifiable' && !unsupportedBlocked && !isReservedCuaPlugin(plugin))
+  const needsInstall = Boolean(!plugin.installed && (plugin.kind === 'dsh' || plugin.kind === 'mcp') && !plugin.killed && plugin.status !== 'unverifiable' && !unsupportedBlocked && !isReservedCuaPlugin(plugin))
+  const statusTone = showConsent
+    ? 'warn'
+    : slotStatus === 'error' || slotStatus === 'unavailable' || plugin.error
+      ? 'error'
+      : slotStatus === 'restart-required' || plugin.status === 'restart-required'
+        ? 'warn'
+        : isOff
+          ? 'off'
+          : 'ready'
+  const statusLabel = showConsent
+    ? t('Approval needed')
+    : statusTone === 'error'
+      ? t('Unavailable')
+      : statusTone === 'warn'
+        ? t('Restart required')
+        : statusTone === 'off'
+          ? t('Off')
+          : t('In use')
+
+  const stageEnd = (showConsent || needsInstall)
+    ? h(PluginAction, {
+      plugin,
+      singleBrowser: false,
+      managerAvailable,
+      busyId,
+      readOnly,
+      onActivateSlot,
+      onInstall,
+      onToggle,
+      onCopy,
+      onConsent,
+    })
+    : (onToggle ? h(Switch, {
+      on: Boolean(plugin.desired ?? !isOff),
+      label: name,
+      disabled: toggleDisabled,
+      onChange: next => onToggle(plugin.id, next),
+    }) : null)
 
   return h('div', {
     className: 'bt-plg-stage',
     'data-tone': statusTone,
     'data-fresh': fresh ? '' : undefined,
   },
-  h('div', { className: 'bt-plg-stage-bar' },
-    h('span', { className: 'bt-plg-stage-dots', 'aria-hidden': true },
-      h('i', null), h('i', null), h('i', null)),
-    h('span', { className: 'bt-plg-stage-url', title: meta.url }, meta.url),
-    h('span', { className: 'bt-plg-stage-status' },
-      h('span', { className: 'bt-plg-stage-dot', 'aria-hidden': true }),
-      statusLabel)),
   h('div', { className: 'bt-plg-stage-body' },
     h('button', {
       type: 'button',
       className: 'bt-plg-stage-main',
+      title: desc || undefined,
       onClick: () => onOpen(plugin.id),
     },
-    h(PluginIcon, { plugin, size: 44 }),
+    h(PluginIcon, { plugin, size: 40 }),
     h('div', { className: 'bt-plg-stage-copy' },
-      h('span', { className: 'bt-plg-stage-name' }, name),
-      desc ? h('span', { className: 'bt-plg-stage-desc' }, desc) : null,
-      meta.traits.length > 0 ? h('span', { className: 'bt-plg-stage-traits' },
-        meta.traits.map(tr => t(tr)).join(' · ')) : null)),
-    h('div', { className: 'bt-plg-stage-end' },
-      onToggle ? h(Switch, {
-        on: Boolean(plugin.desired ?? !isOff),
-        label: name,
-        disabled: toggleDisabled,
-        onChange: next => onToggle(plugin.id, next),
-      }) : null,
-      h('button', {
+      h('span', { className: 'bt-plg-stage-head' },
+        h('span', { className: 'bt-plg-stage-name' }, name),
+        h('span', { className: 'bt-plg-stage-status' },
+          h('span', { className: 'bt-plg-stage-dot', 'aria-hidden': true }),
+          statusLabel)),
+      (modeTrait || desc) ? h('span', { className: 'bt-plg-stage-traits' },
+        [modeTrait, desc].filter(Boolean).join(' · ')) : null)),
+    stageEnd ? h('div', { className: 'bt-plg-stage-end' }, stageEnd) : null),
+  slotError ? h('div', { className: 'bt-plg-stage-alert', role: 'alert' },
+    h('span', { className: 'bt-plg-stage-alert-text' }, slotError),
+    (onUseBotBrowser || onRetry) ? h('div', { className: 'bt-plg-banner-actions' },
+      onUseBotBrowser ? h('button', {
         type: 'button',
-        className: 'bt-plg-stage-btn',
-        onClick: () => onOpen(plugin.id),
-      }, t('Details'), h(ChevronRightIcon)))))
+        className: 'bt-soft bt-soft-sm',
+        disabled: retryDisabled,
+        onClick: onUseBotBrowser,
+      }, t('Use Bot Browser')) : null,
+      onRetry ? h('button', {
+        type: 'button',
+        className: 'bt-soft bt-soft-sm',
+        disabled: retryDisabled,
+        onClick: onRetry,
+      }, t('Try again')) : null) : null) : null)
 }
 
 function RefreshGlyph({ spinning }) {
@@ -244,11 +282,13 @@ function RefreshGlyph({ spinning }) {
     h('path', { d: 'M16 3.5v4h-4' }))
 }
 
-function Subview({ title, onBack, end = null, children }) {
+function Subview({ title = null, backLabel = null, onBack, end = null, children }) {
   return h('div', { className: 'bt-plg-subview' },
     h('div', { className: 'bt-plg-sub-head' },
-      h('button', { type: 'button', className: 'bt-icon-btn', 'aria-label': t('Back'), onClick: onBack }, h(ChevronLeftIcon)),
-      h('h3', null, title),
+      backLabel
+        ? h('button', { type: 'button', className: 'bt-plg-back', onClick: onBack }, h(ChevronLeftIcon), backLabel)
+        : h('button', { type: 'button', className: 'bt-icon-btn', 'aria-label': t('Back'), onClick: onBack }, h(ChevronLeftIcon)),
+      title ? h('h3', null, title) : null,
       end ? h('div', { className: 'bt-plg-sub-end' }, end) : null),
     children)
 }
@@ -259,11 +299,15 @@ function PluginAction({ plugin, singleBrowser = false, managerAvailable, busyId,
   const disabled = readOnly || busyId !== null
   const isSlot = Boolean(plugin.slot)
 
-  // A killed plugin is stopped by the security kill list, and unverifiable bytes are a
-  // security failure: neither is a toggleable preference, so there is no control — the
-  // name-row badge already says why, and a dead switch would promise control that the
-  // gate has deliberately withdrawn.
+  // A killed plugin is stopped by the security kill list, unverifiable bytes are a
+  // security failure, and a platform-incompatible disabled plugin cannot activate here:
+  // none of them is an enableable preference, so omit the dead switch (an already-enabled
+  // unsupported plugin keeps its switch so the user can turn it off).
   if (plugin.killed || plugin.status === 'unverifiable') return null
+  // Legacy custom entries for DSH's Computer use bundle stay visible only so users can
+  // open Details and remove them; host togglePluginInternal refuses toggling the Engine bundle.
+  if (isReservedCuaPlugin(plugin)) return null
+  if (isUnsupportedPlatform(plugin) && !plugin.enabled && !plugin.active) return null
   // Changed code, capabilities, execution tier, entry, or placement invalidates the
   // stored approval; an explicit Approve is the only path that re-consents, bound
   // server-side to the plugin exactly as it is now.
@@ -349,20 +393,73 @@ function PluginAction({ plugin, singleBrowser = false, managerAvailable, busyId,
   })
 }
 
-function PluginTile({ plugin, singleBrowser = false, managerAvailable, busyId, readOnly, onOpen, onActivateSlot, onInstall, onToggle, onCopy, onConsent }) {
+function PluginTile({ plugin, singleBrowser = false, showSourceMeta = false, compact = false, hint = null, managerAvailable, busyId, readOnly, onOpen, onActivateSlot, onInstall, onToggle, onCopy, onConsent }) {
   const name = localizedField(plugin, 'name') || plugin.name || plugin.id
   const desc = localizedField(plugin, 'description') || plugin.description || ''
   const isActive = Boolean(plugin.slot ? (plugin.active && plugin.desired !== false) : (plugin.installed && plugin.enabled))
   const externalBrowser = isExternalBrowserPlugin(plugin)
+  const unsupportedPlatform = isUnsupportedPlatform(plugin)
+  const unsupportedBlocked = unsupportedPlatform && !plugin.enabled && !plugin.active
+  const reservedCua = isReservedCuaPlugin(plugin)
+  const showConsentNeeded = Boolean(plugin.consentRequired && !plugin.killed && plugin.status !== 'unverifiable' && !unsupportedBlocked && !reservedCua)
   const fresh = useJustActivated(isActive)
-  const subtitle = plugin.error
-    ? hostText(plugin.error)
-    : plugin.status === 'restart-required'
-      ? t('Restart required')
-      : desc
-  const tone = plugin.status === 'error' || plugin.status === 'unavailable' || plugin.killed || plugin.status === 'unverifiable' || (plugin.error && !plugin.consentRequired)
+  const unsupportedSuppressesConsentError = unsupportedBlocked && plugin.consentRequired && !plugin.killed && plugin.status !== 'unverifiable'
+  const tileSourceKey = sourceKeyOf(plugin)
+  const sourceBadge = showSourceMeta && !plugin.installed && !plugin.slot && tileSourceKey && tileSourceKey !== 'official' && tileSourceKey !== 'bundled-community'
+    ? (plugin.sourceName || plugin.sourceId)
+    : ''
+  const alertSubtitle = unsupportedSuppressesConsentError
+    ? t('Not supported on this platform.')
+    : plugin.error
+      ? pluginErrorText(plugin.error)
+      : unsupportedPlatform
+        ? t('Not supported on this platform.')
+        : plugin.status === 'restart-required'
+          ? t('Restart required')
+          : ''
+  const subtitle = alertSubtitle || sourceBadge || (compact ? (hint || desc) : '')
+  const cardDesc = !compact && desc ? desc : ''
+  const tone = plugin.status === 'error'
+    || (plugin.status === 'unavailable' && (plugin.installed || plugin.desired || plugin.error))
+    || plugin.killed
+    || plugin.status === 'unverifiable'
+    || unsupportedPlatform
+    || (plugin.error && !showConsentNeeded)
     ? 'error'
-    : plugin.status === 'restart-required' || plugin.consentRequired ? 'warn' : undefined
+    : plugin.status === 'restart-required' || showConsentNeeded ? 'warn' : undefined
+  const blockedTag = plugin.killed || showConsentNeeded || plugin.status === 'unverifiable' || unsupportedPlatform
+
+  const mainButton = h('button', {
+    type: 'button',
+    className: 'bt-plg-main',
+    title: desc || undefined,
+    onClick: () => onOpen(plugin.id),
+  },
+  h(PluginIcon, { plugin, size: 36 }),
+  h('span', { className: 'bt-plg-text' },
+    h('span', { className: 'bt-plg-name' },
+      h('span', { className: 'bt-plg-label' }, name),
+      externalBrowser && !blockedTag
+        ? h('span', { className: 'bt-tag' }, t('External window')) : null,
+      plugin.custom && !blockedTag
+        ? h('span', { className: 'bt-tag' }, t('Added')) : null,
+      plugin.killed ? h('span', { className: 'bt-tag', 'data-tone': 'error' }, t('Stopped')) : null,
+      showConsentNeeded ? h('span', { className: 'bt-tag', 'data-tone': 'warn' }, t('Approval needed')) : null,
+      plugin.status === 'unverifiable' ? h('span', { className: 'bt-tag', 'data-tone': 'error' }, t('Unverifiable')) : null,
+      !plugin.killed && !showConsentNeeded && plugin.status !== 'unverifiable' && unsupportedPlatform
+        ? h('span', { className: 'bt-tag', 'data-tone': 'error' }, t('Not supported')) : null),
+    subtitle ? h('span', { className: 'bt-plg-sub' }, subtitle) : null))
+  const action = h(PluginAction, { plugin, singleBrowser, managerAvailable, busyId, readOnly, onActivateSlot, onInstall, onToggle, onCopy, onConsent })
+
+  if (compact) {
+    return h('div', {
+      className: 'bt-plg-tile',
+      'data-active': isActive ? '' : undefined,
+      'data-fresh': fresh ? '' : undefined,
+      'data-error': tone === 'error' ? '' : undefined,
+      'data-warn': tone === 'warn' ? '' : undefined,
+    }, mainButton, action)
+  }
 
   return h('div', {
     className: 'bt-plg-tile',
@@ -371,27 +468,11 @@ function PluginTile({ plugin, singleBrowser = false, managerAvailable, busyId, r
     'data-error': tone === 'error' ? '' : undefined,
     'data-warn': tone === 'warn' ? '' : undefined,
   },
-  h('button', {
-    type: 'button',
-    className: 'bt-plg-main',
-    onClick: () => onOpen(plugin.id),
-  },
-  h(PluginIcon, { plugin }),
-  h('span', { className: 'bt-plg-text' },
-    h('span', { className: 'bt-plg-name' },
-      h('span', { className: 'bt-plg-label' }, name),
-      externalBrowser && !plugin.killed && !plugin.consentRequired && plugin.status !== 'unverifiable'
-        ? h('span', { className: 'bt-tag' }, t('External window')) : null,
-      plugin.custom && !plugin.killed && !plugin.consentRequired && plugin.status !== 'unverifiable'
-        ? h('span', { className: 'bt-tag' }, t('Added')) : null,
-      plugin.killed ? h('span', { className: 'bt-tag', 'data-tone': 'error' }, t('Stopped')) : null,
-      plugin.consentRequired ? h('span', { className: 'bt-tag', 'data-tone': 'warn' }, t('Approval needed')) : null,
-      plugin.status === 'unverifiable' ? h('span', { className: 'bt-tag', 'data-tone': 'error' }, t('Unverifiable')) : null),
-    subtitle ? h('span', { className: 'bt-plg-sub' }, subtitle) : null)),
-  h(PluginAction, { plugin, singleBrowser, managerAvailable, busyId, readOnly, onActivateSlot, onInstall, onToggle, onCopy, onConsent }))
+  h('div', { className: 'bt-plg-tile-head' }, mainButton, action),
+  cardDesc ? h('p', { className: 'bt-plg-desc' }, cardDesc) : null)
 }
 
-function PluginDetailView({ plugin, bots, singleBrowser = false, managerAvailable, busyId, readOnly, onBack, onActivateSlot, onInstall, onToggle, onUpdate, onRemove, onBotToggle, onCopy, onConsent, Section, Row }) {
+function PluginDetailView({ plugin, bots, singleBrowser = false, suppressHeroError = false, managerAvailable, busyId, readOnly, onBack, onActivateSlot, onInstall, onToggle, onUpdate, onRemove, onBotToggle, onCopy, onConsent, Section, Row }) {
   const [confirmRemove, setConfirmRemove] = useState(false)
   const name = localizedField(plugin, 'name') || plugin.name || plugin.id
   const desc = localizedField(plugin, 'description') || plugin.description || ''
@@ -400,11 +481,18 @@ function PluginDetailView({ plugin, bots, singleBrowser = false, managerAvailabl
   const homepageUrl = safeExternalUrl(plugin.homepage)
   const repoUrl = safeExternalUrl(plugin.repository)
 
+  const sourceKey = sourceKeyOf(plugin)
+  const sourceLabel = sourceKey === 'bundled-community'
+    ? t('Community plugins')
+    : (sourceKey && sourceKey !== 'official'
+      ? (plugin.sourceName || plugin.sourceId)
+      : null)
   const metaParts = [
     pluginKindLabel(plugin.kind),
     plugin.version ? `v${plugin.version}` : null,
     plugin.verified ? t('Verified') : null,
     plugin.author || null,
+    sourceLabel,
   ].filter(Boolean).join(' · ')
 
   const hasDetailRows = Boolean(
@@ -421,19 +509,29 @@ function PluginDetailView({ plugin, bots, singleBrowser = false, managerAvailabl
   )
 
   const isActive = Boolean(plugin.slot ? (plugin.active && plugin.desired !== false) : (plugin.installed && plugin.enabled))
+  const unsupportedPlatform = isUnsupportedPlatform(plugin)
+  const unsupportedBlocked = unsupportedPlatform && !plugin.enabled && !plugin.active
+  const showConsentBanner = Boolean(plugin.consentRequired && !plugin.killed && plugin.status !== 'unverifiable' && !unsupportedBlocked && !isReservedCuaPlugin(plugin))
+  const detailErrText = (unsupportedBlocked && plugin.consentRequired && !plugin.killed && plugin.status !== 'unverifiable')
+    ? t('Not supported on this platform.')
+    : plugin.error
+      ? pluginErrorText(plugin.error)
+      : unsupportedPlatform
+        ? t('Not supported on this platform.')
+        : ''
 
-  return h(Subview, { title: name, onBack },
+  return h(Subview, { backLabel: t('Plugins'), onBack },
     h('div', { className: 'bt-set-card bt-plg-detail-hero' },
       h('div', { className: 'bt-plg-detail-top', 'data-active': isActive ? '' : undefined },
         h(PluginIcon, { plugin, size: 44 }),
         h('div', { className: 'bt-plg-detail-title' },
           h('span', { className: 'bt-plg-detail-name' }, name),
           metaParts ? h('span', { className: 'bt-plg-detail-meta' }, metaParts) : null),
-        plugin.consentRequired
+        showConsentBanner
           ? null
           : h(PluginAction, { plugin, singleBrowser, managerAvailable, busyId, readOnly, onActivateSlot, onInstall, onToggle, onCopy, onConsent })),
-      plugin.error && !plugin.consentRequired ? h('div', { className: 'bt-plg-detail-err', role: 'alert' }, hostText(plugin.error)) : null),
-    plugin.consentRequired ? h('div', { className: 'bt-plg-banner', 'data-tone': 'warn', role: 'alert' },
+      detailErrText && !showConsentBanner && !suppressHeroError ? h('div', { className: 'bt-plg-detail-err', role: 'alert' }, detailErrText) : null),
+    showConsentBanner ? h('div', { className: 'bt-plg-banner', 'data-tone': 'warn', role: 'alert' },
       h('span', null, plugin.error
         ? hostText(plugin.error)
         : t('This plugin changed since it was approved — its capabilities, execution tier, executable entry, content, or placement. It stays stopped until you approve the plugin exactly as it is now.')),
@@ -504,6 +602,7 @@ function PluginDetailView({ plugin, bots, singleBrowser = false, managerAvailabl
 
 function AddCustomSection({ view, busy, readOnly, onBack, onSaveCustom, onInstallDirect, onSaveSource, onRemoveSource, Section, Row }) {
   const [kind, setKind] = useState('dsh')
+  const [showAdvanced, setShowAdvanced] = useState(false)
   const [name, setName] = useState('')
   const [slot, setSlot] = useState('')
   const [spec, setSpec] = useState('')
@@ -517,7 +616,32 @@ function AddCustomSection({ view, busy, readOnly, onBack, onSaveCustom, onInstal
   const [sourceName, setSourceName] = useState('')
   const [sourceUrl, setSourceUrl] = useState('')
   const [localError, setLocalError] = useState('')
+  const mountedRef = useRef(true)
+  const specRef = useRef(spec)
+  specRef.current = spec
+  useEffect(() => {
+    mountedRef.current = true
+    return () => { mountedRef.current = false }
+  }, [])
   const disabled = readOnly || busy || !view
+
+  const clearLocalError = () => {
+    if (mountedRef.current) setLocalError('')
+  }
+  const resetCustomForm = (expectedSpec = null) => {
+    if (!mountedRef.current) return
+    setLocalError('')
+    if (expectedSpec !== null && specRef.current.trim() !== expectedSpec) return
+    specRef.current = ''
+    setName('')
+    setSpec('')
+    setPrefixes('')
+    setCommand('')
+    setArgs('')
+    setEnvText('')
+    setUrl('')
+    setHeadersText('')
+  }
 
   const submitCustom = async (event) => {
     event.preventDefault()
@@ -527,26 +651,30 @@ function AddCustomSection({ view, busy, readOnly, onBack, onSaveCustom, onInstal
       if (kind === 'dsh') {
         const cleanSpec = spec.trim()
         if (!cleanSpec) { setLocalError(t('Enter a package name, GitHub repository, or local path.')); return }
-        const hasMeta = Boolean(name.trim() || slot || prefixes.trim())
+        const visibleName = showAdvanced ? name.trim() : ''
+        const visibleSlot = showAdvanced ? (slot || null) : null
+        const visiblePrefixes = showAdvanced ? prefixes : ''
+        const hasMeta = Boolean(visibleName || visibleSlot || visiblePrefixes.trim())
         if (view?.managerAvailable) {
-          await onInstallDirect({
+          const result = await onInstallDirect({
             spec: cleanSpec,
             ...(hasMeta ? {
               customMeta: {
-                name: name.trim() || cleanSpec,
-                slot: slot || null,
-                toolPrefixes: prefixes,
+                name: visibleName || cleanSpec,
+                slot: visibleSlot,
+                toolPrefixes: visiblePrefixes,
               },
             } : {}),
-          })
+          }, { onApprovedSuccess: () => resetCustomForm(cleanSpec), onClearError: clearLocalError })
+          if (result?.pendingApproval) return
         } else {
           await onSaveCustom({
             kind: 'dsh',
-            name: name.trim() || cleanSpec,
+            name: visibleName || cleanSpec,
             spec: cleanSpec,
             packageName: cleanSpec,
-            slot: slot || null,
-            toolPrefixes: prefixes,
+            slot: visibleSlot,
+            toolPrefixes: visiblePrefixes,
           })
         }
       } else {
@@ -562,14 +690,7 @@ function AddCustomSection({ view, busy, readOnly, onBack, onSaveCustom, onInstal
         }
         await onSaveCustom(body)
       }
-      setName('')
-      setSpec('')
-      setPrefixes('')
-      setCommand('')
-      setArgs('')
-      setEnvText('')
-      setUrl('')
-      setHeadersText('')
+      resetCustomForm()
     } catch (error) {
       setLocalError(hostText(error?.message ?? String(error)))
     }
@@ -588,80 +709,98 @@ function AddCustomSection({ view, busy, readOnly, onBack, onSaveCustom, onInstal
     }
   }
 
-  return h(Subview, { title: t('Add plugin'), onBack },
-    localError ? h('div', { className: 'bt-error', role: 'alert' }, localError) : null,
-    h(Section, { title: t('Install or add a plugin') },
+  const customSources = view?.sources ?? []
+
+  return h(Subview, { title: t('Custom plugin'), onBack },
+    localError ? h('div', { className: 'bt-plg-banner', 'data-tone': 'error', role: 'alert' },
+      h('span', null, pluginErrorText(localError))) : null,
+    h(Section, { title: t('Package or repository') },
       h('form', { className: 'bt-plg-form', onSubmit: submitCustom },
-        h(Row, { label: t('Type') },
-          h(Segmented, { label: t('Type'), value: kind },
-            CUSTOM_KINDS.map(([id, label]) => h('button', {
-              key: id, type: 'button', 'aria-pressed': kind === id, disabled, onClick: () => setKind(id),
-            }, t(label))))),
-        h(Row, { label: t('Slot') },
-          h(Segmented, { label: t('Slot'), value: slot },
-            SLOT_CHOICES.map(([id, label]) => h('button', {
-              key: id || 'general', type: 'button', 'aria-pressed': slot === id, disabled, onClick: () => setSlot(id),
-            }, t(label))))),
-        h(Row, { label: t('Name') },
-          h('input', {
-            className: 'bt-input bt-plg-field',
-            type: 'text',
-            'aria-label': t('Name'),
-            disabled,
-            value: name,
-            placeholder: kind === 'dsh' ? t('Optional display name') : t('Plugin name'),
-            onChange: e => setName(e.target.value),
-          })),
         kind === 'dsh'
-          ? h(Row, { label: t('Package or repository') },
+          ? h('div', { className: 'bt-plg-quick-install' },
             h('input', {
-              className: 'bt-input bt-plg-field',
+              className: 'bt-input',
               type: 'text',
               'aria-label': t('Package or repository'),
               disabled,
               value: spec,
-              placeholder: 'my-dsh-plugin / github:owner/repo / /path/to/plugin',
-              onChange: e => setSpec(e.target.value),
-            }))
-          : [
-            h(Row, { key: 'transport', label: t('Transport') },
-              h(Segmented, { label: t('Transport'), value: transport },
-                MCP_TRANSPORTS.map(([id, label]) => h('button', {
-                  key: id, type: 'button', 'aria-pressed': transport === id, disabled, onClick: () => setTransport(id),
-                }, t(label))))),
-            ...(transport === 'stdio'
-              ? [
-                h(Row, { key: 'cmd', label: t('Command') },
-                  h('input', { className: 'bt-input bt-plg-field', type: 'text', 'aria-label': t('Command'), disabled, value: command, placeholder: 'npx', onChange: e => setCommand(e.target.value) })),
-                h(Row, { key: 'args', label: t('Arguments') },
-                  h('input', { className: 'bt-input bt-plg-field', type: 'text', 'aria-label': t('Arguments'), disabled, value: args, placeholder: '-y @org/mcp-server', onChange: e => setArgs(e.target.value) })),
-                h(Row, { key: 'env', label: t('Environment') },
-                  h('textarea', { className: 'bt-input bt-input-area bt-plg-field', rows: 2, 'aria-label': t('Environment'), disabled, value: envText, placeholder: 'API_TOKEN=$DSH_SECRET_MY_TOKEN', onChange: e => setEnvText(e.target.value) })),
-              ]
-              : [
-                h(Row, { key: 'url', label: t('Server URL') },
-                  h('input', { className: 'bt-input bt-plg-field', type: 'url', 'aria-label': t('Server URL'), disabled, value: url, placeholder: 'https://example.com/mcp', onChange: e => setUrl(e.target.value) })),
-                h(Row, { key: 'headers', label: t('Headers') },
-                  h('textarea', { className: 'bt-input bt-input-area bt-plg-field', rows: 2, 'aria-label': t('Headers'), disabled, value: headersText, placeholder: 'Authorization=Bearer $DSH_SECRET_TOKEN', onChange: e => setHeadersText(e.target.value) })),
-              ]),
-          ],
-        h(Row, { label: t('Tool prefixes') },
-          h('input', {
-            className: 'bt-input bt-plg-field',
-            type: 'text',
-            'aria-label': t('Tool prefixes'),
-            disabled,
-            value: prefixes,
-            placeholder: 'my_tool_, browser_',
-            onChange: e => setPrefixes(e.target.value),
-          })),
-        h('div', { className: 'bt-browser-form-foot' },
-          h('button', { type: 'submit', className: 'bt-send bt-soft-sm bt-with-icon', disabled },
-            h(PlusIcon), kind === 'dsh' && view?.managerAvailable ? t('Install') : t('Add'))))),
+              placeholder: 'npm-package / github:owner/repo',
+              onChange: e => { specRef.current = e.target.value; setSpec(e.target.value) },
+            }),
+            h('button', { type: 'submit', className: 'bt-send bt-soft-sm bt-with-icon', disabled },
+              h(PlusIcon), view?.managerAvailable ? t('Install') : t('Add')))
+          : null,
+        h('div', { className: 'bt-plg-adv-row' },
+          h('button', {
+            type: 'button',
+            className: 'bt-plg-adv-toggle',
+            'aria-expanded': showAdvanced,
+            onClick: () => {
+              if (showAdvanced) setKind('dsh')
+              setShowAdvanced(open => !open)
+            },
+          }, showAdvanced ? h(ChevronDownIcon) : h(ChevronRightIcon), t('Advanced'))),
+        showAdvanced ? [
+          h(Row, { key: 'kind', label: t('Type') },
+            h(Segmented, { label: t('Type'), value: kind },
+              CUSTOM_KINDS.map(([id, label]) => h('button', {
+                key: id, type: 'button', 'aria-pressed': kind === id, disabled, onClick: () => setKind(id),
+              }, t(label))))),
+          h(Row, { key: 'name', label: t('Name') },
+            h('input', {
+              className: 'bt-input bt-plg-field',
+              type: 'text',
+              'aria-label': t('Name'),
+              disabled,
+              value: name,
+              placeholder: kind === 'dsh' ? t('Optional display name') : t('Plugin name'),
+              onChange: e => setName(e.target.value),
+            })),
+          ...(kind === 'mcp'
+            ? [
+              h(Row, { key: 'transport', label: t('Transport') },
+                h(Segmented, { label: t('Transport'), value: transport },
+                  MCP_TRANSPORTS.map(([id, label]) => h('button', {
+                    key: id, type: 'button', 'aria-pressed': transport === id, disabled, onClick: () => setTransport(id),
+                  }, t(label))))),
+              ...(transport === 'stdio'
+                ? [
+                  h(Row, { key: 'cmd', label: t('Command') },
+                    h('input', { className: 'bt-input bt-plg-field', type: 'text', 'aria-label': t('Command'), disabled, value: command, placeholder: 'npx', onChange: e => setCommand(e.target.value) })),
+                  h(Row, { key: 'args', label: t('Arguments') },
+                    h('input', { className: 'bt-input bt-plg-field', type: 'text', 'aria-label': t('Arguments'), disabled, value: args, placeholder: '-y @org/mcp-server', onChange: e => setArgs(e.target.value) })),
+                  h(Row, { key: 'env', label: t('Environment') },
+                    h('textarea', { className: 'bt-input bt-input-area bt-plg-field', rows: 2, 'aria-label': t('Environment'), disabled, value: envText, placeholder: 'API_TOKEN=$DSH_SECRET_MY_TOKEN', onChange: e => setEnvText(e.target.value) })),
+                ]
+                : [
+                  h(Row, { key: 'url', label: t('Server URL') },
+                    h('input', { className: 'bt-input bt-plg-field', type: 'url', 'aria-label': t('Server URL'), disabled, value: url, placeholder: 'https://example.com/mcp', onChange: e => setUrl(e.target.value) })),
+                  h(Row, { key: 'headers', label: t('Headers') },
+                    h('textarea', { className: 'bt-input bt-input-area bt-plg-field', rows: 2, 'aria-label': t('Headers'), disabled, value: headersText, placeholder: 'Authorization=Bearer $DSH_SECRET_TOKEN', onChange: e => setHeadersText(e.target.value) })),
+                ]),
+            ]
+            : []),
+          h(Row, { key: 'slot', label: t('Slot') },
+            h(Segmented, { label: t('Slot'), value: slot },
+              SLOT_CHOICES.map(([id, label]) => h('button', {
+                key: id || 'general', type: 'button', 'aria-pressed': slot === id, disabled, onClick: () => setSlot(id),
+              }, t(label))))),
+          h(Row, { key: 'prefixes', label: t('Tool prefixes') },
+            h('input', {
+              className: 'bt-input bt-plg-field',
+              type: 'text',
+              'aria-label': t('Tool prefixes'),
+              disabled,
+              value: prefixes,
+              placeholder: 'my_tool_, browser_',
+              onChange: e => setPrefixes(e.target.value),
+            })),
+          kind === 'mcp' ? h('div', { key: 'foot', className: 'bt-browser-form-foot' },
+            h('button', { type: 'submit', className: 'bt-send bt-soft-sm bt-with-icon', disabled },
+              h(PlusIcon), t('Add'))) : null,
+        ] : null)),
     h(Section, { title: t('Plugin registries') },
-      h(Row, { label: t('Official registry'), hint: view?.officialRegistryUrl ?? '' },
-        h('span', { className: 'bt-chip' }, t('Built-in'))),
-      ...(view?.sources ?? []).map(src => h(Row, { key: src.id, label: src.name, hint: src.url },
+      ...customSources.map(src => h(Row, { key: src.id, label: src.name, hint: src.url },
         h('button', {
           type: 'button',
           className: 'bt-soft bt-soft-sm',
@@ -683,15 +822,17 @@ function InstalledSummary({ plugins, count, onClick }) {
     h(ChevronRightIcon))
 }
 
-export function PluginsPage({ roster, actions, Section, Row, initialFilter = null, openEnginePlugins = null, windowPlugins = null, engineDiagnostics = null, ownWindow = Boolean(globalThis.dsBotApp), viewCache }) {
+// `only`: one plugin by itself, for the Settings input.
+export function PluginsPage({ roster, actions, Section, Row, only = null, initialFilter = null, openEnginePlugins = null, windowPlugins = null, engineDiagnostics = null, ownWindow = Boolean(globalThis.dsBotApp), viewCache }) {
   const [view, setView] = useState(() => viewCache?.current ?? null)
   const [loading, setLoading] = useState(view === null)
   const [error, setError] = useState('')
   const [pendingApproval, setPendingApproval] = useState(null)
   const [subview, setSubview] = useState(null) // null | 'add' | 'installed' | { plugin: id }
   const [category, setCategory] = useState(initialFilter === 'browser' ? 'browser' : 'all')
-  const [showAllDiscover, setShowAllDiscover] = useState(false)
+  const [sourceFilter, setSourceFilter] = useState('all')
   const [query, setQuery] = useState('')
+  const [discoverLimit, setDiscoverLimit] = useState(DISCOVER_PAGE_SIZE)
   const [busyId, setBusyId] = useState(null)
   const [refreshing, setRefreshing] = useState(false)
   const aliveRef = useRef(true)
@@ -782,28 +923,46 @@ export function PluginsPage({ roster, actions, Section, Row, initialFilter = nul
       })
   }
 
-  const runInstall = (body, busyKey) => exec(busyKey, actions.pluginsInstall(body), {
-    onError(failure) {
-      const pending = failure?.details?.pendingBuilds
-      if (Array.isArray(pending) && pending.length > 0) {
-        setPendingApproval({ body, busyKey, packages: pending })
-        return true
-      }
-      return false
-    },
-  }).then((res) => {
-    if (aliveRef.current) setPendingApproval(null)
-    return res
-  })
+  const runInstall = (body, busyKey, { suppressError = false, onApprovedSuccess = null, onClearError = null } = {}) => {
+    if (!body?.approvedBuilds) setPendingApproval(null)
+    let pendingTriggered = false
+    return exec(busyKey, actions.pluginsInstall(body), {
+      onError(failure) {
+        const pending = failure?.details?.pendingBuilds
+        if (Array.isArray(pending) && pending.length > 0) {
+          pendingTriggered = true
+          setPendingApproval({ body, busyKey, packages: pending, onApprovedSuccess, onClearError })
+          return true
+        }
+        setPendingApproval(null)
+        return suppressError
+      },
+    }).then((res) => {
+      if (aliveRef.current) setPendingApproval(null)
+      return res
+    }, (failure) => {
+      if (pendingTriggered) return { pendingApproval: true }
+      throw failure
+    })
+  }
 
   const handleActivateSlot = (slot, id) => {
     void exec(id, actions.pluginsSlotSet(slot, id)).catch(() => { void load(false, { keepError: true }) })
   }
-  const handleInstall = (plugin) => { void runInstall({ id: plugin.id, spec: plugin.installSpec }, plugin.id).catch(() => {}) }
+  const handleInstall = (plugin) => {
+    void runInstall({
+      id: plugin.id,
+      spec: plugin.installSpec,
+      ...(plugin.installRegistry ? { registry: plugin.installRegistry } : {}),
+    }, plugin.id).catch(() => {})
+  }
   const handleApproveBuilds = () => {
     if (!pendingApproval) return
-    const { body, busyKey, packages } = pendingApproval
-    void runInstall({ ...body, approvedBuilds: packages }, busyKey).catch(() => {})
+    const { body, busyKey, packages, onApprovedSuccess, onClearError } = pendingApproval
+    onClearError?.()
+    void runInstall({ ...body, approvedBuilds: packages }, busyKey, { onApprovedSuccess, onClearError }).then((res) => {
+      if (aliveRef.current && !res?.pendingApproval) onApprovedSuccess?.()
+    }, () => {})
   }
   const handleToggle = (id, enabled) => {
     void exec(id, actions.pluginsToggle(id, enabled)).catch(() => { void load(false, { keepError: true }) })
@@ -827,7 +986,7 @@ export function PluginsPage({ roster, actions, Section, Row, initialFilter = nul
   }
 
   const plugins = useMemo(
-    () => (view?.plugins ?? []).filter(p => !isHiddenEngineBundle(p, { ownWindow })),
+    () => shownPlugins(view, { ownWindow }),
     [view, ownWindow],
   )
   const bots = roster?.bots ?? []
@@ -853,6 +1012,13 @@ export function PluginsPage({ roster, actions, Section, Row, initialFilter = nul
     return CATEGORIES.filter(([id]) => present.has(id))
   }, [plugins])
 
+  useEffect(() => {
+    if (!view || loading) return
+    if (category !== 'all' && !availableCategories.some(([id]) => id === category)) {
+      setCategory('all')
+    }
+  }, [view, loading, category, availableCategories])
+
   // `builtin:readonly` is the internal read-only fallback when Bot Browser is turned off
   // or fails — hide it from installed counts and the browser tile grid so users see one
   // clean built-in browser control plugin (`Bot Browser`) unless they add third-party ones.
@@ -866,10 +1032,17 @@ export function PluginsPage({ roster, actions, Section, Row, initialFilter = nul
     : (desiredBrowserPlugin && desiredBrowserPlugin.id !== 'builtin:readonly'
       ? desiredBrowserPlugin
       : (botBrowserPlugin ?? activeBrowserPlugin))
+  const stageIsFallbackForUnlistedDesired = Boolean(
+    !desiredBrowserPlugin
+    && browserSlot?.desired
+    && stagePlugin?.id === 'builtin:bot-browser'
+    && browserSlot.desired !== 'builtin:bot-browser'
+    && browserSlot.desired !== 'builtin:readonly',
+  )
   const stageIsOff = Boolean(
     stagePlugin?.id === 'builtin:bot-browser'
     && browserSlot?.active === 'builtin:readonly'
-    && (!browserSlot?.desired || browserSlot.desired === 'builtin:readonly'),
+    && (!browserSlot?.desired || browserSlot.desired === 'builtin:readonly' || stageIsFallbackForUnlistedDesired),
   )
   const stageSlotStatus = stageIsOff ? 'ready' : browserSlot?.status
 
@@ -882,9 +1055,41 @@ export function PluginsPage({ roster, actions, Section, Row, initialFilter = nul
     [installedAll],
   )
 
+  const availableSources = useMemo(() => {
+    const map = new Map()
+    let hasThirdPartySource = false
+    for (const p of plugins) {
+      const key = sourceKeyOf(p)
+      if (!key) continue
+      if (key !== 'official' && key !== 'bundled-community') hasThirdPartySource = true
+      if (map.has(key)) continue
+      map.set(key, key === 'official'
+        ? t('Official')
+        : (key === 'bundled-community' ? t('Community plugins') : (p.sourceName || key)))
+    }
+    if (!hasThirdPartySource || map.size <= 1) return []
+    return [['all', t('All sources')], ...map.entries()]
+  }, [plugins])
+
+  useEffect(() => {
+    if (!view || loading) return
+    if (sourceFilter !== 'all' && !availableSources.some(([id]) => id === sourceFilter)) {
+      setSourceFilter('all')
+    }
+  }, [view, loading, sourceFilter, availableSources])
+
+  const normalizedQuery = query.trim().toLowerCase()
   const filtered = useMemo(
-    () => plugins.filter(p => pluginMatches(p, query, category)),
-    [plugins, query, category],
+    () => plugins.filter((p) => {
+      if (category !== 'all' && p.category !== category && p.slot !== category) return false
+      if (sourceFilter !== 'all') {
+        const key = sourceKeyOf(p)
+        if (key !== sourceFilter) return false
+      }
+      if (normalizedQuery && !pluginMatchesQuery(p, normalizedQuery)) return false
+      return true
+    }),
+    [plugins, category, sourceFilter, normalizedQuery],
   )
 
   const browserList = useMemo(
@@ -899,29 +1104,90 @@ export function PluginsPage({ roster, actions, Section, Row, initialFilter = nul
     () => filtered.filter(p => !p.slot && !p.installed && !p.builtin),
     [filtered],
   )
+  // Only entries marked `featured` by the official/bundled DS Bot registry appear in
+  // Recommended; external links cataloged in the registry and third-party community
+  // sources always render separately under Community plugins.
+  const recommendedDiscover = useMemo(
+    () => generalDiscover.filter(isRecommendedPlugin),
+    [generalDiscover],
+  )
+  const communityDiscover = useMemo(
+    () => generalDiscover.filter(p => !isRecommendedPlugin(p)),
+    [generalDiscover],
+  )
+
+  useEffect(() => {
+    if (!view || loading || !subview?.plugin) return
+    if (!plugins.some(p => p.id === subview.plugin)) setSubview(null)
+  }, [view, loading, subview, plugins])
+
+  const onlyPlugin = only !== null ? plugins.find(entry => entry.id === only) ?? null : null
+  const detailPlugin = subview?.plugin ? plugins.find(p => p.id === subview.plugin) : null
+  const focusedPlugin = detailPlugin ?? onlyPlugin
+  const inMainView = only === null && !detailPlugin && subview !== 'add' && subview !== 'installed'
+  const showBrowserSection = (category === 'all' || category === 'browser') && browserList.length > 0
+  const stageShownInMain = inMainView && showBrowserSection && Boolean(stagePlugin) && !normalizedQuery && sourceFilter === 'all'
+  const browserSlotError = browserSlot?.status === 'error' || browserSlot?.status === 'unavailable'
+    ? pluginErrorText(browserSlot.error || t('Active browser plugin failed to load.'))
+    : null
+  const canFallbackToBotBrowser = Boolean(
+    browserSlotError
+    && botBrowserPlugin
+    && botBrowserPlugin.available !== false
+    && !botBrowserPlugin.killed
+    && botBrowserPlugin.status !== 'unverifiable'
+    && browserSlot?.desired
+    && browserSlot.desired !== 'builtin:bot-browser'
+    && browserSlot.desired !== 'builtin:readonly',
+  )
+  const handleUseBotBrowser = canFallbackToBotBrowser
+    ? () => handleActivateSlot('browser', 'builtin:bot-browser')
+    : null
+  const focusedMatchesBrowserSlot = Boolean(
+    focusedPlugin?.slot === 'browser'
+    && (focusedPlugin.id === browserSlot?.desired || (!desiredBrowserPlugin && focusedPlugin.id === stagePlugin?.id)),
+  )
+  const showSlotErrorBanner = Boolean(
+    browserSlotError
+    && !stageShownInMain
+    && (focusedPlugin
+      ? focusedMatchesBrowserSlot
+      : (only === null && subview !== 'add' && (subview === 'installed' || category === 'all' || category === 'browser'))),
+  )
+  const showRestartBanner = Boolean(
+    only === null
+      ? hasPendingRestart
+      : (focusedPlugin?.status === 'restart-required'
+        || (focusedPlugin?.slot === 'browser' && browserSlot?.status === 'restart-required' && browserSlot?.desired === focusedPlugin.id)),
+  )
+  const showReadOnlyBanner = Boolean(readOnly && only === null)
+  const showCatalogErrorsBanner = Boolean(catalogErrors.length > 0 && only === null && !detailPlugin)
 
   const banners = [
-    readOnly ? h('div', { key: 'ro', className: 'bt-plg-banner', 'data-tone': 'warn', role: 'status' },
+    showReadOnlyBanner ? h('div', { key: 'ro', className: 'bt-plg-banner', 'data-tone': 'warn', role: 'status' },
       h('span', null, hostText(roster.readOnly))) : null,
-    error ? h('div', { key: 'err', className: 'bt-error', role: 'alert' }, error) : null,
+    error ? h('div', { key: 'err', className: 'bt-plg-banner', 'data-tone': 'error', role: 'alert' },
+      h('span', null, pluginErrorText(error)),
+      h('button', { type: 'button', className: 'bt-x', 'aria-label': t('Dismiss'), onClick: () => setError('') }, '×')) : null,
     pendingApproval ? h('div', { key: 'approval', className: 'bt-plg-banner', 'data-tone': 'warn', role: 'alert' },
       h('span', null, t('Build scripts require approval for: {packages}', { packages: pendingApproval.packages.join(', ') })),
       h('div', { className: 'bt-plg-banner-actions' },
         h('button', { type: 'button', className: 'bt-soft bt-soft-sm', disabled: busyId !== null, onClick: () => setPendingApproval(null) }, t('Cancel')),
         h('button', { type: 'button', className: 'bt-send bt-soft-sm', disabled: readOnly || busyId !== null, onClick: handleApproveBuilds }, t('Approve & install')))) : null,
-    browserSlot?.status === 'error' || browserSlot?.status === 'unavailable' ? h('div', { key: 'slot-err', className: 'bt-plg-banner', 'data-tone': 'error' },
-      h('span', null, hostText(browserSlot.error || t('Active browser plugin failed to load.'))),
-      h('button', { type: 'button', className: 'bt-soft bt-soft-sm', disabled: readOnly || busyId !== null, onClick: handleRetry }, t('Try again'))) : null,
-    hasPendingRestart ? h('div', { key: 'restart', className: 'bt-plg-banner', 'data-tone': 'warn' },
-      h('span', null, browserSlot?.status === 'restart-required'
+    showSlotErrorBanner ? h('div', { key: 'slot-err', className: 'bt-plg-banner', 'data-tone': 'error', role: 'alert' },
+      h('span', null, browserSlotError),
+      h('div', { className: 'bt-plg-banner-actions' },
+        handleUseBotBrowser ? h('button', { type: 'button', className: 'bt-soft bt-soft-sm', disabled: readOnly || busyId !== null, onClick: handleUseBotBrowser }, t('Use Bot Browser')) : null,
+        h('button', { type: 'button', className: 'bt-soft bt-soft-sm', disabled: readOnly || busyId !== null, onClick: handleRetry }, t('Try again')))) : null,
+    showRestartBanner ? h('div', { key: 'restart', className: 'bt-plg-banner', 'data-tone': 'warn' },
+      h('span', null, browserSlot?.status === 'restart-required' && (only === null || focusedPlugin?.slot === 'browser')
         ? t('Restart DS Bot to finish loading the selected browser plugin.')
         : t('Restart DS Bot to finish applying plugin changes.'))) : null,
-    catalogErrors.length > 0 ? h('div', { key: 'cat-err', className: 'bt-plg-banner', 'data-tone': 'warn' },
+    showCatalogErrorsBanner ? h('div', { key: 'cat-err', className: 'bt-plg-banner', 'data-tone': 'warn' },
       h('span', null, t('Catalog sync failed: {details}', { details: catalogErrors.map(e => `${e.sourceId}: ${e.message}`).join('; ') }))) : null,
   ].filter(Boolean)
 
   // Subview: Plugin detail
-  const detailPlugin = subview?.plugin ? plugins.find(p => p.id === subview.plugin) : null
   if (detailPlugin) {
     return h('div', { className: 'bt-plugins-page' },
       banners,
@@ -930,6 +1196,7 @@ export function PluginsPage({ roster, actions, Section, Row, initialFilter = nul
         plugin: detailPlugin,
         bots,
         singleBrowser: singleBrowserMode,
+        suppressHeroError: showSlotErrorBanner && focusedMatchesBrowserSlot,
         managerAvailable: view?.managerAvailable === true,
         busyId,
         readOnly,
@@ -957,9 +1224,9 @@ export function PluginsPage({ roster, actions, Section, Row, initialFilter = nul
         busy: busyId !== null,
         readOnly,
         onBack: () => setSubview(null),
-        onSaveCustom: body => exec('custom', actions.pluginsCustomSave(body)),
-        onInstallDirect: body => runInstall(body, 'custom'),
-        onSaveSource: body => exec('source', actions.pluginsSourceSave(body)),
+        onSaveCustom: body => exec('custom', actions.pluginsCustomSave(body), { onError: () => true }),
+        onInstallDirect: (body, hooks) => runInstall(body, 'custom', { suppressError: true, ...hooks }),
+        onSaveSource: body => exec('source', actions.pluginsSourceSave(body), { onError: () => true }),
         onRemoveSource: id => exec('source', actions.pluginsSourceRemove(id)).catch(() => {}),
         Section,
         Row,
@@ -977,10 +1244,11 @@ export function PluginsPage({ roster, actions, Section, Row, initialFilter = nul
           h('div', { className: 'bt-plg-sec-head' },
             h('h3', null, t('Browser plugins')),
             stagePlugin && !stageIsOff ? h('span', { className: 'bt-plg-sec-meta' }, `${t('In use')}: ${localizedField(stagePlugin, 'name') || stagePlugin.name}`) : null),
-          h('div', { className: 'bt-plg-grid' },
+          h('div', { className: 'bt-plg-list' },
             installedBrowser.map(plugin => h(PluginTile, {
               key: plugin.id,
               plugin,
+              compact: true,
               singleBrowser: singleBrowserMode,
               managerAvailable: view?.managerAvailable === true,
               busyId,
@@ -994,10 +1262,11 @@ export function PluginsPage({ roster, actions, Section, Row, initialFilter = nul
             })))) : null,
         installedOther.length > 0 ? h('section', { className: 'bt-plg-section' },
           h('div', { className: 'bt-plg-sec-head' }, h('h3', null, t('Installed plugins'))),
-          h('div', { className: 'bt-plg-grid' },
+          h('div', { className: 'bt-plg-list' },
             installedOther.map(plugin => h(PluginTile, {
               key: plugin.id,
               plugin,
+              compact: true,
               managerAvailable: view?.managerAvailable === true,
               busyId,
               readOnly,
@@ -1010,94 +1279,147 @@ export function PluginsPage({ roster, actions, Section, Row, initialFilter = nul
             })))) : null))
   }
 
-  const showBrowserSection = (category === 'all' || category === 'browser') && browserList.length > 0
-  const searching = query.trim() !== ''
-  const visibleDiscover = searching || category !== 'all' || showAllDiscover
-    ? generalDiscover
-    : generalDiscover.slice(0, PREVIEW_COUNT)
-  const hasMoreDiscover = !searching && category === 'all' && !showAllDiscover && generalDiscover.length > PREVIEW_COUNT
+  if (only !== null) {
+    const plugin = plugins.find(entry => entry.id === only)
+    return h('div', { className: 'bt-plugins-page bt-plg-only' },
+      banners,
+      plugin ? h('div', { className: 'bt-plg-grid' }, h(PluginTile, {
+        plugin,
+        compact: true,
+        singleBrowser: singleBrowserMode,
+        hint: plugin.slot === 'browser' ? t('Browser plugin') : t('Plugin'),
+        managerAvailable: view?.managerAvailable === true,
+        busyId,
+        readOnly,
+        onOpen: id => setSubview({ plugin: id }),
+        onActivateSlot: handleActivateSlot,
+        onInstall: handleInstall,
+        onToggle: handleToggle,
+        onCopy: handleCopy,
+        onConsent: handleConsent,
+      })) : null)
+  }
+
+  const showCategories = availableCategories.length > 2 || category !== 'all'
+  const visibleCatalogCount = plugins.filter(p => p.id !== 'builtin:readonly').length
+  const multiSourceActive = availableSources.length > 0
+  // Settings already has a top ⌘K search bar that indexes every plugin directly;
+  // only show an inline filter bar on large catalogs (>12 items) or multi-source catalogs.
+  const showInlineSearch = visibleCatalogCount > 12 || normalizedQuery.length > 0
+  const showToolbar = showInlineSearch || multiSourceActive
+  const visibleCommunity = communityDiscover.slice(0, discoverLimit)
+  const remainingCommunity = Math.max(0, communityDiscover.length - visibleCommunity.length)
 
   return h('div', { className: 'bt-plugins-page', 'aria-busy': loading || undefined },
     banners,
     h('div', { className: 'bt-plg-bar' },
-      h('label', { className: 'bt-plg-search' },
-        h(SearchIcon),
-        h('input', {
-          type: 'search',
-          value: query,
-          placeholder: t('Search plugins'),
-          'aria-label': t('Search plugins'),
-          onChange: e => setQuery(e.target.value),
-        })),
-      h('button', {
-        type: 'button',
-        className: 'bt-plg-pill',
-        onClick: () => setSubview('add'),
-      }, h(PlusIcon), t('Add plugin')),
-      h(InstalledSummary, {
-        plugins: activeInstalledIcons,
-        count: installedAll.length,
-        onClick: () => setSubview('installed'),
-      }),
-      h('button', {
-        type: 'button',
-        className: 'bt-plg-refresh',
-        'aria-label': t('Refresh'),
-        title: t('Refresh'),
-        'data-spinning': refreshing ? '' : undefined,
-        disabled: refreshing || loading || busyId !== null,
-        onClick: () => void load(true),
-      }, h(RefreshGlyph, { spinning: refreshing }))),
-    h('div', { className: 'bt-plg-cats-row' },
-      h('div', { className: 'bt-plg-cats', role: 'group', 'aria-label': t('Categories') },
+      // Two filters that show the same list are no choice (unless deep-linked into a specific filter).
+      showCategories ? h('div', { className: 'bt-plg-cats', role: 'group', 'aria-label': t('Categories') },
         availableCategories.map(([id, label]) => h('button', {
           key: id,
           type: 'button',
           'aria-pressed': category === id,
-          onClick: () => { setCategory(id); setShowAllDiscover(false) },
-        }, t(label)))),
-      openEnginePlugins ? h('button', {
-        type: 'button',
-        className: 'bt-plg-engine-link',
-        onClick: openEnginePlugins,
-      }, t('Engine plugins'), h(ChevronRightIcon)) : null),
-    !searching && category === 'all' ? windowPlugins : null,
+          onClick: () => { setCategory(id); setDiscoverLimit(DISCOVER_PAGE_SIZE) },
+        }, t(label)))) : null,
+      h('div', { className: 'bt-plg-bar-end' },
+        h(InstalledSummary, {
+          plugins: activeInstalledIcons,
+          count: installedAll.length,
+          onClick: () => setSubview('installed'),
+        }),
+        h('button', {
+          type: 'button',
+          className: 'bt-soft bt-soft-sm bt-with-icon',
+          disabled: readOnly,
+          onClick: () => { if (!readOnly) setSubview('add') },
+        }, h(PlusIcon), t('Custom')))),
+    showToolbar ? h('div', { className: 'bt-plg-toolbar' },
+      showInlineSearch ? h('div', { className: 'bt-plg-search' },
+        h('span', { className: 'bt-plg-search-icon', 'aria-hidden': true }, h(SearchIcon)),
+        h('input', {
+          className: 'bt-input bt-plg-search-input',
+          type: 'search',
+          'aria-label': t('Search plugins…'),
+          placeholder: t('Search plugins…'),
+          value: query,
+          onChange: (e) => { setQuery(e.target.value); setDiscoverLimit(DISCOVER_PAGE_SIZE) },
+        }),
+        query ? h('button', {
+          type: 'button',
+          className: 'bt-plg-search-clear',
+          'aria-label': t('Clear search'),
+          onClick: () => { setQuery(''); setDiscoverLimit(DISCOVER_PAGE_SIZE) },
+        }, '×') : null) : null,
+      multiSourceActive ? h('div', { className: 'bt-plg-sources', role: 'group', 'aria-label': t('Plugin registries') },
+        availableSources.map(([id, label]) => h('button', {
+          key: id,
+          type: 'button',
+          'aria-pressed': sourceFilter === id,
+          onClick: () => { setSourceFilter(id); setDiscoverLimit(DISCOVER_PAGE_SIZE) },
+        }, label))) : null) : null,
+    category === 'all' && !normalizedQuery && sourceFilter === 'all' ? windowPlugins : null,
     loading && !view
       ? h(DelayedLoading, null, h('p', { className: 'bt-plg-empty' }, t('Loading…')))
       : [
         showBrowserSection ? h('section', { key: 'browser-slot', className: 'bt-plg-section bt-plg-browser-sec' },
           h('div', { className: 'bt-plg-sec-head' },
             h('h3', null, t('Browser control'))),
-          !searching && stagePlugin ? h(BrowserStage, {
+          stagePlugin && !normalizedQuery && sourceFilter === 'all' ? h(BrowserStage, {
             plugin: stagePlugin,
             slotStatus: stageSlotStatus,
+            slotError: browserSlotError,
             isOff: stageIsOff,
-            onToggle: !stagePlugin.killed && stagePlugin.status !== 'unverifiable' && !stagePlugin.consentRequired && (stagePlugin.id === 'builtin:bot-browser' || !stageIsOff) ? handleToggle : null,
+            onToggle: !stagePlugin.killed
+              && stagePlugin.status !== 'unverifiable'
+              && !stagePlugin.consentRequired
+              && !(isUnsupportedPlatform(stagePlugin) && !stagePlugin.enabled && !stagePlugin.active)
+              && !isReservedCuaPlugin(stagePlugin)
+              && (stagePlugin.id === 'builtin:bot-browser' || !stageIsOff)
+              ? handleToggle
+              : null,
+            managerAvailable: view?.managerAvailable === true,
+            busyId,
+            readOnly,
+            onActivateSlot: handleActivateSlot,
+            onInstall: handleInstall,
+            onCopy: handleCopy,
+            onConsent: handleConsent,
             toggleDisabled: readOnly || busyId !== null,
+            onRetry: handleRetry,
+            onUseBotBrowser: handleUseBotBrowser,
+            retryDisabled: readOnly || busyId !== null,
             onOpen: id => setSubview({ plugin: id }),
           }) : null,
-          searching || browserList.length > 1 ? h('div', { className: 'bt-plg-grid' },
-            browserList.map(plugin => h(PluginTile, {
-              key: plugin.id,
-              plugin,
-              singleBrowser: singleBrowserMode,
-              managerAvailable: view?.managerAvailable === true,
-              busyId,
-              readOnly,
-              onOpen: id => setSubview({ plugin: id }),
-              onActivateSlot: handleActivateSlot,
-              onInstall: handleInstall,
-              onToggle: handleToggle,
-              onCopy: handleCopy,
-              onConsent: handleConsent,
-            }))) : null) : null,
+          (() => {
+            const stageDisplayed = Boolean(stagePlugin && !normalizedQuery && sourceFilter === 'all')
+            const browserCards = stageDisplayed
+              ? browserList.filter(p => p.id !== stagePlugin.id)
+              : browserList
+            if (browserCards.length === 0) return null
+            return h('div', { className: 'bt-plg-grid' },
+              browserCards.map(plugin => h(PluginTile, {
+                key: plugin.id,
+                plugin,
+                singleBrowser: singleBrowserMode,
+                managerAvailable: view?.managerAvailable === true,
+                busyId,
+                readOnly,
+                onOpen: id => setSubview({ plugin: id }),
+                onActivateSlot: handleActivateSlot,
+                onInstall: handleInstall,
+                onToggle: handleToggle,
+                onCopy: handleCopy,
+                onConsent: handleConsent,
+              })))
+          })()) : null,
         generalInstalled.length > 0 ? h('section', { key: 'installed-general', className: 'bt-plg-section' },
           h('div', { className: 'bt-plg-sec-head' },
             h('h3', null, t('Installed plugins'))),
-          h('div', { className: 'bt-plg-grid' },
+          h('div', { className: 'bt-plg-list' },
             generalInstalled.map(plugin => h(PluginTile, {
               key: plugin.id,
               plugin,
+              compact: true,
               managerAvailable: view?.managerAvailable === true,
               busyId,
               readOnly,
@@ -1108,12 +1430,11 @@ export function PluginsPage({ roster, actions, Section, Row, initialFilter = nul
               onCopy: handleCopy,
               onConsent: handleConsent,
             })))) : null,
-        visibleDiscover.length > 0 ? h('section', { key: 'discover', className: 'bt-plg-section' },
+        recommendedDiscover.length > 0 ? h('section', { key: 'recommended', className: 'bt-plg-section', 'data-section': 'recommended' },
           h('div', { className: 'bt-plg-sec-head' },
-            h('h3', null, t('Discover')),
-            hasMoreDiscover ? h('button', { type: 'button', className: 'bt-plg-all', onClick: () => setShowAllDiscover(true) }, t('See all')) : null),
+            h('h3', null, t('Recommended'))),
           h('div', { className: 'bt-plg-grid' },
-            visibleDiscover.map(plugin => h(PluginTile, {
+            recommendedDiscover.map(plugin => h(PluginTile, {
               key: plugin.id,
               plugin,
               managerAvailable: view?.managerAvailable === true,
@@ -1126,24 +1447,48 @@ export function PluginsPage({ roster, actions, Section, Row, initialFilter = nul
               onCopy: handleCopy,
               onConsent: handleConsent,
             })))) : null,
-        !searching && category === 'all' && generalInstalled.length === 0 && visibleDiscover.length === 0
-          ? h('section', { key: 'extensions-invite', className: 'bt-plg-section' },
-            h('div', { className: 'bt-plg-sec-head' },
-              h('h3', null, t('Other plugins'))),
-            h('div', { className: 'bt-plg-ext-card' },
-              h('span', { className: 'bt-plg-ext-mark', 'aria-hidden': true }, h(ExtensionsClusterMark)),
-              h('div', { className: 'bt-plg-ext-copy' },
-                h('span', { className: 'bt-plg-ext-title' }, t('Extend Bots with more capabilities')),
-                h('span', { className: 'bt-plg-ext-sub' }, t('Add DSH packages, MCP servers, or third-party plugin registries'))),
-              h('button', {
-                type: 'button',
-                className: 'bt-plg-btn',
-                onClick: () => setSubview('add'),
-              }, h(PlusIcon), t('Add plugin'))))
-          : null,
-        !showBrowserSection && generalInstalled.length === 0 && visibleDiscover.length === 0
+        visibleCommunity.length > 0 ? h('section', { key: 'community', className: 'bt-plg-section', 'data-section': 'community' },
+          h('div', { className: 'bt-plg-sec-head' },
+            h('h3', null, t('Community plugins'))),
+          h('div', { className: 'bt-plg-grid' },
+            visibleCommunity.map(plugin => h(PluginTile, {
+              key: plugin.id,
+              plugin,
+              showSourceMeta: multiSourceActive && sourceFilter === 'all',
+              managerAvailable: view?.managerAvailable === true,
+              busyId,
+              readOnly,
+              onOpen: id => setSubview({ plugin: id }),
+              onActivateSlot: handleActivateSlot,
+              onInstall: handleInstall,
+              onToggle: handleToggle,
+              onCopy: handleCopy,
+              onConsent: handleConsent,
+            }))),
+          remainingCommunity > 0 ? h('div', { className: 'bt-plg-more' },
+            h('button', {
+              type: 'button',
+              className: 'bt-soft bt-soft-sm',
+              onClick: () => setDiscoverLimit(n => n + DISCOVER_PAGE_SIZE),
+            }, t('Show more ({count})', { count: remainingCommunity }))) : null) : null,
+        !showBrowserSection && generalInstalled.length === 0 && recommendedDiscover.length === 0 && visibleCommunity.length === 0
           ? h('p', { key: 'empty', className: 'bt-plg-empty' }, t('No matching plugins'))
           : null,
       ],
+    (openEnginePlugins || actions.pluginsList) ? h('div', { className: 'bt-plg-foot' },
+      openEnginePlugins ? h('button', {
+        type: 'button',
+        className: 'bt-plg-engine-link',
+        onClick: openEnginePlugins,
+      }, t('Engine plugins'), h(ChevronRightIcon)) : null,
+      h('button', {
+        type: 'button',
+        className: 'bt-icon-btn bt-plg-refresh',
+        'aria-label': t('Refresh'),
+        title: t('Refresh'),
+        'data-spinning': refreshing ? '' : undefined,
+        disabled: refreshing || loading || busyId !== null,
+        onClick: () => void load(true),
+      }, h(RefreshGlyph, { spinning: refreshing }))) : null,
     engineDiagnostics)
 }

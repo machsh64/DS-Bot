@@ -87,9 +87,14 @@ export function SecretBody({ secret, botName, call, p }: { secret: SecretRequest
   const busyRef = useRef(false)
   const [error, setError] = useState('')
   const allow = secret.kind === 'allow'
+  const replace = secret.kind === 'replace'
   const trimmedName = (secret.name ?? '').trim()
   const canAnswer = canCallEndpoint(allow ? 'secret-allow' : 'secret-set', Platform.OS)
   useSensitiveWipe(() => setValue(''))
+  useEffect(() => {
+    setValue('')
+    setError('')
+  }, [secret.id, secret.kind])
 
   const send = async (endpoint: string, payload: Record<string, unknown>) => {
     if (busyRef.current || (!canAnswer && endpoint !== 'secret-cancel')) return
@@ -111,7 +116,7 @@ export function SecretBody({ secret, botName, call, p }: { secret: SecretRequest
   const save = () => {
     const next = value
     setValue('')
-    void send('secret-set', { value: next })
+    void send('secret-set', replace ? { value: next, expectedKind: 'replace' } : { value: next })
   }
   const cancel = () => {
     setValue('')
@@ -122,10 +127,10 @@ export function SecretBody({ secret, botName, call, p }: { secret: SecretRequest
     <View>
       {trimmedName !== '' ? <DeepViewMetaChip label={trimmedName} p={p} /> : null}
       {secret.purpose ? <Text style={[type.small, { color: p.ink2, marginTop: 6 }]}>{secret.purpose}</Text> : null}
-      {allow && scope ? <Text style={[type.caption, { color: p.ink3, marginTop: 4 }]}>{scope}</Text> : null}
+      {(allow || replace) && scope ? <Text style={[type.caption, { color: p.ink3, marginTop: 4 }]}>{scope}</Text> : null}
       {!allow && canAnswer ? (
         <TextInput style={[styles.secretInput, { color: p.ink, borderColor: p.line }]} value={value} onChangeText={setValue}
-          placeholder={t('Value of {name}', { name: trimmedName })} placeholderTextColor={p.ink3}
+          placeholder={replace ? t('New value of {name}', { name: trimmedName }) : t('Value of {name}', { name: trimmedName })} placeholderTextColor={p.ink3}
           autoCapitalize="none" autoCorrect={false} secureTextEntry />
       ) : null}
       {!canAnswer ? (
@@ -140,7 +145,7 @@ export function SecretBody({ secret, botName, call, p }: { secret: SecretRequest
               accessibilityHint={trimmedName !== '' ? t('Let {bot} use {name}?', { bot: botName ?? t('the Bot'), name: trimmedName }) : undefined}
               onPress={() => void send('secret-allow', {})} p={p} />
           ) : (
-            <DeepViewButton label={busy ? t('Saving…') : t('Save')} variant="primary" disabled={busy || value.trim() === ''} onPress={save} p={p} />
+            <DeepViewButton label={replace ? (busy ? t('Updating…') : t('Update')) : (busy ? t('Saving…') : t('Save'))} variant="primary" disabled={busy || value.trim() === ''} onPress={save} p={p} />
           )
         ) : null}
       </View>
@@ -153,6 +158,9 @@ export function SecretBody({ secret, botName, call, p }: { secret: SecretRequest
 // key it would hand over; a fill names the Bot that asks.
 export function secretTitle(secret: SecretRequest, botName: string): string {
   const trimmedName = (secret.name ?? '').trim()
+  if (secret.kind === 'replace') {
+    return t('Update existing secret')
+  }
   if (secret.kind === 'allow') {
     return trimmedName !== ''
       ? t('Let {bot} use {name}?', { bot: botName, name: trimmedName })
@@ -382,17 +390,20 @@ export function LearningBody({ proposal, call, p }: { proposal: LearningProposal
     }
   }
   const agents = proposal.kind === 'agents'
+  const retire = proposal.action === 'retire'
   const rows = agents
     ? (proposal.edits ?? []).flatMap(agentEditRows)
-    : lineDiff(proposal.action === 'update' ? proposal.previous?.content ?? '' : '', proposal.content ?? '')
+    : lineDiff(proposal.action === 'update' || retire ? proposal.previous?.content ?? '' : '', retire ? '' : proposal.content ?? '')
   const folds = rows.length > LEARNING_COLLAPSE_ROWS
   const visibleRows = folds && !showAll ? rows.slice(0, LEARNING_COLLAPSE_ROWS) : rows
   return (
     <View>
       <Text selectable style={[type.small, { color: p.ink }]}>{agents ? proposal.folder : `skills/${proposal.name}/SKILL.md`}</Text>
       {proposal.description ? <Text style={[type.small, { color: p.ink2, marginTop: 6 }]}>{proposal.description}</Text> : null}
-      <View style={{ marginTop: 8 }}>
-        {visibleRows.map((row, index) => <Text selectable key={index} style={{ fontFamily: LEARNING_MONO, fontSize: 12, lineHeight: 19, color: row.kind === 'removed' ? p.danger : p.ink, backgroundColor: row.kind === 'added' ? p.hover : undefined }}>{row.kind === 'added' ? '+ ' : row.kind === 'removed' ? '− ' : '  '}{row.line}</Text>)}
+      <View style={{ marginTop: 10 }}>
+        <View style={{ paddingHorizontal: 12, paddingVertical: 10, borderRadius: radius.row, backgroundColor: p.hover }}>
+          {visibleRows.map((row, index) => <Text selectable key={index} style={{ fontFamily: LEARNING_MONO, fontSize: 12, lineHeight: 19, color: row.kind === 'removed' ? p.danger : row.kind === 'added' ? p.ink : p.ink2 }}>{row.kind === 'added' ? '+ ' : row.kind === 'removed' ? '− ' : '  '}{row.line}</Text>)}
+        </View>
         {folds
           ? <Pressable accessibilityRole="button" accessibilityState={{ expanded: showAll }} hitSlop={8} onPress={() => setShowAll(v => !v)} style={{ alignSelf: 'flex-start', marginTop: 6, paddingVertical: 4 }}>
               <Text style={[type.caption, { color: p.accent }]}>{t(showAll ? 'Show less' : 'Show all {count} lines', { count: rows.length })}</Text>
@@ -414,7 +425,9 @@ export function LearningBody({ proposal, call, p }: { proposal: LearningProposal
 }
 
 export function learningTitle(proposal: LearningProposal): string {
-  return proposal.kind === 'agents' ? t('AGENTS.md update') : `${t(proposal.action === 'update' ? 'Skill update' : 'New skill')} · ${proposal.name}`
+  if (proposal.kind === 'agents') return t('AGENTS.md update')
+  const kind = proposal.action === 'retire' ? 'Retire skill' : proposal.action === 'update' ? 'Skill update' : 'New skill'
+  return `${t(kind)} · ${proposal.name}`
 }
 
 // ---------------------------------------------------------------------------
@@ -609,7 +622,7 @@ export function PendingTailCard({ spec, p, indent = false, onOpenConnector, onVi
     case 'secret':
       return (
         <DeepViewCard variant="active" indent={indent} p={p} title={secretTitle(spec.secret, spec.botName ?? t('the Bot'))}>
-          <SecretBody secret={spec.secret} botName={spec.botName} call={call} p={p} />
+          <SecretBody key={`${spec.secret.id}:${spec.secret.kind ?? ''}`} secret={spec.secret} botName={spec.botName} call={call} p={p} />
         </DeepViewCard>
       )
     case 'connector':

@@ -105,6 +105,9 @@ test('the stop button of a group\'s details stops all work there, and shows only
   const room = team.roomsById.r1
   const actions = { stopRoomWork: id => stopped.push(id) }
   const shown = work => StopRoomWork({ room, entries: memberWork(room, work), actions })
+  const workerOnly = status => StopRoomWork({ room: { ...room, workers: [{ status }] }, entries: [], actions })
+  for (const status of ['running', 'queued', 'blocked', 'needs_input']) assert.ok(workerOnly(status))
+  assert.equal(workerOnly('completed'), null)
   const button = shown({ bots: {}, rooms: { r1: [{ botId: 'a', since: 1, tool: 'pwsh' }] }, approvals: [] })
   assert.equal(button.props['aria-label'], 'Stop all work in this group')
   button.props.onClick()

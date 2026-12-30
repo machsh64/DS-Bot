@@ -25,13 +25,16 @@
 | [每个 Bot 的 Agent 预设](2026-11-06-bot-presets.md) | `bot.agentPreset`：默认跟着目录走（可用的 standard，否则 DSH 的默认），用户可给 Bot 显式换兼容的预设；失效即报错不静默回落；换预设后空闲换段生效，没成就在下一轮补；预设不解除 Bot 的 guard 和角色限制 |
 | [额外工作文件夹](2026-11-10-extra-folders.md) | Bot 和群聊在工作文件夹之外再列几个文件夹；文件工具写那里由 DS Bot 自动批准，shell 命令仍问用户；群文件夹优先；隐私 Bot 只用自己的文件夹 |
 | [功能包](2026-11-21-feature-packs.md) | 团队库三档状态（常驻 / 清单 / 关）、按会话 `use_pack` / `drop_pack` 装卸与 `team-admin` 内置包 |
+| [Token 效率优化](2026-12-21-token-efficiency.md) | `feature-packs` Compaction-Window 冻结与目录预算、内置 Bot Browser 开放 `browser_exec` 与紧凑 ARIA 快照，以及上游 DSH `dsh-cua` 批处理/语义 Diff 提案 |
 
 ### 2. Bot 对话、异步工作与协作
 
 | 文档 | 内容 |
 |---|---|
+| [Bot 主动工作](2026-12-22-bot-initiative.md) | 两层主动：工作时推到交付（工作约定与 `come_back`）；对交给它负责的一件事，自己找活、做完、交付，再找下一件 |
 | [Bot 异步工作](2026-11-16-async-work.md) | 慢 Shell 自动转后台 job、前台忙收新消息转后台、`task_*` 后台任务工具与顶栏灵动岛 |
 | [消息与异步协作底座](2026-11-25-message-coordination.md) | 本机 SQLite 协调真相库（`coordination.sqlite`）、逻辑地址投递、原子终态与报告义务、统一冷历史核实与不打断工作更正（英文） |
+| [事件驱动 Watch 引擎与看门狗](2026-12-11-events-watch-engine.md) | 统一持久 Watch 引擎、零模型开销外部探针、群任务板 `task_change` 协同、回合/委派卡死看门狗、信任边界与崩溃恢复契约 |
 | [Bot 之间派活](2026-10-16-bot-handoffs.md) | 同伴状态可见、独立委托编号与派活树（子活交回后再向上交回） |
 | [本地 Agent CLI 作为 Bot](2026-11-04-local-agents.md) | 将本机编程 CLI 接入为 Bot：运行切换、会话映射、工具桥、审批与记忆（英文） |
 | [Side chat（侧边对话）](2026-10-21-btw.md) | 右侧栏 `/side` 顺手提问：基于快照回答、不执行工具、不打断主对话 |
@@ -40,6 +43,7 @@
 | [读长回复](2026-11-13-long-reply-reading.md) | 长回复滚动后顶部阅读胶囊：回到开头、当前小节与目录跳转 |
 | [批量换 Bot 的模型](2026-11-13-bot-models.md) | 设置页多选 Bot 一次切换模型与逐个结果报告（英文） |
 | [经典模式会话 Trace 契约](classic-session-trace-contract.md) | 桌面自绘前端与经典 Agent 会话之间的事件流与渲染数据契约（英文） |
+| [路由模式与独立工作会话](2026-12-18-router-sessions.md) | 主对话分派 DSH 与本地 CLI 工作，按执行轮次核对回执，支持群聊隔离、批量汇总与重启恢复 |
 
 ### 3. 群聊协作
 
@@ -73,7 +77,8 @@
 | [电脑操控](2026-11-04-computer-use.md) | 按 Bot 四档权限、应用授权与禁碰清单、应用/前台租约与顶部指示条 |
 | [连接器](2026-11-04-connectors.md) | 通用连接器引擎、OAuth 浏览器登录、自定义 MCP 服务器与邮箱集成 |
 | [内置 X 连接器](2026-12-09-x-connector.md) | 基于 Grok CLI 与 X Platform API 的内置 X 连接器接入与凭据边界（英文） |
-| [代码模式 v2（独立脚本沙箱）](2026-12-09-code-mode-v2.md) | 独立脚本沙箱 Worker、工具桥接与执行编排 |
+| [代码模式 v2（独立脚本沙箱）](2026-12-09-code-mode-v2.md) | 独立脚本沙箱 Worker、工具桥接与执行编排（默认模式与分层策略见 v3） |
+| [代码模式 v3（分层并发融合架构）](2026-12-21-code-mode-v3.md) | 默认 `layered` 模式、真实三层工具面、前缀缓存锁、按需发现、TS 擦除、持久化 `store`/`load`、预算自适应四步结构化输出漏斗与可复现基准 |
 | [代码模式检查脚本定时任务](2026-12-09-code-mode-schedules.md) | 结合代码模式沙箱的低成本定时检查脚本调度（英文） |
 | [ChatGPT 套餐登录](2026-11-22-chatgpt-sign-in.md) | 桌面端 OAuth 登录 ChatGPT 套餐并经系统安全存储持久化（英文） |
 | [xAI 套餐 OAuth 登录（`xai-plan`）](2026-12-09-xai-subscription.md) | SpaceXSI / xAI 套餐 OAuth 接入、本机回调中继与 `0600` 凭据存储（英文） |
@@ -82,6 +87,7 @@
 | [搜索来源摘要](2026-11-14-search-summaries.md) | `auto` 联网搜索接入同源官方 Search API 与来源 summary 透传 |
 | [DeepSeek 文档识别](2026-11-14-read-document.md) | 独立 DeepSeek API Key 驱动的只读 `read_document` OCR 与凭据隔离 |
 | [DeepSeek 语音](2026-11-14-deepseek-services.md) | 独立 DeepSeek API Key 驱动的 ASR 听写与分段串行 TTS 朗读 |
+| [全栈语音能力（Real Voice Stack）](2026-12-26-real-voice-stack.md) | macOS 原生麦克风 TCC 与权限、同源 AudioWorklet 与代理穿透 Realtime WS 中继、多引擎 ASR/TTS、Live 闭环与统一语音设置页（英文） |
 | [Office 文档](2026-10-27-office-documents.md) | 离线读写 `.docx` / `.pptx` / `.xlsx` 与页面渲染核对 |
 
 ### 6. 桌面应用、移动端、IM 与外部访问
@@ -103,6 +109,7 @@
 | [iOS 出包与 TestFlight](2026-11-13-ios-release.md) | Apple 账号准备、签名归档与 TestFlight 上传指引 |
 | [IM](2026-11-04-im.md) | 微信、飞书、钉钉、企业微信、QQ、Telegram、Discord、Slack 双向桥接与配对边界 |
 | [Slack IM 能力对齐](2026-12-21-slack-im-parity.md) | Slack 唤醒词触发、参与过的 thread 隐式触发、频道回复走 thread、bot 作者免配对受理与互唤醒限流、最近 50 条频道历史作为 context-only 上下文 |
+| [官方远程主动公告通知](2026-12-25-remote-notices.md) | 基于公开静态 JSON 清单的三端官方公告通知（与遥测物理隔离、代理/SSRF 防护、不叠窗队列与关于页开关） |
 | [对外统一 API](2026-11-21-external-api.md) | 持锁宿主自建本机网关（默认关闭、`127.0.0.1:17830`）：独立可撤销 Bearer Token、Scope × 目标白名单与隐私隔离、统一 `Run` 状态机、`/v1/*` REST+SSE、`/mcp` Streamable HTTP、薄层 `ds-bot` CLI 与可选 OpenAI 兼容层 |
 
 ### 7. 界面与交互
@@ -113,6 +120,7 @@
 | [外观与主题](2026-11-21-appearance.md) | 主题配色、强调色、布局宽度、字体与动效分档设置 |
 | [Side App 统一侧边栏工作台](2026-11-25-side-app-workbench.md) | Canvas / Reader / 文件预览与第三方 UI 插件统一侧边栏工作台 |
 | [设置总控台](2026-11-22-settings-console.md) | Overview 概览、⌘K 搜索面板、分组一页滚动锚点、外观实时预览与 `OverlayBoundary` 隔离 |
+| [设置窗：一个输入框](2026-12-18-settings-intent.md) | 打开设置只有一个输入框：模型把一句话拆成逐项改动，用户确认后一起保存并可撤销；会变形的玻璃面、密钥不外发；设置页在同一个窗口里展开，输入框一直在顶部 |
 | [键盘快捷键系统](2026-11-25-shortcuts.md) | 统一快捷键注册表、切换经典模式/收件箱/浏览器/1–9 切对话、设置页自定义改键与冲突检测、Bot 浏览器视图透传 |
 | [Bot 视图](2026-10-20-widget-views.md) | `show_view` 结构化蓝图组件（图表/表格/表单/公式）与沙箱 HTML 视图 |
 | [收件箱](2026-11-25-inbox.md) | 宿主派生一份「等你处理」清单（决定 / 修复 / 建议），侧栏标记、收件箱页、桌面通知、手机「需要你」与推送都读它 |

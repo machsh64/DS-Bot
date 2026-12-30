@@ -169,8 +169,13 @@ Object.assign(cookieJar, {
 
 const makeSession = (partition = 'default') => {
   const webRequest = {
+    beforeRequest: null,
     beforeSendHeaders: null,
     headersReceived: null,
+    onBeforeRequest(filterOrListener, maybeListener) {
+      const listener = typeof filterOrListener === 'function' ? filterOrListener : maybeListener
+      webRequest.beforeRequest = typeof listener === 'function' ? listener : null
+    },
     onBeforeSendHeaders(filterOrListener, maybeListener) {
       const listener = typeof filterOrListener === 'function' ? filterOrListener : maybeListener
       webRequest.beforeSendHeaders = typeof listener === 'function' ? listener : null
@@ -183,6 +188,12 @@ const makeSession = (partition = 'default') => {
   return Object.assign(new EventEmitter(), {
     cookies: cookieJar,
     webRequest,
+    setPermissionRequestHandler() {},
+    setPermissionCheckHandler() {},
+    setDevicePermissionHandler() {},
+    setDisplayMediaRequestHandler() {},
+    clearStorageData: async () => {},
+    clearCache: async () => {},
     resolveProxy: async (url) => (typeof state.resolvedProxy === 'function' ? state.resolvedProxy(url) : (state.resolvedProxy ?? 'DIRECT')),
     setProxy: async (config) => {
       state.proxyConfigs.push(config)
@@ -193,14 +204,26 @@ const makeSession = (partition = 'default') => {
       state.closedConnections ??= new Map()
       state.closedConnections.set(partition, (state.closedConnections.get(partition) ?? 0) + 1)
     },
+    setPermissionRequestHandler: (handler) => {
+      state.permissionRequestHandlers ??= new Map()
+      state.permissionRequestHandlers.set(partition, handler)
+    },
+    setPermissionCheckHandler: (handler) => {
+      state.permissionCheckHandlers ??= new Map()
+      state.permissionCheckHandlers.set(partition, handler)
+    },
   })
 }
 
 const defaultSession = makeSession()
+const partitionSessions = new Map()
 
 export const session = {
   defaultSession,
-  fromPartition: partition => makeSession(partition),
+  fromPartition: (partition) => {
+    if (!partitionSessions.has(partition)) partitionSessions.set(partition, makeSession(partition))
+    return partitionSessions.get(partition)
+  },
 }
 
 export class FakeWindow extends EventEmitter {
@@ -490,6 +513,8 @@ export const systemPreferences = {
   getAnimationSettings: () => ({ prefersReducedMotion: true }),
   // macOS reports the notification permission here; the shell reads it before showing.
   getNotificationSettings: () => ({ authorizationStatus: 'authorized' }),
+  getMediaAccessStatus: () => state.microphoneStatus ?? 'granted',
+  askForMediaAccess: async () => (state.microphoneGrant ?? true),
 }
 
 // Notifications the shell puts up: recorded, never shown (#1504).

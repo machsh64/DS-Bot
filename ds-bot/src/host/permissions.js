@@ -4,7 +4,7 @@ import { setSandboxMode } from '@deepseek-ai/dsh-sandbox-policy'
 // Session it speaks from, so a fresh part or a new group Session keeps it. A group may
 // set one preset for all its members there, in place of each member's own, as it may
 // set one working folder.
-import { activeTasksOf } from './threads.js'
+import { activeTasksOf, executionRoomId } from './threads.js'
 
 // DSH offers Auto review for the current Session only, so neither a Bot nor a group keeps it.
 const SESSION_ONLY = 'auto'
@@ -25,7 +25,12 @@ export function install(rt) {
     return { options: choices, defaultPreset }
   }
 
-  const roomOfSession = sessionId => rt.roomOf(rt.groupOwners.get(sessionId)?.roomId ?? rt.taskOwners?.get(sessionId)?.roomId)
+  const roomOfSession = sessionId => rt.roomOf(executionRoomId(rt, sessionId))
+  // Update resident Workers now. Cold Workers reapply the effective preset
+  // before followup, without paging every historical session into memory.
+  const workersOf = bot => Array.from(rt.workerOwners?.values() ?? []).filter(w => w.botId === bot.id && w.sessionId
+    && w.status !== 'retired' && (['starting', 'running', 'stopping'].includes(w.status)
+      || ctx.get?.('agents')?.get?.(w.sessionId) || rt.hasWarmLocalAgentSession?.(w.sessionId)))
   const stagedSessions = new WeakMap()
 
   // `name` may be a function: it is read once the agent resolves, so a change asked
@@ -58,7 +63,10 @@ export function install(rt) {
   // Returns the preset it set, or undefined when it set none.
   async function applyPermission(bot, sessionId, room = roomOfSession(sessionId)) {
     stagedSessions.get(bot)?.sessions.set(sessionId, room)
+    // An unset override on a reused Worker must undo its persisted preset,
+    // not leave a former group's full-access sandbox on the next run.
     const name = () => room?.permission ?? bot.permission
+      ?? (rt.workerOwners?.has(sessionId) ? presets()?.catalog().defaultPreset : undefined)
     if (presets() !== undefined && name()) return setPreset(sessionId, name)
     if (rt.state?.approvalPolicies?.[sessionId] !== undefined) await applyReviewPolicy(await rt.resolveAgent(sessionId))
   }
@@ -89,10 +97,12 @@ export function install(rt) {
     // The Bot's own chat may have background parts opened while it was busy: a stricter
     // preset must reach those live Sessions too, or the user would think it applied.
     // Group tasks follow their group's permission below (inheriting bot.permission if unset).
-    const own = () => [rt.chatOf(bot.id), ...activeTasksOf(bot).filter(task => task.roomId === undefined).map(task => task.sessionId)]
+    const own = () => [rt.chatOf(bot.id), ...activeTasksOf(bot).filter(task => task.roomId === undefined).map(task => task.sessionId),
+      ...workersOf(bot).filter(w => !w.roomId).map(w => w.sessionId)]
       .filter((sessionId, index, list) => sessionId !== undefined && list.indexOf(sessionId) === index)
     const groupSessions = () => [
       ...rt.groupSessionsOf(bot.id),
+      ...workersOf(bot).filter(w => w.roomId).map(w => w.sessionId),
       ...activeTasksOf(bot).filter(task => task.roomId !== undefined).map(task => task.sessionId),
     ].filter((sessionId, index, list) => sessionId !== undefined && list.indexOf(sessionId) === index)
     const cancelReviews = () => {
@@ -272,7 +282,7 @@ export function install(rt) {
       const bot = rt.botOf(botId)
       if (bot === undefined) continue
       const seq = requests.get(botId)?.seq
-      for (const task of activeTasksOf(bot)) {
+      for (const task of [...activeTasksOf(bot), ...workersOf(bot)]) {
         if (roomRequests.get(room) !== request) break
         if (task.roomId !== room.id) continue
         const requested = wanted ?? bot.permission ?? service.catalog().defaultPreset
@@ -301,7 +311,7 @@ export function install(rt) {
     while (id !== undefined && seen.size < 16) {
       if (seen.has(id)) break
       seen.add(id)
-      const group = rt.groupOwners.get(id)
+      const group = rt.groupOwners.get(id) ?? rt.workerOwners?.get(id)
       const task = rt.taskOwners?.get(id)
       const bot = rt.botOf(group?.botId ?? task?.botId ?? rt.chatOwners?.get(id))
       if (bot) {
@@ -377,7 +387,7 @@ export function install(rt) {
 
   function directOwnerOf(id) {
     if (id === undefined) return undefined
-    const group = rt.groupOwners?.get(id)
+    const group = rt.groupOwners?.get(id) ?? rt.workerOwners?.get(id)
     const task = rt.taskOwners?.get(id)
     const past = rt.pastOwners?.get(id)
     const switching = rt.state?.switching?.[id]
@@ -463,6 +473,11 @@ export function install(rt) {
       if (owner !== undefined) {
         const configured = configuredPermissionOf(owner.room, owner.bot)
         if (configured !== undefined && configured !== 'danger-full-access') return false
+        // A Worker has its own live knobs, independent of the Router's chat.
+        if (rt.workerOwners?.has(id)) {
+          const worker = agents?.get?.(id)?.session
+          return worker !== undefined && sessionHasFullAccessKnobs(worker)
+        }
         const ownerSid = owner.room?.sessions?.[owner.bot?.id] ?? owner.bot?.sessionId ?? id
         const ownerAgent = agents?.get?.(ownerSid) ?? agents?.get?.(id)
         if (ownerAgent?.session !== undefined) {

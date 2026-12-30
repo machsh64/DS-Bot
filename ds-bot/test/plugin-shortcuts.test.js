@@ -42,7 +42,7 @@ const uiPrimitives = {
 const ShortcutsService = registration.factory((name) => {
   if (name === '@deepseek-ai/dsh-client-store') return clientStore
   if (name === '@deepseek-ai/cordis') return cordis
-  if (name === '@deepseek-ai/dsh-client-ui-primitives') return uiPrimitives
+  if (name === '@deepseek-ai/dsh-client-ui-primitives/client') return uiPrimitives
   throw new Error(`Unexpected shortcuts dependency: ${name}`)
 })
 
@@ -307,7 +307,7 @@ function mountRealShortcutsService(runtime, platform) {
   const ctx = new cordis.Context()
   ctx.provide('locale')
   ctx.set('locale', { subscribe: () => () => {} })
-  const service = new ShortcutsService(ctx)
+  const service = new ShortcutsService(ctx, { stopSequenceMs: { get: () => 500 } })
   // Mark preferences ready so the registry populates its live dispatch table.
   service.registry.configure({
     revision: 'rev-ready',

@@ -1,6 +1,18 @@
 {
   "description": "Capability-based parity inventory mapping every user-visible DSH settings capability (discovered from DSH slots and volatile schemas in app/node_modules/@deepseek-ai/*) to its DS Bot Desktop entry point in DS Bot's reorganized settings IA, or explicit exclusion rationale.",
   "slots": {
+    "plugins.item.control::(no-id)::dsh-cua": {
+      "status": "excluded",
+      "reason": "DS Bot manages computer access through team and per-Bot permissions rather than a plugin inventory control."
+    },
+    "plugins.item.preview::(no-id)::dsh-cua": {
+      "status": "excluded",
+      "reason": "DS Bot uses its dedicated Computer use page rather than a DSH plugin inventory preview."
+    },
+    "plugins.item::(no-id)::dsh-client-ui-settings-models": {
+      "status": "excluded",
+      "reason": "DS Bot Desktop locks auxiliary-model and all 4 auxiliary slots to each Session's primary model in engine/cordis.patch.yml to prevent silent cross-provider routing."
+    },
     "plugins.item::agent-loop::dsh-client-ui-settings-agent-loop": {
       "status": "implemented",
       "location": "Settings -> Plugins -> Advanced -> Engine diagnostics",
@@ -44,6 +56,10 @@
       ],
       "note": "Exposed in Classic Agent mode inside Engine diagnostics; intentionally disabled by policy in Bot mode."
     },
+    "plugins.item::ui-cua::dsh-cua": {
+      "status": "excluded",
+      "reason": "DS Bot uses its dedicated Computer use page rather than a DSH plugin inventory row."
+    },
     "plugins.item::web-search::dsh-client-ui-settings-web-search": {
       "status": "implemented",
       "location": "Settings -> Tools -> Web search",
@@ -80,12 +96,105 @@
       "status": "excluded",
       "reason": "DSH Web settings modal close chrome; DS Bot Desktop owns SettingsDialog's header and close control."
     },
-    "settings.general.item::(no-id)::dsh-client-ui-settings-session-log": {
+    "settings.general.group.data.item::(no-id)::dsh-client-ui-settings-session-log": {
       "status": "implemented",
       "anchor": {
         "file": "ds-bot/src/client/privacy-page.js",
         "pattern": "dshSessionLog"
       }
+    },
+    "settings.general.group.data.item::deepseek-chat-import::dsh-deepseek-chat-import": {
+      "status": "excluded",
+      "reason": "DS Bot Desktop imports existing teams, not consumer DeepSeek Chat history."
+    },
+    "settings.general.group.display.item::action-cards::dsh-client-ui-action-cards": {
+      "status": "excluded",
+      "reason": "DS Bot always uses its own request and approval cards rather than a DSH display toggle."
+    },
+    "settings.general.group.display.item::developer-tools::dsh-client-ui-settings-general": {
+      "status": "excluded",
+      "reason": "DS Bot Desktop exposes DevTools via F12 / Ctrl+Shift+I and diagnostics under Settings -> About rather than a DSH Desktop General toggle."
+    },
+    "settings.general.group.display.item::performance-usage::dsh-client-ui-chat": {
+      "status": "implemented",
+      "anchor": {
+        "file": "ds-bot/src/client/usage-page.js",
+        "pattern": "export function UsagePage"
+      }
+    },
+    "settings.general.group.display.item::permission::dsh-client-ui-permission-presets": {
+      "status": "implemented",
+      "location": "Settings -> General -> New Bots -> Default permissions",
+      "anchors": [
+        {
+          "file": "app/ui/src/engine-settings-bridge.js",
+          "pattern": "id: 'permission'"
+        },
+        {
+          "file": "app/ui/src/engine-settings/presets.js",
+          "pattern": "export function DefaultPermissionPresetItem"
+        }
+      ]
+    },
+    "settings.general.group.display.item::transcript-view::dsh-client-ui-chat": {
+      "status": "implemented",
+      "anchor": {
+        "file": "ds-bot/src/client/appearance-page.js",
+        "pattern": "DENSITY_LABELS"
+      }
+    },
+    "settings.general.group.interaction.item::composer-enter::dsh-client-ui-conversation": {
+      "status": "implemented",
+      "anchor": {
+        "file": "ds-bot/src/client/settings-part.js",
+        "pattern": "Enter sends message"
+      }
+    },
+    "settings.general.group.interaction.item::link-opening::dsh-client-ui-chat": {
+      "status": "excluded",
+      "reason": "DS Bot Desktop always opens external links via Electron's safe shell.openExternal handler rather than a browser-tab preference."
+    },
+    "settings.general.group.interaction.item::shortcuts::dsh-client-ui-shortcuts": {
+      "status": "implemented",
+      "anchor": {
+        "file": "ds-bot/src/client/shortcuts-page.js",
+        "pattern": "export function ShortcutsPage"
+      }
+    },
+    "settings.general.group.updates.item::current-version::dsh-client-ui-settings-general": {
+      "status": "implemented",
+      "anchor": {
+        "file": "ds-bot/src/client/about.js",
+        "pattern": "export function AboutPage"
+      }
+    },
+    "settings.general.group.updates.item::desktop-update-channel::dsh-client-ui-settings-general": {
+      "status": "excluded",
+      "reason": "DS Bot Desktop ships its own signed updater under Settings -> About rather than DSH Desktop's separate release channel."
+    },
+    "settings.general.group::data::dsh-client-ui-settings-general": {
+      "status": "excluded",
+      "reason": "Desktop groups controls by its settings console design rather than rendering DSH General group chrome."
+    },
+    "settings.general.group::display::dsh-client-ui-settings-general": {
+      "status": "excluded",
+      "reason": "Desktop groups controls by its settings console design rather than rendering DSH General group chrome."
+    },
+    "settings.general.group::general::dsh-client-ui-settings-general": {
+      "status": "excluded",
+      "reason": "Desktop groups controls by its settings console design rather than rendering DSH General group chrome."
+    },
+    "settings.general.group::interaction::dsh-client-ui-settings-general": {
+      "status": "excluded",
+      "reason": "Desktop groups controls by its settings console design rather than rendering DSH General group chrome."
+    },
+    "settings.general.group::notifications::dsh-client-ui-settings-general": {
+      "status": "excluded",
+      "reason": "Desktop groups controls by its settings console design rather than rendering DSH General group chrome."
+    },
+    "settings.general.group::updates::dsh-client-ui-settings-general": {
+      "status": "excluded",
+      "reason": "Desktop groups controls by its settings console design rather than rendering DSH General group chrome."
     },
     "settings.general.item::appearance::dsh-client-ui-theme": {
       "status": "implemented",
@@ -94,28 +203,7 @@
         "pattern": "export function AppearancePage"
       }
     },
-    "settings.general.item::composer-enter::dsh-client-ui-conversation": {
-      "status": "implemented",
-      "anchor": {
-        "file": "ds-bot/src/client/settings.js",
-        "pattern": "Enter sends message"
-      }
-    },
-    "settings.general.item::current-version::dsh-client-ui-settings-general": {
-      "status": "implemented",
-      "anchor": {
-        "file": "ds-bot/src/client/about.js",
-        "pattern": "export function AboutPage"
-      }
-    },
-    "settings.general.item::desktop-update-channel::dsh-client-ui-settings-general": {
-      "status": "excluded",
-      "reason": "DS Bot Desktop ships its own signed updater under Settings -> About rather than DSH Desktop's separate release channel."
-    },
-    "settings.general.item::developer-tools::dsh-client-ui-settings-general": {
-      "status": "excluded",
-      "reason": "DS Bot Desktop exposes DevTools via F12 / Ctrl+Shift+I and diagnostics under Settings -> About rather than a DSH Desktop General toggle."
-    },
+
     "settings.general.item::font-size::dsh-client-ui-theme": {
       "status": "implemented",
       "location": "Settings -> Appearance -> Font size & Line height",
@@ -145,45 +233,6 @@
         "pattern": "export function LanguageGeneralItem"
       }
     },
-    "settings.general.item::link-opening::dsh-client-ui-chat": {
-      "status": "excluded",
-      "reason": "DS Bot Desktop always opens external links via Electron's safe shell.openExternal handler rather than a browser-tab preference."
-    },
-    "settings.general.item::performance-usage::dsh-client-ui-chat": {
-      "status": "implemented",
-      "anchor": {
-        "file": "ds-bot/src/client/usage-page.js",
-        "pattern": "export function UsagePage"
-      }
-    },
-    "settings.general.item::permission::dsh-client-ui-permission-presets": {
-      "status": "implemented",
-      "location": "Settings -> General -> New Bots -> Default permissions",
-      "anchors": [
-        {
-          "file": "app/ui/src/engine-settings-bridge.js",
-          "pattern": "id: 'permission'"
-        },
-        {
-          "file": "app/ui/src/engine-settings/presets.js",
-          "pattern": "export function DefaultPermissionPresetItem"
-        }
-      ]
-    },
-    "settings.general.item::shortcuts::dsh-client-ui-shortcuts": {
-      "status": "implemented",
-      "anchor": {
-        "file": "ds-bot/src/client/shortcuts-page.js",
-        "pattern": "export function ShortcutsPage"
-      }
-    },
-    "settings.general.item::transcript-view::dsh-client-ui-chat": {
-      "status": "implemented",
-      "anchor": {
-        "file": "ds-bot/src/client/appearance-page.js",
-        "pattern": "DENSITY_LABELS"
-      }
-    },
     "settings.header::(no-id)::dsh-client-ui-settings-general": {
       "status": "excluded",
       "reason": "DSH Web settings header chrome; replaced by DS Bot Desktop's SettingsDialog rail and header."
@@ -207,6 +256,10 @@
       },
       "note": "Provided by the Models settings page and DesktopDeepSeekSignInModal."
     },
+    "settings.notice::(no-id)::dsh-client-ui-settings-account": {
+      "status": "excluded",
+      "reason": "Desktop owns sign-in and surfaces account errors inline and in Settings → Account."
+    },
     "settings.onboarding::deepseek-official::dsh-client-ui-settings-models": {
       "status": "implemented",
       "anchor": {
@@ -219,19 +272,13 @@
       "status": "excluded",
       "reason": "DSH Web model-onboarding notice banner; replaced by DS Bot's Settings Overview checklist and interactive walkthrough tour."
     },
-    "settings.plugins.tab::all::dsh-client-ui-settings-plugin-inventory": {
-      "status": "implemented",
-      "location": "Settings -> Plugins -> Advanced -> Engine diagnostics",
-      "anchors": [
-        {
-          "file": "app/ui/src/engine-settings/inventory.js",
-          "pattern": "function PluginInventorySection"
-        },
-        {
-          "file": "app/ui/src/engine-settings/diagnostics.js",
-          "pattern": "export function EngineDiagnosticsSection"
-        }
-      ]
+    "settings.remoteConnection.content::(no-id)::dsh-client-remote-connection": {
+      "status": "excluded",
+      "reason": "Desktop uses its Phone page and pairing flow instead of the DSH remote connection panel."
+    },
+    "settings.remoteConnection.extensions::devices::dsh-client-remote-connection": {
+      "status": "excluded",
+      "reason": "Desktop manages devices through its Phone page rather than the DSH remote connection extensions."
     },
     "settings.section::account::dsh-client-ui-settings-account": {
       "status": "implemented",
@@ -243,7 +290,7 @@
         },
         {
           "file": "ds-bot/src/client/settings.js",
-          "pattern": "{ id: 'account', label: 'Account', icon: 'account', pages: [['account', 'Account']], section: 'main' }"
+          "pattern": "{ id: 'account', label: 'Account', icon: 'account', pages: [['account', 'Account']], section: 'app' }"
         }
       ]
     },
@@ -257,7 +304,7 @@
     "settings.section::general::dsh-client-ui-settings-general": {
       "status": "implemented",
       "anchor": {
-        "file": "ds-bot/src/client/settings.js",
+        "file": "ds-bot/src/client/settings-part.js",
         "pattern": "function GeneralPage"
       }
     },
@@ -269,12 +316,9 @@
       },
       "note": "Provided by DS Bot's Models settings page."
     },
-    "settings.section::plugins::dsh-client-ui-settings-plugins": {
-      "status": "implemented",
-      "anchor": {
-        "file": "app/ui/src/engine-settings/plugins.js",
-        "pattern": "export function PluginsSettingsPage"
-      }
+    "settings.section::remote-connection::dsh-client-remote-connection": {
+      "status": "excluded",
+      "reason": "Desktop uses Settings → Connect → Phone for remote pairing."
     },
     "settings.trigger::(no-id)::dsh-client-ui-settings-general": {
       "status": "excluded",
@@ -498,7 +542,7 @@
       "location": "Settings -> General -> Basics -> Default model",
       "anchors": [
         {
-          "file": "ds-bot/src/client/settings.js",
+          "file": "ds-bot/src/client/settings-part.js",
           "pattern": "defaultBotModel"
         },
         {
@@ -513,7 +557,7 @@
       "location": "Settings -> General -> Basics -> Default model",
       "anchors": [
         {
-          "file": "ds-bot/src/client/settings.js",
+          "file": "ds-bot/src/client/settings-part.js",
           "pattern": "defaultBotModel"
         },
         {
@@ -757,9 +801,37 @@
     "dsh-session-log-deepseek::maxBytes": {
       "status": "excluded",
       "reason": "Upstream DSH gap: @deepseek-ai/dsh-session-log-deepseek marks only enabled as .volatile() and leaves maxBytes non-volatile, so DSH settings.mutate() rejects writes to maxBytes."
+    },
+    "dsh-session-log-deepseek::environmentQueryMaxOutputBytes": {
+      "status": "excluded",
+      "reason": "Session log collection limits are internal; Desktop Privacy settings expose upload consent."
+    },
+    "dsh-session-log-deepseek::environmentQueryTimeoutMillis": {
+      "status": "excluded",
+      "reason": "Session log collection limits are internal; Desktop Privacy settings expose upload consent."
     }
   },
   "excludedSchemaPackages": {
+    "dsh-action-cards": {
+      "status": "excluded",
+      "reason": "Desktop always uses its own request and approval cards."
+    },
+    "dsh-agent-team": {
+      "status": "excluded",
+      "reason": "DS Bot manages multi-Bot teams natively rather than exposing DSH's experimental agent-team toggle."
+    },
+    "dsh-app-cast": {
+      "status": "excluded",
+      "reason": "Capture timing, sizing and transfer are deployment settings, not Computer use preferences."
+    },
+    "dsh-auxiliary-model": {
+      "status": "excluded",
+      "reason": "DS Bot Desktop locks auxiliary-model and all 4 auxiliary slots to each Session's primary model in engine/cordis.patch.yml so Private Bot prompts never silently cross providers."
+    },
+    "dsh-client-connection": {
+      "status": "excluded",
+      "reason": "Transport limits, recovery and trusted-host policy are deployment settings, not Desktop preferences."
+    },
     "dsh-client-locale": {
       "status": "excluded",
       "reason": "Client-side locale preference covered by slot settings.general.item::language::dsh-client-locale (LanguageGeneralItem)."
@@ -768,13 +840,25 @@
       "status": "excluded",
       "reason": "DSH Web client analytics opt-in; DS Bot Desktop manages telemetry consent centrally in PrivacyPage."
     },
+    "dsh-client-shortcuts": {
+      "status": "excluded",
+      "reason": "DSH Web stop-key timing is internal; Desktop owns keyboard shortcuts."
+    },
+    "dsh-client-ui-account-notifications": {
+      "status": "excluded",
+      "reason": "Account poll timing is internal; the Desktop UI surfaces account status."
+    },
     "dsh-client-ui-chat": {
       "status": "excluded",
       "reason": "DSH Web chat UI preferences covered by slots transcript-view, performance-usage, and link-opening."
     },
+    "dsh-client-ui-context-menu": {
+      "status": "excluded",
+      "reason": "Context menu resolution timing is internal, not a Desktop preference."
+    },
     "dsh-client-ui-conversation": {
       "status": "excluded",
-      "reason": "DSH Web composer enter preference covered by slot settings.general.item::composer-enter::dsh-client-ui-conversation."
+      "reason": "DSH Web composer enter preference covered by slot settings.general.group.interaction.item::composer-enter::dsh-client-ui-conversation."
     },
     "dsh-client-ui-settings": {
       "status": "excluded",
@@ -788,13 +872,37 @@
       "status": "excluded",
       "reason": "DSH Web welcome notice version state; DS Bot Desktop uses Settings Overview and walkthrough tour."
     },
+    "dsh-client-ui-settings-models": {
+      "status": "excluded",
+      "reason": "Desktop owns first-run model and credential setup rather than DSH Web's onboarding policy."
+    },
+    "dsh-client-ui-sidebar-documentpreview": {
+      "status": "excluded",
+      "reason": "Desktop owns file previews rather than using the DSH Web document preview configuration."
+    },
     "dsh-client-ui-theme": {
       "status": "excluded",
       "reason": "DSH Web theme and font preferences covered by slots appearance and font-size (AppearancePage)."
     },
+    "dsh-client-ui-workspace": {
+      "status": "excluded",
+      "reason": "Recent-view limits are internal to the DSH Web workspace."
+    },
+    "dsh-cua": {
+      "status": "excluded",
+      "reason": "Desktop owns computer access and per-Bot grants rather than providing raw engine settings."
+    },
     "dsh-experimental-client-ui-cot-translation": {
       "status": "excluded",
       "reason": "Experimental DSH Web UI-only CoT translation plugin; DS Bot Desktop intentionally hides DSH Web UI-only bundles."
+    },
+    "dsh-experimental-forge-github": {
+      "status": "excluded",
+      "reason": "Optional GitHub forge CLI and output limits are deployment settings."
+    },
+    "dsh-experimental-inspector": {
+      "status": "excluded",
+      "reason": "Experimental inspector transport, capture and retention are developer deployment settings."
     },
     "dsh-experimental-speech-to-text": {
       "status": "excluded",
@@ -803,6 +911,10 @@
     "dsh-experimental-worktree": {
       "status": "excluded",
       "reason": "Optional experimental plugin configured dynamically via StagedSchemaGroupForm when installed and enabled by the user."
+    },
+    "dsh-forge-gitlab": {
+      "status": "excluded",
+      "reason": "Optional GitLab forge CLI, limits and polling are deployment settings."
     },
     "dsh-llm-deepseek": {
       "status": "excluded",
@@ -827,6 +939,18 @@
     "dsh-plugin-market": {
       "status": "excluded",
       "reason": "Plugin marketplace index configuration; Desktop manages installed plugins in PluginsSettingsPage and leaves custom market indexes in config.yaml."
+    },
+    "dsh-system-prompt": {
+      "status": "excluded",
+      "reason": "Bot profiles expose instructions and permissions rather than the harness prompt assembly internals."
+    },
+    "dsh-text-to-speech": {
+      "status": "excluded",
+      "reason": "Desktop configures speech under DeepSeek Services rather than exposing raw DSH provider and voice settings."
+    },
+    "dsh-timeline": {
+      "status": "excluded",
+      "reason": "DS Bot uses its own background tasks and progress tracking rather than exposing DSH Timeline settings."
     }
   },
   "capabilities": {
@@ -858,7 +982,7 @@
       "anchors": [
         {
           "file": "ds-bot/src/client/settings.js",
-          "pattern": "{ id: 'account', label: 'Account', icon: 'account', pages: [['account', 'Account']], section: 'main' }"
+          "pattern": "{ id: 'account', label: 'Account', icon: 'account', pages: [['account', 'Account']], section: 'app' }"
         },
         {
           "file": "ds-bot/src/client/settings-palette.js",
@@ -901,7 +1025,7 @@
           "pattern": "'agent-default-model'"
         },
         {
-          "file": "ds-bot/src/client/settings.js",
+          "file": "ds-bot/src/client/settings-part.js",
           "pattern": "defaultBotModel"
         }
       ]

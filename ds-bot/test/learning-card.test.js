@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { agentEditRows, answerKeepsCard, editLines, lineDiff, proposalPlacement, withoutEntry } from '../src/client/learning-card-model.js'
+import { agentEditRows, answerKeepsCard, editLines, lineDiff, proposalPlacement, withoutEntry } from '../src/shared/learning-card-model.js'
 
 test('agent edits share row mapping for adds, removals and replacements', () => {
   assert.deepEqual(agentEditRows({ op: 'add', text: 'one\r\ntwo\n' }), [

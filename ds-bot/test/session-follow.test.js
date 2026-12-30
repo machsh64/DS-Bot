@@ -7,7 +7,7 @@ import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 import { createSystemMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
-import { Session } from '@deepseek-ai/dsh-session'
+import { createTestSession } from './test-session.js'
 import { apply } from '../index.js'
 import { addressOf } from '../src/host/session-follow.js'
 import { encryptSecrets } from '../src/host/secrets-crypto.js'
@@ -263,7 +263,7 @@ test('group activity never shares private archive, memory or tool exception text
 })
 
 test('Classic trace pages a fixed journal, reconstructs old and new request surfaces, and excludes Bot chats', async (t) => {
-  const session = Session.create('classic-a')
+  const session = await createTestSession(t, 'classic-a')
   const add = (type, data, intent) => session.append(type, data, intent)
   const header = model => ({ config: { provider: 'mock', model } })
   const position = (turn, step = 1) => ({ turn, step })
@@ -319,7 +319,7 @@ test('Classic trace pages a fixed journal, reconstructs old and new request surf
 })
 
 test('Classic trace reads one observation per request for a journal over 25,000 events', async (t) => {
-  const session = Session.create('classic-a')
+  const session = await createTestSession(t, 'classic-a')
   const position = { turn: 1, step: 1 }
   const first = session.append('step/start', position)
   const system = createSystemMessage('first system')
@@ -366,7 +366,7 @@ test('Classic trace reads one observation per request for a journal over 25,000 
 })
 
 test('Classic trace accepts exactly 32 MiB of journal JSON across batches and refuses one byte more', async (t) => {
-  const session = Session.create('classic-a')
+  const session = await createTestSession(t, 'classic-a')
   const position = { turn: 1, step: 1 }
   session.append('step/start', position)
   const system = createSystemMessage('system at the replay limit')
@@ -930,6 +930,10 @@ test('session follow emits retryable bot/unavailable error when opening snapshot
       }
     },
   })
+  // openingTimer is .unref()'d in session-follow.js; without a real HTTP socket
+  // in this in-process harness, Node 22 drains the event loop before the 40ms timer fires.
+  const keepAlive = setInterval(() => {}, 1000)
+  t.after(() => clearInterval(keepAlive))
   t.after(stop)
   const response = await open('id=m1')
   assert.equal(response.status, 200)
@@ -954,6 +958,9 @@ test('session follow bounds reconnect gapBefore paging under the opening snapsho
       }, { once: true })
     }),
   })
+  // openingTimer is .unref()'d in session-follow.js; keep Node 22's event loop alive in-process.
+  const keepAlive = setInterval(() => {}, 1000)
+  t.after(() => clearInterval(keepAlive))
   t.after(stop)
   const response = await open('id=m1&after=1')
   assert.equal(response.status, 200)

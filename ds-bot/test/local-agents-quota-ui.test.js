@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { runInNewContext } from 'node:vm'
-import { loadClientBundle, makeStatefulReact } from './stateful-react.js'
+import { attachMenus, chooseMenu, confirmDialog, loadClientBundle, makeStatefulReact, menuDocument, menuWindow } from './stateful-react.js'
 
 const text = node => typeof node === 'string' ? node : (node?.children ?? []).map(text).join('')
 function findAll(nodes, match) {
@@ -18,7 +18,8 @@ test('LocalAgentsPage prefetches quotas on mount and shows one right-aligned flo
   const resolvers = new Map()
   const ok = value => ({ ok: true, json: async () => ({ ok: true, value }) })
   runInNewContext(code, {
-    module, exports: module.exports, btoa, setTimeout, clearTimeout,
+    module, exports: module.exports, btoa, TextEncoder, setTimeout, clearTimeout,
+    window: menuWindow(), document: menuDocument(),
     require: name => (name === 'react' ? harness.React : name === 'react-dom' ? { createPortal: node => node } : {}),
     fetch: async (_url, init) => {
       const request = JSON.parse(init.body)
@@ -105,6 +106,11 @@ test('LocalAgentsPage prefetches quotas on mount and shows one right-aligned flo
 
   const hoverRows = findAll(tree, node => typeof node.props.className === 'string' && node.props.className.includes('bt-la-hover-quota'))
   assert.equal(hoverRows.length, 2)
+  // Each row shows the window with the least left; a paused window does not count.
+  assert.deepEqual(
+    findAll(tree, node => typeof node.props.className === 'string' && node.props.className.includes('bt-la-glance')).map(node => [node.props['aria-label'], node.props['data-tone']]),
+    [['Gemini Models · Weekly · 0%', 'danger'], ['5h · 72%', 'ok']],
+  )
   const callsAfterPrefetch = quotaCalls().length
 
   // Hovering directly on an action button (e.g. Edit) must NOT open the floating popover.
@@ -219,7 +225,8 @@ test('forced Refresh supersedes in-flight prefetch, readOnly disables Refresh, a
   let profileDir = '/tmp/codex-old'
   const ok = value => ({ ok: true, json: async () => ({ ok: true, value }) })
   runInNewContext(code, {
-    module, exports: module.exports, btoa, setTimeout, clearTimeout,
+    module, exports: module.exports, btoa, TextEncoder, setTimeout, clearTimeout,
+    window: menuWindow(), document: menuDocument(),
     require: name => (name === 'react' ? harness.React : name === 'react-dom' ? { createPortal: node => node } : {}),
     fetch: async (_url, init) => {
       const request = JSON.parse(init.body)
@@ -252,7 +259,7 @@ test('forced Refresh supersedes in-flight prefetch, readOnly disables Refresh, a
   const settle = () => new Promise(resolve => setImmediate(resolve))
   const run = promise => Promise.resolve(promise).then(() => true, () => false)
   let readOnly = false
-  const draw = () => harness.render(harness.React.createElement(module.exports.LocalAgentsPage, { run, readOnly }))
+  const draw = () => harness.render(harness.React.createElement(module.exports.LocalAgentsPage, { run, readOnly }), attachMenus)
 
   draw()
   await settle()
@@ -267,7 +274,7 @@ test('forced Refresh supersedes in-flight prefetch, readOnly disables Refresh, a
 
   // Clicking Refresh while prefetch is in-flight MUST send a new forced request,
   // and the stale prefetch resolving later must NOT overwrite the forced result.
-  const refreshBtn = findAll(tree, node => node.type === 'button' && text(node) === 'Refresh')[0]
+  const refreshBtn = findAll(tree, node => node.type === 'button' && node.props['aria-label'] === 'Refresh')[0]
   assert.ok(refreshBtn)
   assert.equal(refreshBtn.props.disabled, false)
   await refreshBtn.props.onClick()
@@ -298,14 +305,12 @@ test('forced Refresh supersedes in-flight prefetch, readOnly disables Refresh, a
   assert.equal(findAll(tree, node => text(node) === '99%').length, 0, 'superseded prefetch cannot backfill cache')
 
   // Updating profile configDir invalidates client quota cache and forces a fresh probe for the new folder.
-  const editBtn = findAll(tree, node => node.type === 'button' && text(node) === 'Edit')[0]
-  assert.ok(editBtn)
-  editBtn.props.onClick()
+  chooseMenu(draw, 'Work', 'Edit')
   tree = draw()
   const form = findAll(tree, node => typeof node.props.className === 'string' && node.props.className.includes('bt-set-form'))[0]
   assert.ok(form)
   const inputs = findAll(form, node => node.type === 'input')
-  inputs[2].props.onChange({ target: { value: '/tmp/codex-new' } })
+  inputs[1].props.onChange({ target: { value: '/tmp/codex-new' } })
   tree = draw()
   const saveBtn = findAll(tree, node => node.type === 'button' && text(node) === 'Save')[0]
   assert.ok(saveBtn)
@@ -331,7 +336,7 @@ test('forced Refresh supersedes in-flight prefetch, readOnly disables Refresh, a
   // In readOnly windows, Refresh is disabled and invoking it emits no refresh or forced quota requests.
   readOnly = true
   tree = draw()
-  const roRefresh = findAll(tree, node => node.type === 'button' && text(node) === 'Refresh')[0]
+  const roRefresh = findAll(tree, node => node.type === 'button' && node.props['aria-label'] === 'Refresh')[0]
   assert.equal(roRefresh.props.disabled, true)
   const beforeRo = requests.length
   await roRefresh.props.onClick()
@@ -488,7 +493,8 @@ test('out-of-order LocalAgentsPage reload response cannot resurrect removed acco
   const viewAfterBoth = { detected: viewTwo.detected, profiles: [], custom: [] }
   let loadCount = 0
   runInNewContext(code, {
-    module, exports: module.exports, btoa, setTimeout, clearTimeout,
+    module, exports: module.exports, btoa, TextEncoder, setTimeout, clearTimeout,
+    window: menuWindow(), document: menuDocument(),
     require: name => (name === 'react' ? harness.React : name === 'react-dom' ? { createPortal: node => node } : {}),
     fetch: async (_url, init) => {
       const request = JSON.parse(init.body)
@@ -506,24 +512,18 @@ test('out-of-order LocalAgentsPage reload response cannot resurrect removed acco
   })
   const settle = () => new Promise(resolve => setImmediate(resolve))
   const run = promise => Promise.resolve(promise).then(() => true, () => false)
-  const draw = () => harness.render(harness.React.createElement(module.exports.LocalAgentsPage, { run, readOnly: false }))
+  const draw = () => harness.render(harness.React.createElement(module.exports.LocalAgentsPage, { run, readOnly: false }), attachMenus)
 
   draw()
   await settle()
   let tree = draw()
 
-  // Remove Acct A (two clicks to arm + confirm), then immediately remove Acct B before first reload returns.
-  const removeBtns1 = findAll(tree, node => node.type === 'button' && node.props['aria-label'] === 'Remove')
-  assert.equal(removeBtns1.length, 2)
-  removeBtns1[0].props.onClick()
-  tree = draw()
-  findAll(tree, node => node.type === 'button' && node.props['aria-label'] === 'Click again to remove')[0].props.onClick()
+  // Remove Acct A, then immediately remove Acct B before the first reload returns.
+  chooseMenu(draw, 'Acct A', 'Delete')
+  confirmDialog(draw)
   await settle()
-  tree = draw()
-  const removeBtns2 = findAll(tree, node => node.type === 'button' && node.props['aria-label'] === 'Remove')
-  removeBtns2[1].props.onClick()
-  tree = draw()
-  findAll(tree, node => node.type === 'button' && node.props['aria-label'] === 'Click again to remove')[0].props.onClick()
+  chooseMenu(draw, 'Acct B', 'Delete')
+  confirmDialog(draw)
   await settle()
 
   assert.equal(loadResolvers.length, 2, 'two concurrent reloads in flight')
@@ -559,7 +559,8 @@ test('overlapping Refresh + account removal still force-refreshes remaining rout
   const afterRemoveView = { detected: initialView.detected, profiles: [], custom: [] }
   let loadCount = 0
   runInNewContext(code, {
-    module, exports: module.exports, btoa, setTimeout, clearTimeout,
+    module, exports: module.exports, btoa, TextEncoder, setTimeout, clearTimeout,
+    window: menuWindow(), document: menuDocument(),
     require: name => (name === 'react' ? harness.React : name === 'react-dom' ? { createPortal: node => node } : {}),
     fetch: async (_url, init) => {
       const request = JSON.parse(init.body)
@@ -581,7 +582,7 @@ test('overlapping Refresh + account removal still force-refreshes remaining rout
   })
   const settle = () => new Promise(resolve => setImmediate(resolve))
   const run = promise => Promise.resolve(promise).then(() => true, () => false)
-  const draw = () => harness.render(harness.React.createElement(module.exports.LocalAgentsPage, { run, readOnly: false }))
+  const draw = () => harness.render(harness.React.createElement(module.exports.LocalAgentsPage, { run, readOnly: false }), attachMenus)
 
   draw()
   await settle()
@@ -590,10 +591,9 @@ test('overlapping Refresh + account removal still force-refreshes remaining rout
   const beforeCalls = quotaCalls.length
 
   // Start Refresh, then while Refresh is in-flight remove @drop and complete its newer reload first.
-  const refreshPromise = findAll(tree, node => node.type === 'button' && text(node) === 'Refresh')[0].props.onClick()
-  findAll(tree, node => node.type === 'button' && node.props['aria-label'] === 'Remove')[0].props.onClick()
-  tree = draw()
-  findAll(tree, node => node.type === 'button' && node.props['aria-label'] === 'Click again to remove')[0].props.onClick()
+  const refreshPromise = findAll(tree, node => node.type === 'button' && node.props['aria-label'] === 'Refresh')[0].props.onClick()
+  chooseMenu(draw, 'Drop', 'Delete')
+  confirmDialog(draw)
   await settle()
 
   assert.ok(resolveRefresh && resolveReload)
@@ -631,7 +631,8 @@ test('overlapping Refresh resolving BEFORE newer account-removal reload waits fo
   const afterRemoveView = { detected: initialView.detected, profiles: [], custom: [] }
   let loadCount = 0
   runInNewContext(code, {
-    module, exports: module.exports, btoa, setTimeout, clearTimeout,
+    module, exports: module.exports, btoa, TextEncoder, setTimeout, clearTimeout,
+    window: menuWindow(), document: menuDocument(),
     require: name => (name === 'react' ? harness.React : name === 'react-dom' ? { createPortal: node => node } : {}),
     fetch: async (_url, init) => {
       const request = JSON.parse(init.body)
@@ -653,7 +654,7 @@ test('overlapping Refresh resolving BEFORE newer account-removal reload waits fo
   })
   const settle = () => new Promise(resolve => setImmediate(resolve))
   const run = promise => Promise.resolve(promise).then(() => true, () => false)
-  const draw = () => harness.render(harness.React.createElement(module.exports.LocalAgentsPage, { run, readOnly: false }))
+  const draw = () => harness.render(harness.React.createElement(module.exports.LocalAgentsPage, { run, readOnly: false }), attachMenus)
 
   draw()
   await settle()
@@ -662,10 +663,9 @@ test('overlapping Refresh resolving BEFORE newer account-removal reload waits fo
   const beforeCalls = quotaCalls.length
 
   // Start Refresh, then trigger removal of @drop so newer reload is in-flight.
-  const refreshPromise = findAll(tree, node => node.type === 'button' && text(node) === 'Refresh')[0].props.onClick()
-  findAll(tree, node => node.type === 'button' && node.props['aria-label'] === 'Remove')[0].props.onClick()
-  tree = draw()
-  findAll(tree, node => node.type === 'button' && node.props['aria-label'] === 'Click again to remove')[0].props.onClick()
+  const refreshPromise = findAll(tree, node => node.type === 'button' && node.props['aria-label'] === 'Refresh')[0].props.onClick()
+  chooseMenu(draw, 'Drop', 'Delete')
+  confirmDialog(draw)
   await settle()
 
   // Resolve Refresh FIRST while removal reload is still pending: Refresh must wait and NEVER probe @drop.
@@ -693,7 +693,7 @@ test('UsageQuotasCard auto-loads quotas, supports multi-account labels, and stay
     const harness = makeStatefulReact()
     const mod = { exports: {} }
     runInNewContext(code, {
-      module: mod, exports: mod.exports, btoa,
+      module: mod, exports: mod.exports, btoa, TextEncoder,
       require: name => name === 'react' ? harness.React : {},
       fetch: async (_url, init) => {
         const req = JSON.parse(init.body)
@@ -713,7 +713,7 @@ test('UsageQuotasCard auto-loads quotas, supports multi-account labels, and stay
     const mod = { exports: {} }
     const quotaRoutes = []
     runInNewContext(code, {
-      module: mod, exports: mod.exports, btoa,
+      module: mod, exports: mod.exports, btoa, TextEncoder,
       require: name => name === 'react' ? harness.React : {},
       fetch: async (_url, init) => {
         const req = JSON.parse(init.body)
@@ -758,4 +758,243 @@ test('UsageQuotasCard auto-loads quotas, supports multi-account labels, and stay
     assert.ok(findAll(tree, node => text(node) === '90%').length > 0)
     assert.ok(findAll(tree, node => text(node) === '65%').length > 0)
   }
+})
+
+test('QuotaStrip and UsageQuotasCard stay silent on custom-provider and QuotaHoverRow invalidates cached and in-flight entries only when supportsQuota becomes false', async () => {
+  const code = await loadClientBundle("export { QuotaStrip, QuotaHoverRow, UsageQuotasCard, invalidateClientQuotas, closeActiveQuotaPopover } from './src/client/quota-strip.js'")
+  const ok = value => ({ ok: true, json: async () => ({ ok: true, value }) })
+  const notFound = () => ({ ok: false, status: 404, json: async () => ({ ok: false, error: { code: 'bot/not-found', message: 'Not found' } }) })
+  const harness = makeStatefulReact()
+  const mod = { exports: {} }
+  const lateResolvers = []
+  let quotaCalls = 0
+  runInNewContext(code, {
+    module: mod, exports: mod.exports, btoa, TextEncoder, setTimeout, clearTimeout,
+    require: name => (name === 'react' ? harness.React : name === 'react-dom' ? { createPortal: node => node } : {}),
+    fetch: async (_url, init) => {
+      const req = JSON.parse(init.body)
+      if (req.endpoint === 'local-agents') {
+        return ok({
+          available: true,
+          detected: [{ route: 'local-codex-cli', name: 'Codex CLI', version: '1.0.0', path: '/bin/codex', signedIn: true, supportsQuota: true }],
+          profiles: [],
+          custom: [],
+        })
+      }
+      if (req.endpoint === 'local-agent-accounts') return notFound()
+      if (req.endpoint === 'local-agent-quota') {
+        quotaCalls += 1
+        if (req.payload.route === 'local-codex-cli') {
+          return ok({ status: 'unsupported', unsupportedReason: 'custom-provider', fetchedAt: null, groups: [], error: null })
+        }
+        return new Promise((resolve) => { lateResolvers.push(value => resolve(ok(value))) })
+      }
+      return ok({})
+    },
+  })
+  const { QuotaStrip, QuotaHoverRow, UsageQuotasCard, invalidateClientQuotas, closeActiveQuotaPopover } = mod.exports
+
+  // QuotaStrip stays completely silent for custom-provider.
+  const stripTree = harness.render(harness.React.createElement(QuotaStrip, {
+    result: { status: 'unsupported', unsupportedReason: 'custom-provider', fetchedAt: null, groups: [], error: null },
+    loading: false,
+  }))
+  assert.equal(stripTree, null)
+
+  // UsageQuotasCard stays hidden when its only route reports custom-provider.
+  const drawCard = () => harness.render(harness.React.createElement(UsageQuotasCard))
+  drawCard()
+  await new Promise(resolve => setImmediate(resolve))
+  drawCard()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(drawCard(), null)
+
+  const route = 'local-codex-cli@switch'
+  invalidateClientQuotas([route])
+  const okQuota = {
+    status: 'ok',
+    fetchedAt: Date.now() + 10_000,
+    groups: [{ label: null, description: null, windows: [{ window: '5h', remainingFraction: 0.75, resetAt: null, disabled: false }] }],
+  }
+  const drawHover = props => harness.render(harness.React.createElement(
+    QuotaHoverRow,
+    { route, paths: ['/bin/codex'], ...props },
+    harness.React.createElement('div', { className: 'bt-la-row' }, 'Row'),
+  ))
+  const openHover = (props) => {
+    closeActiveQuotaPopover()
+    let tree = drawHover(props)
+    tree.props.ref.current = { getBoundingClientRect: () => ({ top: 100, bottom: 140, left: 200, right: 700, width: 500, height: 40 }) }
+    tree.props.onClick({ target: { closest: () => null } })
+    return drawHover(props)
+  }
+
+  // Seed cache via unmanaged mount with supportsQuota: true.
+  quotaCalls = 0
+  drawHover({ supportsQuota: true, initialQuota: okQuota })
+  // Remount with supportsQuota: true and initialQuota: null must KEEP the cached 75% reading.
+  const keptTree = openHover({ supportsQuota: true, initialQuota: null })
+  assert.ok(findAll(keptTree, node => text(node) === '75%').length > 0, 'supportsQuota:true with null initialQuota must preserve cached reading')
+  assert.equal(quotaCalls, 0, 'cache hit must not refetch')
+
+  // Start an in-flight read by invalidating once and opening unmanaged.
+  invalidateClientQuotas([route])
+  const loadingTree = openHover({ supportsQuota: true, initialQuota: null })
+  assert.ok(loadingTree !== null)
+  assert.equal(lateResolvers.length, 1, 'unmanaged mount without cache starts a fetch')
+
+  // Managed flip to supportsQuota: false (exact production LocalAgentsPage path) invalidates cache and in-flight read.
+  drawHover({ supportsQuota: false, quota: null, loading: false, onRefresh: () => {} })
+
+  // Late response from before the flip must NOT backfill stale 75% into cache.
+  lateResolvers[0](okQuota)
+  await new Promise(resolve => setImmediate(resolve))
+  const afterFlipTree = openHover({ supportsQuota: true, initialQuota: null })
+  assert.equal(findAll(afterFlipTree, node => text(node) === '75%').length, 0, 'late pre-flip response must not backfill after supportsQuota:false invalidation')
+  assert.equal(lateResolvers.length, 2, 'opening after invalidation starts a fresh request rather than serving stale cache')
+  harness.unmount()
+})
+
+test('invalidateUnsupportedQuota fences an in-flight warmClientQuotas response even on a cold per-route cache', async () => {
+  const code = await loadClientBundle("export { QuotaHoverRow, warmClientQuotas, closeActiveQuotaPopover } from './src/client/quota-strip.js'")
+  const ok = value => ({ ok: true, json: async () => ({ ok: true, value }) })
+  const harness = makeStatefulReact()
+  const mod = { exports: {} }
+  let resolveWarm
+  let singleRouteCalls = 0
+  runInNewContext(code, {
+    module: mod, exports: mod.exports, btoa, TextEncoder, setTimeout, clearTimeout,
+    window: { location: { origin: 'http://127.0.0.1:3000' } },
+    document: { visibilityState: 'visible' },
+    require: name => (name === 'react' ? harness.React : name === 'react-dom' ? { createPortal: node => node } : {}),
+    fetch: async (_url, init) => {
+      const req = JSON.parse(init.body)
+      if (req.endpoint === 'local-agent-quotas') {
+        return new Promise((resolve) => { resolveWarm = value => resolve(ok(value)) })
+      }
+      if (req.endpoint === 'local-agent-quota') {
+        singleRouteCalls += 1
+        return new Promise(() => {})
+      }
+      return ok({})
+    },
+  })
+  const { QuotaHoverRow, warmClientQuotas, closeActiveQuotaPopover } = mod.exports
+  const route = 'local-codex-cli@cold-warm'
+  const drawHover = props => harness.render(harness.React.createElement(
+    QuotaHoverRow,
+    { route, paths: ['/bin/codex'], ...props },
+    harness.React.createElement('div', { className: 'bt-la-row' }, 'Row'),
+  ))
+  const openHover = (props) => {
+    closeActiveQuotaPopover()
+    const tree = drawHover(props)
+    tree.props.ref.current = { getBoundingClientRect: () => ({ top: 100, bottom: 140, left: 200, right: 700, width: 500, height: 40 }) }
+    tree.props.onClick({ target: { closest: () => null } })
+    return drawHover(props)
+  }
+
+  // 1) Start bulk warmClientQuotas() on a completely cold per-route cache/in-flight map.
+  warmClientQuotas()
+  assert.equal(typeof resolveWarm, 'function', 'warmClientQuotas must issue local-agent-quotas RPC')
+
+  // 2) Before warmClientQuotas resolves, route flips to supportsQuota: false and renders QuotaHoverRow.
+  drawHover({ supportsQuota: false, quota: null, loading: false, onRefresh: () => {} })
+
+  // 3) Pre-flip bulk warm response resolves with a future-stamped ok snapshot for the route.
+  resolveWarm({
+    quotas: {
+      [route]: {
+        status: 'ok',
+        fetchedAt: Date.now() + 10_000,
+        groups: [{ label: null, description: null, windows: [{ window: '5h', remainingFraction: 0.75, resetAt: null, disabled: false }] }],
+      },
+    },
+  })
+  await new Promise(resolve => setImmediate(resolve))
+
+  // 4) Pre-flip warm snapshot must NOT have populated quotaCache; opening after flipping back must refetch.
+  const afterTree = openHover({ supportsQuota: true, initialQuota: null })
+  assert.equal(findAll(afterTree, node => text(node) === '75%').length, 0, 'in-flight warmClientQuotas must not backfill quotaCache after cold supportsQuota:false')
+  assert.equal(singleRouteCalls, 1, 'opening after cold invalidation must trigger a fresh per-route fetch')
+  harness.unmount()
+})
+
+test('a reading that is not a number never hides the real quota of a row', async () => {
+  const code = await loadClientBundle("export { QuotaGlance } from './src/client/quota-strip.js'")
+  const harness = makeStatefulReact()
+  const mod = { exports: {} }
+  new Function('module', 'exports', 'require', code)(mod, mod.exports, () => harness.React)
+  const tree = harness.render(harness.React.createElement(mod.exports.QuotaGlance, { result: {
+    status: 'ok', groups: [{ label: null, windows: [{ window: '5h', remainingFraction: NaN }, { window: 'weekly', remainingFraction: 0.4 }] }],
+  } }))
+  assert.equal(tree.props['aria-label'], 'Weekly · 40%')
+  harness.unmount()
+})
+
+test('LocalAgentsPage hides inline QuotaGlance when signedIn is null or pending so it never crowds Sign in', async () => {
+  const code = await loadClientBundle("export { LocalAgentsPage } from './src/client/local-agents-page.js'")
+  const harness = makeStatefulReact()
+  const module = { exports: {} }
+  const ok = value => ({ ok: true, json: async () => ({ ok: true, value }) })
+  const snap = {
+    status: 'ok',
+    fetchedAt: Date.now(),
+    groups: [{ label: null, description: null, windows: [{ window: '5h', remainingFraction: 0.75, resetAt: null, disabled: false }] }],
+  }
+  runInNewContext(code, {
+    module, exports: module.exports, btoa, TextEncoder, setTimeout, clearTimeout,
+    window: menuWindow(), document: menuDocument(),
+    require: name => (name === 'react' ? harness.React : name === 'react-dom' ? { createPortal: node => node } : {}),
+    fetch: async (_url, init) => {
+      const request = JSON.parse(init.body)
+      if (request.endpoint === 'local-agents') {
+        return ok({
+          detected: [
+            { route: 'local-codex-cli', name: 'Codex CLI', path: '/usr/local/bin/codex', signIn: 'codex login', signedIn: true, supportsQuota: true, quota: snap },
+            { route: 'local-antigravity', name: 'Antigravity', path: '/usr/local/bin/agy', signIn: 'agy login', signedIn: null, signInCheckable: false, supportsQuota: true, quota: snap },
+            { route: 'local-claude-code', name: 'Claude Code', path: '/usr/local/bin/claude', signIn: 'claude', signedIn: 'pending', supportsQuota: true, quota: snap },
+          ],
+          profiles: [],
+          custom: [],
+        })
+      }
+      if (request.endpoint === 'local-agent-accounts') {
+        return ok({
+          accounts: [
+            { route: 'local-codex-cli', baseRoute: 'local-codex-cli', loginState: 'signed-in', capabilities: { loginFlows: ['device'], logout: true } },
+            { route: 'local-antigravity', baseRoute: 'local-antigravity', loginState: 'unknown', capabilities: { loginFlows: ['device'], logout: false } },
+            { route: 'local-claude-code', baseRoute: 'local-claude-code', loginState: 'pending', capabilities: { loginFlows: ['code'], logout: false } },
+          ],
+        })
+      }
+      if (request.endpoint === 'local-agent-quota') return ok(snap)
+      return ok({})
+    },
+  })
+  const settle = () => new Promise(resolve => setImmediate(resolve))
+  const draw = () => harness.render(harness.React.createElement(module.exports.LocalAgentsPage, { run: promise => promise }), attachMenus)
+  draw()
+  await settle()
+  draw()
+  await settle()
+  const tree = draw()
+  const rows = findAll(tree, node => typeof node.props.className === 'string' && node.props.className.includes('bt-la-row'))
+  assert.equal(rows.length, 3)
+  const hasGlance = row => findAll(row, node => typeof node.props.className === 'string' && node.props.className.includes('bt-la-glance')).length > 0
+  const hasSignIn = row => findAll(row, node => node.type === 'button' && text(node) === 'Sign in').length > 0
+  assert.equal(hasGlance(rows[0]), true, 'signed-in row renders inline QuotaGlance')
+  assert.equal(hasSignIn(rows[0]), false, 'signed-in row hides inline Sign in')
+  assert.equal(hasGlance(rows[1]), false, 'unknown signedIn row hides inline QuotaGlance')
+  assert.equal(hasSignIn(rows[1]), true, 'unknown signedIn row shows inline Sign in')
+  assert.equal(hasGlance(rows[2]), false, 'pending signedIn row hides inline QuotaGlance')
+  assert.equal(hasSignIn(rows[2]), true, 'pending signedIn row shows inline Sign in')
+  // Hover card quota lookup stays intact when signedIn is unknown or pending.
+  const hoverRows = findAll(tree, node => typeof node.props.className === 'string' && node.props.className.includes('bt-la-hover-quota'))
+  assert.equal(hoverRows.length, 3)
+  hoverRows[1].props.onClick({ target: { closest: () => null } })
+  const pinnedTree = draw()
+  assert.ok(findAll(pinnedTree, node => typeof node.props.className === 'string' && node.props.className.includes('bt-la-q-pop')).length === 1)
+  assert.ok(findAll(pinnedTree, node => text(node) === '75%').length > 0, 'hover popover keeps quota lookup intact')
+  harness.unmount()
 })

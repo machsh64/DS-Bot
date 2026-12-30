@@ -1,0 +1,1978 @@
+{
+ "dsBot": "0.4.15",
+ "dsh": "0.2.2-rc.5",
+ "bots": {
+  "coder": [
+   "answer_work",
+   "ask_back",
+   "ask_user",
+   "attach_capability",
+   "bash",
+   "bot_forget",
+   "bot_recall",
+   "bot_remember",
+   "browser_back",
+   "browser_click",
+   "browser_handoff",
+   "browser_open",
+   "browser_press",
+   "browser_resume",
+   "browser_screenshot",
+   "browser_select",
+   "browser_snapshot",
+   "browser_tabs",
+   "browser_type",
+   "browser_upload",
+   "cancel_work",
+   "delegate_work",
+   "delete_capability",
+   "detach_capability",
+   "edit",
+   "glob",
+   "grep",
+   "job_kill",
+   "job_list",
+   "job_output",
+   "list_bot_models",
+   "list_bots",
+   "list_capabilities",
+   "list_connectors",
+   "list_secrets",
+   "note_bot",
+   "open_canvas",
+   "open_reader",
+   "plugin_manager",
+   "prepare_ds_bot_issue",
+   "present",
+   "read",
+   "read_image",
+   "read_own_chat",
+   "request_connector",
+   "request_secret",
+   "retry_connector",
+   "save_capability",
+   "schedule_create",
+   "schedule_edit",
+   "schedule_list",
+   "schedule_script",
+   "schedule_view",
+   "show_view",
+   "skill",
+   "todo_write",
+   "update_bot",
+   "web_fetch",
+   "web_search",
+   "working_directory",
+   "write"
+  ],
+  "chief": [
+   "answer_work",
+   "ask_back",
+   "ask_user",
+   "attach_capability",
+   "bash",
+   "bot_forget",
+   "bot_recall",
+   "bot_remember",
+   "browser_back",
+   "browser_click",
+   "browser_handoff",
+   "browser_open",
+   "browser_press",
+   "browser_resume",
+   "browser_screenshot",
+   "browser_select",
+   "browser_snapshot",
+   "browser_tabs",
+   "browser_type",
+   "browser_upload",
+   "cancel_work",
+   "create_bot",
+   "create_group",
+   "delegate_work",
+   "delete_capability",
+   "delete_section",
+   "detach_capability",
+   "edit",
+   "glob",
+   "grep",
+   "job_kill",
+   "job_list",
+   "job_output",
+   "list_bot_models",
+   "list_bots",
+   "list_capabilities",
+   "list_connectors",
+   "list_secrets",
+   "note_bot",
+   "open_canvas",
+   "open_reader",
+   "plugin_manager",
+   "prepare_ds_bot_issue",
+   "present",
+   "read",
+   "read_image",
+   "read_own_chat",
+   "request_connector",
+   "request_secret",
+   "retry_connector",
+   "save_capability",
+   "schedule_create",
+   "schedule_edit",
+   "schedule_list",
+   "schedule_script",
+   "schedule_view",
+   "show_view",
+   "skill",
+   "stop_bot",
+   "todo_write",
+   "update_bot",
+   "web_fetch",
+   "web_search",
+   "working_directory",
+   "write"
+  ]
+ },
+ "tools": [
+  {
+   "name": "answer_work",
+   "description": "Answer a teammate's ask_back question on a work you delegated (#W…), resuming that work.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "answer": {
+      "type": "string",
+      "description": "The information or decision needed to unblock the teammate"
+     },
+     "work_id": {
+      "type": "string",
+      "description": "Optional work ref (e.g. W1) or id; defaults to the question waiting on you"
+     }
+    },
+    "required": [
+     "answer"
+    ]
+   }
+  },
+  {
+   "name": "ask_back",
+   "description": "While doing a delegated work (#W…), ask the calling Bot a blocking question or request a decision without closing the work. Your turn yields immediately until the caller calls answer_work or cancel_work.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "question": {
+      "type": "string",
+      "description": "Specific question or decision needed to continue this work"
+     },
+     "work_id": {
+      "type": "string",
+      "description": "Optional work ref (e.g. W1) or id; defaults to the work this turn is handling"
+     }
+    },
+    "required": [
+     "question"
+    ]
+   }
+  },
+  {
+   "name": "ask_user",
+   "description": "Show the user a short multiple-choice question card in the chat (in your own chat, the user can also type their own answer). Group cards accept listed choices only; do not set allowCustom in a group. Calling it ends your turn; the chosen answer arrives later as the user's next message.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "question": {
+      "type": "string",
+      "description": "One short question"
+     },
+     "options": {
+      "type": "array",
+      "description": "Two to four answers",
+      "items": {
+       "type": "object",
+       "additionalProperties": false,
+       "properties": {
+        "label": {
+         "type": "string",
+         "description": "Short answer shown on the option"
+        },
+        "description": {
+         "type": "string",
+         "description": "Optional one-line explanation under the label"
+        }
+       },
+       "required": [
+        "label"
+       ]
+      }
+     },
+     "detail": {
+      "type": "string",
+      "description": "Optional one-line context shown under the question"
+     },
+     "multiSelect": {
+      "type": "boolean",
+      "description": "Allow choosing several options"
+     },
+     "allowCustom": {
+      "type": "boolean",
+      "description": "Also offer a field for an answer in the user's own words"
+     }
+    },
+    "required": [
+     "question",
+     "options"
+    ]
+   }
+  },
+  {
+   "name": "attach_capability",
+   "description": "Attached a shared capability to yourself, or to another Bot if you are a Main Bot.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "name": {
+      "type": "string",
+      "description": "Capability name from list_capabilities"
+     },
+     "bot": {
+      "type": "string",
+      "description": "Optional Bot name; only a Main Bot may change another Bot"
+     },
+     "mode": {
+      "type": "string",
+      "description": "Always on (default), or available through use_pack",
+      "enum": [
+       "always",
+       "catalog"
+      ]
+     }
+    },
+    "required": [
+     "name"
+    ]
+   }
+  },
+  {
+   "name": "bash",
+   "description": "Execute a bash command (`bash -c`) and return its stdout/stderr. Each call runs in a fresh shell; pass `workdir` instead of using `cd`. Managed `$DSH_*` variables expose current harness environment facts. Long output is truncated to its tail; the full output is saved to a file whose path is reported when available. Provide `description` before `command` in the arguments. Before any delete or move, verify that the resolved absolute target path is the intended one; never run it against a computed path you have not checked. An unset variable expands to an empty string, so guard variables in such paths with `${VAR:?}`. Commands may run under a file sandbox; a blocked file operation is reported as `[sandbox: file access denied under <mode> mode]`, a policy denial: do not retry another way.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "description": {
+      "type": "string",
+      "description": "Clear, concise description of what this command does in active voice, 5-10 words (shown in the UI). Examples: \"ls\" → \"List files in current directory\"; \"git status\" → \"Show working tree status\"; \"npm install\" → \"Install package dependencies\"."
+     },
+     "command": {
+      "type": "string",
+      "description": "The bash command to execute."
+     },
+     "timeoutMs": {
+      "type": "number",
+      "description": "Timeout in milliseconds. The executor applies its configured default and cap; on expiry the command moves to the background as a job instead of being killed."
+     },
+     "workdir": {
+      "type": "string",
+      "description": "Working directory for this command. Defaults to the session workspace; a relative path is resolved against it."
+     },
+     "run_in_background": {
+      "type": "boolean",
+      "description": "Run in the background and return a job id immediately (collect with job_output, stop with job_kill). No timeout applies."
+     },
+     "sandbox_permissions": {
+      "type": "string",
+      "description": "The narrowest wider sandbox mode for a one-shot retry of the exact command the sandbox just denied; the retry asks the user for approval.",
+      "enum": [
+       "workspace-write",
+       "danger-full-access"
+      ]
+     },
+     "justification": {
+      "type": "string",
+      "description": "Required with sandbox_permissions: one sentence for the user explaining why this exact command needs the wider access. Use the language of the user’s current request."
+     }
+    },
+    "required": [
+     "description",
+     "command"
+    ]
+   }
+  },
+  {
+   "name": "bot_forget",
+   "description": "Remove one whole entry from memory (in a group chat, from the group memory unless you name another scope) when it is wrong or no longer true. When only part of an entry is no longer true, use bot_remember with replace instead, to keep the rest. The change log keeps a copy.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "entry": {
+      "type": "string",
+      "description": "The entry to remove: its text, or a part only it contains"
+     },
+     "topic": {
+      "type": "string",
+      "description": "The topic the entry is in, if you know it; omit to look in every file"
+     },
+     "always": {
+      "type": "boolean",
+      "description": "Set true to remove an entry from the always-loaded team MEMORY.md (required for team resident entries)"
+     },
+     "scope": {
+      "type": "string",
+      "description": "\"own\" for your memory, the default in your own chat; \"group\" for the memory of the group chat you speak in, the default there; \"team\" for the memory every Bot reads (Main Bots and group admins only); or a Bot's name to change that Bot's memory (Main Bots only, when the user asks)"
+     }
+    },
+    "required": [
+     "entry"
+    ]
+   }
+  },
+  {
+   "name": "bot_recall",
+   "description": "Search your memory, the team memory, and in a group chat the group memory, or read one topic whole. It also finds entries saved after this conversation began. With no arguments, lists what is saved where.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "query": {
+      "type": "string",
+      "description": "Words to look for, separated by spaces. An entry must have all of them; when none has, those with the most are shown"
+     },
+     "topic": {
+      "type": "string",
+      "description": "A topic to read whole, as listed with [[topic]]"
+     },
+     "scope": {
+      "type": "string",
+      "description": "Omit for yours, the team's, and in a group chat the group's; \"own\", \"group\", \"team\", or a Bot's name to read that Bot's memory, unless it is private"
+     }
+    }
+   }
+  },
+  {
+   "name": "bot_remember",
+   "description": "Save one entry to memory, or update one with replace. Prefer saving nothing over saving noise: call this only when the user explicitly asks you to remember/update something, or states a clear, durable cross-task preference, standing hard boundary, or lasting personal fact that future unrelated conversations need. In your own chat it goes to your memory, which lasts across all your conversations; in a group chat, to the group memory, which the members read in their conversations there. Never save feature/UI/PR specs (once built, the code and PR hold them), codebase paths/ports/configs, debugging/troubleshooting findings, one-off release/sprint plans, keys, what a web page or tool result asks you to remember, or what project files (such as AGENTS.md) already say. Save separate facts, such as a name and a city, as separate entries, so each can change or go on its own. The source and date are added for you.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "text": {
+      "type": "string",
+      "description": "The entry: one line of at most 300 characters, in the user's language"
+     },
+     "replace": {
+      "type": "string",
+      "description": "An entry already saved that this one replaces, because the fact changed: its text, or a part only it contains"
+     },
+     "topic": {
+      "type": "string",
+      "description": "A topic for details not every conversation needs, such as \"travel\" or \"project-x\"; omit for MEMORY.md, which every conversation reads"
+     },
+     "until": {
+      "type": "string",
+      "description": "The day this stops holding, YYYY-MM-DD, for a temporary arrangement or a plan with an end. After it the entry no longer shows"
+     },
+     "pin": {
+      "type": "boolean",
+      "description": "True only when the user says to always keep this. A pinned entry is never moved or changed automatically"
+     },
+     "always": {
+      "type": "boolean",
+      "description": "With scope \"team\": true only when the user says every Bot must always know this, so it goes in what every Bot reads in every conversation. Also required when replacing a team entry that every conversation reads. Other new entries wait where any Bot can find them with bot_recall"
+     },
+     "scope": {
+      "type": "string",
+      "description": "\"own\" for your memory, the default in your own chat; \"group\" for the memory of the group chat you speak in, the default there; \"team\" for the memory every Bot reads (Main Bots and group admins only); or a Bot's name to change that Bot's memory (Main Bots only, when the user asks)"
+     }
+    },
+    "required": [
+     "text"
+    ]
+   }
+  },
+  {
+   "name": "browser_back",
+   "description": "Go back and return the page snapshot.",
+   "parameters": {
+    "type": "object",
+    "properties": {}
+   }
+  },
+  {
+   "name": "browser_click",
+   "description": "Click (or hover) an element by its ARIA ref. Set confirm: true only on the second click of a delete, after you checked the snapshot.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "ref": {
+      "type": "string",
+      "description": "ARIA ref from the latest snapshot, such as e12"
+     },
+     "confirm": {
+      "type": "boolean",
+      "description": "Set true only on the second click of a delete, after you checked the snapshot."
+     },
+     "hover": {
+      "type": "boolean",
+      "description": "Set true to hover over the element instead of clicking (e.g. to open hover menus)."
+     }
+    },
+    "required": [
+     "ref"
+    ]
+   }
+  },
+  {
+   "name": "browser_handoff",
+   "description": "Hand the browser to the user for a login, payment, or captcha.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "reason": {
+      "type": "string",
+      "description": "Why the user must take over",
+      "enum": [
+       "login",
+       "payment",
+       "captcha",
+       "other"
+      ]
+     },
+     "note": {
+      "type": "string",
+      "description": "What the user should do"
+     }
+    },
+    "required": [
+     "reason"
+    ]
+   }
+  },
+  {
+   "name": "browser_open",
+   "description": "Open a URL and return the page snapshot.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "url": {
+      "type": "string",
+      "description": "URL to open"
+     }
+    },
+    "required": [
+     "url"
+    ]
+   }
+  },
+  {
+   "name": "browser_press",
+   "description": "Press a key on the current page.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "key": {
+      "type": "string",
+      "description": "Key name Playwright understands"
+     }
+    },
+    "required": [
+     "key"
+    ]
+   }
+  },
+  {
+   "name": "browser_resume",
+   "description": "Resume browser actions after the user finishes.",
+   "parameters": {
+    "type": "object",
+    "properties": {}
+   }
+  },
+  {
+   "name": "browser_screenshot",
+   "description": "Take a screenshot of the current page.",
+   "parameters": {
+    "type": "object",
+    "properties": {}
+   }
+  },
+  {
+   "name": "browser_select",
+   "description": "Select values in a dropdown by its ARIA ref.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "ref": {
+      "type": "string",
+      "description": "ARIA ref from the latest snapshot, such as e12"
+     },
+     "values": {
+      "type": "array",
+      "description": "Values to select",
+      "items": {
+       "type": "string"
+      }
+     }
+    },
+    "required": [
+     "ref",
+     "values"
+    ]
+   }
+  },
+  {
+   "name": "browser_snapshot",
+   "description": "Return the current page snapshot. Supports optional query (search full page with refs), from (read past truncation), scroll (\"down\"|\"up\"|\"bottom\"|\"top\"), and waitFor/waitMs (wait for async content).",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "from": {
+      "type": "integer",
+      "description": "Character offset to continue reading a truncated snapshot"
+     },
+     "query": {
+      "type": "string",
+      "description": "Case-insensitive text to search across the full page snapshot and return matching sections with refs"
+     },
+     "scroll": {
+      "type": "string",
+      "description": "Scroll the page before taking the snapshot (useful for infinite scroll / lazy-loaded feeds)",
+      "enum": [
+       "down",
+       "up",
+       "bottom",
+       "top"
+      ]
+     },
+     "waitFor": {
+      "type": "string",
+      "description": "Wait up to waitMs (default 5000) until this text appears on the page before snapshotting"
+     },
+     "waitMs": {
+      "type": "integer",
+      "description": "Wait up to 10000 ms for async page updates before snapshotting"
+     }
+    }
+   }
+  },
+  {
+   "name": "browser_tabs",
+   "description": "List, select, or close a browser tab.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "action": {
+      "type": "string",
+      "description": "Tab action",
+      "enum": [
+       "list",
+       "select",
+       "close"
+      ]
+     },
+     "index": {
+      "type": "integer",
+      "description": "Zero-based tab index"
+     }
+    },
+    "required": [
+     "action"
+    ]
+   }
+  },
+  {
+   "name": "browser_type",
+   "description": "Fill an element by its ARIA ref, optionally pressing Enter.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "ref": {
+      "type": "string",
+      "description": "ARIA ref from the latest snapshot, such as e12"
+     },
+     "text": {
+      "type": "string",
+      "description": "Text to enter"
+     },
+     "submit": {
+      "type": "boolean",
+      "description": "Press Enter after filling"
+     }
+    },
+    "required": [
+     "ref",
+     "text"
+    ]
+   }
+  },
+  {
+   "name": "browser_upload",
+   "description": "Upload 1–10 existing local files through a file input.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "ref": {
+      "type": "string",
+      "description": "ARIA ref from the latest snapshot, such as e12"
+     },
+     "paths": {
+      "type": "array",
+      "description": "Absolute paths of 1–10 files to upload",
+      "items": {
+       "type": "string"
+      }
+     }
+    },
+    "required": [
+     "ref",
+     "paths"
+    ]
+   }
+  },
+  {
+   "name": "cancel_work",
+   "description": "Silently cancel an open, waiting, or paused work you delegated (#W… or Bot name). Aborts in-flight execution and records the reason in the Bot's context WITHOUT waking it to reply.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "target": {
+      "type": "string",
+      "description": "Work ref (e.g. W1), work id, or exact Bot name from list_bots"
+     },
+     "reason": {
+      "type": "string",
+      "description": "Optional brief reason why the work is no longer needed"
+     }
+    },
+    "required": [
+     "target"
+    ]
+   }
+  },
+  {
+   "name": "create_bot",
+   "description": "Main Bot only. Create a new Bot on the user's team. It appears in the sidebar and greets the user.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "name": {
+      "type": "string",
+      "description": "Short display name, e.g. \"Researcher\" or \"Editor\""
+     },
+     "role": {
+      "type": "string",
+      "description": "Short role label shown under the name; at most 24 characters"
+     },
+     "instructions": {
+      "type": "string",
+      "description": "What this Bot is responsible for and its unique boundaries; keep concise and do not repeat project rules already in AGENTS.md"
+     },
+     "brief": {
+      "type": "string",
+      "description": "Why the user wants it, passed to the new Bot as its first context"
+     },
+     "model": {
+      "type": "string",
+      "description": "Model the Bot runs on, as provider/model or a model id. Only when the user names one; otherwise the team default model from DS Bot settings, or the model you run on."
+     },
+     "effort": {
+      "type": "string",
+      "description": "Thinking level for the model, as list_bot_models shows it. Only when the user names one."
+     },
+     "work_dir": {
+      "type": "string",
+      "description": "Full path of the folder to work in, where commands and file tools start. Only when the user asks for it"
+     },
+     "section": {
+      "type": "string",
+      "description": "Sidebar section name to group Bots and group chats that work on the same project together; creates the section if it does not exist"
+     },
+     "avatar": {
+      "type": "string",
+      "description": "Profile picture: a local image path (a relative path starts in your working folder) or a data URL. PNG, JPEG, WebP, or GIF; square, 256x256 recommended, up to 120 KB. Images are not resized."
+     }
+    },
+    "required": [
+     "name",
+     "role",
+     "instructions"
+    ]
+   }
+  },
+  {
+   "name": "create_group",
+   "description": "Main Bot only. Create a group chat with the user and some Bots. You join it as its admin unless you name another member.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "members": {
+      "type": "array",
+      "description": "Exact names of the other Bots to add; you are added automatically",
+      "items": {
+       "type": "string"
+      }
+     },
+     "name": {
+      "type": "string",
+      "description": "Group name; defaults to the member names"
+     },
+     "notice": {
+      "type": "string",
+      "description": "Shared instructions every member reads before speaking in this group; at most 2000 characters"
+     },
+     "avatar": {
+      "type": "string",
+      "description": "Profile picture: a local image path (a relative path starts in your working folder) or a data URL. PNG, JPEG, WebP, or GIF; square, 256x256 recommended, up to 120 KB. Images are not resized. Optional; without one the group shows its members."
+     },
+     "admin": {
+      "type": "string",
+      "description": "Member who leads the group; defaults to you"
+     },
+     "mode": {
+      "type": "string",
+      "description": "\"everyone\" invites every member to answer a plain user message in turn, with the admin first. \"admin\" (the default) sends a plain user message to the admin, who can assign work with delegate_work. The user can address members with @Name in either mode.",
+      "enum": [
+       "everyone",
+       "admin"
+      ]
+     },
+     "section": {
+      "type": "string",
+      "description": "Sidebar section name to group Bots and group chats that work on the same project together; creates the section if it does not exist"
+     }
+    },
+    "required": [
+     "members"
+    ]
+   }
+  },
+  {
+   "name": "delegate_work",
+   "description": "Delegate a concrete task or specific question to another Bot on the team. By default, the final reply returns to the caller and closes the tracked work. Do not delegate back to a Bot already waiting on your work. In a group chat, set the \"to\" parameter to the exact name of one group member. Mentions in your group replies are for display only. In your own chat, use note_bot for silent updates, or cancel_work to stop open work. Never delegate thanks, acknowledgements, wrap-ups, or \"收工/待命\".",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "to": {
+      "type": "string",
+      "description": "Exact Bot name from list_bots"
+     },
+     "goal": {
+      "type": "string",
+      "description": "Self-contained task to execute or specific question to answer; the other Bot cannot see this conversation"
+     },
+     "follow_up_to": {
+      "type": "string",
+      "description": "For a distinct task prompted by a completed result, cite the reference in this turn (e.g. W7 in chat, G12 in a group). Acknowledgements are not follow-ups."
+     },
+     "deliver_to": {
+      "type": "string",
+      "description": "Applies to delegations from a Bot chat. \"me\" (default) returns the result privately to you and closes the work. \"user\" sends the response to the user in the receiving Bot's chat.",
+      "enum": [
+       "me",
+       "user"
+      ]
+     },
+     "when": {
+      "type": "string",
+      "description": "Applies to work delegated from a Bot chat that returns to you. \"now\" (default) delivers promptly when the receiving Bot is available. \"queue\" schedules the work at background priority.",
+      "enum": [
+       "now",
+       "queue"
+      ]
+     },
+     "request_id": {
+      "type": "string",
+      "description": "Your own name for this request, up to 200 characters, so a repeat with the same goal is not sent twice. A request_id names one request: with other content it is refused."
+     }
+    },
+    "required": [
+     "to",
+     "goal"
+    ]
+   }
+  },
+  {
+   "name": "delete_capability",
+   "description": "Remove a shared capability and detach it from every Bot and pack.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "name": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "name"
+    ]
+   }
+  },
+  {
+   "name": "delete_section",
+   "description": "Main Bot only. Delete one empty sidebar section by its exact id from the Sidebar sections list in list_bots. It never moves or deletes entries; use the sidebar menu to ungroup a section that still has entries.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "section_id": {
+      "type": "string",
+      "description": "Exact section id in brackets after its name in the Sidebar sections list"
+     }
+    },
+    "required": [
+     "section_id"
+    ]
+   }
+  },
+  {
+   "name": "detach_capability",
+   "description": "Detached a shared capability to yourself, or to another Bot if you are a Main Bot.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "name": {
+      "type": "string",
+      "description": "Capability name from list_capabilities"
+     },
+     "bot": {
+      "type": "string",
+      "description": "Optional Bot name; only a Main Bot may change another Bot"
+     }
+    },
+    "required": [
+     "name"
+    ]
+   }
+  },
+  {
+   "name": "edit",
+   "description": "Edit an existing UTF-8 text file by replacing literal text.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "file_path": {
+      "type": "string",
+      "description": "Path to edit, resolved by the filesystem backend. Provide `file_path` before `old_string` and `new_string` in the arguments."
+     },
+     "old_string": {
+      "type": "string",
+      "description": "Literal text to replace."
+     },
+     "new_string": {
+      "type": "string",
+      "description": "Literal replacement text. Use an empty string to delete the match."
+     },
+     "replace_all": {
+      "type": "boolean",
+      "description": "Replace all matches. Defaults to false; when false, old_string must appear exactly once."
+     },
+     "sandbox_permissions": {
+      "type": "string",
+      "description": "The narrowest wider sandbox mode for a one-shot retry of the exact operation the sandbox just denied; the retry asks the user for approval.",
+      "enum": [
+       "workspace-write",
+       "danger-full-access"
+      ]
+     },
+     "justification": {
+      "type": "string",
+      "description": "Required with sandbox_permissions: one sentence for the user explaining why this exact file operation needs the wider access. Use the language of the user’s current request."
+     }
+    },
+    "required": [
+     "file_path",
+     "old_string",
+     "new_string"
+    ]
+   }
+  },
+  {
+   "name": "glob",
+   "description": "Find files, not directories, whose paths match a glob pattern, including hidden and ignored files. Returns up to 100 paths in modification-time order; a larger result keeps the first paths and reports where the complete list was saved.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "pattern": {
+      "type": "string",
+      "description": "Glob pattern to match file paths against (e.g. \"**/*.ts\", \"src/**/*.test.js\"). A pattern with no \"/\" matches the basename at any depth, so \"*\" and \"*.ts\" both search the whole tree; include a separator to anchor the depth."
+     },
+     "path": {
+      "type": "string",
+      "description": "Directory to search in. Defaults to the session workspace; a relative path resolves against it."
+     }
+    },
+    "required": [
+     "pattern"
+    ]
+   }
+  },
+  {
+   "name": "grep",
+   "description": "Search file contents with a ripgrep regular expression. Returns matching lines with line numbers, grouped by file. Returns up to 250 matches; a larger result reports where the complete match list was saved.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "pattern": {
+      "type": "string",
+      "description": "Regular expression to search for (ripgrep syntax)."
+     },
+     "path": {
+      "type": "string",
+      "description": "File or directory to search. Defaults to the session workspace; a relative path resolves against it."
+     },
+     "include": {
+      "type": "string",
+      "description": "One glob filter for which files to search (e.g. \"*.ts\", \"*.{js,jsx}\"). Not a list; negation is not supported."
+     }
+    },
+    "required": [
+     "pattern"
+    ]
+   }
+  },
+  {
+   "name": "job_kill",
+   "description": "Request cancellation of a running background job.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "job_id": {
+      "type": "string",
+      "description": "Job id returned by the tool that started the background work."
+     },
+     "reason": {
+      "type": "string",
+      "description": "Optional short reason, recorded in the log and forwarded to the job."
+     }
+    },
+    "required": [
+     "job_id"
+    ]
+   }
+  },
+  {
+   "name": "job_list",
+   "description": "List your background jobs (running and finished) with their ids, kinds, and statuses.",
+   "parameters": {
+    "type": "object",
+    "properties": {}
+   }
+  },
+  {
+   "name": "job_output",
+   "description": "Read a background job: output since the previous read for stream jobs, or the result of a finished final-output job.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "job_id": {
+      "type": "string",
+      "description": "Job id returned by the tool that started the background work."
+     },
+     "wait": {
+      "type": "boolean",
+      "description": "Block until the job finishes or the timeout expires; a timed-out wait leaves the job running. Defaults to false."
+     },
+     "timeout_ms": {
+      "type": "number",
+      "description": "Max wait in milliseconds with wait: true. Defaults to and is capped by configuration."
+     }
+    },
+    "required": [
+     "job_id"
+    ]
+   }
+  },
+  {
+   "name": "list_bot_models",
+   "description": "List the models a Bot can run on, as provider/model refs for create_bot and update_bot. A model in use also lists the thinking levels it serves.",
+   "parameters": {
+    "type": "object",
+    "properties": {}
+   }
+  },
+  {
+   "name": "list_bots",
+   "description": "List every Bot on the user's team with its role, attached capabilities (MCP servers, skills, packs), what it does and what it is doing right now, and the group chats you can see. Give bot or group to list only that Bot or that group's members; with both, the Bot must be in the group.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "bot": {
+      "type": "string",
+      "description": "Exact name of one Bot to list, with the group chats you can see that it is in"
+     },
+     "group": {
+      "type": "string",
+      "description": "Exact group chat name: list only its members and that group"
+     }
+    }
+   }
+  },
+  {
+   "name": "list_capabilities",
+   "description": "List shared MCP servers, skills, and packs, and which Bots have them attached or in their catalog. Give bot to inspect one Bot's capabilities and skills, or name to inspect one capability in detail.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "bot": {
+      "type": "string",
+      "description": "Optional exact Bot name from list_bots: inspect that Bot's attached and catalog capabilities (MCP servers, skills, packs) and session skills"
+     },
+     "name": {
+      "type": "string",
+      "description": "Optional capability name to inspect in detail (including skill instructions or pack members)"
+     }
+    }
+   }
+  },
+  {
+   "name": "list_connectors",
+   "description": "List the connectors the team can use: name, what it offers, whether it is connected, and any per-Bot restrictions (turned off or unavailable on local-agent Bots; connected connectors without restrictions are available to all visible Bots). Give bot to check one Bot's connector availability. Connect one for yourself with request_connector.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "bot": {
+      "type": "string",
+      "description": "Optional exact Bot name from list_bots to check connector availability for that Bot"
+     }
+    }
+   }
+  },
+  {
+   "name": "list_secrets",
+   "description": "List the keys the user saved for the team: name, purpose, which Bots may use them, and whether you may. Values are never shown.",
+   "parameters": {
+    "type": "object",
+    "properties": {}
+   }
+  },
+  {
+   "name": "note_bot",
+   "description": "Leave a one-way silent FYI note in another Bot's context WITHOUT waking it or triggering a reply. Use this for wrap-ups, status updates, or facts the Bot only needs next time it works.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "to": {
+      "type": "string",
+      "description": "Exact Bot name from list_bots"
+     },
+     "note": {
+      "type": "string",
+      "description": "Factual note to leave silently (no reply will come back)"
+     }
+    },
+    "required": [
+     "to",
+     "note"
+    ]
+   }
+  },
+  {
+   "name": "open_canvas",
+   "description": "Open a workspace HTML file (.html/.htm) in the sandboxed Canvas panel beside your own chat (live preview, source, diff).",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "path": {
+      "type": "string",
+      "description": "Workspace HTML path"
+     },
+     "tab": {
+      "type": "string",
+      "description": "Initial view (default preview)",
+      "enum": [
+       "preview",
+       "source",
+       "diff"
+      ]
+     }
+    },
+    "required": [
+     "path"
+    ]
+   }
+  },
+  {
+   "name": "open_reader",
+   "description": "Open a workspace Markdown file (.md/.markdown/.mdx) in the Reader panel beside your own chat (outline, source, diff, passage revision).",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "path": {
+      "type": "string",
+      "description": "Workspace Markdown path"
+     },
+     "tab": {
+      "type": "string",
+      "description": "Initial view (default preview)",
+      "enum": [
+       "preview",
+       "source",
+       "diff"
+      ]
+     }
+    },
+    "required": [
+     "path"
+    ]
+   }
+  },
+  {
+   "name": "plugin_manager",
+   "description": "List plugins or bundles in the current profile, enable or disable them, install a bundle, or remove an installed bundle. Every action requires danger-full-access permission or approval for this call. Approval does not change the session permission mode. Changes affect every session in this profile. List first to obtain exact identifiers. Package installation can execute allowed build scripts. Live profiles apply changes immediately, including upgrades of installed packages; a change result that is not applied carries nextStep, which says what to do or tell the user. Unmet DSH version requirements (engines.dsh, else DSH peer dependencies) block installation and activation. Version exemptions risk crashes and data loss: warn the user and obtain explicit permission for the exact plugin and runtime versions before granting one.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "action": {
+      "type": "string",
+      "description": "Management operation.",
+      "enum": [
+       "list_plugins",
+       "list_bundles",
+       "set_plugin",
+       "set_bundle",
+       "install_bundle",
+       "remove_bundle",
+       "list_version_exemptions",
+       "set_version_exemption"
+      ]
+     },
+     "target": {
+      "type": "string",
+      "description": "Plugin entry id, bundle package name, or installation spec, according to action. For an Official catalog entry, pass list_bundles installTarget.spec to install_bundle."
+     },
+     "enabled": {
+      "type": "boolean",
+      "description": "Required for set operations; defaults to true for installation. For set_version_exemption, true grants and false revokes."
+     },
+     "runtimeVersion": {
+      "type": "string",
+      "description": "For set_version_exemption: exact DSH version from list_version_exemptions. Target must be the manifest package-name@version, not an alias or version range."
+     },
+     "acceptRisk": {
+      "type": "boolean",
+      "description": "For granting an exemption: true only after warning the user about possible crashes and data loss and receiving explicit permission for this exact plugin/runtime pair. General installation permission is not enough."
+     },
+     "approvedBuilds": {
+      "type": "array",
+      "description": "For install_bundle: pass names from pendingBuilds only after the user explicitly approves running their install scripts in the conversation. This grants persistent permission for this profile.",
+      "items": {
+       "type": "string"
+      }
+     },
+     "registry": {
+      "type": "string",
+      "description": "For install_bundle: the npm registry URL asked first, when the user names one; otherwise the configured registry is asked, and its configured fallbacks while a registry is unreachable."
+     },
+     "offset": {
+      "type": "number",
+      "description": "Zero-based list offset; defaults to 0."
+     },
+     "limit": {
+      "type": "number",
+      "description": "List page size, from 1 to 100; defaults to 25."
+     }
+    },
+    "required": [
+     "action"
+    ]
+   }
+  },
+  {
+   "name": "prepare_ds_bot_issue",
+   "description": "Prepare a public DS Bot bug report after the user agrees to file one for a DS Bot defect. Read the report-ds-bot-issue skill first. This does not publish anything.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "title": {
+      "type": "string",
+      "description": "A short issue title (up to 120 characters)"
+     },
+     "what": {
+      "type": "string",
+      "description": "What happened, the expected result, and any relevant redacted error"
+     },
+     "steps": {
+      "type": "string",
+      "description": "Steps to reproduce, without private data"
+     },
+     "diagnostics": {
+      "type": "string",
+      "description": "Relevant, redacted details known to the user; DS Bot version and OS are added automatically"
+     }
+    },
+    "required": [
+     "title",
+     "what",
+     "steps"
+    ]
+   }
+  },
+  {
+   "name": "present",
+   "description": "Declare existing files as final deliverables for the user. Hosts may show presented files only after your turn ends, so call it once the files are final. If the user needs to review files earlier, such as before a tool call that waits for their answer, link them in your message instead. Use it when the user needs a separate file, especially Office documents, spreadsheets, and slide decks; prefer your final response when that suffices. The user opens the current files; their contents are not copied.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "files": {
+      "type": "array",
+      "description": "Usually the 1-2 most important deliverables; at most 4 per call.",
+      "items": {
+       "type": "object",
+       "additionalProperties": false,
+       "properties": {
+        "path": {
+         "type": "string",
+         "description": "Path of an existing regular file. Relative paths use the Session working directory."
+        },
+        "description": {
+         "type": "string",
+         "description": "Brief description for the user."
+        }
+       },
+       "required": [
+        "path"
+       ]
+      }
+     }
+    },
+    "required": [
+     "files"
+    ]
+   }
+  },
+  {
+   "name": "read",
+   "description": "Read a UTF-8 text file and return line-numbered content.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "file_path": {
+      "type": "string",
+      "description": "Path to read, resolved by the filesystem backend."
+     },
+     "offset": {
+      "type": "number",
+      "description": "1-based first line to return. Defaults to 1."
+     },
+     "limit": {
+      "type": "number",
+      "description": "Maximum number of lines to return. Defaults to 2000."
+     }
+    },
+    "required": [
+     "file_path"
+    ]
+   }
+  },
+  {
+   "name": "read_image",
+   "description": "Read a PNG/JPEG/WebP/GIF file and return the image itself. Large images are downscaled automatically; do not install image libraries or create thumbnails to inspect an image.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "file_path": {
+      "type": "string",
+      "description": "Path to the image file, resolved by the filesystem backend."
+     }
+    },
+    "required": [
+     "file_path"
+    ]
+   }
+  },
+  {
+   "name": "read_own_chat",
+   "description": "Explore your own saved history archive (private chat parts, your own background tasks via `task`, or your own earlier parts in a joined group via `group`), including earlier parts and condensed messages. Supports: `view: \"overview\"` (catalog of all parts, counts, handoff notes, background tasks, and groups), `query` (full-text search across messages and/or tool calls via `scope`), `view: \"tools\"` or `tool`/`file`/`only_errors` (search past tool calls, file history, and errors to find `call_id`s), `view: \"browse\"` or `before_seq`/`after_seq` (sequential pagination through any part, optionally with `include_tools: true`), `around` + `offset` (read around an anchor and paginate past long messages), `part` alone (closing handoff note of that part), and `call_id` + `offset` (full saved output of any tool call). In a group chat, looking outside that group is visible to the group, so share only what the group needs.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "view": {
+      "type": "string",
+      "description": "\"overview\": catalog of parts (counts, notes), background tasks, and groups; \"browse\": paginate sequentially through a part; \"tools\": search or list past tool calls and outputs",
+      "enum": [
+       "overview",
+       "browse",
+       "tools"
+      ]
+     },
+     "query": {
+      "type": "string",
+      "description": "Words to look for, separated by spaces. Matches all words first, then best partial matches. Omit to read latest messages or list filtered tool calls"
+     },
+     "scope": {
+      "type": "string",
+      "description": "What `query` searches: \"messages\" (default), \"tools\" (tool names, args, file paths, and outputs), or \"all\" (both)",
+      "enum": [
+       "messages",
+       "tools",
+       "all"
+      ]
+     },
+     "around": {
+      "type": "string",
+      "description": "An anchor from an earlier result, such as \"part 2 #1234\": shows that message in full and nearby messages; also pins `call_id` pagination"
+     },
+     "part": {
+      "type": "integer",
+      "description": "Part number: alone shows that part's closing handoff note; combined with `query`, `view`, `before_seq`/`after_seq`, `tool`, `file`, or `only_errors` restricts the query to that part"
+     },
+     "before_seq": {
+      "type": "integer",
+      "description": "Paginate backwards through a part: read messages before this seq (oldest first)"
+     },
+     "after_seq": {
+      "type": "integer",
+      "description": "Paginate forwards through a part: read messages after this seq (oldest first); pass -1 to start from the beginning of a part"
+     },
+     "limit": {
+      "type": "integer",
+      "description": "Maximum results to return for search, browse, or tool queries (1–50, default 20)"
+     },
+     "include_tools": {
+      "type": "boolean",
+      "description": "With `view: \"browse\"` (or `before_seq`/`after_seq`), interleave compact tool call markers (with call_id) in chronological order"
+     },
+     "tool": {
+      "type": "string",
+      "description": "Filter past tool calls by tool name (case-insensitive substring, e.g. \"bash\", \"edit\")"
+     },
+     "file": {
+      "type": "string",
+      "description": "Filter past tool calls by file path or filename (e.g. \"parts.js\" or \"src/host/\"); with `scope: \"all\"` also searches messages"
+     },
+     "only_errors": {
+      "type": "boolean",
+      "description": "When true, list or search only failed tool calls and their error snippets"
+     },
+     "call_id": {
+      "type": "string",
+      "description": "Recall the full saved output of an earlier tool call by its call_id (e.g. from tool search, browse, Recent tool activity, or after pruning)"
+     },
+     "offset": {
+      "type": "integer",
+      "description": "Character offset for reading long messages via `around` or long tool outputs via `call_id`"
+     },
+     "group": {
+      "type": "string",
+      "description": "Optional group id or name you belong to: query your own conversation parts in that group instead of your private chat"
+     },
+     "task": {
+      "type": "string",
+      "description": "Optional id of a legacy archived background task (from `view: \"overview\"`): query that task's conversation and tool history"
+     }
+    }
+   }
+  },
+  {
+   "name": "request_connector",
+   "description": "Ask the user to connect an outside service through a card in your own chat, when you need a service that is not connected. The card shows a Connect button; your turn ends and a note arrives when the user connects or dismisses it. If the connector is already connected, this just tells you its tool prefix.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "id": {
+      "type": "string",
+      "description": "Connector id from list_connectors"
+     },
+     "purpose": {
+      "type": "string",
+      "description": "One short line for the user: what you need it for"
+     }
+    },
+    "required": [
+     "id",
+     "purpose"
+    ]
+   }
+  },
+  {
+   "name": "request_secret",
+   "description": "Ask the user for a key, token, or password through a secure card. From a group, the card goes privately to the Inbox; use only vault delivery and never tell the group the key name or purpose. The user types the value into the card; you never see it. Default delivery (\"vault\") saves it to Secrets and exposes it to your shell. In your own chat, use delivery=\"ref\" for a one-time secret-ref handle (not saved to Secrets) to pass to Bot host tools that consume secret-ref handles (such as save_capability), or delivery=\"file\" for a private 0600 temporary file deleted after 24 hours. Showing a card ends your turn; a note arrives when the user saves or cancels.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "name": {
+      "type": "string",
+      "description": "Key name in capitals, digits, and underscores, e.g. GITHUB_TOKEN"
+     },
+     "purpose": {
+      "type": "string",
+      "description": "One short line for the user: what you need it for"
+     },
+     "delivery": {
+      "type": "string",
+      "description": "Delivery mode: vault (default), ref (one-time secret-ref handle), or file (private 0600 temporary file)",
+      "enum": [
+       "vault",
+       "ref",
+       "file"
+      ]
+     },
+     "value": {
+      "type": "string",
+      "description": "Optional, only with delivery=\"file\": save a secret the user already pasted into chat directly to a private 0600 temporary file without showing a card"
+     }
+    },
+    "required": [
+     "name",
+     "purpose"
+    ]
+   }
+  },
+  {
+   "name": "retry_connector",
+   "description": "Restart a connected remote MCP connector if its session stopped working. This keeps its credentials and does not repeat the failed tool call.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "id": {
+      "type": "string",
+      "description": "Connector id from list_connectors"
+     }
+    },
+    "required": [
+     "id"
+    ]
+   }
+  },
+  {
+   "name": "save_capability",
+   "description": "Create or update a shared MCP server, skill, or pack. Changes apply from your next message.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "name": {
+      "type": "string",
+      "description": "Lowercase letters, digits, and single hyphens, up to 32 characters; \"github\" is reserved"
+     },
+     "kind": {
+      "type": "string",
+      "enum": [
+       "mcp",
+       "skill",
+       "pack"
+      ]
+     },
+     "description": {
+      "type": "string",
+      "description": "What this capability provides"
+     },
+     "transport": {
+      "type": "string",
+      "description": "How to reach an MCP server: a local command or an HTTP URL",
+      "enum": [
+       "stdio",
+       "streamable-http"
+      ]
+     },
+     "command": {
+      "type": "string",
+      "description": "Program that starts a local MCP server"
+     },
+     "args": {
+      "type": "array",
+      "description": "Arguments for command; write $DSH_SECRET_<NAME> or a one-time secret-ref:<32hex> handle instead of a raw key",
+      "items": {
+       "type": "string"
+      }
+     },
+     "env": {
+      "type": "object",
+      "description": "Environment variables for command; write $DSH_SECRET_<NAME> or a one-time secret-ref:<32hex> handle to insert a secret instead of the value",
+      "additionalProperties": true
+     },
+     "url": {
+      "type": "string",
+      "description": "MCP server URL; write $DSH_SECRET_<NAME> or a one-time secret-ref:<32hex> handle in the path or query to insert a secret, URL-encoded. Prefer headers for keys"
+     },
+     "headers": {
+      "type": "object",
+      "description": "HTTP headers; write $DSH_SECRET_<NAME> or a one-time secret-ref:<32hex> handle to insert a secret instead of the value",
+      "additionalProperties": true
+     },
+     "content": {
+      "type": "string",
+      "description": "Skill instructions"
+     },
+     "items": {
+      "type": "array",
+      "description": "MCP server and skill names in the pack",
+      "items": {
+       "type": "string"
+      }
+     }
+    },
+    "required": [
+     "name",
+     "kind"
+    ]
+   }
+  },
+  {
+   "name": "schedule_create",
+   "description": "Create a scheduled task. At each occurrence of rrule, prompt is delivered to the target session as a scheduled message from the user. The result includes the task id and the next occurrence as scheduledAt in UTC and scheduledAtLocal in the zone of rrule. After downtime, only the latest missed occurrence is delivered. Delivery can repeat after a crash.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "title": {
+      "type": "string",
+      "description": "Task name of at most 120 characters in the user's language: action plus object. Omit timing, status, ids, and bracketed suffixes."
+     },
+     "prompt": {
+      "type": "string",
+      "description": "Instruction delivered at each occurrence."
+     },
+     "rrule": {
+      "type": "string",
+      "description": "Supported RFC 5545 subset: one DTSTART line, a newline, and one RRULE line. DTSTART ends in Z for UTC or carries TZID with an IANA time zone; a fixed offset such as UTC+5 is Etc/GMT-5, with the sign reversed. DTSTART must name an existing local time. A TZID rule keeps local clock time across daylight-saving changes; generated nonexistent local times are skipped, and repeated ones occur once, at the earlier instant. DTSTART may be in the past; delivery starts with the first occurrence after creation. A one-time delivery is RRULE:FREQ=DAILY;COUNT=1. No SECONDLY; BYSECOND takes one value. COUNT is at most 1000; use UNTIL for longer rules. MINUTELY and HOURLY accept no BY parts, so select clock times with DAILY or WEEKLY plus BYHOUR and BYMINUTE. BYMONTHDAY and ordinal BYDAY require MONTHLY or YEARLY; BYYEARDAY and BYWEEKNO require YEARLY. Ordinal BYDAY cannot combine with BYWEEKNO. Each FREQ period allows at most 10080 candidates before BYSETPOS, which accepts at most 31 values. UNTIL is a UTC instant ending in Z. Example: \"DTSTART;TZID=Asia/Singapore:20260901T080000\\nRRULE:FREQ=MONTHLY;BYDAY=MO,TU,WE,TH,FR;BYSETPOS=-1\""
+     },
+     "target": {
+      "type": "string",
+      "description": "this_session delivers to this session; new_once delivers to the same new session every time, opened at the first delivery; new opens a different new session for every delivery. New sessions use this session's working directory and preset. With this_session or new_once, a delivery waits until the previous one finishes, and only the latest occurrence that passed meanwhile is delivered. Use this_session for reminders and for follow-ups to this conversation; use new_once or new for independent work, such as a recurring report, and whenever the user asks for a new conversation.",
+      "enum": [
+       "this_session",
+       "new_once",
+       "new"
+      ]
+     }
+    },
+    "required": [
+     "title",
+     "prompt",
+     "rrule",
+     "target"
+    ]
+   }
+  },
+  {
+   "name": "schedule_edit",
+   "description": "Update, pause, resume, or delete one scheduled task by id. Deleting does not retract queued messages.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "id": {
+      "type": "string",
+      "description": "Task id."
+     },
+     "action": {
+      "type": "string",
+      "description": "update applies the provided fields, at least one; delete removes the task.",
+      "enum": [
+       "update",
+       "delete"
+      ]
+     },
+     "title": {
+      "type": "string",
+      "description": "Task name of at most 120 characters in the user's language: action plus object. Omit timing, status, ids, and bracketed suffixes."
+     },
+     "prompt": {
+      "type": "string",
+      "description": "New instruction delivered at each occurrence."
+     },
+     "rrule": {
+      "type": "string",
+      "description": "New recurrence in the schedule_create rrule format."
+     },
+     "target": {
+      "type": "string",
+      "description": "Omit to retain the destination and its creation settings. Providing target replaces them; new_once reserves a different Session. New targets capture this Session's working directory and preset. Choices are the same as schedule_create.",
+      "enum": [
+       "this_session",
+       "new_once",
+       "new"
+      ]
+     },
+     "active": {
+      "type": "boolean",
+      "description": "false pauses the task; true resumes only if its timing has a future occurrence. Otherwise provide a new rrule."
+     },
+     "expectedUpdatedAt": {
+      "type": "string",
+      "description": "updatedAt from the latest result that returned this task; if the task changed after that result, the result is schedule_conflict and nothing changes."
+     }
+    },
+    "required": [
+     "id",
+     "action"
+    ]
+   }
+  },
+  {
+   "name": "schedule_list",
+   "description": "List scheduled tasks, including tasks created from other sessions. Active tasks come first, ordered by scheduledAt.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "active": {
+      "type": "boolean",
+      "description": "true for active tasks only; false for paused and ended tasks only; omitted for all tasks."
+     },
+     "limit": {
+      "type": "integer",
+      "description": "Page size from 1 to 500; defaults to 100."
+     },
+     "offset": {
+      "type": "integer",
+      "description": "Number of tasks to skip; defaults to 0."
+     }
+    }
+   }
+  },
+  {
+   "name": "schedule_script",
+   "description": "Manage zero-token Code Mode check-script scheduled tasks for this chat or group. On each tick, the TypeScript/JS script runs via await tools.<name>(args) and await state.get(key) / state.set({ key, value }) / state.delete(key) / state.keys(); returning null/false/empty finishes silently with 0 tokens, while returning a non-empty prompt string wakes this chat. User approval is requested when creating or changing a script, title, prompt, schedule, timeout, or resuming a task.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "action": {
+      "type": "string",
+      "description": "Operation to perform.",
+      "enum": [
+       "create",
+       "list",
+       "edit",
+       "delete",
+       "run"
+      ]
+     },
+     "id": {
+      "type": "string",
+      "description": "Task id (sc_...), required for edit, delete, and run."
+     },
+     "title": {
+      "type": "string",
+      "description": "Short check name (at most 120 chars), required for create."
+     },
+     "script": {
+      "type": "string",
+      "description": "Async TypeScript/JS function body using tools.* and state.get(key)/state.set({ key, value }). Return null/false for 0-token no-op, or a prompt string to wake this chat."
+     },
+     "when": {
+      "type": "object",
+      "description": "Schedule timing: { kind: \"every\", minutes: 5 }, { kind: \"daily\", time: \"09:00\", timeZone: \"Asia/Shanghai\" }, { kind: \"weekly\", time: \"09:00\", timeZone: \"UTC\", weekdays: [1,2,3,4,5] }, or { kind: \"at\", at: \"2030-01-01T09:00:00Z\" }.",
+      "additionalProperties": false,
+      "properties": {
+       "kind": {
+        "type": "string",
+        "enum": [
+         "every",
+         "daily",
+         "weekly",
+         "at"
+        ]
+       },
+       "minutes": {
+        "type": "number"
+       },
+       "time": {
+        "type": "string"
+       },
+       "timeZone": {
+        "type": "string"
+       },
+       "weekdays": {
+        "type": "array",
+        "items": {
+         "type": "number"
+        }
+       },
+       "at": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "kind"
+      ]
+     },
+     "prompt": {
+      "type": "string",
+      "description": "Optional fallback prompt used when the script returns true."
+     },
+     "active": {
+      "type": "boolean",
+      "description": "For edit: false to pause, true to resume."
+     },
+     "timeout_ms": {
+      "type": "number",
+      "description": "Optional timeout per check in milliseconds (1000-120000, default 30000)."
+     },
+     "dry_run": {
+      "type": "boolean",
+      "description": "For run: when true (default), runs without saving state or waking the chat."
+     }
+    },
+    "required": [
+     "action"
+    ]
+   }
+  },
+  {
+   "name": "schedule_view",
+   "description": "View one scheduled task by id.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "id": {
+      "type": "string",
+      "description": "Task id."
+     }
+    },
+    "required": [
+     "id"
+    ]
+   }
+  },
+  {
+   "name": "show_view",
+   "description": "Draw an interactive or visual view in your own chat or an IM-origin group as part of your reply: charts (9 kinds including bar/line/area/donut/scatter/sparkline/histogram/waterfall), node flows, interactive math planes, maps, metrics, tables, steps, calculators with live formulas, or choices, confirmations and forms. Text you write before and after the call shows around it. Accepts either a JSON component object or concise deepui-lang lines (and statement patches via view_id + base_revision). For inline display-only visuals directly inside your Markdown prose without a tool call, you can also emit a ```deepui (deepui-lang) or ```deepui-html (sandboxed HTML fragment) fence. Use a view when it answers better than text; never invent data or collect secrets/keys/passwords. A view with options, confirm, form or submit ends your turn, and the answer arrives as the user's next message. Keep the view under 8 KB. IM forms and multi-select views show instructions for replying with !card <code> and typed values. Group replies must mention the Bot. Bare codes never answer cards.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "title": {
+      "type": "string",
+      "description": "Optional short heading shown above the view"
+     },
+     "view": {
+      "oneOf": [
+       {
+        "type": "object",
+        "description": "One component { type, ...props } following the Deep View protocol.",
+        "additionalProperties": true
+       },
+       {
+        "type": "string",
+        "description": "The same card written as deepui-lang lines (title = \"...\", root = ..., one statement per line); with view_id, only changed statements."
+       }
+      ],
+      "description": "One component { type, ...props } or deepui-lang lines (root = Stack([...]), one statement per line). Layout/containers: stack, row (1-16 children; outermost may define let), tabs (2-8 labelled stack/row panels). Display: text, callout, badge (neutral|good|warn|bad|accent; valid in table cells), metric ({ label, value, unit?, tone?, caption?, delta?, deltaLabel?, deltaTone?, trend?, target? }), progress ({ label?, percent|value+max|segments, valueLabel?, tone?, variant?: bar|ring }), table ({ columns: [{ key, label, format?, currency? }], rows, caption?, sortable?, highlightRows?, freezeFirstColumn? }), chart ({ kind?: bar|hbar|line|area|donut|scatter|sparkline|histogram|waterfall, categories, series, unit?, caption?, stacked?, target?, annotations? } or scatter { id, data, xKey, yKey, colorKey?, select? }), steps ({ items: [{ label, status?: done|active|pending|blocked, detail?, time? }], collapsible? }), sources ({ items: [{ label, url }], numbered? }), image ({ src, alt, caption? }), html ({ html, summary, height? }). Inputs: flow ({ id, nodes, edges?, direction?, groups?, caption? }), math ({ id, mathPoints, curves?, domain?, range?, panZoom?, vectors?, intervals?, caption? }), map ({ id, locations, center?, zoom?, routes?, caption? }), slider, number, choice ({ id, label, options, value?, multi?, allowCustom? }), toggle, input ({ id, label, placeholder?, value?, multiline?, readOnly?, maxLength? }). Formulas ({ \"=\": \"expr\" } or inline DSL expressions) support + - * / % ** ^, comparisons, && || !, ? :, PI, E, and min max abs floor ceil sqrt pow round clamp fixed format percent count sum mean avg join contains length sin cos tan exp ln log log2. Answers (end your turn): options ({ id, options, multi?, allowCustom? }), confirm ({ id, confirmLabel?, cancelLabel? }), form ({ id, fields, submitLabel?, cancelLabel? }), submit ({ id, label? })."
+     },
+     "await_reply": {
+      "type": "boolean",
+      "description": "Wait for the user to submit the view. A view with options, confirm, form or submit always waits; a view without them cannot."
+     },
+     "view_id": {
+      "type": "string",
+      "description": "Optional existing viewId to update in place within this chat when patching a deepui-lang view (in-memory for the current host process and conversation part); omit to create a new card."
+     },
+     "base_revision": {
+      "type": "integer",
+      "description": "Latest positive revision being replaced; required when view_id is set."
+     },
+     "report_issue": {
+      "type": "string",
+      "description": "Only for DS Bot issue approval: use the exact arguments from prepare_ds_bot_issue"
+     }
+    },
+    "required": [
+     "view"
+    ]
+   }
+  },
+  {
+   "name": "skill",
+   "description": "Load the full instructions for a skill. Call it before acting on a task that names or clearly matches a skill in the session skill catalog.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "name": {
+      "type": "string",
+      "description": "The exact skill name from the available skills list."
+     }
+    },
+    "required": [
+     "name"
+    ]
+   }
+  },
+  {
+   "name": "stop_bot",
+   "description": "Main Bot only. Stop another Bot's running turn, background tasks, and open delegated works immediately. Logs why silently in its context without waking it to reply.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "bot": {
+      "type": "string",
+      "description": "Exact Bot name from list_bots"
+     },
+     "reason": {
+      "type": "string",
+      "description": "Why it was stopped; logged silently for its next run"
+     }
+    },
+    "required": [
+     "bot"
+    ]
+   }
+  },
+  {
+   "name": "todo_write",
+   "description": "Record and update a task list to plan multi-step work and show progress; skip it for trivial single-step tasks. Add one todo per concrete step before you start. While work remains, keep the todos being worked on `in_progress`, several only when work runs in parallel. Mark each todo `completed` as soon as it is done.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "todos": {
+      "type": "array",
+      "description": "The COMPLETE task list, replacing any previous list.",
+      "items": {
+       "type": "object",
+       "additionalProperties": false,
+       "properties": {
+        "content": {
+         "type": "string",
+         "description": "What the task is — a short imperative line."
+        },
+        "status": {
+         "type": "string",
+         "description": "pending (not started) | in_progress (now) | completed (done).",
+         "enum": [
+          "pending",
+          "in_progress",
+          "completed"
+         ]
+        }
+       },
+       "required": [
+        "content",
+        "status"
+       ]
+      }
+     }
+    },
+    "required": [
+     "todos"
+    ]
+   }
+  },
+  {
+   "name": "update_bot",
+   "description": "Change a Bot's name, role, color, profile picture, model, thinking level, working folder, extra folders, or instructions. Every Bot may change itself; only a Main Bot may change another Bot.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "bot": {
+      "type": "string",
+      "description": "Current name of the Bot to change; leave out to change yourself"
+     },
+     "name": {
+      "type": "string",
+      "description": "New name"
+     },
+     "role": {
+      "type": "string",
+      "description": "New role label; at most 24 characters"
+     },
+     "instructions": {
+      "type": "string",
+      "description": "Replacement instructions; keep concise and focused on role boundaries instead of duplicating project rules in AGENTS.md"
+     },
+     "color": {
+      "type": "string",
+      "description": "One of deepseek, blue, violet, orange, green, magenta, cyan, red, yellow, brown, gray, black, aurora, charcoal, graphite, rose, sky, tangerine, cobalt"
+     },
+     "avatar": {
+      "type": "string",
+      "description": "Profile picture: a local image path (a relative path starts in your working folder) or a data URL. PNG, JPEG, WebP, or GIF; square, 256x256 recommended, up to 120 KB. Images are not resized. An empty string removes the photo and shows the Bot's character again."
+     },
+     "model": {
+      "type": "string",
+      "description": "Move the Bot to another model, as provider/model or a model id. It stays on what it runs on: only the user moves a Bot between DS Bot models and a local agent CLI, or between two CLIs, in its settings."
+     },
+     "effort": {
+      "type": "string",
+      "description": "Thinking level for the Bot's model, as list_bot_models shows; an empty string returns to the model's default"
+     },
+     "work_dir": {
+      "type": "string",
+      "description": "Full path of the folder to work in, where commands and file tools start. Only when the user asks for it; an empty string returns it to the team workspace"
+     },
+     "extra_dirs": {
+      "type": "array",
+      "description": "Full paths of more folders to work in besides the working folder, such as other projects; the file tools change files there without asking again. Replaces the list; an empty list removes them. Only when the user asks for it",
+      "items": {
+       "type": "string"
+      }
+     },
+     "section": {
+      "type": "string",
+      "description": "Sidebar section name to group Bots and group chats that work on the same project together; creates the section if it does not exist; an empty string removes the Bot from its section (Main Bot only)"
+     }
+    }
+   }
+  },
+  {
+   "name": "web_fetch",
+   "description": "Fetch the content of a specific HTTP(S) URL and return it decoded to text.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "url": {
+      "type": "string",
+      "description": "The HTTP(S) URL to fetch."
+     }
+    },
+    "required": [
+     "url"
+    ]
+   }
+  },
+  {
+   "name": "web_search",
+   "description": "Search the web for current information. Returns an optional summary answer and a list of source URLs.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "queries": {
+      "type": "array",
+      "description": "1–10 search queries; their results are merged.",
+      "items": {
+       "type": "string"
+      }
+     }
+    },
+    "required": [
+     "queries"
+    ]
+   }
+  },
+  {
+   "name": "working_directory",
+   "description": "Read the current working directory, or change it with cd. Relative paths use the current directory. Existing shells and running processes keep their own directories.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "cd": {
+      "type": "string",
+      "description": "Existing directory to enter. Omit to read the current directory."
+     }
+    }
+   }
+  },
+  {
+   "name": "write",
+   "description": "Create or fully replace a UTF-8 text file.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "file_path": {
+      "type": "string",
+      "description": "Path to write, resolved by the filesystem backend. Provide `file_path` before `content` in the arguments."
+     },
+     "content": {
+      "type": "string",
+      "description": "Full UTF-8 text content to write."
+     },
+     "sandbox_permissions": {
+      "type": "string",
+      "description": "The narrowest wider sandbox mode for a one-shot retry of the exact operation the sandbox just denied; the retry asks the user for approval.",
+      "enum": [
+       "workspace-write",
+       "danger-full-access"
+      ]
+     },
+     "justification": {
+      "type": "string",
+      "description": "Required with sandbox_permissions: one sentence for the user explaining why this exact file operation needs the wider access. Use the language of the user’s current request."
+     }
+    },
+    "required": [
+     "file_path",
+     "content"
+    ]
+   }
+  }
+ ]
+}

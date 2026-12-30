@@ -2102,4 +2102,212 @@ describe('release-auto-fixes', () => {
       rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
     }
   })
+
+  it('processes reverts strictly after their targets inside a two-merge diamond topology despite skewed committer dates', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'dsb-auto-fixes-topo-'))
+    const gitEnv = {
+      ...process.env,
+      GIT_CONFIG_NOSYSTEM: '1',
+      GIT_CONFIG_GLOBAL: '/dev/null',
+      GIT_TERMINAL_PROMPT: '0',
+    }
+    const g = (args, envExtra = {}) => {
+      const r = spawnSync('git', ['-c', 'commit.gpgsign=false', ...args], {
+        cwd: dir,
+        encoding: 'utf8',
+        env: { ...gitEnv, ...envExtra },
+      })
+      assert.equal(r.status, 0, r.stderr)
+      return r.stdout.trim()
+    }
+    const at = (date) => ({ GIT_AUTHOR_DATE: date, GIT_COMMITTER_DATE: date })
+    try {
+      g(['init', '-b', 'main'])
+      g(['config', 'user.email', 'test@example.com'])
+      g(['config', 'user.name', 'Test User'])
+      writeFileSync(join(dir, 'file.txt'), 'base\n')
+      g(['add', '.'])
+      g(['commit', '-m', 'base'], at('2024-12-31T00:00:00'))
+      g(['update-ref', 'refs/remotes/origin/main', g(['rev-parse', 'HEAD'])])
+
+      // Feature branch: fix commit T (very old date) plus follow-up work.
+      g(['checkout', '-b', 'feature'])
+      writeFileSync(join(dir, 'fix.txt'), 'fix\n')
+      g(['add', '.'])
+      g(['commit', '-m', 'fix: crash (Fixes #210)'], at('2025-01-01T00:00:00'))
+      const fixSha = g(['rev-parse', 'HEAD'])
+      writeFileSync(join(dir, 'f2.txt'), 'f2\n')
+      g(['add', '.'])
+      g(['commit', '-m', 'f2'], at('2025-01-02T00:00:00'))
+
+      // Mainline merges the feature branch, then reverts T with a heavily skewed (ancient)
+      // committer date. With default date ordering the revert can surface BEFORE its target
+      // when the target re-enters the priority queue through a second merge path, which would
+      // treat T as an external revert and leak Fixes #210. --topo-order must prevent that.
+      g(['checkout', 'main'])
+      writeFileSync(join(dir, 'u1.txt'), 'u1\n')
+      g(['add', '.'])
+      g(['commit', '-m', 'u1'], at('2025-01-03T00:00:00'))
+      g(['merge', '--no-edit', 'feature', '-m', 'm1'], at('2025-01-04T00:00:00'))
+      g(['revert', '--no-edit', fixSha], at('2020-01-01T00:00:00'))
+
+      // Second merge path so T is reachable both through and around the revert.
+      g(['checkout', 'feature'])
+      writeFileSync(join(dir, 'f3.txt'), 'f3\n')
+      g(['add', '.'])
+      g(['commit', '-m', 'f3'], at('2025-01-05T00:00:00'))
+      g(['checkout', 'main'])
+      g(['merge', '--no-edit', 'feature', '-m', 'm2'], at('2025-01-06T00:00:00'))
+      g(['update-ref', 'refs/remotes/origin/dev', g(['rev-parse', 'HEAD'])])
+
+      const range = analyzeGitReleaseRange({
+        baseRef: 'origin/main',
+        headRef: 'origin/dev',
+        repo: 'acme/rev',
+        cwd: dir,
+      })
+      assert.ok(
+        range.revertedShas.has(fixSha.toLowerCase()),
+        'reverted target commit must be recorded in revertedShas despite skewed committer dates',
+      )
+
+      const res = await collectClosingIssuesForRelease({
+        baseRef: 'origin/main',
+        headRef: 'origin/dev',
+        repo: 'acme/rev',
+        token: '',
+        cwd: dir,
+        range,
+      })
+      assert.deepEqual(
+        res.issues,
+        [],
+        'skewed-date revert inside a merge topology must still exclude the reverted fix',
+      )
+    } finally {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
+    }
+  })
+
+  it('honors author-written Fixes in revert bodies while stripping quoted, edited, inner-quoted, Reapply, and blockquoted Fixes in commit ranges', async () => {
+    const { dir, git } = makeTempGitRepo()
+    try {
+      // 1. Revert body with author-written Fixes #244 strips auto-quoted Fixes #201.
+      writeFileSync(join(dir, 'file.txt'), 'fix-201\n')
+      git(['add', '.'])
+      git(['commit', '-m', 'fix: issue 201 (Fixes #201)'])
+      const fix201Sha = git(['rev-parse', 'HEAD'])
+      writeFileSync(join(dir, 'file.txt'), 'base\n')
+      git(['add', '.'])
+      git([
+        'commit',
+        '-m', 'Revert "fix: issue 201 (Fixes #201)"',
+        '-m', `This reverts commit ${fix201Sha}.`,
+        '-m', 'Rolling back a bad interaction with the parser.\n\nFixes #244',
+      ])
+
+      // 2. Plain revert without author-written Fixes adds nothing.
+      writeFileSync(join(dir, 'other.txt'), 'x\n')
+      git(['add', '.'])
+      git(['commit', '-m', 'chore: unrelated change (Resolves #245)'])
+      const otherSha = git(['rev-parse', 'HEAD'])
+      writeFileSync(join(dir, 'other.txt'), '')
+      git(['add', '.'])
+      git(['commit', '-m', 'Revert "chore: unrelated change (Resolves #245)"', '-m', `This reverts commit ${otherSha}.`])
+
+      // 3. Squash revert PR, merge-commit revert PR, external Reapply, and bulleted revert summary never leak quoted Fixes.
+      writeFileSync(join(dir, 'sq.txt'), 'a\n')
+      git(['add', '.'])
+      git(['commit', '-m', 'fix: squash target (Fixes #246) (#500)'])
+      const sqSha = git(['rev-parse', 'HEAD'])
+      writeFileSync(join(dir, 'sq.txt'), '')
+      git(['add', '.'])
+      git(['commit', '-m', 'Revert "fix: squash target (Fixes #246) (#500)" (#501)', '-m', `This reverts commit ${sqSha}.`])
+      writeFileSync(join(dir, 'mg.txt'), 'b\n')
+      git(['add', '.'])
+      git(['commit', '-m', 'Merge pull request #502 from acme/revert-247', '-m', 'Revert "fix: merge target (Fixes #247)"'])
+      writeFileSync(join(dir, 'reapply.txt'), 'c\n')
+      git(['add', '.'])
+      git(['commit', '-m', 'Reapply "fix: shipped earlier (Fixes #248)"', '-m', 'This reverts commit deadbeef1234.'])
+      writeFileSync(join(dir, 'bullet.txt'), 'd\n')
+      git(['add', '.'])
+      git(['commit', '-m', 'chore: rollback multi-commit revert (#503)', '-m', '* Revert "fix: bullet target (Fixes #249)"\n- fix lint'])
+
+      // 4. Edited revert subject with trailing explanation + separate author-written Fixes #202 in body.
+      writeFileSync(join(dir, 'edited.txt'), 'fix-200\n')
+      git(['add', '.'])
+      git(['commit', '-m', 'fix: parser crash (Fixes #200)'])
+      const fix200Sha = git(['rev-parse', 'HEAD'])
+      writeFileSync(join(dir, 'edited.txt'), '')
+      git(['add', '.'])
+      git([
+        'commit',
+        '-m', 'Revert "fix: parser crash (Fixes #200)" due to a regression',
+        '-m', `This reverts commit ${fix200Sha}.\n\nFixes #202`,
+      ])
+
+      // 5. Inner-quoted revert subjects, Markdown blockquotes, and adversarial unknown-SHA reverts fail closed.
+      writeFileSync(join(dir, 'inner.txt'), 'fix-203\n')
+      git(['add', '.'])
+      git(['commit', '-m', 'fix: handle "Ready" label (Fixes #203)'])
+      const fix203Sha = git(['rev-parse', 'HEAD'])
+      writeFileSync(join(dir, 'inner.txt'), '')
+      git(['add', '.'])
+      git([
+        'commit',
+        '-m', 'Revert "fix: handle "Ready" label (Fixes #203)" due to "flaky" CI (Fixes #204)',
+        '-m', `This reverts commit ${fix203Sha}.\n\n> Original PR:\n> Fixes #203\n> Revert "fix: handle "Ready" label (Fixes #203)"`,
+      ])
+      writeFileSync(join(dir, 'ext.txt'), 'ext\n')
+      git(['add', '.'])
+      git([
+        'commit',
+        '-m', 'Revert "fix: external "Beta" flag (Fixes #205)" (#999)',
+        '-m', 'This reverts commit deadbeef1234567890deadbeef1234567890dead.',
+      ])
+      writeFileSync(join(dir, 'quote-sep.txt'), 'quote-sep\n')
+      git(['add', '.'])
+      git([
+        'commit',
+        '-m', 'docs: follow-up notes',
+        '-m', '## Follow-up fix\n> Do not change the wire format.\n#206 tracks the remaining work.',
+      ])
+      writeFileSync(join(dir, 'adv.txt'), 'adv\n')
+      git(['add', '.'])
+      git([
+        'commit',
+        '-m', 'Revert "docs: document the trailer "- Fixes #207:" syntax" (roll back confusing copy)',
+        '-m', 'This reverts commit cafebabe1234567890cafebabe1234567890cafe.',
+      ])
+      git(['update-ref', 'refs/remotes/origin/dev', git(['rev-parse', 'HEAD'])])
+
+      const range = analyzeGitReleaseRange({
+        baseRef: 'origin/main',
+        headRef: 'origin/dev',
+        repo: 'acme/rev',
+        cwd: dir,
+      })
+      assert.ok(range.revertedShas.has(fix201Sha.toLowerCase()))
+      assert.ok(range.revertedShas.has(otherSha.toLowerCase()))
+      assert.ok(range.revertedShas.has(sqSha.toLowerCase()))
+      assert.ok(range.revertedShas.has(fix200Sha.toLowerCase()))
+      assert.ok(range.revertedShas.has(fix203Sha.toLowerCase()))
+
+      const res = await collectClosingIssuesForRelease({
+        baseRef: 'origin/main',
+        headRef: 'origin/dev',
+        repo: 'acme/rev',
+        token: '',
+        cwd: dir,
+        range,
+      })
+      assert.deepEqual(
+        res.issues,
+        [202, 204, 244],
+        'quoted, inner-quoted, Reapply, and blockquoted Fixes must be stripped while author-written #202, #204, and #244 are preserved',
+      )
+    } finally {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
+    }
+  })
 })

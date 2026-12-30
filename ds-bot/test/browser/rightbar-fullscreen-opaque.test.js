@@ -24,25 +24,52 @@ const extractPluginSheet = (pkg, tagSuffix) => {
   const source = readFileSync(join(packageDir(pkg), 'lib', 'client.js'), 'utf8')
   const marker = `=\`${tagSuffix}\``
   const at = source.indexOf(marker)
-  assert.ok(at > 0, `${pkg} contains ${tagSuffix}`)
-  const before = source.slice(0, at)
-  const cssStart = before.lastIndexOf('const css')
-  const eq = before.indexOf('=', cssStart)
-  const literal = before.slice(eq + 1, before.lastIndexOf(';')).trim()
-  assert.ok(!literal.includes('${'), `${tagSuffix} is a plain string`)
-  const css = runInNewContext(literal)
-  assert.equal(typeof css, 'string')
-  return css
+  if (at > 0) {
+    const before = source.slice(0, at)
+    const cssStart = before.lastIndexOf('const css')
+    const eq = before.indexOf('=', cssStart)
+    const literal = before.slice(eq + 1, before.lastIndexOf(';')).trim()
+    assert.ok(!literal.includes('${'), `${tagSuffix} is a plain string`)
+    const css = runInNewContext(literal)
+    assert.equal(typeof css, 'string')
+    return css
+  }
+  // DSH 0.3.0-rc.2 ships `/client` ModuleLoader bundles whose component styles live
+  // in `meta().stylesheets`, keyed by source path with a `text(context)` factory.
+  const fileName = tagSuffix.split('/').pop()
+  const sheetRe = /"([^"]*\.css)":\{text:context=>`/g
+  let match
+  while ((match = sheetRe.exec(source)) !== null) {
+    let end = sheetRe.lastIndex
+    while (end < source.length) {
+      if (source[end] === '\\') { end += 2; continue }
+      if (source[end] === '`') break
+      end += 1
+    }
+    if (end >= source.length) break
+    const literal = source.slice(sheetRe.lastIndex, end)
+    sheetRe.lastIndex = end + 1
+    if (!match[1].endsWith(`/${fileName}`)) continue
+    const css = runInNewContext(`\`${literal}\``)
+    assert.equal(typeof css, 'string')
+    return css
+  }
+  assert.fail(`${pkg} contains ${tagSuffix}`)
 }
 
 const designPlatformCss = readFileSync(join(packageDir('dsh-client-ui-theme'), 'src', 'styles', 'design-platform.css'), 'utf8')
 const appFrameCss = extractPluginSheet('dsh-client-ui-layout', '@deepseek-ai/dsh-client-ui-layout/AppFrame.module.css')
 const sidebarRightCss = extractPluginSheet('dsh-client-ui-sidebar-right', '@deepseek-ai/dsh-client-ui-sidebar-right/SidebarRight.module.css')
+const allFrontendCss = [
+  frontendCss,
+  extractPluginSheet('dsh-client-ui-dockkit', 'dockkit.module.css'),
+  extractPluginSheet('dsh-client-ui-primitives', 'CodeBlock.module.css'),
+].join('\n')
 
-const dockMatch = frontendCss.match(/\.(_tabHost_\w+?_\d+):not\(\.(_float_\w+?_\d+)\),\s*\.(_emptyTabHost_\w+?_\d+)\{background:var\(--dsw-alias-bg-base\)\}/)
+const dockMatch = allFrontendCss.match(/\.((?:_tabHost_\w+?_\d+)|(?:[A-Za-z0-9]+_tabHost)):not\(\.((?:_float_\w+?_\d+)|(?:[A-Za-z0-9]+_float))\),\s*\.((?:_emptyTabHost_\w+?_\d+)|(?:[A-Za-z0-9]+_emptyTabHost))\{background:var\(--dsw-alias-bg-base\)\}/)
 assert.ok(dockMatch, 'DSH dockkit tabHost/float/emptyTabHost classes found')
 const [, tabHostClass, floatClass, emptyTabHostClass] = dockMatch
-const bannerMatch = frontendCss.match(/\.(_bannerWrap_\w+?_\d+)\{[^}]*background-color:var\(--dsw-alias-bg-base\)/)
+const bannerMatch = allFrontendCss.match(/\.((?:_bannerWrap_\w+?_\d+)|(?:[A-Za-z0-9]+_bannerWrap))\{[^}]*background-color:var\(--dsw-alias-bg-base\)/)
 assert.ok(bannerMatch, 'DSH CodeBlock bannerWrap class found')
 const bannerWrapClass = bannerMatch[1]
 const frameClass = appFrameCss.match(/\.([A-Za-z0-9_-]+_frame)\{/)?.[1]
@@ -92,8 +119,8 @@ test('fullscreen DSH rightbar preview renders strictly opaque over custom backgr
 
   for (const [label, dshAfterDsBot] of [['DSH before DS Bot', false], ['DSH after DS Bot', true]]) {
     const styleTags = dshAfterDsBot
-      ? `<style>${designPlatformCss}</style><style>${dsBotCss}</style><style>${appFrameCss}</style><style>${sidebarRightCss}</style><style>${frontendCss}</style>`
-      : `<style>${designPlatformCss}</style><style>${appFrameCss}</style><style>${sidebarRightCss}</style><style>${frontendCss}</style><style>${dsBotCss}</style>`
+      ? `<style>${designPlatformCss}</style><style>${dsBotCss}</style><style>${appFrameCss}</style><style>${sidebarRightCss}</style><style>${allFrontendCss}</style>`
+      : `<style>${designPlatformCss}</style><style>${appFrameCss}</style><style>${sidebarRightCss}</style><style>${allFrontendCss}</style><style>${dsBotCss}</style>`
 
     await tab.setContent(`<!doctype html><html><head>${styleTags}</head>
       <body style="--dsw-alias-bg-base: transparent">
@@ -210,7 +237,7 @@ test('fullscreen DSH rightbar preview renders strictly opaque over custom backgr
     <style>${designPlatformCss}</style>
     <style>${appFrameCss}</style>
     <style>${sidebarRightCss}</style>
-    <style>${frontendCss}</style>
+    <style>${allFrontendCss}</style>
     <style>${[SHELL_CSS, DSH_SHELL_CSS, themeCss(paper), appearanceCss({ appearance: customAppearance, theme: paper })].join('\n')}</style>
   </head>
   <body style="--dsw-alias-bg-base: transparent">

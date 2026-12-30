@@ -1,8 +1,9 @@
 import { Platform } from 'react-native'
 import { phoneName } from './phone-name.ts'
-import { RelayTransport, RpcClient, SecureTransport } from '../../link/src/index.ts'
+import { DshRemoteTransport, RelayTransport, RpcClient, SecureTransport, normalizeDshServerUrl } from '../../link/src/index.ts'
 import type { PhoneIdentity, SavedComputer } from './store.ts'
 import { canSendCloudTokenToRelay, getCloudAccessToken, invalidateRelayAuthInfo, isAccountAuthError, loadCloudSession, resolveRelayTokenIssuer } from './team/cloud-auth.ts'
+import { clearDshSession, getDshAccessToken, getDshSessionEpoch, isDshComputer, loadDshSession, resolveDshClientIdentity } from './team/dsh-auth.ts'
 import type { ConnectorsView } from './team/connectors.ts'
 import type { LearningProposal } from './screens/chat/learning.ts'
 
@@ -45,6 +46,12 @@ export interface Bot {
   main?: boolean
   private?: boolean
   instructions?: string
+  // What it takes care of by itself, and where it is with that (host/initiative.js).
+  duty?: { text: string; on: boolean }
+  nextLook?: { at?: number; for?: string; held?: boolean }
+  ownToday?: { done: number; tokens: number }
+  // The return it set for something the user asked for.
+  comeBack?: { at: number; for: string }
   sessionId?: string
   parts?: string[]
   tasks?: BotTask[]
@@ -107,7 +114,7 @@ export interface InboxItem {
   tool?: string
   note?: string
   taskTitle?: string
-  need?: 'fill' | 'allow'
+  need?: 'fill' | 'allow' | 'replace'
   connectorId?: string
   to?: string
   surface?: 'browser' | 'computer'
@@ -137,8 +144,8 @@ export interface SecretRequest {
   id: string
   name?: string
   // fill: the vault has no value and the user types one; allow: a value exists and
-  // the user only approves the Bot's use of it (host secrets.js).
-  kind?: 'fill' | 'allow'
+  // the user only approves the Bot's use of it; replace: rotate an authorized secret (host secrets.js).
+  kind?: 'fill' | 'allow' | 'replace'
   purpose?: string
   roomId?: string
   sessionId?: string
@@ -282,6 +289,101 @@ export async function openLink(
     if (signal?.aborted) throw Object.assign(new Error('Link dial aborted'), { code: 'LINK_ABORTED' })
   }
   throwIfAborted()
+  if (isDshComputer(computer)) {
+    let serverUrl: string
+    try {
+      serverUrl = normalizeDshServerUrl(computer.server)
+    } catch {
+      throw Object.assign(new Error('Invalid relay server address'), { code: 'SERVER_UNREACHABLE' })
+    }
+    const session = await loadDshSession(serverUrl)
+    throwIfAborted()
+    if (session === null) {
+      throw Object.assign(new Error('Sign in with your DS Bot account to use this Relay Server.'), {
+        code: 'ACCOUNT_AUTH_REQUIRED',
+        dshServer: serverUrl,
+      })
+    }
+    const dshIdentity = await resolveDshClientIdentity(serverUrl, identity)
+    throwIfAborted()
+    if (session.deviceId !== dshIdentity.deviceId || session.identityKey !== dshIdentity.publicKey) {
+      await clearDshSession(serverUrl, session.deviceId).catch(() => {})
+      throw Object.assign(new Error('Sign in with your DS Bot account to use this Relay Server.'), {
+        code: 'ACCOUNT_AUTH_REQUIRED',
+        dshServer: serverUrl,
+      })
+    }
+    let credSessionEpoch = getDshSessionEpoch()
+    const dshTransport = new DshRemoteTransport(serverUrl, {
+      deviceId: dshIdentity.deviceId,
+      identityKey: dshIdentity.publicKey,
+      targetDeviceId: computer.hostDeviceId,
+      getAccessToken: async (opts) => {
+        const epochBefore = getDshSessionEpoch()
+        const token = await getDshAccessToken(serverUrl, { ...opts, signal })
+        if (token) {
+          const epochAfter = getDshSessionEpoch()
+          if (epochAfter === epochBefore) {
+            credSessionEpoch = epochBefore
+          } else {
+            const latestEpoch = getDshSessionEpoch()
+            const latest = await loadDshSession(serverUrl)
+            if (latest !== null
+              && latest.deviceId === dshIdentity.deviceId
+              && latest.identityKey === dshIdentity.publicKey
+              && latest.accessToken === token
+              && getDshSessionEpoch() === latestEpoch) {
+              credSessionEpoch = latestEpoch
+            } else {
+              return null
+            }
+          }
+        }
+        return token
+      },
+      onAuthError: (code) => {
+        if (code === 'ACCOUNT_AUTH_INVALID') {
+          void clearDshSession(serverUrl, dshIdentity.deviceId, credSessionEpoch).catch(() => {})
+        }
+      },
+      clientVersion: '0.5.0',
+      watchdogSilenceMs: 30_000,
+      probeTimeoutMs: 15_000,
+      ...(Platform.OS === 'android' ? { createSocket: openAndroidRelaySocket } : {}),
+      ...(handshakeTimeoutMs === undefined ? {} : { handshakeTimeoutMs }),
+    })
+    const secure = new SecureTransport(dshTransport, dshIdentity, { deviceId: computer.hostDeviceId, identityKey: computer.hostKey }, {
+      hello: { name: phoneName(Platform.OS, Platform.constants as Parameters<typeof phoneName>[1]), ...(pairingCode === undefined ? {} : { pairingCode }) },
+      ...(handshakeTimeoutMs === undefined ? {} : { handshakeTimeoutMs }),
+    })
+    const client = new RpcClient(secure)
+    const onAbort = () => { void client.close().catch(() => {}) }
+    if (signal !== undefined) {
+      if (signal.aborted) {
+        onAbort()
+        throwIfAborted()
+      }
+      signal.addEventListener('abort', onAbort, { once: true })
+    }
+    try {
+      await client.connect()
+      if (signal?.aborted) {
+        await client.close().catch(() => {})
+        throwIfAborted()
+      }
+      return client
+    } catch (failure) {
+      if ((failure as { code?: unknown })?.code === 'ACCOUNT_AUTH_INVALID') {
+        await clearDshSession(serverUrl, dshIdentity.deviceId, credSessionEpoch).catch(() => {})
+      }
+      if (isAccountAuthError(failure) && failure && typeof failure === 'object' && !('dshServer' in failure)) {
+        (failure as { dshServer?: string }).dshServer = serverUrl
+      }
+      throw failure
+    } finally {
+      signal?.removeEventListener('abort', onAbort)
+    }
+  }
   let parsed: URL | undefined
   try {
     parsed = new URL(computer.server)

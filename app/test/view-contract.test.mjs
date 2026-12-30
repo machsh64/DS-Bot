@@ -36,6 +36,7 @@ const PLUGIN_ACTION_ALLOWLIST = {
 }
 
 const DSH_SLOT_HOOK_REASONS = {
+  useChatNodeOf: 'Injected by the tool-call keyedHooks on DSH’s own page (ToolCell); DS Bot’s own chats give each call its id in session-transcript.js.',
   useConnectionState: 'Injected by DSH’s SettingsShell slot runtime, not by the team face.',
   useConversation: 'Injected by DSH’s conversation slot runtime (DraftKeeper only mounts in plugin mode).',
   useConversationViews: 'Injected by DSH’s header navigation slot in plugin mode.',
@@ -63,7 +64,6 @@ const DESKTOP_HOOK_ALLOWLIST = {
 const PLUGIN_HOOK_ALLOWLIST = {
   ...DSH_SLOT_HOOK_REASONS,
   useSessions: 'Provided by DSH’s own sessions slot injection in plugin mode.',
-  useSessionStatus: 'Provided by DSH’s own session-status slot injection in plugin mode.',
   useSessionRetainInfo: 'Provided by DSH’s own session-retain slot injection in plugin mode.',
   useConnection: 'Desktop-only connection state hook for ConnectionIslandPod in DynamicIsland; plugin mode uses DSH ConnectionIndicator in SettingsShell.',
 }
@@ -1621,6 +1621,54 @@ test('desktop classic adapter archiveAgentSession and removeAgent clear retained
     await team.actions.removeAgent('agent-2')
     assert.equal(team.snapshots.shown(), null)
     assert.equal(team.snapshots.sessions().byId['cs-2']?.retainedBy?.mainView ?? 0, 0, 'removeAgent must clear retainedBy.mainView')
+  } finally {
+    stop()
+  }
+})
+
+test('desktop watchStream isolates interleaved steer attempt buffers and index.html CSP allows blob: media playback', async () => {
+  const html = fs.readFileSync(path.join(REPO_ROOT, 'app/ui/index.html'), 'utf8')
+  assert.match(html, /\bmedia-src\s+[^;"]*\bblob:/, 'Desktop CSP must allow media-src blob: for DeepSeek TTS playback')
+
+  const { team, emitFeed } = await createDesktopHarness({
+    callHandler: async (endpoint) => {
+      if (endpoint === 'state') {
+        return {
+          revision: 1,
+          modelsKey: 'm1',
+          bots: [{ id: 'bot-a', sessionId: 'sess-a', name: 'Alpha' }],
+          rooms: [],
+        }
+      }
+      return {}
+    },
+  })
+  const stop = team.start()
+  try {
+    await new Promise(resolve => setImmediate(resolve))
+    const events = []
+    const off = team.actions.watchStream('sess-a', (event, data) => events.push({ event, data }))
+
+    emitFeed('stream', { sessionId: 'sess-a', attemptId: 'A', phase: 'start' })
+    emitFeed('stream', { sessionId: 'sess-a', attemptId: 'A', text: 'Old one. ' })
+    // Mid-work steer begins attempt B before attempt A finishes.
+    emitFeed('stream', { sessionId: 'sess-a', attemptId: 'B', phase: 'start' })
+    emitFeed('stream', { sessionId: 'sess-a', attemptId: 'B', text: 'New prefix. ' })
+    // Late interleaved chunk from attempt A must NOT clobber attempt B's accumulated buffer!
+    emitFeed('stream', { sessionId: 'sess-a', attemptId: 'A', text: 'Old tail.' })
+    emitFeed('stream', { sessionId: 'sess-a', attemptId: 'B', text: 'New suffix.' })
+    emitFeed('stream', { sessionId: 'sess-a', attemptId: 'A', phase: 'end' })
+    emitFeed('stream', { sessionId: 'sess-a', attemptId: 'B', phase: 'end' })
+
+    const bTextEvents = events.filter(e => e.event === 'stream' && e.data.attemptId === 'B' && e.data.text)
+    assert.deepEqual(
+      bTextEvents.map(e => ({ text: e.data.text, cumulative: e.data.cumulative })),
+      [
+        { text: 'New prefix. ', cumulative: true },
+        { text: 'New prefix. New suffix.', cumulative: true },
+      ],
+    )
+    off()
   } finally {
     stop()
   }

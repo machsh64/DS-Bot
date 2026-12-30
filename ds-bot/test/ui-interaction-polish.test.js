@@ -426,6 +426,102 @@ test('measureScrollFade and useScrollFade react to scroll, syncKey node swaps, a
   assert.equal(ref.current.attrs.get('data-fade-x'), 'both')
 })
 
+test('useScrollFade coalesces bursts via rAF, deduplicates unchanged attribute writes, scopes observeChildren, and cancels rAF on unmount', () => {
+  const rafs = new Map()
+  let rafSeq = 0
+  let cancelled = 0
+  let resizeCb = null
+  let mutationCb = null
+  const observedTargets = []
+  class FakeResizeObserver {
+    constructor(cb) { resizeCb = cb }
+    observe(target) { observedTargets.push(target) }
+    disconnect() {}
+  }
+  class FakeMutationObserver {
+    constructor(cb) { mutationCb = cb }
+    observe() {}
+    disconnect() {}
+  }
+  const { mod, fake, render } = loadBundle({
+    ResizeObserver: FakeResizeObserver,
+    MutationObserver: FakeMutationObserver,
+    requestAnimationFrame: (cb) => { const id = ++rafSeq; rafs.set(id, cb); return id },
+    cancelAnimationFrame: (id) => { if (rafs.delete(id)) cancelled += 1 },
+  })
+  const flushRafs = () => {
+    const queued = [...rafs.values()]
+    rafs.clear()
+    for (const cb of queued) cb()
+  }
+
+  const attrs = new Map()
+  let setCalls = 0
+  let removeCalls = 0
+  let scrollHandler = null
+  const childA = { id: 'a' }
+  const childB = { id: 'b' }
+  const nested = { id: 'nested' }
+  const el = {
+    scrollHeight: 400,
+    clientHeight: 200,
+    scrollTop: 0,
+    children: [childA],
+    getAttribute: k => attrs.get(k) ?? null,
+    hasAttribute: k => attrs.has(k),
+    setAttribute(k, v) { setCalls += 1; attrs.set(k, v) },
+    removeAttribute(k) { removeCalls += 1; attrs.delete(k) },
+    addEventListener(type, fn) { if (type === 'scroll') scrollHandler = fn },
+    removeEventListener(type, fn) { if (type === 'scroll' && scrollHandler === fn) scrollHandler = null },
+  }
+  const ref = { current: el }
+  function Box() {
+    mod.useScrollFade(ref, { axis: 'y', active: true })
+    return null
+  }
+
+  // Initial mount syncs synchronously with 0 rAFs.
+  render(Box, {})
+  assert.equal(attrs.get('data-fade'), 'bottom')
+  assert.equal(setCalls, 1)
+  assert.equal(rafs.size, 0)
+  assert.deepEqual(observedTargets, [el, childA])
+
+  // Burst of scroll + ResizeObserver + deep descendant MutationObserver coalesces into ONE rAF
+  // and does NOT re-scan el.children for non-direct mutations.
+  el.children.push(childB)
+  scrollHandler()
+  scrollHandler()
+  resizeCb()
+  mutationCb([{ type: 'characterData', target: nested }, { type: 'childList', target: nested }])
+  assert.equal(rafs.size, 1, 'scroll/resize/mutation burst must coalesce into one rAF')
+  assert.deepEqual(observedTargets, [el, childA], 'deep descendant mutations must not run observeChildren')
+
+  // Unchanged scrollFade value skips DOM setAttribute/removeAttribute writes (lastAttr dedup).
+  flushRafs()
+  assert.equal(setCalls, 1, 'unchanged fade token must not rewrite attribute')
+  assert.equal(removeCalls, 0)
+
+  // Direct childList mutation on el DOES observe newly added child, and changed scroll updates attr once.
+  el.scrollTop = 100
+  mutationCb([{ type: 'childList', target: el }])
+  assert.deepEqual(observedTargets, [el, childA, childB], 'direct el childList mutation must observe new child')
+  assert.equal(rafs.size, 1)
+  flushRafs()
+  assert.equal(attrs.get('data-fade'), 'both')
+  assert.equal(setCalls, 2)
+
+  // Unmounting cancels pending rAF without touching DOM.
+  el.scrollTop = 200
+  scrollHandler()
+  assert.equal(rafs.size, 1)
+  fake.unmount()
+  assert.equal(cancelled, 1, 'unmount must cancel pending rAF')
+  assert.equal(rafs.size, 0)
+  assert.equal(scrollHandler, null)
+  assert.equal(setCalls, 2)
+})
+
 test('splitMiddleEllipsis and MiddleEllipsis preserve distinguishing suffixes, bare filename extensions, and full copyable text', () => {
   const { mod, render } = loadBundle()
 
@@ -584,7 +680,7 @@ test('SHELL_CSS and icons enforce PopoverMenu specificity, unmasked anchor divid
   // Anchor strip divider sits on outer wrap so inner horizontal mask never fades the hairline, and scroll padding clears the 22px fade band.
   assert.match(mod.SHELL_CSS, /\.bt-settings-anchors-wrap\{[^}]*border-bottom:\.5px solid var\(--bt-line\)/)
   assert.doesNotMatch(mod.SHELL_CSS, /\.bt-settings-anchors\{[^}]*border-bottom:/)
-  assert.match(mod.SHELL_CSS, /\.bt-settings-anchors\{[^}]*scroll-padding-inline:22px/)
+  assert.match(mod.SHELL_CSS, /\.bt-settings-anchors\{[^}]*scroll-padding-inline:26px/)
   assert.match(mod.SHELL_CSS, /\.bt-settings-anchors\[data-fade-x=both\]/)
   assert.match(mod.SHELL_CSS, /@media \(prefers-reduced-motion:reduce\)\{\.bt-hover-tip,\.bt-hover-tip\[data-side=bottom\]\{animation:bt-fade \.08s ease-out\}/)
 
@@ -595,7 +691,7 @@ test('SHELL_CSS and icons enforce PopoverMenu specificity, unmasked anchor divid
   assert.match(mod.SHELL_CSS, /\.bt-la-q-pop\[data-side=top\]::before\{top:auto;bottom:-7px\}/)
 
   // Scroll-edge fade masks apply to inner scroll containers, never outer bordered menu shell.
-  assert.match(mod.SHELL_CSS, /:is\(\.bt-menu-scroll,\.bt-sel-list,\.bt-la-q-body\)\[data-fade=bottom\]/)
+  assert.match(mod.SHELL_CSS, /:is\(\.bt-menu-scroll,\.bt-sel-list,\.bt-la-q-body,\.bt-island-panel-body\)\[data-fade=bottom\]/)
 
   // CJK typography rules + comprehensive code & secret name exemption.
   assert.match(mod.SHELL_CSS, /text-wrap:balance/)
@@ -618,4 +714,72 @@ test('SHELL_CSS and icons enforce PopoverMenu specificity, unmasked anchor divid
   assert.equal(render(mod.DotsIcon, {}).props.className, undefined)
   assert.equal(render(mod.GearIcon, {}).props.className, undefined)
   assert.equal(findAll(render(mod.CopyIcon, {}), n => n.props?.className === 'bt-ico-copy-front').length, 1)
+})
+
+test('HoverTip suppresses focus-triggered tooltips on touch and when disabled while keeping explicit touch pin', () => {
+  const focusVisibleEvent = { target: { matches: sel => sel === ':focus-visible' } }
+
+  // Positive control: desktop focus-visible with disabled=false opens the tooltip.
+  {
+    const { mod, h, render } = loadBundle()
+    function DesktopTip() {
+      return h(mod.HoverTip, { label: 'Reset 2 custom shortcuts' }, h('button', { type: 'button' }, 'Reset all'))
+    }
+    let tree = render(DesktopTip, {})
+    const wrap = findAll(tree, n => String(n.props?.className ?? '').includes('bt-tip-wrap'))[0]
+    wrap.props.ref.current = { getBoundingClientRect: () => ({ left: 100, right: 180, top: 100, bottom: 128, width: 80, height: 28 }) }
+    wrap.props.onFocus?.(focusVisibleEvent)
+    tree = render(DesktopTip, {})
+    assert.equal(findAll(tree, n => n.props?.role === 'tooltip').length, 1, 'positive control: desktop focus-visible opens tooltip')
+  }
+
+  // Touch device (`hover: none`) must not open HoverTip via focus-visible, while explicit `openNow('pin')` still works.
+  {
+    const { mod, h, render } = loadBundle({
+      window: {
+        innerWidth: 390,
+        innerHeight: 844,
+        matchMedia: query => ({ matches: query === '(hover: none)' }),
+        addEventListener() {},
+        removeEventListener() {},
+      },
+    })
+    function TouchTip() {
+      return h(mod.HoverTip, { label: 'Reset 2 custom shortcuts' }, h('button', { type: 'button' }, 'Reset all'))
+    }
+    let tree = render(TouchTip, {})
+    const wrap = findAll(tree, n => String(n.props?.className ?? '').includes('bt-tip-wrap'))[0]
+    wrap.props.ref.current = { getBoundingClientRect: () => ({ left: 100, right: 180, top: 100, bottom: 128, width: 80, height: 28 }) }
+    wrap.props.onFocus?.(focusVisibleEvent)
+    tree = render(TouchTip, {})
+    assert.equal(findAll(tree, n => n.props?.role === 'tooltip').length, 0, 'touch focus-visible must not open tooltip')
+
+    const pinEvents = []
+    let ctl = null
+    function PinProbe({ disabled = false }) {
+      ctl = mod.useHoverIntent({ disabled, onOpen: (reason) => pinEvents.push(reason) })
+      return h('div')
+    }
+    render(PinProbe, { disabled: false })
+    ctl.openNow('pin')
+    assert.deepEqual(pinEvents, ['pin'], 'explicit pin must still open on touch devices (e.g. QuotaPopover)')
+    render(PinProbe, { disabled: true })
+    ctl.closeNow('reset', { cool: false })
+    ctl.openNow('pin')
+    assert.deepEqual(pinEvents, ['pin'], 'disabled hover intent must block even explicit pin')
+  }
+
+  // Disabled HoverTip must not open via focus-visible on desktop either.
+  {
+    const { mod, h, render } = loadBundle()
+    function DisabledTip() {
+      return h(mod.HoverTip, { label: 'Reset 2 custom shortcuts', disabled: true }, h('button', { type: 'button' }, 'Reset all'))
+    }
+    let tree = render(DisabledTip, {})
+    const wrap = findAll(tree, n => String(n.props?.className ?? '').includes('bt-tip-wrap'))[0]
+    wrap.props.ref.current = { getBoundingClientRect: () => ({ left: 100, right: 180, top: 100, bottom: 128, width: 80, height: 28 }) }
+    wrap.props.onFocus?.(focusVisibleEvent)
+    tree = render(DisabledTip, {})
+    assert.equal(findAll(tree, n => n.props?.role === 'tooltip').length, 0, 'disabled HoverTip must not open on focus-visible')
+  }
 })

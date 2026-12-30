@@ -4,8 +4,10 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { Context } from '@deepseek-ai/cordis'
+import { MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { createScope } from '@deepseek-ai/dsh-scope'
 import { apply as applyPersona, PERSONA_PREFIX_SECTION } from '@deepseek-ai/dsh-persona'
+import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import { createRuntime } from '../index.js'
 import { fakeContext } from './fake-ctx.js'
@@ -18,6 +20,8 @@ const BOT_IDENTITY = 'bot-identity'
 
 async function mountPrompt({ identity = true } = {}) {
   const ctx = new Context()
+  await ctx.plugin(MemorySessionDataService)
+  await ctx.plugin(SessionProjectionRegistry)
   await ctx.plugin(SystemPrompt)
   // The host test lets createRuntime register this section on the same service.
   if (identity) {

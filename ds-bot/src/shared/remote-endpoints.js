@@ -16,13 +16,13 @@ export const TEAM_ENDPOINTS = new Set([
   'browser-takeover', 'btw-delete', 'cancel-work', 'capability-approve',
   'capability-delete', 'capability-save', 'changes-check', 'chat',
   'chatgpt', 'chatgpt-cancel', 'chatgpt-models', 'chatgpt-sign-out',
-  'computer-app-answer', 'computer-stop', 'connector-add', 'connector-cancel', 'connector-client',
+  'come-back-cancel', 'computer-app-answer', 'computer-stop', 'connector-add', 'connector-cancel', 'connector-client',
   'connector-connect', 'connector-disconnect',
   'connector-remove', 'connector-request-cancel', 'connector-retry', 'connector-set',
   'connector-sign-in-code', 'create-bot', 'create-room', 'deepseek-services',
   'deepseek-services-config', 'deepseek-synthesize', 'delete-bot', 'delete-room',
   'diagnostics', 'diagnostics-clear', 'diagnostics-log', 'dismiss-blocked',
-  'dismiss-question', 'dismiss-view', 'dsh-update-install', 'duplicate-bot', 'earlier',
+  'dismiss-event-alert', 'dismiss-question', 'dismiss-view', 'dsh-update-install', 'duplicate-bot', 'earlier',
   'efforts', 'exchange', 'exchange-text', 'file-download',
   'file-text', 'folder-list', 'folder-mkdir', 'folders', 'goal-control',
   'goal-draft', 'group-new-part', 'group-relay-replies', 'group-rows', 'group-search',
@@ -45,13 +45,14 @@ export const TEAM_ENDPOINTS = new Set([
   'secret-allow', 'secret-cancel', 'secret-decrypt', 'secret-delete',
   'secret-encrypt', 'secret-refresh-external', 'secret-set', 'secret-store',
   'secret-unlock', 'secret-update', 'section-delete', 'section-order',
-  'section-save', 'send', 'set-chat-background', 'set-flags',
+  'section-save', 'send', 'set-all-work-mode', 'set-chat-background', 'set-flags',
   'set-main', 'set-prefs', 'side-ask', 'side-cancel',
   'side-close', 'side-new', 'stage-file', 'stage-image',
   'stage-upload-abort', 'stage-upload-chunk', 'stage-upload-finish', 'stage-upload-start',
   'state', 'stop-agent', 'stop-chat', 'stop-member-work',
   'stop-room-work', 'stop-subagent', 'task-cancel', 'task-note', 'team-workspace',
   'thinking', 'update-bot', 'update-check', 'update-install',
+  'worker-inspect', 'worker-page', 'worker-send', 'worker-start', 'worker-stop',
   'update-room', 'usage', 'usage-summary', 'view-reply',
   'xai-plan', 'xai-plan-cancel', 'xai-plan-models', 'xai-plan-sign-out',
 ])
@@ -74,6 +75,9 @@ export const COMPUTER_ONLY_ENDPOINTS = new Set([
   'connector-import',
   // Claims the computer's own post-upgrade release notes notice; phones track their own app version locally.
   'release-notes-claim',
+  // Version rollback installs a different package version on the host computer only.
+  'update-versions',
+  'update-rollback',
   // Side Apps act on this computer alone: `open` moves a window on it, and
   // read/diff/preview/opened/bytes all read files out of the computer's own working
   // folders. No phone authorization surface exists for them yet, so a paired phone
@@ -84,6 +88,8 @@ export const COMPUTER_ONLY_ENDPOINTS = new Set([
   'side-app-preview',
   'side-app-opened',
   'side-app-bytes',
+  // Plans changes to this window's own settings, computer-only ones among them.
+  'settings-intent',
   // Enables the host's DSH schedule plugin via pluginManager; engine plugin changes stay on this computer.
   'schedule-enable',
   // Dry-runs an arbitrary unsaved draft check script; stays on this computer.
@@ -99,6 +105,19 @@ export const COMPUTER_ONLY_ENDPOINTS = new Set([
   // Quota probing runs the CLI on this computer against its local credentials.
   'local-agent-quota',
   'local-agent-quotas',
+  // Opt-in proactive IM delivery rules are managed on the host computer only.
+  'im-proactive-list',
+  'im-proactive-set',
+  // Live Realtime & local computer voice audio services stay on this computer.
+  'live-realtime-status',
+  'live-realtime-session',
+  'voice-status',
+  'voice-config',
+  'voice-synthesize',
+  'voice-transcribe',
+  // On-demand lookup of resolved show_view snapshots for local desktop and plugin cells;
+  // paired phones and browsers receive pre-projected views through chat/room-chat/earlier/feed.
+  'resolved-views',
 ])
 
 // The only computer-prefixed endpoints a paired phone may use. Every other computer-*
@@ -124,7 +143,9 @@ export const COMPUTER_ONLY_PREFIXES = Object.freeze([
   'plugins-',
   'speech-',
   'telemetry-',
+  'announcement-',
   'computer-',
+  'events-',
 ])
 
 export function isTeamEndpoint(endpoint) {
@@ -152,11 +173,14 @@ export function computerOnlyError(endpoint) {
   if (endpoint.startsWith('workspace-') || endpoint.startsWith('terminal-')) return { code: 'bot/refused', message: 'Workspace files and terminals are available on the computer', details: {} }
   if (endpoint.startsWith('engine-')) return { code: 'bot/refused', message: 'Engine settings are managed on the computer', details: {} }
   if (endpoint.startsWith('plugins-')) return { code: 'bot/refused', message: 'Plugins are managed on the computer', details: {} }
-  if (endpoint.startsWith('speech-')) return { code: 'bot/refused', message: 'Voice input settings and transcription are available on the computer', details: {} }
+  if (endpoint.startsWith('speech-') || endpoint.startsWith('voice-')) return { code: 'bot/refused', message: 'Voice settings and audio services are available on the computer', details: {} }
   if (endpoint.startsWith('telemetry-')) return { code: 'bot/refused', message: 'Privacy and telemetry settings are managed on the computer', details: {} }
+  if (endpoint.startsWith('announcement-')) return { code: 'bot/refused', message: 'Official notices are managed on each device', details: {} }
   if (endpoint === 'folder-pick') return { code: 'bot/refused', message: 'Folders are chosen in a window on the computer', details: {} }
   if (endpoint === 'local-agent-accounts' || endpoint.startsWith('local-agent-login-') || endpoint === 'local-agent-logout') return { code: 'bot/refused', message: 'Local agent accounts and sign-in are managed on the computer', details: {} }
   if (endpoint.startsWith('computer-')) return { code: 'bot/refused', message: 'Computer use is controlled on the computer', details: {} }
+  if (endpoint.startsWith('events-')) return { code: 'bot/refused', message: 'Event watches and probes are managed on the computer', details: {} }
+  if (endpoint === 'im-proactive-list' || endpoint === 'im-proactive-set') return { code: 'bot/refused', message: 'Proactive IM push settings are managed on the computer', details: {} }
   if (endpoint === 'connector-import-scan' || endpoint === 'connector-import') return { code: 'bot/refused', message: 'Connector imports read apps on this computer', details: {} }
   return { code: 'bot/refused', message: 'This action is available in the window on the computer', details: {} }
 }

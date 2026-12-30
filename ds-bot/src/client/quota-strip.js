@@ -45,6 +45,24 @@ const notifyQuotaListeners = () => {
   for (const listener of [...quotaListeners]) listener()
 }
 
+// Reasons a quota meter stays silent: signed out, API-key billed, or pointed at a
+// third-party/custom provider whose limits are unrelated to the official subscription.
+const SILENT_UNSUPPORTED = new Set(['not-signed-in', 'api-key', 'custom-provider'])
+const quotaSilent = result => result?.status === 'unsupported' && SILENT_UNSUPPORTED.has(result.unsupportedReason)
+
+function invalidateUnsupportedQuota(route) {
+  if (!route) return false
+  if (quotaCache.has(route) || quotaInFlight.has(route)) {
+    invalidateClientQuotas([route])
+    return true
+  }
+  // A bulk warmClientQuotas() call may be in flight without populating quotaInFlight;
+  // advance the per-route fence silently so its pre-flip response cannot backfill quotaCache.
+  routeMinSeq.set(route, nextQuotaSeq++)
+  routeInvalidatedAt.set(route, Date.now())
+  return false
+}
+
 function seedQuotaEntry(route, value) {
   if (!route || value === null || value === undefined) return false
   const invalidatedAt = Math.max(globalInvalidatedAt, routeInvalidatedAt.get(route) ?? 0)
@@ -304,6 +322,34 @@ function MeterRow({ entry, now, datetime, percent, reserveReset = false }) {
       : reserveReset ? h('span', { className: 'bt-la-q-reset', 'aria-hidden': true }) : null)
 }
 
+// The one number a row shows: the window with the least left, which is the one that stops the
+// account first. The rest is in the row's detail card. Its place is held while it loads.
+export function QuotaGlance({ result, loading = false }) {
+  const locale = dateLocale()
+  const percent = useMemo(() => new Intl.NumberFormat(locale, { style: 'percent', maximumFractionDigits: 0 }), [locale])
+  let least = null
+  for (const group of result?.status === 'ok' ? result.groups ?? [] : []) {
+    for (const entry of group.windows ?? []) {
+      if (entry.disabled === true || !Number.isFinite(entry.remainingFraction)) continue
+      if (least === null || entry.remainingFraction < least.entry.remainingFraction) least = { entry, group }
+    }
+  }
+  if (least === null) return loading ? h('span', { className: 'bt-la-glance bt-la-q-meter', 'aria-hidden': true }, h('span', { className: 'bt-la-q-skel' })) : null
+  const { entry, group } = least
+  const label = windowLabel(entry)
+  const value = percent.format(entry.remainingFraction)
+  const width = Math.min(100, Math.max(0, Math.round(entry.remainingFraction * 100)))
+  return h('span', {
+    className: 'bt-la-glance bt-la-q-meter',
+    'data-tone': quotaTone(entry.remainingFraction, false),
+    role: 'img',
+    'aria-label': [group.label, label, value].filter(Boolean).join(' · '),
+  },
+  h('span', { className: 'bt-la-q-name' }, label),
+  h('span', { className: 'bt-la-q-track' }, h('span', { className: 'bt-la-q-fill', style: { width: `${width}%` } })),
+  h('span', { className: 'bt-la-q-pct' }, value))
+}
+
 export function QuotaStrip({ result, loading, onRefresh, compact = false }) {
   const [now, setNow] = useState(() => Date.now())
   const hasReset = result?.status === 'ok' && result.groups?.some(g => g.windows?.some(w => w.resetAt != null))
@@ -318,9 +364,7 @@ export function QuotaStrip({ result, loading, onRefresh, compact = false }) {
   const percent = useMemo(() => new Intl.NumberFormat(locale, { style: 'percent', maximumFractionDigits: 0 }), [locale])
 
   // Signed-out or API-key accounts stay completely silent (row already indicates sign-in state).
-  if (!loading && result?.status === 'unsupported' && (result.unsupportedReason === 'not-signed-in' || result.unsupportedReason === 'api-key')) {
-    return null
-  }
+  if (!loading && quotaSilent(result)) return null
   if (!loading && (result === null || result === undefined)) return null
 
   const refreshBtn = onRefresh
@@ -496,9 +540,7 @@ export function closeActiveQuotaPopover() {
 function quotaVisible(result, loading) {
   if (loading) return true
   if (result === null || result === undefined) return false
-  if (result.status === 'unsupported' && (result.unsupportedReason === 'not-signed-in' || result.unsupportedReason === 'api-key')) {
-    return false
-  }
+  if (quotaSilent(result)) return false
   return true
 }
 
@@ -597,6 +639,11 @@ export function QuotaHoverRow({
   }, [managed])
 
   useEffect(() => {
+    if (!route || supportsQuota !== false) return
+    invalidateUnsupportedQuota(route)
+  }, [route, supportsQuota])
+
+  useEffect(() => {
     if (managed || !supportsQuota || !route || initialQuota === null || initialQuota === undefined) return
     if (seededInitial.current === initialQuota) return
     seededInitial.current = initialQuota
@@ -651,12 +698,15 @@ export function QuotaHoverRow({
     const target = event?.target
     if (!target || typeof target.closest !== 'function') return false
     if (popRef.current && typeof popRef.current.contains === 'function' && popRef.current.contains(target)) return false
-    return Boolean(target.closest('button, a, input, select, textarea, .bt-la-login'))
+    return Boolean(target.closest('button, a, input, select, textarea, .bt-la-login, .bt-menu'))
   }
 
   const scheduleOpen = (event) => {
     if (!canOpen || isRowInteractive(event)) return
     if (pinnedRef.current || otherPinned(closeNow)) return
+    // A row's menu is open in the same place.
+    const list = anchorRef.current?.closest?.('.bt-set-card') ?? anchorRef.current
+    if (list?.querySelector?.('[aria-haspopup=menu][aria-expanded=true]')) return
     hover.scheduleOpen(false)
   }
 
@@ -676,7 +726,7 @@ export function QuotaHoverRow({
   const onRowClick = (event) => {
     if (!canOpen) return
     if (isRowInteractive(event)) {
-      if (pinnedRef.current) closeNow()
+      closeNow()
       return
     }
     const target = event?.target
@@ -744,7 +794,7 @@ export function QuotaHoverRow({
       if (!isNode(target)) return
       if (popRef.current?.contains?.(target) || anchorRef.current?.contains?.(target)) return
       const overlay = typeof target.closest === 'function'
-        ? target.closest('.bt-set-palette-layer, .bt-tour-layer, .bt-menu, [aria-modal="true"], [role="alertdialog"]')
+        ? target.closest('.bt-tour-layer, .bt-menu, [aria-modal="true"], [role="alertdialog"]')
         : null
       if (overlay && !overlay.contains?.(anchorRef.current)) closeNow()
     }
@@ -763,7 +813,8 @@ export function QuotaHoverRow({
     }
   }, [open, closeNow])
 
-  if (!supportsQuota && !hasPaths) return children
+  // The same wrapper either way: the row inside keeps its state when a quota or path arrives later.
+  if (!supportsQuota && !hasPaths) return h('div', { ref: anchorRef, className: 'bt-la-item' }, children)
 
   const passThrough = pathsOnly && !pinned
   const popNode = showPopover
@@ -852,7 +903,7 @@ export function UsageQuotasCard() {
     const q = quotas[item.route]
     if (loadingByRoute[item.route]) return true
     if (!q) return true
-    return !(q.status === 'unsupported' && (q.unsupportedReason === 'not-signed-in' || q.unsupportedReason === 'api-key'))
+    return !quotaSilent(q)
   })
   if (visible.length === 0) return null
   const anyLoading = visible.some(item => loadingByRoute[item.route] === true)

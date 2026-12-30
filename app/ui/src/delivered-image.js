@@ -1,4 +1,4 @@
-import { createElement as h, Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { createElement as h, Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { call } from '../../../ds-bot/src/client/api.js'
 import { presentedFileTarget } from '../../../ds-bot/src/client/file-target.js'
 import { t } from '../../../ds-bot/src/client/i18n.js'
@@ -12,6 +12,7 @@ const INLINE_IMAGE_MIME_RE = /^image\/[a-z\d.+-]+$/i
 const MAX_PREVIEW_BYTES = 16 * 1024 * 1024
 const IMG_RETRY_DELAYS = [400, 1200, 3000]
 const nextKeyedUrl = (key, url) => (prev) => (prev.key === key && prev.url === url ? prev : { key, url })
+const nextKeyedUrlGen = (key, url, gen = null) => (prev) => (prev.key === key && prev.url === url && prev.gen === gen ? prev : { key, url, gen })
 
 export function UserImageThumb({ sessionId, parent, mode, ancestors, attachment, loadImage }) {
   const name = attachment?.name || t('Image')
@@ -48,6 +49,7 @@ export function UserImageThumb({ sessionId, parent, mode, ancestors, attachment,
   const failedUrlRef = useRef(null)
   const freshLoadRef = useRef(false)
   const delayLoadRef = useRef(0)
+  const effectReleaseRef = useRef({ url: null, release: () => {} })
   useEffect(() => {
     const peeked = !direct && sessionId && attachmentId ? previewImageCache.peek(cacheKey) : null
     setLoadedState(nextKeyedUrl(cacheKey, peeked))
@@ -67,13 +69,25 @@ export function UserImageThumb({ sessionId, parent, mode, ancestors, attachment,
     }
     let alive = true
     let timer
-    let release = () => {}
+    const setRelease = (fn, url = null) => {
+      effectReleaseRef.current.release()
+      effectReleaseRef.current = { url, release: fn }
+    }
     const bind = (url) => {
-      release()
-      release = previewImageCache.acquire(cacheKey, url)
+      setRelease(previewImageCache.acquire(cacheKey, url), url)
       setLoadedState(nextKeyedUrl(cacheKey, url))
       setPendingLoad(false)
     }
+    const unsubInv = previewImageCache.subscribeInvalidation(cacheKey, () => {
+      if (!alive) return
+      alive = false
+      clearTimeout(timer)
+      setRelease(() => {})
+      setLoadedState(nextKeyedUrl(cacheKey, null))
+      setPendingLoad(false)
+      setZoomed(false)
+    })
+    const reqGen = previewImageCache.getGen(cacheKey)
     const fresh = freshLoadRef.current
     freshLoadRef.current = false
     const initialDelay = delayLoadRef.current
@@ -82,13 +96,13 @@ export function UserImageThumb({ sessionId, parent, mode, ancestors, attachment,
       const hit = previewImageCache.get(cacheKey)
       if (hit && hit !== failedUrlRef.current) {
         bind(hit)
-        return () => { alive = false; release() }
+        return () => { alive = false; unsubInv(); setRelease(() => {}) }
       }
     }
     setPendingLoad(true)
     const tryLoad = (useFresh) => {
       void loadImage(sessionId, attachmentId, { parent, mode, ancestors, preview: true, fresh: useFresh }).then((url) => {
-        if (!alive) return
+        if (!alive || previewImageCache.getInvalidatedGen(cacheKey) > reqGen) return
         if (url && url !== failedUrlRef.current) { bind(url); return }
         const n = retryCountRef.current
         if (n < IMG_RETRY_DELAYS.length) {
@@ -104,7 +118,7 @@ export function UserImageThumb({ sessionId, parent, mode, ancestors, attachment,
     } else {
       tryLoad(fresh)
     }
-    return () => { alive = false; clearTimeout(timer); release() }
+    return () => { alive = false; unsubInv(); clearTimeout(timer); setRelease(() => {}) }
   }, [direct, sessionId, parent, mode, ancestors, attachmentId, cacheKey, cycle, loadImage])
 
   if (!src) {
@@ -161,10 +175,15 @@ export function UserImageThumb({ sessionId, parent, mode, ancestors, attachment,
       onError: () => {
         if (direct) { setDirectFailed(true); return }
         const cur = previewImageCache.peek(cacheKey)
-        if (cur === src) previewImageCache.delete(cacheKey)
+        if (effectReleaseRef.current.url === src) {
+          effectReleaseRef.current.release()
+          effectReleaseRef.current = { url: null, release: () => {} }
+        }
+        if (cur === src) previewImageCache.invalidate(cacheKey)
         if (cur === src || cur === null) imageSizeCache.delete(dimKey)
         failedUrlRef.current = src
         setLoadedState({ key: cacheKey, url: null })
+        setZoomed(false)
         const n = retryCountRef.current
         if (n < IMG_RETRY_DELAYS.length) {
           retryCountRef.current = n + 1
@@ -222,7 +241,11 @@ export function DeliveredImage({ card, actionUrl, name, description }) {
   const initialTarget = presentedFileTarget(actionUrl)
   const cacheKey = initialTarget ? `delivered:${initialTarget.sessionId}:${initialTarget.seq}:${initialTarget.index}` : null
   const initialCached = cacheKey ? previewImageCache.peek(cacheKey) : null
-  const [srcState, setSrcState] = useState(() => ({ key: cacheKey, url: initialCached }))
+  const [srcState, setSrcState] = useState(() => ({
+    key: cacheKey,
+    url: initialCached,
+    gen: initialCached ? previewImageCache.peekGen(cacheKey, initialCached) : null,
+  }))
   const [loadedSrc, setLoadedSrc] = useState(initialCached)
   const [decodedSrc, setDecodedSrc] = useState(null)
   const [settled, setSettled] = useState(Boolean(initialCached || initialTarget === null))
@@ -231,27 +254,41 @@ export function DeliveredImage({ card, actionUrl, name, description }) {
   const ref = useRef(null)
   const imgRef = useRef(null)
   const effectReleaseRef = useRef(() => {})
-  const pinnedRef = useRef({ key: null, src: null, rev: null })
+  const pinnedRef = useRef({ key: null, src: null, rev: null, gen: null })
   const src = srcState.key === cacheKey ? srcState.url : null
+  const renderGen = srcState.key === cacheKey ? srcState.gen : null
+  const renderRev = cacheKey && src ? previewImageCache.peekRev(cacheKey, src) : undefined
+  const saveDims = useCallback((w, h) => {
+    if (!cacheKey) return
+    if (renderGen !== null && previewImageCache.getGen(cacheKey) !== renderGen) return
+    if (renderRev !== undefined && previewImageCache.has(cacheKey) && previewImageCache.peekRev(cacheKey) !== renderRev) return
+    imageSizeCache.set(cacheKey, w, h, renderRev)
+  }, [cacheKey, renderGen, renderRev])
 
   // Pin any live/deferred blob URL for this exact cacheKey during commit; if the entry
   // was already evicted and revoked before commit, tryAcquire returns null so useEffect
   // re-downloads instead of rendering a dead blob URL.
   useLayoutEffect(() => {
-    if (!cacheKey || !src) {
-      pinnedRef.current = { key: null, src: null, rev: null }
+    if (!cacheKey || !src || previewImageCache.isInvalidated(cacheKey)) {
+      pinnedRef.current = { key: null, src: null, rev: null, gen: null }
       return undefined
     }
     const release = previewImageCache.tryAcquire(cacheKey, src)
     if (!release) {
-      pinnedRef.current = { key: null, src: null, rev: null }
+      pinnedRef.current = { key: null, src: null, rev: null, gen: null }
       return undefined
     }
     const rev = previewImageCache.peekRev(cacheKey, src)
-    pinnedRef.current = { key: cacheKey, src, rev }
+    const gen = previewImageCache.peekGen(cacheKey, src)
+    if (gen === null) {
+      release()
+      pinnedRef.current = { key: null, src: null, rev: null, gen: null }
+      return undefined
+    }
+    pinnedRef.current = { key: cacheKey, src, rev, gen }
     return () => {
       if (pinnedRef.current.key === cacheKey && pinnedRef.current.src === src) {
-        pinnedRef.current = { key: null, src: null, rev: null }
+        pinnedRef.current = { key: null, src: null, rev: null, gen: null }
       }
       release()
     }
@@ -261,17 +298,17 @@ export function DeliveredImage({ card, actionUrl, name, description }) {
     const img = imgRef.current
     if (!src || !img) return
     if (img.complete && img.naturalWidth > 0) {
-      if (cacheKey) imageSizeCache.set(cacheKey, img.naturalWidth, img.naturalHeight)
+      saveDims(img.naturalWidth, img.naturalHeight)
       setLoadedSrc(src)
       setDecodedSrc(src)
       setSettled(true)
     }
-  }, [src, cacheKey])
+  }, [src, saveDims])
 
   useEffect(() => {
     const target = presentedFileTarget(actionUrl)
     if (target === null || !cacheKey || !ref.current) {
-      setSrcState(nextKeyedUrl(cacheKey, null))
+      setSrcState(nextKeyedUrlGen(cacheKey, null, null))
       setLoadedSrc(null)
       setSettled(true)
       return undefined
@@ -282,18 +319,49 @@ export function DeliveredImage({ card, actionUrl, name, description }) {
       effectReleaseRef.current()
       effectReleaseRef.current = fn
     }
-    const evictStale = (knownVersion) => {
+    const clearLocal = () => {
+      setRelease(() => {})
+      if (alive) {
+        setSrcState(nextKeyedUrlGen(cacheKey, null, null))
+        setLoadedSrc(null)
+        setSettled(true)
+        setZoomed(false)
+      }
+    }
+    let observer
+    const onInvalidated = () => {
+      clearLocal()
+      alive = false
+      observer?.disconnect()
+      controller.abort()
+    }
+    const unsubInv = previewImageCache.subscribeInvalidation(cacheKey, onInvalidated)
+    const syncToLive = () => {
+      const live = previewImageCache.get(cacheKey)
+      if (!live) return false
+      const liveGen = previewImageCache.peekGen(cacheKey, live)
+      setRelease(previewImageCache.acquire(cacheKey, live))
+      setSrcState(nextKeyedUrlGen(cacheKey, live, liveGen))
+      setLoadedSrc(live)
+      setSettled(true)
+      return true
+    }
+    const evictStale = (knownVersion, expectedGen) => {
+      if (expectedGen !== undefined && previewImageCache.getGen(cacheKey) !== expectedGen) {
+        if (!syncToLive()) clearLocal()
+        return
+      }
       const sameRev = (previewImageCache.has(cacheKey)
         ? previewImageCache.peekRev(cacheKey)
         : previewImageCache.peekRev(cacheKey, pinnedRef.current.src)) === knownVersion
-      if (sameRev) previewImageCache.delete(cacheKey)
+      if (sameRev || !previewImageCache.has(cacheKey)) previewImageCache.invalidate(cacheKey)
       if (sameRev || !previewImageCache.has(cacheKey)) {
         imageSizeCache.delete(cacheKey)
-        setRelease(() => {})
-        if (alive) { setSrcState(nextKeyedUrl(cacheKey, null)); setLoadedSrc(null); setSettled(true) }
+        clearLocal()
       }
     }
-    const fetchPresented = async ({ knownVersion } = {}) => {
+    const fetchPresented = async ({ knownVersion, expectedGen } = {}) => {
+      const reqGen = expectedGen ?? previewImageCache.getGen(cacheKey)
       const parts = []
       let size = 0
       let mime
@@ -301,11 +369,16 @@ export function DeliveredImage({ card, actionUrl, name, description }) {
       const reqTarget = knownVersion ? { ...target, knownVersion } : target
       for await (const part of fileChunks((endpoint, body) => call(endpoint, body, controller.signal), reqTarget)) {
         if (controller.signal.aborted) return
-        if (part.unchanged === true) return
+        if (part.unchanged === true) {
+          if (previewImageCache.getGen(cacheKey) !== reqGen && !syncToLive() && previewImageCache.isInvalidated(cacheKey)) {
+            clearLocal()
+          }
+          return
+        }
         if (version === null && typeof part.version === 'string' && part.version !== '') version = part.version
         size += part.data.byteLength
         if (!IMAGE_TYPE.test(part.mime) || part.size > MAX_PREVIEW_BYTES || size > MAX_PREVIEW_BYTES) {
-          if (knownVersion) evictStale(knownVersion)
+          if (knownVersion) evictStale(knownVersion, reqGen)
           else if (alive) setSettled(true)
           return
         }
@@ -314,8 +387,15 @@ export function DeliveredImage({ card, actionUrl, name, description }) {
       }
       if (controller.signal.aborted || !alive) return
       if (size === 0) {
-        if (knownVersion) evictStale(knownVersion)
+        if (knownVersion) evictStale(knownVersion, reqGen)
         else setSettled(true)
+        return
+      }
+      if (previewImageCache.getGen(cacheKey) !== reqGen) {
+        if (!syncToLive()) {
+          if (previewImageCache.isInvalidated(cacheKey)) clearLocal()
+          else if (!knownVersion) setSettled(true)
+        }
         return
       }
       const curRev = previewImageCache.peekRev(cacheKey)
@@ -326,75 +406,120 @@ export function DeliveredImage({ card, actionUrl, name, description }) {
         url = previewImageCache.get(cacheKey)
       }
       if (!url) {
-        if (knownVersion) imageSizeCache.delete(cacheKey)
+        const recordedRev = imageSizeCache.peekRev(cacheKey)
+        const prevRev = recordedRev !== undefined
+          ? recordedRev
+          : (previewImageCache.has(cacheKey) ? previewImageCache.peekRev(cacheKey) : null)
         const created = URL.createObjectURL(new Blob(parts, { type: mime }))
         url = previewImageCache.set(cacheKey, { url: created, bytes: size, isBlob: true, rev: version })
+        if ((recordedRev !== undefined && (!version || recordedRev !== version))
+          || (knownVersion && (!version || prevRev !== version))) {
+          imageSizeCache.delete(cacheKey)
+        }
       }
       if (!alive || controller.signal.aborted) return
+      const nextGen = previewImageCache.peekGen(cacheKey, url)
       setRelease(previewImageCache.acquire(cacheKey, url))
-      setSrcState({ key: cacheKey, url })
+      setSrcState({ key: cacheKey, url, gen: nextGen })
       if (knownVersion) setLoadedSrc(url)
     }
-    const revalidate = (knownVersion) => {
+    const revalidate = (knownVersion, expectedGen) => {
       if (!knownVersion) return
-      void fetchPresented({ knownVersion }).catch((error) => {
+      void fetchPresented({ knownVersion, expectedGen }).catch((error) => {
         if (!alive || controller.signal.aborted || !isAccessRevokedError(error)) return
-        evictStale(knownVersion)
+        // Access revocation on warm revalidation is path-scoped: fail closed even if a newer
+        // sibling version landed before this 403/404 arrived, unless already superseded by a tombstone.
+        if (expectedGen === undefined || previewImageCache.getInvalidatedGen(cacheKey) <= expectedGen) {
+          const sameGen = expectedGen === undefined || previewImageCache.getGen(cacheKey) === expectedGen
+          previewImageCache.invalidate(cacheKey)
+          if (sameGen) imageSizeCache.delete(cacheKey)
+          clearLocal()
+          return
+        }
+        if (!syncToLive()) clearLocal()
       })
     }
     const cached = previewImageCache.get(cacheKey)
     if (cached) {
+      const reqGen = previewImageCache.peekGen(cacheKey, cached) ?? previewImageCache.getGen(cacheKey)
       setRelease(previewImageCache.acquire(cacheKey, cached))
-      setSrcState(nextKeyedUrl(cacheKey, cached))
+      setSrcState(nextKeyedUrlGen(cacheKey, cached, reqGen))
       setLoadedSrc(cached)
       setSettled(true)
-      revalidate(previewImageCache.peekRev(cacheKey, cached))
+      revalidate(previewImageCache.peekRev(cacheKey, cached), reqGen)
       return () => {
         alive = false
+        unsubInv()
         controller.abort()
         setRelease(() => {})
       }
     }
     // If `useLayoutEffect` pinned a live blob URL for this cacheKey that subsequently moved
-    // into `deferred` under LRU pressure before this passive effect ran, keep using it.
+    // into `deferred` under LRU pressure before this passive effect ran, keep using it only
+    // while its generation is still current and not invalidated.
     if (pinnedRef.current.key === cacheKey && pinnedRef.current.src) {
-      const pinned = pinnedRef.current.src
-      const pinnedRelease = previewImageCache.tryAcquire(cacheKey, pinned)
-      if (pinnedRelease) {
-        setRelease(pinnedRelease)
-        setLoadedSrc(pinned)
-        setSettled(true)
-        revalidate(previewImageCache.peekRev(cacheKey, pinned) ?? pinnedRef.current.rev)
+      if (previewImageCache.isInvalidated(cacheKey)) {
+        clearLocal()
         return () => {
           alive = false
+          unsubInv()
           controller.abort()
           setRelease(() => {})
         }
       }
+      const pinned = pinnedRef.current.src
+      const pinnedGen = pinnedRef.current.gen
+      if (pinnedGen !== null && previewImageCache.getGen(cacheKey) === pinnedGen) {
+        const pinnedRelease = previewImageCache.tryAcquire(cacheKey, pinned)
+        if (pinnedRelease) {
+          setRelease(pinnedRelease)
+          setLoadedSrc(pinned)
+          setSettled(true)
+          revalidate(previewImageCache.peekRev(cacheKey, pinned) ?? pinnedRef.current.rev, pinnedGen)
+          return () => {
+            alive = false
+            unsubInv()
+            controller.abort()
+            setRelease(() => {})
+          }
+        }
+      }
     }
-    setSrcState(nextKeyedUrl(cacheKey, null))
+    setSrcState(nextKeyedUrlGen(cacheKey, null, null))
     setLoadedSrc(null)
     setSettled(false)
     const start = () => {
-      void fetchPresented().catch(() => {
-        if (alive && !controller.signal.aborted) setSettled(true)
+      const reqGen = previewImageCache.getGen(cacheKey)
+      void fetchPresented({ expectedGen: reqGen }).catch((error) => {
+        if (!alive || controller.signal.aborted) return
+        // Fail closed on cold-load access revocation unless a newer invalidation tombstone already
+        // superseded this request cohort (so a sibling's earlier positive load cannot mask 403/404).
+        if (isAccessRevokedError(error) && previewImageCache.getInvalidatedGen(cacheKey) <= reqGen) {
+          previewImageCache.invalidate(cacheKey)
+          imageSizeCache.delete(cacheKey)
+        } else if (syncToLive()) {
+          return
+        }
+        setSettled(true)
       })
     }
-    let observer
+    let intersectionObserver
     if (typeof IntersectionObserver === 'function') {
       const scrollRoot = typeof ref.current.closest === 'function' ? ref.current.closest('[data-bt-scroll]') : null
-      observer = new IntersectionObserver(entries => {
+      intersectionObserver = new IntersectionObserver(entries => {
         if (!entries.some(entry => entry.isIntersecting)) return
-        observer.disconnect()
+        intersectionObserver.disconnect()
         start()
       }, { root: scrollRoot, rootMargin: DELIVERED_IMAGE_ROOT_MARGIN })
-      observer.observe(ref.current)
+      observer = intersectionObserver
+      intersectionObserver.observe(ref.current)
     } else {
       start()
     }
     return () => {
       alive = false
-      observer?.disconnect()
+      unsubInv()
+      intersectionObserver?.disconnect()
       controller.abort()
       setRelease(() => {})
     }
@@ -402,7 +527,10 @@ export function DeliveredImage({ card, actionUrl, name, description }) {
 
   const ready = src !== null && loadedSrc === src
   const decoded = src !== null && decodedSrc === src
-  const savedDims = cacheKey ? imageSizeCache.peek(cacheKey) : null
+  const rawDims = cacheKey ? imageSizeCache.peek(cacheKey) : null
+  const savedDims = rawDims && (renderRev === undefined || imageSizeCache.peekRev(cacheKey) === renderRev)
+    ? rawDims
+    : null
   const pending = cacheKey !== null && ((!ready && !settled) || (ready && !decoded && !savedDims))
   return h('div', { ref, 'data-bt-img-pending': pending ? '' : undefined },
     src ? h(Fragment, null,
@@ -425,7 +553,7 @@ export function DeliveredImage({ card, actionUrl, name, description }) {
         height: savedDims?.height,
         style: reservedImageStyle(savedDims, 'min(460px, 60vh)'),
         onLoad: (event) => {
-          if (cacheKey) imageSizeCache.set(cacheKey, event?.currentTarget?.naturalWidth, event?.currentTarget?.naturalHeight)
+          saveDims(event?.currentTarget?.naturalWidth, event?.currentTarget?.naturalHeight)
           setLoadedSrc(src)
           setDecodedSrc(src)
           setSettled(true)
@@ -433,13 +561,17 @@ export function DeliveredImage({ card, actionUrl, name, description }) {
         onError: () => {
           if (cacheKey) {
             const cur = previewImageCache.peek(cacheKey)
-            if (cur === src) previewImageCache.delete(cacheKey)
-            if (cur === src || cur === null) imageSizeCache.delete(cacheKey)
+            const ownsKey = cur === src
+              || (cur === null && renderGen !== null && previewImageCache.getGen(cacheKey) === renderGen)
+            if (ownsKey) {
+              previewImageCache.invalidate(cacheKey)
+              imageSizeCache.delete(cacheKey)
+            }
           }
           const release = effectReleaseRef.current
           effectReleaseRef.current = () => {}
           release()
-          setSrcState({ key: cacheKey, url: null })
+          setSrcState({ key: cacheKey, url: null, gen: null })
           setLoadedSrc(null)
           setDecodedSrc(null)
           setSettled(true)

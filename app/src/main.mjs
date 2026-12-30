@@ -9,6 +9,12 @@ import './install-socket-tos-guard.mjs'
 import './install-h2-idle-guard.mjs'
 import { app, BrowserWindow, clipboard, crashReporter, ipcMain, Menu, nativeImage, nativeTheme, Notification, powerMonitor, safeStorage, screen, session, shell as electronShell, systemPreferences, Tray, WebContentsView } from 'electron'
 import { startCrashDumps } from './crash-dumps.mjs'
+import {
+  MAIN_RENDERER_READY_MS,
+  MAIN_RENDERER_STABLE_MS,
+  createRendererRecovery,
+  formatExitCodeHex,
+} from './renderer-recovery.mjs'
 import { createChatGPTSignIn } from './chatgpt-signin.mjs'
 import { createChatGPTRelay } from './chatgpt-relay.mjs'
 import { CHATGPT_METHODS, createChatGPTBridge } from './chatgpt-bridge.mjs'
@@ -60,6 +66,12 @@ import {
 } from './frame-navigation.mjs'
 import { zoomKey, zoomLevel } from './zoom-keys.mjs'
 import { appCommandHistoryDirection, matchBrowserViewSurfaceAction, matchForwardedShortcut } from './shortcut-match.mjs'
+import {
+  getMicrophoneAccessStatus,
+  installMainSessionPermissionHandlers,
+  openMicrophoneSettings,
+  requestMicrophoneAccess,
+} from './microphone-permission.mjs'
 import { clearDetectedAppsCache, detectInstalledAppsCached, openInExternalApp, OpenInAppStore, withinRoot } from './open-in-app.mjs'
 
 const { rm } = disk.promises
@@ -86,6 +98,8 @@ const IPC = {
   appUpdateInstall: 'ds-bot:app-update-install', appUpdateOpen: 'ds-bot:app-update-open',
   appUpdateDownload: 'ds-bot:app-update-download', appUpdateAuto: 'ds-bot:app-update-auto',
   appUpdateChannel: 'ds-bot:app-update-channel',
+  appUpdateVersions: 'ds-bot:app-update-versions', appUpdateRollback: 'ds-bot:app-update-rollback',
+  appUpdateCancelRollback: 'ds-bot:app-update-cancel-rollback',
   appUpdateChanged: 'ds-bot:app-update-changed',
   idleSeconds: 'ds-bot:idle-seconds', computer: 'ds-bot:computer', computerAction: 'ds-bot:computer-action', computerCursor: 'ds-bot:computer-cursor',
   notify: 'ds-bot:notify', notifyStatus: 'ds-bot:notify-status', badge: 'ds-bot:badge',
@@ -96,9 +110,12 @@ const IPC = {
   reloadActive: 'ds-bot:reload-active', reloadActiveReply: 'ds-bot:reload-active-reply',
   reloadTeam: 'ds-bot:reload-team', reloadTeamReply: 'ds-bot:reload-team-reply',
   openInAppList: 'ds-bot:open-in-app-list', openInAppOpen: 'ds-bot:open-in-app-open',
-  startDrag: 'ds-bot:start-drag', copyImage: 'ds-bot:copy-image', saveImage: 'ds-bot:save-image',
+  startDrag: 'ds-bot:start-drag', copyText: 'ds-bot:copy-text', copyImage: 'ds-bot:copy-image', saveImage: 'ds-bot:save-image',
   systemLanguage: 'ds-bot:system-language',
   proxyGet: 'ds-bot:proxy-get', proxySet: 'ds-bot:proxy-set',
+  microphoneStatus: 'ds-bot:microphone-status',
+  microphoneRequest: 'ds-bot:microphone-request',
+  microphoneOpenSettings: 'ds-bot:microphone-open-settings',
 }
 // A cookie export larger than this is not a cookie export.
 const IMPORT_FILE_MAX = 32 * 1024 * 1024
@@ -111,8 +128,6 @@ const CARD_SHOWN_MS = 2000
 const MENU_ACTION_TIMEOUT_MS = 400
 // A page that has not even taken the tray's question in this long is hung, however Electron sees it.
 const TRAY_RELOAD_ANSWER_MS = 5_000
-const MAIN_RENDERER_STABLE_MS = 60_000
-const MAIN_RENDERER_READY_MS = 20_000
 const UPDATE_CHECK_WAIT_MS = 15_000
 const UPDATE_DOWNLOAD_WAIT_MS = 15 * 60_000
 // Under this, the start page notes the drive's free space for the first 10 s (onboarding §3).
@@ -153,18 +168,30 @@ const preferredSystemLanguage = () => pickPreferredLanguageTag(
 )
 
 // Loaded once the start window is up (loadModules).
-let BotBrowserGuests, partitionOf, BotViews, isBotId, probeSource, importFromBrowser, launchBrowserForDebug, listSources, SAFARI_FULL_DISK_ACCESS_URL, safariContainerLibrary, applyCookies, applyImportToTargets, seedOriginsInPartition, CookieImports, parseCookieFile
+let BotBrowserGuests, partitionOf, BotViews, isBotId, formatDiagnosticViews, probeSource, importFromBrowser, launchBrowserForDebug, listSources, SAFARI_FULL_DISK_ACCESS_URL, safariContainerLibrary, applyCookies, applyImportToTargets, seedOriginsInPartition, CookieImports, parseCookieFile
 let downloadSaver, chooseLocations, defaultPlaces, lang, pickerLabels, pickRoot, programFolder, saveLocations, teamIn, teamsAt, tx, HostProcess
 let copySessions, findTeam, importTeam, restoreSessions, teamInUse, teamSizes, userDshHome, copyData, copyReason, moveProblem, BUNDLES, CHECK_PROFILE, INSTALL_ANCHOR, PROFILE, RETIRED_BUNDLES, ImportFlow
-let watchReleases, watchUpdates, relaunchOptionsForApp, RELEASE_PAGE, createMacUpdater, resolveMacAppBundle, readUpdatePrefs, writeAutoUpdate, writeUpdateChannel, normalizeUpdateChannel, getDshRuntimeVersion, electronUpdater
+let watchReleases, watchUpdates, relaunchOptionsForApp, RELEASE_PAGE, createMacUpdater, resolveMacAppBundle, defaultUpdateChannel, readUpdatePrefs, writeAutoUpdate, writeUpdateChannel, writeUpdatePrefs, normalizeUpdateChannel, getDshRuntimeVersion, electronUpdater
 
 let mainWindow
 let mainReady = false
-let mainReadySince
 let mainHadRenderer = false
 let mainRecoveryTimer
+let recoveryBackoffTimer
+let recoveryRetryTimer
+let rendererRecovery
 let showPendingRecoveryFailure
 let clearRecoveryState
+let prepareManualReload
+
+function clearRecoveryTimers() {
+  clearTimeout(mainRecoveryTimer)
+  mainRecoveryTimer = undefined
+  clearTimeout(recoveryBackoffTimer)
+  recoveryBackoffTimer = undefined
+  clearTimeout(recoveryRetryTimer)
+  recoveryRetryTimer = undefined
+}
 let pendingMainAction
 // Settles once the hidden team window exists.
 let mainCreated
@@ -346,6 +373,7 @@ let tokenSpent = false
 // The download handler and Host cookie isolation of the app's session are bound once, not once per window.
 let downloadsBound = false
 let cookieIsolationBound = false
+let mediaPermissionsBound = false
 // Quitting during the first run's import (its card or its copy) or a data move waits for it to
 // stop at a safe point, so that it leaves no half team and no temporary copy.
 let copying
@@ -407,14 +435,16 @@ const shell = createShell({
   fallback: { show: options => boxInWindow(options, options.cancelId) },
 })
 app.on('login', (event, _webContents, details, authInfo, callback) => {
-  if (!isActiveCustomProxyAuth(authInfo)) return
+  const bridgeCreds = proxyBridge?.answerLogin(authInfo)
+  if (!bridgeCreds && !isActiveCustomProxyAuth(authInfo)) return
   event.preventDefault()
-  const creds = resolveProxyLogin(details, authInfo)
+  const creds = bridgeCreds ?? resolveProxyLogin(details, authInfo)
   if (creds) callback(creds.username, creds.password)
   else callback()
 })
 // The tray icon goes away with the app, and a late answer to the close notice hides nothing.
 app.once('will-quit', () => {
+  if (relaunching || shell.isSessionEnding()) updates?.disarmQuitInstall?.()
   clearPendingMenuActions()
   chatgptGates.get(host)?.cancel()
   shell.dispose()
@@ -450,7 +480,14 @@ function bootPrimaryInstance({ readyAlready = false, lockRecovery } = {}) {
     version: app.getVersion(), program: [dirname(process.execPath), process.resourcesPath, app.getAppPath()], log: logs, mainWindow: () => mainWindow,
     savedBounds: savedMainBounds,
     onRetry: () => { retry().catch(fail) },
-    onReload: () => reloadTeamView(mainWindow, error => startWindow.teamViewFailed(error)),
+    onReload: () => {
+      // Cancel pending recovery timers and stale deferred failures before reloading, and clear
+      // the 10-minute escalation window while keeping triedSinceStable armed until stable.
+      clearRecoveryTimers()
+      prepareManualReload?.({ inStart: true })
+      rendererRecovery?.resetWindow()
+      reloadTeamView(mainWindow, error => startWindow.teamViewFailed(error, { cause: 'load' }))
+    },
     // Closing the start window before the hand-off quits: there is no team window yet to stay in
     // the tray with.
     onClose: () => { app.quit() },
@@ -806,7 +843,7 @@ async function loadModules() {
     import('./mac-updater.mjs'), import('./update-prefs.mjs'), import('@deepseek-ai/dsh-app-boot'), import('electron-updater'),
   ])
   ;({ BotBrowserGuests, partitionOf } = browser)
-  ;({ BotViews, isBotId } = views)
+  ;({ BotViews, isBotId, formatDiagnosticViews } = views)
   ;({ probeSource, importFromBrowser, launchBrowserForDebug, listSources, SAFARI_FULL_DISK_ACCESS_URL, safariContainerLibrary } = sources)
   ;({ applyCookies, applyImportToTargets, seedOriginsInPartition, CookieImports } = cookies)
   ;({ parseCookieFile } = cookieFiles)
@@ -819,7 +856,7 @@ async function loadModules() {
   ;({ BUNDLES, CHECK_PROFILE, INSTALL_ANCHOR, PROFILE, RETIRED_BUNDLES } = profile)
   ;({ watchReleases, watchUpdates, relaunchOptionsForApp, RELEASE_PAGE } = updatesModule)
   ;({ createMacUpdater, resolveMacAppBundle } = macUpdaterModule)
-  ;({ readUpdatePrefs, writeAutoUpdate, writeUpdateChannel, normalizeUpdateChannel } = updatePrefsModule)
+  ;({ defaultUpdateChannel, readUpdatePrefs, writeAutoUpdate, writeUpdateChannel, writeUpdatePrefs, normalizeUpdateChannel } = updatePrefsModule)
   ;({ getDshRuntimeVersion } = boot)
   electronUpdater = updater.default
   browserGuests = new BotBrowserGuests({
@@ -886,7 +923,7 @@ async function retry() {
 // The handshake of the Host that goes: a window rebuilt before the next engine answers must not
 // load against a Host that is stopped, nor take its cookie for the new one's.
 function forgetHost() {
-  clearTimeout(mainRecoveryTimer)
+  clearRecoveryTimers()
   chatgptGates.get(host)?.cancel()
   clearRecoveryState?.()
   stopReloadWatch?.()
@@ -1384,7 +1421,7 @@ function handleIpc() {
   powerMonitor.on('lock-screen', onLockScreen)
   powerMonitor.on('resume', onResume)
   powerMonitor.on('unlock-screen', onUnlockScreen)
-  app.on('before-quit', () => {
+  app.once('will-quit', () => {
     pendingMainAction = undefined
     powerMonitor.off?.('suspend', onSuspend)
     powerMonitor.off?.('lock-screen', onLockScreen)
@@ -1399,7 +1436,7 @@ function handleIpc() {
   })
   ipcMain.on(IPC.ready, (event, report) => {
     if (!fromWindow(event)) return
-    if (!mainReady) mainReadySince = performance.now()
+    if (!mainReady) rendererRecovery?.markReady()
     mainReady = true
     mainHadRenderer = true
     clearRecoveryState?.()
@@ -1573,6 +1610,18 @@ function handleIpc() {
       return { opened: false }
     }
   })
+  ipcMain.handle(IPC.microphoneStatus, (event) => {
+    assertWindow(event)
+    return getMicrophoneAccessStatus({ platform: process.platform, systemPreferences })
+  })
+  ipcMain.handle(IPC.microphoneRequest, async (event) => {
+    assertWindow(event)
+    return requestMicrophoneAccess({ platform: process.platform, systemPreferences })
+  })
+  ipcMain.handle(IPC.microphoneOpenSettings, async (event) => {
+    assertWindow(event)
+    return openMicrophoneSettings({ platform: process.platform, openExternal: url => electronShell.openExternal(url) })
+  })
   ipcMain.handle(IPC.browserImportLive, async (event, sourceId, close, requestId) => {
     assertWindow(event)
     // Abort any older in-flight live import so Keychain / browser Allow prompts never stack.
@@ -1705,7 +1754,8 @@ function handleIpc() {
   })
   ipcMain.handle(IPC.appUpdateInstall, async (event) => {
     assertWindow(event)
-    if (updates?.state().phase === 'downloaded') await updates.install()
+    if (updates?.state().phase !== 'downloaded') return false
+    return await updates.install()
   })
   ipcMain.handle(IPC.appUpdateOpen, (event) => {
     assertWindow(event)
@@ -1722,6 +1772,7 @@ function handleIpc() {
     assertWindow(event)
     if (typeof enabled !== 'boolean') throw new Error('DS Bot: autoUpdate must be a boolean')
     if (updates === undefined) return null
+    if (updates.isInstallingRollback?.()) return updates.state()
     writeAutoUpdate(updatePrefsFile(), enabled)
     if (!enabled) {
       restartPrompt.clear()
@@ -1734,10 +1785,42 @@ function handleIpc() {
     const normalized = normalizeUpdateChannel(channel)
     if (normalized === null) throw new Error('DS Bot: update channel must be "stable" or "alpha"')
     if (updates === undefined) return null
+    if (updates.isInstallingRollback?.()) return updates.state()
     writeUpdateChannel(updatePrefsFile(), normalized)
     restartPrompt.clear()
     downloadPrompt.clear()
     return updates.setChannel(normalized)
+  })
+  ipcMain.handle(IPC.appUpdateVersions, async (event, options) => {
+    assertWindow(event)
+    if (typeof updates?.listVersions !== 'function') {
+      return { supported: false, canInstall: false, versions: [] }
+    }
+    return await updates.listVersions({ fresh: options?.fresh === true })
+  })
+  ipcMain.handle(IPC.appUpdateRollback, async (event, version) => {
+    assertWindow(event)
+    if (typeof version !== 'string' || version.trim() === '') {
+      throw new Error('DS Bot: rollback version must be a non-empty string')
+    }
+    if (updates === undefined) return null
+    if (typeof updates.rollback === 'function') {
+      const state = updates.rollback(version)
+      restartPrompt.clear()
+      downloadPrompt.clear()
+      return state
+    }
+    if (typeof updates.openVersion === 'function') {
+      const result = await updates.openVersion(version)
+      restartPrompt.clear()
+      downloadPrompt.clear()
+      return result
+    }
+    throw new Error('DS Bot: version rollback is not available for this install')
+  })
+  ipcMain.handle(IPC.appUpdateCancelRollback, (event) => {
+    assertWindow(event)
+    return updates?.cancelRollback?.() ?? null
   })
   ipcMain.handle(IPC.proxyGet, (event) => {
     assertWindow(event)
@@ -1906,6 +1989,15 @@ function handleIpc() {
       const icon = nativeImage.createFromPath(iconFile).resize({ width: 24, height: 24 })
       event.sender.startDrag({ file: resolved.target, icon })
     }).catch(() => {})
+  })
+  ipcMain.handle(IPC.copyText, async (event, text) => {
+    assertWindow(event)
+    if (typeof text !== 'string' || text.length === 0 || text.length > 65536) return { ok: false, error: 'invalid-text' }
+    if (typeof clipboard.writeText === 'function') {
+      clipboard.writeText(text)
+      return { ok: true }
+    }
+    return { ok: false, error: 'unsupported-clipboard' }
   })
   ipcMain.handle(IPC.copyImage, async (event, base64) => {
     assertWindow(event)
@@ -2086,6 +2178,21 @@ async function moveRefused(to, workspace) {
   return true
 }
 
+// Self-relaunch after data migration or an aborted update install. Disarm any pending
+// quit-install synchronously before app.quit() so electron-updater does not unlink/replace a
+// versioned Linux AppImage (or spawn a Windows installer) while Electron relaunches. On Linux
+// AppImage, bare app.relaunch() spawns process.execPath inside the ephemeral FUSE mount
+// (/tmp/.mount_...) that unmounts on quit, so relaunchOptionsForApp() redirects execPath to
+// the persistent $APPIMAGE path.
+function relaunchApp() {
+  relaunching = true
+  updates?.disarmQuitInstall?.()
+  writeUpdateHandoffMarker(app.getPath('userData'), { reason: 'relaunch' })
+  const options = relaunchOptionsForApp()
+  if (options !== undefined) app.relaunch(options)
+  else app.relaunch()
+}
+
 // The move itself, on the start window's moving page. What keeps it from going through is said on
 // a card there, 「没有搬成」, and the app starts again on the old folder: a folder that cannot be
 // used after all, another DSH on the data (the move goes on by itself once it is closed), a copy
@@ -2101,16 +2208,11 @@ async function runMove(to, workspace) {
     await stopHost()
     const from = places.dataDir
     const stay = { kind: 'moveFailed', dataDir: from }
-    const relaunchSelf = () => {
-      relaunching = true
-      writeUpdateHandoffMarker(app.getPath('userData'), { reason: 'relaunch' })
-      app.relaunch()
-    }
     // The app may have heard of a team workspace change while the Host stopped.
     const reason = moveReason(to, workspace)
     if (reason !== undefined) {
       await askCard({ ...stay, why: 'place', place: reason, path: to }, { signal })
-      if (!signal.aborted) relaunchSelf()
+      if (!signal.aborted) relaunchApp()
       return
     }
     // Another DSH on the same data would go on writing while the copy is made.
@@ -2119,7 +2221,7 @@ async function runMove(to, workspace) {
       const answer = await askCard({ ...stay, why: 'inUse' }, { signal, settle: until(() => !teamInUse(from), free.signal) })
       free.abort()
       if (answer !== 'settled') {
-        if (!signal.aborted) relaunchSelf()
+        if (!signal.aborted) relaunchApp()
         return
       }
       startWindow.card(undefined)
@@ -2149,7 +2251,7 @@ async function runMove(to, workspace) {
         setProgress(-1)
       }
     }
-    relaunchSelf()
+    relaunchApp()
   })()
   await copying
   copying = undefined
@@ -2172,18 +2274,29 @@ function startUpdates() {
     writeUpdateHandoffMarker(app.getPath('userData'), { reason: 'update' })
     return stopHost()
   }
+  // Persist autoUpdate=false and the target version's channel right before swapping the binary
+  // so even historical DS Bot releases (which only read update-prefs.json) do not immediately
+  // re-download and reinstall the version the user just rolled back from.
+  const beforeRollbackInstall = (targetVersion) => {
+    const file = updatePrefsFile()
+    const previous = readUpdatePrefs(file, currentVersion)
+    const targetChannel = defaultUpdateChannel(targetVersion)
+    writeUpdatePrefs(file, { autoUpdate: false, channel: targetChannel })
+    return () => {
+      try { writeUpdatePrefs(file, previous) } catch { /* ignore restore failure */ }
+    }
+  }
   const abortInstallUpdate = () => {
     if (shell.isSessionEnding()) {
+      updates?.disarmQuitInstall?.()
       app.quit()
       return
     }
-    relaunching = true
-    writeUpdateHandoffMarker(app.getPath('userData'), { reason: 'relaunch' })
-    const relaunchOpts = relaunchOptionsForApp()
-    if (relaunchOpts !== undefined) app.relaunch(relaunchOpts)
-    else app.relaunch()
+    relaunchApp()
     app.quit()
   }
+  const shouldInstallOnQuit = () => !relaunching && !shell.isSessionEnding()
+  const updateLocale = () => langOf(preferredSystemLanguage() || app.getLocale())
   if (process.platform === 'darwin') {
     const bundle = resolveMacAppBundle(process.execPath)
     if (bundle.eligible) {
@@ -2197,17 +2310,26 @@ function startUpdates() {
         channel,
         quit: () => { app.quit() },
         onWillQuit: (fn) => { app.once('will-quit', fn) },
-        shouldInstallOnQuit: () => !relaunching && !shell.isSessionEnding(),
+        // Persist rollback prefs only when will-quit commits the irreversible swap so a
+        // cancelled/blocked quit never leaves update-prefs.json diverged from running state.
+        onBeforeRollbackSwap: (targetVersion) => {
+          writeUpdatePrefs(updatePrefsFile(), { autoUpdate: false, channel: defaultUpdateChannel(targetVersion) })
+        },
+        onRollbackSwapAborted: () => {
+          if (!shell.isSessionEnding()) relaunchApp()
+        },
+        shouldInstallOnQuit,
       })
       return watchUpdates({
-        updater: macUpdater, current: currentVersion, channel, feed, autoUpdate, ask: throwaway ? undefined : (version, info) => restartPrompt.prompt(version, info),
+        updater: macUpdater, current: currentVersion, channel, feed, autoUpdate, locale: updateLocale, ask: throwaway ? undefined : (version, info) => restartPrompt.prompt(version, info),
         beforeInstall: beforeInstallUpdate,
         onInstallAborted: abortInstallUpdate,
+        shouldInstallOnQuit,
       })
     }
     console.log(`DS Bot: macOS in-place update unavailable (${bundle.reason}); falling back to release page`)
     return watchReleases({
-      current: currentVersion, arch: process.arch, channel, feed, fetch: routedUpdateFetch, autoUpdate, ask: throwaway ? undefined : (version, info) => downloadPrompt.prompt(version, info), open: url => electronShell.openExternal(url),
+      current: currentVersion, arch: process.arch, channel, feed, fetch: routedUpdateFetch, autoUpdate, locale: updateLocale, ask: throwaway ? undefined : (version, info) => downloadPrompt.prompt(version, info), open: url => electronShell.openExternal(url),
     })
   }
   // electron-updater's Linux updater works only from inside an AppImage (APPIMAGE is set there);
@@ -2216,7 +2338,7 @@ function startUpdates() {
   if (process.platform === 'linux' && process.env.APPIMAGE === undefined) {
     const debArch = { x64: 'amd64', arm64: 'arm64' }[process.arch] ?? process.arch
     return watchReleases({
-      current: currentVersion, arch: process.arch, channel, feed, fetch: routedUpdateFetch, autoUpdate, ask: throwaway ? undefined : (version, info) => downloadPrompt.prompt(version, info), open: url => electronShell.openExternal(url),
+      current: currentVersion, arch: process.arch, channel, feed, fetch: routedUpdateFetch, autoUpdate, locale: updateLocale, ask: throwaway ? undefined : (version, info) => downloadPrompt.prompt(version, info), open: url => electronShell.openExternal(url),
       asset: version => `DS-Bot-${version}-linux-${debArch}.deb`,
     })
   }
@@ -2235,10 +2357,12 @@ function startUpdates() {
     // The update ends the app: the window closes for good, and the Host stops before the
     // installer replaces its files.
     return watchUpdates({
-      updater: electronUpdater.autoUpdater, current: currentVersion, channel, feed, autoUpdate, ask: throwaway ? undefined : (version, info) => restartPrompt.prompt(version, info),
+      updater: electronUpdater.autoUpdater, current: currentVersion, channel, feed, autoUpdate, locale: updateLocale, ask: throwaway ? undefined : (version, info) => restartPrompt.prompt(version, info),
       createCancellationToken: typeof electronUpdater?.CancellationToken === 'function' ? () => new electronUpdater.CancellationToken() : undefined,
       beforeInstall: beforeInstallUpdate,
+      onBeforeRollbackInstall: beforeRollbackInstall,
       onInstallAborted: abortInstallUpdate,
+      shouldInstallOnQuit,
     })
   }
   return undefined
@@ -2428,9 +2552,8 @@ function createWindow() {
   if (material === 'vibrancy') keepVibrancy(win, sidebarFill)
   mainWindow = win
   mainReady = false
-  mainReadySince = undefined
   mainHadRenderer = false
-  clearTimeout(mainRecoveryTimer)
+  clearRecoveryTimers()
   if (!rebuilt) startWindow.placeMain(win)
   else win.setBounds(initialBounds)
   let rebuiltReady = !(rebuilt && savedBounds?.maximized === true)
@@ -2454,6 +2577,11 @@ function createWindow() {
   win.on('page-title-updated', (event, title) => {
     if (!isAllowedWindowTitle(title)) event.preventDefault()
   })
+  let recoveryGeneration = 0
+  const invalidateRecoveryTimers = () => {
+    recoveryGeneration += 1
+    clearRecoveryTimers()
+  }
   win.on('closed', () => {
     clearPendingMenuActions(win)
     app.off('before-quit', flushBounds)
@@ -2461,11 +2589,12 @@ function createWindow() {
     if (mainWindow !== win) return
     mainWindow = undefined
     mainReady = false
-    mainReadySince = undefined
     mainHadRenderer = false
-    clearTimeout(mainRecoveryTimer)
+    invalidateRecoveryTimers()
+    rendererRecovery = undefined
     showPendingRecoveryFailure = undefined
     clearRecoveryState = undefined
+    prepareManualReload = undefined
     stopReloadWatch?.()
     // The Bot browsers' tabs belonged to this window; they wait for the next one.
     botViews.release()
@@ -2478,67 +2607,86 @@ function createWindow() {
   const contents = win.webContents
   let mainFrameLoaded = false
   let mainNavigation = 0
-  let triedRendererRecovery = false
+  const recovery = createRendererRecovery({ stableMs: MAIN_RENDERER_STABLE_MS })
+  rendererRecovery = recovery
   let recoveryFailure
+  let recoveryCause
   let recoveringInStart = false
+  let trayInitialReload = false
   // The first load of the Host's page counts too: a page can hang before it comes through.
   const canRecover = () => mainWindow === win && !win.isDestroyed() && !contents.isDestroyed()
     && (hostReady || bootstrap !== undefined) && !failed && !stopping && !relaunching && copying === undefined && !shell.isQuitting() && !shell.isSessionEnding()
-  const stableRenderer = () => mainReadySince !== undefined && performance.now() - mainReadySince >= MAIN_RENDERER_STABLE_MS
+  const consumeRecoveryFailure = ({ force = false, markInStart = false } = {}) => {
+    clearTimeout(recoveryRetryTimer)
+    recoveryRetryTimer = undefined
+    recoveryFailure = undefined
+    recoveryCause = undefined
+    trayInitialReload = false
+    if (markInStart) recoveringInStart = true
+    if (force && process.platform === 'darwin') app.show()
+  }
   const showRecoveryFailure = ({ force = false } = {}) => {
     if (recoveryFailure === undefined || mainReady || !canRecover()) return false
     if (recoveringInStart) {
       const error = recoveryFailure
-      recoveryFailure = undefined
-      startWindow.teamViewFailed(error)
+      const cause = recoveryCause
+      consumeRecoveryFailure({ force })
+      if (startWindow.view !== 'viewFailed') startWindow.teamViewFailed(error, { cause })
       return true
     }
     if (!startWindow.revealed) {
-      if (!mainHadRenderer) return false
-      // If a recovery hand-off is still pre-reveal (even while minimized), abort it
-      // directly into viewFailed instead of revealing a dead blank window.
-      if (startWindow.teamViewFailed(recoveryFailure)) {
-        recoveryFailure = undefined
-        recoveringInStart = true
-        if (force && process.platform === 'darwin') app.show()
+      if (!mainHadRenderer && !trayInitialReload) return false
+      if (startWindow.view === 'viewFailed') {
+        consumeRecoveryFailure({ force, markInStart: true })
         return true
       }
-      if (!force && !windowShown()) return false
-      clearTimeout(mainRecoveryTimer)
-      mainRecoveryTimer = setTimeout(() => { showRecoveryFailure({ force }) }, 250)
-      mainRecoveryTimer.unref?.()
-      return true
+      // If a recovery hand-off is still pre-reveal (even while minimized), abort it
+      // directly into viewFailed instead of revealing a dead blank window.
+      if (startWindow.teamViewFailed(recoveryFailure, { cause: recoveryCause })) {
+        consumeRecoveryFailure({ force, markInStart: true })
+        return true
+      }
+      return false
     }
     if (!force && !windowShown()) return false
     const error = recoveryFailure
+    const cause = recoveryCause
     startWindow.open('later')
     // The original start window may still be fading out after the first hand-off.
     if (startWindow.revealed) {
-      clearTimeout(mainRecoveryTimer)
-      mainRecoveryTimer = setTimeout(() => { showRecoveryFailure({ force }) }, 250)
-      mainRecoveryTimer.unref?.()
+      clearTimeout(recoveryRetryTimer)
+      recoveryRetryTimer = setTimeout(() => { showRecoveryFailure({ force }) }, 250)
+      recoveryRetryTimer.unref?.()
       return true
     }
-    recoveryFailure = undefined
-    recoveringInStart = true
+    consumeRecoveryFailure({ force, markInStart: true })
     startWindow.done('data')
     startWindow.done('engine')
-    startWindow.teamViewFailed(error)
+    startWindow.teamViewFailed(error, { cause })
     hideWindowSafely(win, () => mainWindow === win && !mainReady)
-    if (force && process.platform === 'darwin') app.show()
     return true
   }
   showPendingRecoveryFailure = target => (target === win ? showRecoveryFailure({ force: true }) : false)
   clearRecoveryState = () => {
-    clearTimeout(mainRecoveryTimer)
+    invalidateRecoveryTimers()
     recoveryFailure = undefined
+    recoveryCause = undefined
     recoveringInStart = false
+    trayInitialReload = false
   }
-  const recoveryFailed = (reason) => {
-    clearTimeout(mainRecoveryTimer)
+  prepareManualReload = ({ inStart = false } = {}) => {
+    invalidateRecoveryTimers()
+    recoveryFailure = undefined
+    recoveryCause = undefined
+    trayInitialReload = false
+    if (inStart) recoveringInStart = true
+  }
+  const recoveryFailed = (reason, { cause = 'load' } = {}) => {
+    invalidateRecoveryTimers()
     if (!canRecover() || mainReady) return
     console.warn(`DS Bot: main renderer recovery stopped (${reason})`)
     recoveryFailure = new Error(`The team window could not recover (${reason}).`)
+    recoveryCause = cause
     showRecoveryFailure()
   }
   attachContextMenu(win, {
@@ -2550,12 +2698,19 @@ function createWindow() {
   })
   contents.on('did-start-navigation', (event, _url, isInPlace, isMainFrame) => {
     if (mainWindow !== win || !(event.isMainFrame ?? isMainFrame) || (event.isSameDocument ?? isInPlace)) return
-    if (mainReady) recoveryFailure = undefined
-    if (stableRenderer()) triedRendererRecovery = false
+    const navUrl = typeof event?.url === 'string' ? event.url : (typeof _url === 'string' ? _url : '')
+    if (!navUrl.startsWith('chrome-error:')) {
+      clearTimeout(recoveryBackoffTimer)
+      recoveryBackoffTimer = undefined
+      clearTimeout(recoveryRetryTimer)
+      recoveryRetryTimer = undefined
+      recoveryFailure = undefined
+      recoveryCause = undefined
+    }
+    recovery.onMainNavigation()
     mainNavigation += 1
     mainFrameLoaded = false
     mainReady = false
-    mainReadySince = undefined
     clearPendingMenuActions(win)
     dropTrayReloadAsk()
     if (mainHadRenderer) {
@@ -2588,25 +2743,38 @@ function createWindow() {
     // A renderer the tray already stopped reloads once it is gone.
     if (mainWindow !== win || stoppedHung || !canRecover()) return
     console.log('DS Bot: reloading the team view from the tray')
-    recoveryFailure = undefined
-    triedRendererRecovery = false
-    clearTimeout(mainRecoveryTimer)
+    const resetRecovery = () => {
+      invalidateRecoveryTimers()
+      recoveryFailure = undefined
+      recoveryCause = undefined
+      recovery.reset()
+    }
     const reload = () => {
       if (mainWindow !== win || !canRecover()) return
-      mainRecoveryTimer = setTimeout(() => recoveryFailed('the team view did not become ready'), MAIN_RENDERER_READY_MS)
+      resetRecovery()
+      if (!mainHadRenderer) trayInitialReload = true
+      if (!startWindow.revealed) {
+        startWindow.holdTeamReload()
+        startWindow.teamLoading()
+      }
+      mainRecoveryTimer = setTimeout(() => recoveryFailed('the team view did not become ready', { cause: 'timeout' }), MAIN_RENDERER_READY_MS)
       mainRecoveryTimer.unref?.()
-      reloadTeamView(win, () => recoveryFailed('the team view failed to reload'))
+      reloadTeamView(win, () => recoveryFailed('the team view failed to reload', { cause: 'load' }))
     }
     // A hung page never finishes a reload; its renderer goes and the exit below reloads it
     // (through the recovery card when that is up).
     const stopHung = () => {
       if (contents.isCrashed()) return false
+      resetRecovery()
       stoppedHung = true
+      if (!mainHadRenderer) trayInitialReload = true
       try {
         contents.forcefullyCrashRenderer()
+        if (!startWindow.revealed) startWindow.holdTeamReload()
         return true
       } catch (error) {
         stoppedHung = false
+        trayInitialReload = false
         console.warn(`DS Bot: the hung renderer was not stopped (${error instanceof Error ? error.message : String(error)})`)
         return false
       }
@@ -2624,12 +2792,11 @@ function createWindow() {
   contents.on('render-process-gone', (_event, details) => {
     if (mainWindow !== win) return
     const wasReady = mainReady
-    const stable = stableRenderer()
-    if (mainReady) recoveryFailure = undefined
+    const uptimeMs = recovery.uptimeMs(wasReady)
+    if (mainReady) { recoveryFailure = undefined; recoveryCause = undefined }
     mainFrameLoaded = false
     mainReady = false
-    mainReadySince = undefined
-    clearTimeout(mainRecoveryTimer)
+    invalidateRecoveryTimers()
     clearPendingMenuActions(win)
     stopReloadWatch?.()
     dropTrayReloadAsk()
@@ -2639,7 +2806,15 @@ function createWindow() {
     const { reason, exitCode } = details ?? {}
     if (reason === 'clean-exit') return
     botViews?.setWindowHidden(true)
-    console.warn(`DS Bot: main renderer gone (reason=${reason ?? 'unknown'} exitCode=${exitCode ?? 'unknown'} ready=${String(wasReady)} path=${safeUrlPath(contents.getURL())})`)
+    const preRevealTrayCrash = !mainHadRenderer && !asked && trayInitialReload
+    const eligible = (mainHadRenderer || asked || trayInitialReload || recoveringInStart) && canRecover()
+    const decision = eligible
+      ? recovery.decideCrash({ reason, asked, recoveringInStart: recoveringInStart || preRevealTrayCrash })
+      : null
+    if (!eligible) recovery.clearReady()
+    const hex = formatExitCodeHex(exitCode)
+    const crashes = decision ? decision.crashesInWindow : recovery.crashesInWindow()
+    console.warn(`DS Bot: main renderer gone (reason=${reason ?? 'unknown'} exitCode=${exitCode ?? 'unknown'}${hex ? ` hex=${hex}` : ''} pid=${String(rendererPid)} ready=${String(wasReady)}${uptimeMs !== undefined ? ` uptimeMs=${String(uptimeMs)}` : ''} path=${safeUrlPath(contents.getURL())} crashesInWindow=${String(crashes)})`)
     if (reason !== 'killed' && rendererPid === 0 && crashDumps.dir !== undefined) {
       console.warn(`DS Bot: main renderer went before its process was known; its crash dump, if any, is in ${crashDumps.dir}`)
     } else if (reason !== 'killed') {
@@ -2650,23 +2825,50 @@ function createWindow() {
       })
     }
     rendererPid = 0
-    // A page that hung on its first load never became ready, yet the tray stopped it to reload it.
-    if ((!mainHadRenderer && !asked) || !canRecover()) return
-    if (!asked && (recoveringInStart || (triedRendererRecovery && !stable))) { recoveryFailed('another renderer exit'); return }
-    if (!asked) triedRendererRecovery = true
+    if (!decision) return
+    if (decision.action === 'stop') { recoveryFailed(decision.stopReason, { cause: decision.cause }); return }
+    recoveryFailure = undefined
+    recoveryCause = undefined
     const navigation = mainNavigation
-    queueMicrotask(() => {
-      if (!canRecover() || mainNavigation !== navigation || recoveryFailure !== undefined) return
+    const seq = recoveryGeneration
+    const startReload = () => {
+      recoveryBackoffTimer = undefined
+      if (seq !== recoveryGeneration || !canRecover() || mainNavigation !== navigation || recoveryFailure !== undefined) return
+      clearTimeout(recoveryRetryTimer)
+      recoveryRetryTimer = undefined
+      clearTimeout(mainRecoveryTimer)
+      mainRecoveryTimer = undefined
+      recoveryFailure = undefined
+      recoveryCause = undefined
       if (asked && startWindow.reloadView()) return
-      console.log('DS Bot: reloading the main renderer')
-      mainRecoveryTimer = setTimeout(() => recoveryFailed('the team view did not become ready'), MAIN_RENDERER_READY_MS)
+      console.log(asked
+        ? 'DS Bot: reloading the main renderer'
+        : `DS Bot: reloading the main renderer after ${String(decision.delayMs)} ms (attempt=${String(decision.attempt)} crashesInWindow=${String(decision.crashesInWindow)})`)
+      if (!startWindow.revealed) startWindow.teamLoading()
+      mainRecoveryTimer = setTimeout(() => recoveryFailed('the team view did not become ready', { cause: 'timeout' }), MAIN_RENDERER_READY_MS)
       mainRecoveryTimer.unref?.()
-      reloadTeamView(win, () => recoveryFailed('the team view failed to reload'))
-    })
+      reloadTeamView(win, () => recoveryFailed('the team view failed to reload', { cause: 'load' }))
+    }
+    if (!startWindow.revealed) startWindow.holdTeamReload()
+    if (decision.immediate) {
+      queueMicrotask(startReload)
+    } else {
+      console.log(`DS Bot: scheduling main renderer reload in ${String(decision.delayMs)} ms (attempt=${String(decision.attempt)} crashesInWindow=${String(decision.crashesInWindow)})`)
+      recoveryBackoffTimer = setTimeout(startReload, decision.delayMs)
+      recoveryBackoffTimer.unref?.()
+    }
   })
   // The session is the same for every window of the app, so the handlers are bound once.
   if (!cookieIsolationBound) {
     cookieIsolationBound = installHostCookieIsolation(contents.session, () => origin)
+  }
+  if (!mediaPermissionsBound) {
+    mediaPermissionsBound = installMainSessionPermissionHandlers(contents.session, {
+      getHostOrigin: () => origin,
+      getMainWebContents: () => mainWindow?.webContents ?? null,
+      platform: process.platform,
+      systemPreferences,
+    })
   }
   if (!downloadsBound) {
     downloadsBound = true
@@ -2695,15 +2897,19 @@ function createWindow() {
     win.on('leave-full-screen', sendFullscreen)
     contents.on('did-finish-load', sendFullscreen)
   }
+  const injectCss = (css) => {
+    if (contents.isDestroyed()) return
+    void contents.insertCSS(css)?.catch?.(() => {})
+  }
   for (const [on, file] of [[material !== undefined, 'material.css'], [process.platform === 'darwin', 'macos.css'], [process.platform === 'win32', 'windows.css']]) {
     if (!on) continue
     const css = readFileSync(join(here, file), 'utf8')
-    contents.on('dom-ready', () => { void contents.insertCSS(css) })
+    contents.on('dom-ready', () => { injectCss(css) })
   }
   const fonts = readFileSync(join(here, 'fonts.css'), 'utf8')
-  contents.on('dom-ready', () => { void contents.insertCSS(fonts) })
+  contents.on('dom-ready', () => { injectCss(fonts) })
   const card = readFileSync(join(here, 'page-card.css'), 'utf8')
-  contents.on('dom-ready', () => { void contents.insertCSS(card) })
+  contents.on('dom-ready', () => { injectCss(card) })
   contents.setWindowOpenHandler((details) => {
     // DSH's sign-in opens a blank window during the click and sends it to the sign-in page later.
     // Electron 44's HandlerDetails carries no initiating frame, so `about:blank` may be
@@ -3069,6 +3275,7 @@ function handleMenuClose(focusedWindow) {
 function handleMenuReload(focusedWindow) {
   dispatchMenuAction(IPC.reloadActive, pendingReloadActions, focusedWindow, (win) => {
     if (win === mainWindow) {
+      prepareManualReload?.()
       reloadTeamView(win, (error) => {
         console.warn(`DS Bot: manual team reload failed: ${error instanceof Error ? error.message : String(error)}`)
       })
@@ -3151,6 +3358,10 @@ function openOutside(url) {
 // from starting: the page's update banner offers it.
 async function fail(error) {
   console.error(error)
+  try {
+    const viewSummary = botViews && formatDiagnosticViews ? formatDiagnosticViews(botViews.diagnosticViews()) : ''
+    if (viewSummary !== '') console.error(viewSummary)
+  } catch {}
   logs?.flush()
   if (failed || stopping) return
   failed = true

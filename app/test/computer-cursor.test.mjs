@@ -297,3 +297,73 @@ test('moving the cursor waits for initial loadURL before replaying ripple, retri
   await pending
   assert.equal(windows2.length, 0, 'disposed cursor must not open a window after check settles')
 })
+
+test('win32 point checker resolves SystemRoot PowerShell with windowsHide: true and falls back to powershell.exe on ENOENT', async () => {
+  const spawns = []
+  const makeChild = () => {
+    const child = new EventEmitter()
+    child.stdin = Object.assign(new EventEmitter(), {
+      write: (line) => {
+        const seq = line.trim().split(/\s+/)[3]
+        queueMicrotask(() => child.stdout.emit('data', `${seq} y\n`))
+      },
+    })
+    child.stdout = new EventEmitter()
+    child.kill = () => { child.emit('exit') }
+    return child
+  }
+  const recordingSpawn = (file, args, opts) => {
+    spawns.push({ file, args, opts })
+    return makeChild()
+  }
+
+  // 1. With SystemRoot set, resolves full System32 WindowsPowerShell path and passes windowsHide: true.
+  const checker = createPointChecker({
+    platform: 'win32',
+    env: { SystemRoot: 'C:\\Windows' },
+    spawn: recordingSpawn,
+    log: { warn: () => {} },
+  })
+  assert.equal(await checker.check(10, 20, 9), true)
+  assert.equal(spawns.length, 1)
+  assert.equal(spawns[0].file, 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe')
+  assert.equal(spawns[0].opts.windowsHide, true)
+  checker.dispose()
+
+  // 2. Without SystemRoot, falls back to bare powershell.exe with windowsHide: true.
+  spawns.length = 0
+  const bareChecker = createPointChecker({
+    platform: 'win32',
+    env: {},
+    spawn: recordingSpawn,
+    log: { warn: () => {} },
+  })
+  assert.equal(await bareChecker.check(10, 20, 9), true)
+  assert.equal(spawns[0].file, 'powershell.exe')
+  assert.equal(spawns[0].opts.windowsHide, true)
+  bareChecker.dispose()
+
+  // 3. When full SystemRoot PowerShell throws ENOENT, falls back to bare powershell.exe immediately.
+  spawns.length = 0
+  let firstCall = true
+  const fallbackChecker = createPointChecker({
+    platform: 'win32',
+    env: { SystemRoot: 'D:\\Win' },
+    spawn: (file, args, opts) => {
+      spawns.push({ file, args, opts })
+      if (firstCall) {
+        firstCall = false
+        throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' })
+      }
+      return makeChild()
+    },
+    log: { warn: () => {} },
+  })
+  assert.equal(await fallbackChecker.check(10, 20, 9), true)
+  assert.deepEqual(spawns.map(s => s.file), [
+    'D:\\Win\\System32\\WindowsPowerShell\\v1.0\\powershell.exe',
+    'powershell.exe',
+  ])
+  assert.equal(spawns[1].opts.windowsHide, true)
+  fallbackChecker.dispose()
+})

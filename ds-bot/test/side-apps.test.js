@@ -113,7 +113,7 @@ test('each App has its own width range, and the Reader never grows past its read
   assert.deepEqual(plain(apps.widthRangeOf('canvas', 500)), [400, 400])
   assert.equal(apps.clampWidth(5000, [400, 980]), 980)
   assert.equal(apps.clampWidth(10, [400, 980]), 400)
-  assert.deepEqual(plain(apps.PANEL_MINIMUMS), { details: 320, browser: 360, side: 320, workspace: 360, canvas: 400, reader: 360 })
+  assert.deepEqual(plain(apps.PANEL_MINIMUMS), { details: 320, browser: 360, side: 320, worker: 320, workspace: 360, canvas: 400, reader: 360 })
   assert.equal(apps.panelMinWidthOf('workspace'), 360)
   assert.equal(apps.panelMinWidthOf('canvas'), 400)
   assert.equal(apps.isSideApp('canvas'), true)

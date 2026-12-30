@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from 'react'
+import { useContext, useMemo, useRef, useState } from 'react'
 import { Image, Linking, PanResponder, Platform, Pressable, ScrollView, StyleSheet, Switch, Text, TextInput, View } from 'react-native'
 import { ScrollView as GHScrollView } from 'react-native-gesture-handler'
 import * as Clipboard from 'expo-clipboard'
@@ -8,8 +8,9 @@ import Svg, { Circle, Line, Path, Polygon, Polyline, Rect } from 'react-native-s
 import { compileFormula, createScope, evaluate, isFormula, choiceValue, inputDefault, show } from '../../../../ds-bot/src/deep-view/core-lite.js'
 import { t } from '../../ui/i18n.ts'
 import { DeepViewButton, DeepViewCard } from '../../ui/DeepViewCard.tsx'
+import { DotsIcon } from '../../ui/icons.tsx'
 import { radius, type as typeScale, type Palette } from '../../ui/tokens.ts'
-import { Markdown, registerDeepViewFenceRenderer } from './markdown.tsx'
+import { Markdown, Selecting, registerDeepViewFenceRenderer } from './markdown.tsx'
 import { computeTableWidths } from './markdown-model.ts'
 import { useTeam } from '../../team/context.tsx'
 import { clearDrafts, useDrafts, usePersistentState } from './draft-state.ts'
@@ -531,6 +532,7 @@ function OptionsNode({ n, p, readOnly, answer, selected, draftKey }: { n: Record
 
 function FormNode({ n, val, p, readOnly, answer, submittedFields, draftKey }: { n: Record<string, unknown>; val: (v: unknown) => unknown; p: Palette; readOnly: boolean; answer: (id: string, action: string, values: unknown) => void; submittedFields?: Record<string, string>; draftKey?: string }) {
   const id = String(n.id), fields = Array.isArray(n.fields) ? n.fields : []
+  const selecting = useContext(Selecting)
   const [values, setValues] = usePersistentState<Record<string, string>>(draftKey === undefined ? undefined : `${draftKey}/form`, () => ({}))
   return (
     <View style={{ gap: 8, marginTop: 4 }}>
@@ -538,7 +540,7 @@ function FormNode({ n, val, p, readOnly, answer, submittedFields, draftKey }: { 
         <View key={i} style={{ gap: 4 }}>
         {f?.label !== undefined ? <Text style={[type.caption, { color: p.ink2 }]}>{String(val(f.label) ?? '')}</Text> : null}
         {submittedFields !== undefined
-          ? <Text selectable style={[styles.field, { color: p.ink, backgroundColor: p.hover }]}>{settledFormFieldValue(submittedFields, String(f?.id ?? i))}</Text>
+          ? <Text selectable={selecting} style={[styles.field, { color: p.ink, backgroundColor: p.hover }]}>{settledFormFieldValue(submittedFields, String(f?.id ?? i))}</Text>
           : <TextInput editable={!readOnly} placeholder={f?.placeholder !== undefined ? String(val(f.placeholder) ?? '') : undefined} placeholderTextColor={p.ink3} multiline={f?.kind === 'multiline'}
           value={values[String(f?.id ?? i)] ?? ''} onChangeText={v => setValues(prev => ({ ...prev, [String(f?.id ?? i)]: v }))}
           style={[styles.field, { color: p.ink, backgroundColor: p.hover }]} />}
@@ -644,7 +646,7 @@ function Chart({ kind, categories, series, unit, caption, p, surfaceBg }: { kind
             <Text style={[type.caption, { color: p.ink2 }]}>{s.name}</Text>
           </Pressable>
         ))}
-        <Pressable accessibilityRole="button" onPress={() => setMenu(on => !on)} style={{ marginLeft: 'auto', padding: 4 }}><Text style={{ color: p.ink3, fontSize: 18 }}>…</Text></Pressable>
+        <Pressable accessibilityRole="button" accessibilityLabel={t('More')} accessibilityState={{ expanded: menu }} hitSlop={12} onPress={() => setMenu(on => !on)} style={{ marginLeft: 'auto', padding: 2 }}><DotsIcon size={18} color={p.ink3} /></Pressable>
       </View>
       {caption ? <Text style={[type.caption, { color: p.ink3, marginTop: 2 }]}>{caption}</Text> : null}
       {/* Inline, not a modal: a chart can sit in a chat row, where a modal takes no touches. */}
@@ -681,7 +683,7 @@ function DataTable({ columns, rows, p }: { columns: string[]; rows: unknown[][];
   const [width, setWidth] = useState(0)
   const strRows = useMemo(() => rows.map(row => columns.map((_, ci) => String(row[ci] ?? ''))), [columns, rows])
   const colWidths = useMemo(() => computeTableWidths(columns, strRows, { containerWidth: width }), [columns, strRows, width])
-  const selectableCell = Platform.OS !== 'android'
+  const selectableCell = useContext(Selecting) && Platform.OS !== 'android'
   return (
     <View onLayout={event => setWidth(Math.max(0, event.nativeEvent.layout.width - 2))} style={{ borderWidth: 1, borderColor: p.line, borderRadius: radius.item, overflow: 'hidden' }}>
       {width === 0 ? null : (

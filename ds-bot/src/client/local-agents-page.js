@@ -4,13 +4,13 @@
 // settings.
 import { createElement as h, useEffect, useMemo, useRef, useState } from 'react'
 import { AgentLogo } from './agent-cards.js'
-import { AccountRow, accountGroups, signedInOf, uniquePaths } from './local-agent-accounts.js'
-import { PlusIcon, TrashIcon } from './icons.js'
+import { AccountRow, RowMenu, accountGroups, signedInOf, uniquePaths, usesOf } from './local-agent-accounts.js'
+import { ResetIcon } from './icons.js'
 import { call } from './api.js'
 import { t } from './i18n.js'
-import { QuotaHoverRow, invalidateClientQuotas, useAutoQuotas } from './quota-strip.js'
-import { SelectMenu } from './ui/controls.js'
-
+import { QuotaGlance, QuotaHoverRow, invalidateClientQuotas, useAutoQuotas } from './quota-strip.js'
+import { AddRow } from './ui/controls.js'
+import { Dialog } from './ui/dialog.js'
 
 function AgentForm({ initial, submit, close }) {
   const [name, setName] = useState(initial?.name ?? '')
@@ -21,7 +21,7 @@ function AgentForm({ initial, submit, close }) {
     const payload = { name, command, args: args.split(/\s+/).filter(Boolean) }
     submit(payload).then(() => close()).catch(failure => setError(failure?.message ?? String(failure)))
   }
-  return h('div', { className: 'bt-set-form' },
+  return h('div', { className: 'bt-set-form bt-la-form' },
     h('label', { className: 'bt-set-field' }, h('span', null, t('Name')), h('input', { className: 'bt-input', value: name, autoFocus: true, onChange: event => setName(event.target.value) })),
     h('div', { className: 'bt-set-form-row' },
       h('label', { className: 'bt-set-field' }, h('span', null, t('Command')), h('input', { className: 'bt-input bt-la-code-input', value: command, placeholder: 'my-agent', spellCheck: false, onChange: event => setCommand(event.target.value) })),
@@ -32,26 +32,22 @@ function AgentForm({ initial, submit, close }) {
       h('button', { type: 'button', className: 'bt-send bt-soft-sm', onClick: save }, t('Save'))))
 }
 
-function ProfileForm({ initial, detected, submit, close }) {
-  const [baseRoute, setBaseRoute] = useState(initial?.baseRoute ?? detected[0]?.route ?? '')
+// A named account of one CLI: `initial` edits it, `baseRoute` alone adds one.
+function ProfileForm({ initial, baseRoute, submit, close }) {
   const [name, setName] = useState(initial?.name ?? '')
   const [configDir, setConfigDir] = useState(initial?.customConfigDir ?? '')
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
   const savingRef = useRef(false)
-  const isEdit = Boolean(initial)
-  const selectedBaseRoute = isEdit
-    ? initial.baseRoute
-    : (detected.some(item => item.route === baseRoute) ? baseRoute : (detected[0]?.route ?? ''))
-  const canSave = !saving && (isEdit || selectedBaseRoute !== '')
   const save = () => {
-    if (savingRef.current || !canSave) return
+    if (savingRef.current) return
     savingRef.current = true
     setSaving(true)
     setError('')
-    const payload = isEdit
-      ? { route: initial.route, name, configDir: configDir.trim() === '' ? null : configDir.trim() }
-      : { baseRoute: selectedBaseRoute, name, ...(configDir.trim() === '' ? {} : { configDir: configDir.trim() }) }
+    const dir = configDir.trim()
+    const payload = initial
+      ? { route: initial.route, name, configDir: dir === '' ? null : dir }
+      : { baseRoute, name, ...(dir === '' ? {} : { configDir: dir }) }
     submit(payload)
       .then(() => close())
       .catch((failure) => {
@@ -60,31 +56,18 @@ function ProfileForm({ initial, detected, submit, close }) {
         setError(failure?.message ?? String(failure))
       })
   }
-  return h('div', { className: 'bt-set-form' },
+  return h('div', { className: 'bt-set-form bt-la-form' },
     h('div', { className: 'bt-set-form-row' },
-      isEdit
-        ? h('label', { className: 'bt-set-field' },
-          h('span', null, t('Agent')),
-          h('input', { className: 'bt-input', value: detected.find(item => item.route === initial.baseRoute)?.name ?? initial.baseRoute, disabled: true }))
-        : h('div', { className: 'bt-set-field' },
-          h('span', null, t('Agent')),
-          h(SelectMenu, {
-            'aria-label': t('Agent'),
-            value: selectedBaseRoute,
-            disabled: saving || detected.length === 0,
-            options: detected.map(agent => ({ value: agent.route, label: agent.name })),
-            onChange: value => setBaseRoute(value),
-          })),
       h('label', { className: 'bt-set-field' },
         h('span', null, t('Account name')),
-        h('input', { className: 'bt-input', value: name, autoFocus: true, disabled: saving, placeholder: 'Work', maxLength: 32, onChange: event => setName(event.target.value) }))),
-    h('label', { className: 'bt-set-field' },
-      h('span', null, t('Config folder')),
-      h('input', { className: 'bt-input bt-la-code-input', value: configDir, disabled: saving, placeholder: t('Default folder'), spellCheck: false, onChange: event => setConfigDir(event.target.value) })),
+        h('input', { className: 'bt-input', value: name, autoFocus: true, disabled: saving, placeholder: 'Work', maxLength: 32, onChange: event => setName(event.target.value) })),
+      h('label', { className: 'bt-set-field' },
+        h('span', null, t('Config folder')),
+        h('input', { className: 'bt-input bt-la-code-input', value: configDir, disabled: saving, placeholder: t('Default folder'), spellCheck: false, onChange: event => setConfigDir(event.target.value) }))),
     error ? h('div', { className: 'bt-error', role: 'alert' }, error) : null,
     h('div', { className: 'bt-set-actions bt-set-form-foot' },
       h('button', { type: 'button', className: 'bt-soft bt-soft-sm', disabled: saving, onClick: close }, t('Cancel')),
-      h('button', { type: 'button', className: 'bt-send bt-soft-sm', disabled: !canSave, onClick: save }, saving ? t('Saving…') : t('Save'))))
+      h('button', { type: 'button', className: 'bt-send bt-soft-sm', disabled: saving, onClick: save }, saving ? t('Saving…') : t('Save'))))
 }
 
 // A detected agent's row: logo, name + version, path, and sign-in state. An agent that is
@@ -107,23 +90,41 @@ export function AgentSignInRow({ agent, account = null, ...rest }) {
   return paths.length > 0 ? h(QuotaHoverRow, { supportsQuota: false, paths }, row) : row
 }
 
-function CustomAgentRow({ agent, readOnly, armed, onEdit, onRemove, onBlurRemove }) {
+function CustomAgentRow({ agent, readOnly, onEdit, onRemove }) {
   const command = [agent.command, ...(agent.args ?? [])].join(' ').trim()
   const row = h('div', { className: 'bt-set-row bt-la-row' },
     h(AgentLogo, { route: agent.route, name: agent.name, size: 32, className: 'bt-cli-logo bt-la-logo' }),
     h('div', { className: 'bt-set-copy bt-la-copy' },
-      h('span', { className: 'bt-la-head' }, h('span', { className: 'bt-la-name' }, agent.name))),
+      h('span', { className: 'bt-la-head' }, h('span', { className: 'bt-la-name' }, agent.name)),
+      command !== '' ? h('span', { className: 'bt-la-path' }, command) : null),
     h('div', { className: 'bt-set-control bt-la-actions' },
-      h('button', { type: 'button', className: 'bt-soft bt-soft-sm', disabled: readOnly, onClick: onEdit }, t('Edit')),
-      h('button', {
-        type: 'button',
+      h(RowMenu, {
+        label: t('{name} actions', { name: agent.name }),
         disabled: readOnly,
-        className: armed ? 'bt-soft bt-soft-sm bt-danger bt-la-armed' : 'bt-soft bt-soft-sm bt-danger',
-        'aria-label': armed ? t('Click again to remove') : t('Remove'),
-        onClick: onRemove,
-        onBlur: onBlurRemove,
-      }, armed ? t('Remove?') : h(TrashIcon))))
-  return h(QuotaHoverRow, { supportsQuota: false, paths: uniquePaths([command]) }, row)
+        items: [{ label: t('Edit'), onSelect: onEdit }, { label: t('Delete'), danger: true, onSelect: onRemove }],
+      })))
+  return command === '' ? row : h(QuotaHoverRow, { supportsQuota: false, paths: [command] }, row)
+}
+
+// Signing out or removing asks once, and says what else it touches.
+function ConfirmDialog({ ask, close }) {
+  const acted = useRef(false)
+  // A fast second press lands before the dialog is gone.
+  const act = () => {
+    if (acted.current) return
+    acted.current = true
+    close()
+    ask.act()
+  }
+  return h(Dialog, {
+    variant: 'confirm', portal: true, label: ask.title, title: ask.title, onClose: close,
+    footer: [
+      h('button', { key: 'no', type: 'button', className: 'bt-soft bt-soft-sm', onClick: close }, t('Cancel')),
+      h('button', { key: 'yes', type: 'button', className: 'bt-soft bt-soft-sm bt-danger', 'data-confirm': '', onClick: act }, ask.action),
+    ],
+  }, ask.name || ask.detail ? h('div', { className: 'bt-la-confirm' },
+    ask.name ? h('strong', null, ask.name) : null,
+    ask.detail ? h('span', null, ask.detail) : null) : null)
 }
 
 function quotaEligibleRoutesOf(viewData) {
@@ -145,13 +146,17 @@ function quotaEligibleRoutesOf(viewData) {
 
 export function LocalAgentsPage({ run, readOnly = false }) {
   const [view, setView] = useState(null)
-  const [editing, setEditing] = useState(null) // 'new' | 'profile:new' | custom.id | 'profile:' + route
-  const [armedRemove, setArmedRemove] = useState(null) // custom.id | 'profile:' + route | 'logout:' + route
+  const [editing, setEditing] = useState(null) // 'new' | custom.id | 'add:' + CLI route | 'profile:' + route
+  const [ask, setAsk] = useState(null) // what the confirmation asks: { title, name?, detail?, action, act }
   const [failed, setFailed] = useState(false)
   const [loginOpenRoutes, setLoginOpenRoutes] = useState(() => new Set())
   const [accounts, setAccounts] = useState(null)
   const [accountsError, setAccountsError] = useState(false)
+  const [refreshing, setRefreshing] = useState(false)
+  const [signInRoute, setSignInRoute] = useState(null) // an account just added, whose sign-in opens next
+  const signInTurn = useRef(0)
   const accountsSeq = useRef(0)
+  const accountsLoadRef = useRef(null)
   const loadSeq = useRef(0)
   const latestViewRef = useRef(null)
   const latestLoadPromiseRef = useRef(null)
@@ -172,6 +177,14 @@ export function LocalAgentsPage({ run, readOnly = false }) {
       setAccountsError(failure?.code !== 'bot/not-found' && failure?.code !== 'HTTP_404')
     })
   }
+  // Whether a CLI has a guided sign-in is known once the newest account details are in.
+  const accountsSettled = async () => {
+    let seen
+    while (seen !== accountsLoadRef.current) {
+      seen = accountsLoadRef.current
+      await seen
+    }
+  }
   const load = (endpoint) => {
     const mine = ++loadSeq.current
     setFailed(false)
@@ -183,7 +196,7 @@ export function LocalAgentsPage({ run, readOnly = false }) {
       droppedRoutesRef.current.clear()
       setView(next)
       setFailed(false)
-      void loadAccounts()
+      accountsLoadRef.current = loadAccounts()
       return next
     }, (err) => {
       if (mine === loadSeq.current) setFailed(true)
@@ -198,16 +211,30 @@ export function LocalAgentsPage({ run, readOnly = false }) {
     latestLoadPromiseRef.current = task
     return task
   }
-  useEffect(() => { void load('local-agents') }, [])
+  // The sign-in after an add waits for the account details. Anything opened meanwhile takes its place.
+  const dropSignIn = () => {
+    signInTurn.current += 1
+    setSignInRoute(null)
+  }
+  useEffect(() => {
+    void load('local-agents')
+    return () => { signInTurn.current += 1 }
+  }, [])
+  // A question or form left open does not come back when the page can be edited again.
+  useEffect(() => {
+    if (!readOnly) return
+    setAsk(null)
+    setEditing(null)
+    dropSignIn()
+  }, [readOnly])
 
   const groups = useMemo(() => (view && view.available !== false ? accountGroups(view, accounts) : []), [view, accounts])
-  const addableAgents = useMemo(
-    () => groups.filter(group => group.installed && group.canAdd).map(group => group.agent),
-    [groups],
-  )
-
+  useEffect(() => {
+    if (!editing?.startsWith('add:')) return
+    if (!groups.some(group => group.canAdd && editing === `add:${group.agent.route}`)) setEditing(null)
+  }, [editing, groups])
   // Prefetch quotas for every signed-in quota-capable account as soon as Models → Local agents
-  // loads, so hovering any row shows its meters immediately without waiting for a cold CLI probe.
+  // loads, so every row shows what is left without waiting for a cold CLI probe.
   const { quotaRoutes, initialQuotas } = useMemo(() => {
     const routes = []
     const initial = {}
@@ -230,6 +257,7 @@ export function LocalAgentsPage({ run, readOnly = false }) {
 
   const refresh = () => {
     if (readOnly) return Promise.resolve(null)
+    setRefreshing(true)
     return load('local-agent-refresh').then((next) => {
       if (next === null) return null
       const dropped = droppedRoutesRef.current
@@ -237,7 +265,7 @@ export function LocalAgentsPage({ run, readOnly = false }) {
       invalidateClientQuotas([...new Set([...quotaRoutes, ...freshRoutes, ...dropped])])
       refreshRoutes(freshRoutes, true)
       return next
-    })
+    }).finally(() => setRefreshing(false))
   }
 
   const reloadAfterAccountChange = (route, { refetch = true } = {}) => {
@@ -254,7 +282,6 @@ export function LocalAgentsPage({ run, readOnly = false }) {
 
   if (view === null) {
     return h('section', { className: 'bt-set-section', 'data-tour': 'la-detected' },
-      h('div', { className: 'bt-la-sec-head' }, h('h3', null, t('Detected agents'))),
       h('div', { className: 'bt-set-card' },
         failed
           ? h('div', { className: 'bt-set-row' },
@@ -264,121 +291,134 @@ export function LocalAgentsPage({ run, readOnly = false }) {
               h('span', { className: 'bt-set-hint', role: 'status' }, t('Checking local agents…')))))
   }
   if (view.available === false) return h('p', { className: 'bt-set-hint' }, t('This DSH cannot register local agent routes.'))
-  // The first click arms, the second acts; leaving the button disarms.
-  const confirmed = (key) => {
-    if (readOnly) return false
-    if (armedRemove !== key) { setArmedRemove(key); return false }
-    setArmedRemove(null)
-    return true
+  const edit = (key) => {
+    if (readOnly) return
+    dropSignIn()
+    setEditing(key)
   }
-  const disarm = (key) => { if (armedRemove === key) setArmedRemove(null) }
-  const renderAccountRow = (group, account) => {
+  // A form that finishes saving closes itself, not another one opened since.
+  const closeForm = key => () => setEditing(now => (now === key ? null : now))
+  const confirm = (next) => {
+    if (readOnly) return
+    dropSignIn()
+    setAsk(next)
+  }
+  const addAccount = (payload) => {
+    const turn = ++signInTurn.current
+    return call('local-agent-profile-add', payload).then(added => load('local-agents').then((next) => {
+      // A list without the new account has no row to open, now or on a later refresh.
+      if (!added?.route || !next?.profiles?.some(profile => profile.route === added.route)) return
+      void accountsSettled().then(() => { if (turn === signInTurn.current) setSignInRoute(added.route) })
+    }))
+  }
+  const askLogout = account => confirm({
+    title: t('Sign out?'),
+    name: account.title,
+    detail: account.isGlobal ? t('This also signs {agent} out in your terminal.', { agent: account.name }) : null,
+    action: t('Sign out'),
+    act: () => void run(call('local-agent-logout', { route: account.route })).then((ok) => { if (ok) void reloadAfterAccountChange(account.route, { refetch: false }) }),
+  })
+  const askRemove = (account) => {
+    const uses = usesOf(account.refs)
+    confirm({
+      title: t('Delete {name}?', { name: account.title }),
+      detail: uses === '' ? null : t('Still used by {uses}. They will need another account.', { uses }),
+      action: t('Delete'),
+      act: () => void run(call('local-agent-profile-remove', { route: account.route })).then((ok) => { if (ok) void reloadAfterAccountChange(account.route, { refetch: false }) }),
+    })
+  }
+  const renderAccountRow = (group, account, nested) => {
     const profile = account.profile
     const key = profile === undefined ? null : `profile:${account.route}`
     if (key !== null && editing === key && !readOnly) {
       return h(ProfileForm, {
         key,
         initial: profile,
-        detected: [group.agent],
-        close: () => setEditing(null),
+        close: closeForm(key),
         submit: payload => call('local-agent-profile-update', payload).then(() => reloadAfterAccountChange(account.route)),
       })
     }
-    const logoutKey = `logout:${account.route}`
-    const row = h(AccountRow, {
-      key: account.route,
-      account,
-      readOnly,
-      armedRemove: key !== null && armedRemove === key,
-      armedLogout: armedRemove === logoutKey,
-      onEdit: () => { if (!readOnly) { setArmedRemove(null); setEditing(key) } },
-      onRemove: () => { if (confirmed(key)) void run(call('local-agent-profile-remove', { route: account.route })).then((ok) => { if (ok) void reloadAfterAccountChange(account.route, { refetch: false }) }) },
-      onLogout: () => { if (confirmed(logoutKey)) void run(call('local-agent-logout', { route: account.route })).then((ok) => { if (ok) void reloadAfterAccountChange(account.route, { refetch: false }) }) },
-      onBlurRemove: () => { disarm(key); disarm(logoutKey) },
-      onChanged: () => { void reloadAfterAccountChange(account.route) },
-      onLoginOpenChange: (isOpen) => setLoginOpenRoutes((prev) => {
-        const has = prev.has(account.route)
-        if (isOpen === has) return prev
-        const next = new Set(prev)
-        if (isOpen) next.add(account.route)
-        else next.delete(account.route)
-        return next
-      }),
-    })
     const supportsQuota = (account.isGlobal
       ? group.agent.supportsQuota === true
       : account.available !== false && profile?.supportsQuota === true) && account.signedIn !== false
+    const quota = supportsQuota ? (quotas[account.route] ?? null) : null
+    const loading = supportsQuota && loadingByRoute[account.route] === true
+    const row = h(AccountRow, {
+      key: account.route,
+      account,
+      nested,
+      readOnly,
+      quota: supportsQuota && account.signedIn === true ? h(QuotaGlance, { result: quota, loading }) : null,
+      signInNow: signInRoute === account.route,
+      onSignInNow: () => setSignInRoute(null),
+      onAdd: account.isGlobal && group.canAdd ? () => edit(`add:${group.agent.route}`) : undefined,
+      onEdit: () => edit(key),
+      onRemove: () => askRemove(account),
+      onLogout: () => askLogout(account),
+      onChanged: () => { void reloadAfterAccountChange(account.route) },
+      onLoginOpenChange: (isOpen) => {
+        if (isOpen) dropSignIn()
+        setLoginOpenRoutes((prev) => {
+          const has = prev.has(account.route)
+          if (isOpen === has) return prev
+          const next = new Set(prev)
+          if (isOpen) next.add(account.route)
+          else next.delete(account.route)
+          return next
+        })
+      },
+    })
     const paths = uniquePaths([account.path, account.configDir])
-    if (!supportsQuota && paths.length === 0) return row
     return h(QuotaHoverRow, {
       key: account.route,
       route: account.route,
       supportsQuota,
       initialQuota: account.isGlobal ? (group.agent.quota ?? null) : (profile?.quota ?? null),
-      quota: supportsQuota ? (quotas[account.route] ?? null) : null,
-      loading: supportsQuota ? loadingByRoute[account.route] === true : false,
+      quota,
+      loading,
       onRefresh: supportsQuota ? () => refreshOne(account.route) : undefined,
       paths,
       disabled: loginOpenRoutes.has(account.route),
     }, row)
   }
-  return [
-    h('section', { key: 'found', className: 'bt-set-section', 'data-tour': 'la-detected' },
-      h('div', { className: 'bt-la-sec-head' },
-        h('h3', null, t('Detected agents')),
-        h('div', { className: 'bt-la-sec-actions' },
-          addableAgents.length > 0 && editing !== 'profile:new'
-            ? h('button', {
-              type: 'button',
-              className: 'bt-soft bt-soft-sm bt-with-icon',
-              disabled: readOnly,
-              'aria-label': t('Add account'),
-              onClick: () => { if (!readOnly) { setArmedRemove(null); setEditing('profile:new') } },
-            }, h(PlusIcon), t('Add account'))
-            : null,
-          h('button', { type: 'button', className: 'bt-soft bt-soft-sm', disabled: readOnly, onClick: refresh }, t('Refresh')))),
-      h('div', { className: 'bt-set-card' },
-        accountsError ? h('div', { className: 'bt-set-row' },
-          h('span', { className: 'bt-set-hint bt-danger', role: 'alert' }, t('Could not load account details.')),
-          h('button', { type: 'button', className: 'bt-soft bt-soft-sm', onClick: () => void loadAccounts() }, t('Try again'))) : null,
-        groups.length === 0 && editing !== 'profile:new'
-          ? h('div', { className: 'bt-set-row' }, h('span', { className: 'bt-set-hint' }, t('No agent CLIs found')))
-          : null,
-        groups.map(group => group.accounts.map(account => renderAccountRow(group, account))),
-        editing === 'profile:new' && !readOnly && addableAgents.length > 0
+  return h('section', { className: 'bt-set-section', 'data-tour': 'la-detected' },
+    h('div', { className: 'bt-set-card' },
+      accountsError ? h('div', { className: 'bt-set-row' },
+        h('span', { className: 'bt-set-hint bt-danger', role: 'alert' }, t('Could not load account details.')),
+        h('button', { type: 'button', className: 'bt-soft bt-soft-sm', onClick: () => { accountsLoadRef.current = loadAccounts() } }, t('Try again'))) : null,
+      groups.length === 0 && view.custom.length === 0
+        ? h('div', { className: 'bt-set-row' }, h('span', { className: 'bt-set-hint' }, t('No agent CLIs found')))
+        : null,
+      groups.map(group => h('div', { key: group.agent.route, className: 'bt-la-group' },
+        group.accounts.map((account, index) => renderAccountRow(group, account, index > 0 && group.accounts[0].isGlobal === true)),
+        editing === `add:${group.agent.route}` && group.canAdd && !readOnly
           ? h(ProfileForm, {
-            key: 'profile:new',
-            detected: addableAgents,
-            close: () => setEditing(null),
-            submit: payload => call('local-agent-profile-add', payload).then(() => load('local-agents')),
+            key: 'add',
+            baseRoute: group.agent.route,
+            close: closeForm(`add:${group.agent.route}`),
+            submit: addAccount,
           })
           : null)),
-    h('section', { key: 'custom', className: 'bt-set-section' },
-      h('div', { className: 'bt-la-sec-head' },
-        h('h3', null, t('Custom agents')),
-        editing === 'new' ? null : h('button', { type: 'button', className: 'bt-soft bt-soft-sm bt-with-icon', disabled: readOnly, 'aria-label': t('Add agent'), 'data-tour': 'la-add', onClick: () => { if (!readOnly) { setArmedRemove(null); setEditing('new') } } }, h(PlusIcon), t('Add agent'))),
-      h('div', { className: 'bt-set-card' },
-        view.custom.length === 0 && editing !== 'new'
-          ? h('div', { className: 'bt-set-row' }, h('span', { className: 'bt-set-hint' }, t('No custom agents yet.')))
-          : null,
-        view.custom.map(agent => (editing === agent.id && !readOnly
-          ? h(AgentForm, { key: agent.id, initial: agent, close: () => setEditing(null), submit: payload => call('local-agent-update', { id: agent.id, ...payload }).then(() => load('local-agents')) })
-          : h(CustomAgentRow, {
-            key: agent.id,
-            agent,
-            readOnly,
-            armed: armedRemove === agent.id,
-            onEdit: () => { if (!readOnly) { setArmedRemove(null); setEditing(agent.id) } },
-            onRemove: () => {
-              if (readOnly) return
-              if (armedRemove !== agent.id) { setArmedRemove(agent.id); return }
-              setArmedRemove(null)
-              void run(call('local-agent-remove', { id: agent.id })).then(() => load('local-agents'))
-            },
-            onBlurRemove: () => { if (armedRemove === agent.id) setArmedRemove(null) },
-          }))),
-        editing === 'new'
-          ? h(AgentForm, { key: 'new', close: () => setEditing(null), submit: payload => call('local-agent-add', payload).then(() => load('local-agents')) })
-          : null)),
-  ]
+      view.custom.map(agent => (editing === agent.id && !readOnly
+        ? h(AgentForm, { key: agent.id, initial: agent, close: closeForm(agent.id), submit: payload => call('local-agent-update', { id: agent.id, ...payload }).then(() => load('local-agents')) })
+        : h(CustomAgentRow, {
+          key: agent.id,
+          agent,
+          readOnly,
+          onEdit: () => edit(agent.id),
+          onRemove: () => confirm({
+            title: t('Delete {name}?', { name: agent.name }),
+            action: t('Delete'),
+            act: () => void run(call('local-agent-remove', { id: agent.id })).then((ok) => { if (ok) void load('local-agents') }),
+          }),
+        }))),
+      editing === 'new' && !readOnly
+        ? h(AgentForm, { key: 'new', close: closeForm('new'), submit: payload => call('local-agent-add', payload).then(() => load('local-agents')) })
+        : h('div', { key: 'foot', className: 'bt-set-foot' },
+          h(AddRow, { label: t('Add agent'), tour: 'la-add', disabled: readOnly, onClick: () => edit('new') }),
+          h('button', {
+            type: 'button', className: 'bt-icon-btn bt-la-refresh', 'aria-label': t('Refresh'), title: t('Refresh'),
+            disabled: readOnly || refreshing, 'data-spinning': refreshing ? 'true' : undefined, onClick: refresh,
+          }, h(ResetIcon)))),
+    ask === null || readOnly ? null : h(ConfirmDialog, { ask, close: () => setAsk(null) }))
 }

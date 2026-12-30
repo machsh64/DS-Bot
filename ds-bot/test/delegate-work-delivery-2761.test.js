@@ -178,7 +178,7 @@ async function createRig(t, { flushImpl, deliveryStatusImpl, retryInitialMs = 40
 test('#2761: normal when="now" delegation to idle Bot dispatches and returns delegated receipt', async (t) => {
   const rig = await createRig(t)
 
-  const receipt = await rig.delegate({ to: 'Writer', goal: 'Audit auth flow', when: 'now' })
+  const receipt = await rig.delegate({ to: 'Writer', goal: 'Audit auth flow', when: 'now', deliver_to: 'me' })
   assert.match(receipt, /^Delegated work #W1 to Writer\. Its result returns automatically/)
 
   const work = rig.rt.coordDb.listWorks({ botId: 'b', activeOnly: true }).find(w => w.kind === 'task')
@@ -195,7 +195,7 @@ test('#3973: manual new part in a Main Bot DM explains an outstanding delegation
   chief.status = 'running'
   await emit(chief.id, 'turn/start', { turn: 1 })
   await emit(chief.id, 'user/message', { content: [{ type: 'text', text: 'Ask Writer to audit the flow.' }], source: { kind: 'user' } })
-  assert.match(await delegate({ to: 'Writer', goal: 'Audit the flow' }), /^Delegated work/)
+  assert.match(await delegate({ to: 'Writer', goal: 'Audit the flow', deliver_to: 'me' }), /^Delegated work/)
   assert.equal(rt.coordDb.listWaits({ workId: 'fg:a', kind: 'call', status: 'open' }).length, 1)
   await assert.rejects(startNewPart, /Wait for the current turn to finish/)
 
@@ -216,7 +216,7 @@ test('#2761: pre-enqueue EIO reports queued-for-retry instead of delegated and a
     if (failWriter) throw Object.assign(new Error('transient disk I/O error'), { code: 'EIO' })
   }
 
-  const receipt = await rig.delegate({ to: 'Writer', goal: 'Fix flaky parser', when: 'now' })
+  const receipt = await rig.delegate({ to: 'Writer', goal: 'Fix flaky parser', when: 'now', deliver_to: 'me' })
   assert.match(receipt, /queued for retry after a transient I\/O error; not delivered yet/)
   assert.match(receipt, /do not re-send/i)
   assert.equal(rig.agents.get('dm-b').calls.length, 0)
@@ -254,7 +254,7 @@ test('#2761: pre-enqueue EIO with when="queue" reports kept-queued-for-retry rec
     if (failWriter) throw Object.assign(new Error('transient disk I/O error'), { code: 'EIO' })
   }
 
-  const receipt = await rig.delegate({ to: 'Writer', goal: 'Queue cleanup job', when: 'queue' })
+  const receipt = await rig.delegate({ to: 'Writer', goal: 'Queue cleanup job', when: 'queue', deliver_to: 'me' })
   assert.match(receipt, /kept queued for retry after a transient I\/O error; not delivered yet/)
   assert.match(receipt, /Do not re-send, wait, or poll/)
   assert.equal(rig.agents.get('dm-b').calls.length, 0)
@@ -280,7 +280,7 @@ test('#2761: pre-enqueue EIO with unreadable delivery status reports needs_verif
     throw Object.assign(new Error('followup EIO'), { code: 'EIO' })
   }
 
-  const receipt = await rig.delegate({ to: 'Writer', goal: 'Migrate schema', when: 'now' })
+  const receipt = await rig.delegate({ to: 'Writer', goal: 'Migrate schema', when: 'now', deliver_to: 'me' })
   assert.match(receipt, /hit an I\/O error and could not be verified/)
   assert.match(receipt, /paused waiting for verification/)
   assert.match(receipt, /Do not re-send it \(to avoid duplicate execution\)/)
@@ -303,7 +303,7 @@ test('#2761: non-EIO dispatch error with unreadable delivery status returns need
     throw Object.assign(new Error('ENOSPC writing session event'), { code: 'ENOSPC' })
   }
 
-  const receipt = await rig.delegate({ to: 'Writer', goal: 'Handle non-EIO needs_verification safely', when: 'now' })
+  const receipt = await rig.delegate({ to: 'Writer', goal: 'Handle non-EIO needs_verification safely', when: 'now', deliver_to: 'me' })
   assert.match(receipt, /hit a delivery error and could not be verified/)
   assert.match(receipt, /paused waiting for verification/)
   assert.match(receipt, /Do not re-send it \(to avoid duplicate execution\)/)
@@ -323,7 +323,7 @@ test('#2761: post-enqueue flush EIO preserves single delivery, running state, an
     },
   })
 
-  const receipt = await rig.delegate({ to: 'Writer', goal: 'Run benchmark', when: 'now' })
+  const receipt = await rig.delegate({ to: 'Writer', goal: 'Run benchmark', when: 'now', deliver_to: 'me' })
   assert.match(receipt, /^Delegated work #W1 to Writer\. Its result returns automatically/)
   assert.doesNotMatch(receipt, /not delivered yet/)
 
@@ -350,7 +350,7 @@ test('#2761: adopt-live branch on non-EIO post-admission throw keeps claim intac
     throw Object.assign(new Error('post-admission hook ENOSPC'), { code: 'ENOSPC' })
   }
 
-  const receipt = await rig.delegate({ to: 'Writer', goal: 'Verify adopt-live receipt', when: 'now' })
+  const receipt = await rig.delegate({ to: 'Writer', goal: 'Verify adopt-live receipt', when: 'now', deliver_to: 'me' })
   assert.match(receipt, /^Delegated work #W1 to Writer\. Its result returns automatically/)
 
   const work = rig.rt.coordDb.listWorks({ botId: 'b', activeOnly: true }).find(w => w.kind === 'task')
@@ -362,12 +362,12 @@ test('#2761: when="now" delegation to busy Bot reports queued while busy and dis
   const rig = await createRig(t)
 
   // First delegation occupies Writer's session claim.
-  const firstReceipt = await rig.delegate({ to: 'Writer', goal: 'First active task', when: 'now' })
+  const firstReceipt = await rig.delegate({ to: 'Writer', goal: 'First active task', when: 'now', deliver_to: 'me' })
   assert.match(firstReceipt, /^Delegated work #W1 to Writer\./)
   assert.equal(rig.agents.get('dm-b').calls.length, 1)
 
   // Second when="now" delegation to busy Writer stays queued and reports honest queued status.
-  const secondReceipt = await rig.delegate({ to: 'Writer', goal: 'Inspect module graph', when: 'now' })
+  const secondReceipt = await rig.delegate({ to: 'Writer', goal: 'Inspect module graph', when: 'now', deliver_to: 'me' })
   assert.match(secondReceipt, /queued while Writer is busy/)
   assert.equal(rig.agents.get('dm-b').calls.length, 1)
 
@@ -396,7 +396,7 @@ test('#2761: non-EIO pre-enqueue failure drops work, marks request_id unsent, an
   }
 
   await assert.rejects(
-    () => rig.delegate({ to: 'Writer', goal: 'Will fail before enqueue', when: 'now', request_id: 'req-rollback-1' }),
+    () => rig.delegate({ to: 'Writer', goal: 'Will fail before enqueue', when: 'now', request_id: 'req-rollback-1', deliver_to: 'me' }),
     (error) => {
       assert.match(error.message, /capability mount failed/)
       assert.equal(error.requestOutcome, 'unsent')
@@ -412,7 +412,7 @@ test('#2761: non-EIO pre-enqueue failure drops work, marks request_id unsent, an
 
   // Retrying with the exact same request_id succeeds instead of being blocked as uncertain.
   failWriter = false
-  const receipt = await rig.delegate({ to: 'Writer', goal: 'Will fail before enqueue', when: 'now', request_id: 'req-rollback-1' })
+  const receipt = await rig.delegate({ to: 'Writer', goal: 'Will fail before enqueue', when: 'now', request_id: 'req-rollback-1', deliver_to: 'me' })
   assert.match(receipt, /^Delegated work #W\d+ to Writer\./)
   assert.equal(rig.agents.get('dm-b').calls.filter(([k]) => k === 'followup').length, 1)
 })
@@ -499,7 +499,7 @@ test('#2761: synchronous pre-enqueue failed settlement (not-found session & unre
   }
 
   await assert.rejects(
-    () => rig.delegate({ to: 'Writer', goal: 'Missing session sync failure', when: 'now', request_id: 'req-nf-1' }),
+    () => rig.delegate({ to: 'Writer', goal: 'Missing session sync failure', when: 'now', request_id: 'req-nf-1', deliver_to: 'me' }),
     (error) => {
       assert.equal(error.code, 'session/not-found')
       assert.equal(error.requestOutcome, 'unsent')
@@ -518,7 +518,7 @@ test('#2761: synchronous pre-enqueue failed settlement (not-found session & unre
   rig.rt.resolveLogicalSession = (addr) => (addr?.includes(':b:') ? undefined : origResolveLogical?.(addr))
 
   await assert.rejects(
-    () => rig.delegate({ to: 'Writer', goal: 'Unresolvable session sync failure', when: 'now', request_id: 'req-unres-1' }),
+    () => rig.delegate({ to: 'Writer', goal: 'Unresolvable session sync failure', when: 'now', request_id: 'req-unres-1', deliver_to: 'me' }),
     (error) => {
       assert.equal(error.code, 'coordination/unresolvable_address')
       assert.equal(error.requestOutcome, 'unsent')
@@ -532,8 +532,8 @@ test('#2761: synchronous pre-enqueue failed settlement (not-found session & unre
   rig.rt.resolveLogicalSession = origResolveLogical
 
   // 3) Asynchronous session/not-found on a previously queued work DOES notify and wake the waiting caller.
-  await rig.delegate({ to: 'Writer', goal: 'First active work', when: 'now' })
-  const queuedReceipt = await rig.delegate({ to: 'Writer', goal: 'Queued work that fails async later', when: 'queue' })
+  await rig.delegate({ to: 'Writer', goal: 'First active work', when: 'now', deliver_to: 'me' })
+  const queuedReceipt = await rig.delegate({ to: 'Writer', goal: 'Queued work that fails async later', when: 'queue', deliver_to: 'me' })
   assert.match(queuedReceipt, /^Queued work #W\d+ for Writer/)
 
   const origEnsure = rig.rt.ensureCapabilities
@@ -565,7 +565,7 @@ test('#2761: synchronous pre-enqueue failed settlement (not-found session & unre
 test('#3204: profile edits stay silent and the first cold ACP prompt executes the newly delegated work', async (t) => {
   const rig = await createRig(t)
   const writer = rig.agents.get('dm-b')
-  await rig.delegate({ to: 'Writer', goal: 'TASK-A-3204: list the blue cards' })
+  await rig.delegate({ to: 'Writer', goal: 'TASK-A-3204: list the blue cards', deliver_to: 'me' })
   const oldWork = rig.rt.coordDb.listWorks({ botId: 'b', activeOnly: true }).find(work => work.kind === 'task')
   const completed = { id: 'a-answer', role: 'assistant', content: [{ type: 'text', text: 'The blue cards are listed.' }] }
   const original = writer.calls.find(([kind]) => kind === 'followup')[1]
@@ -603,7 +603,7 @@ test('#3204: profile edits stay silent and the first cold ACP prompt executes th
   // dispatch. No CLI turn is run before both inputs have reached the host.
   assert.ok(notice)
   await notice
-  const receipt = await rig.delegate({ to: 'Writer', goal: 'TASK-B-3204: count the green cards' }, 'dm-a', 'call-3204-b')
+  const receipt = await rig.delegate({ to: 'Writer', goal: 'TASK-B-3204: count the green cards', deliver_to: 'me' }, 'dm-a', 'call-3204-b')
   assert.match(receipt, /Delegated work/)
   const work = rig.rt.coordDb.listWorks({ botId: 'b', activeOnly: true }).find(item => item.kind === 'task')
   assert.ok(work)
@@ -707,7 +707,7 @@ test('#3061: a hung session activation cannot wedge the scheduler; delegation re
     return originalResolve(sessionId)
   }
 
-  const receipt = await rig.delegate({ to: 'Writer', goal: 'Restart-proof wake regression', when: 'now' })
+  const receipt = await rig.delegate({ to: 'Writer', goal: 'Restart-proof wake regression', when: 'now', deliver_to: 'me' })
   assert.match(receipt, /queued for retry/)
   const work = rig.rt.coordDb.listWorks({ botId: 'b', activeOnly: true }).find(w => w.kind === 'task')
   assert.equal(work.status, 'queued')
@@ -836,7 +836,7 @@ test('#3061: a stale delivery-status timeout cannot pause a newer claim', async 
     throw Object.assign(new Error('first followup EIO'), { code: 'EIO' })
   }
 
-  const receiptPromise = rig.delegate({ to: 'Writer', goal: 'Race an old status query', when: 'now' })
+  const receiptPromise = rig.delegate({ to: 'Writer', goal: 'Race an old status query', when: 'now', deliver_to: 'me' })
   await statusEntered.promise
   const work = rig.rt.coordDb.listWorks({ botId: 'b', activeOnly: true }).find(w => w.kind === 'task')
   assert.ok(firstDeliveryKey)
@@ -868,7 +868,7 @@ test('#3204: profile updates survive the SQLite note fallback after a delegated 
   const { ctx, rt, agents, delegate, emit } = await createRig(t)
   const writer = agents.get('dm-b')
   assert.equal(writer.appendNote, undefined)
-  await delegate({ to: 'Writer', goal: 'Completed work before the profile update' })
+  await delegate({ to: 'Writer', goal: 'Completed work before the profile update', deliver_to: 'me' })
   const task = rt.coordDb.getWorkBySessionId('dm-b')
   assert.equal(task.kind, 'task')
   const [, original] = writer.calls[0]

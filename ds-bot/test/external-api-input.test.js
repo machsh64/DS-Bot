@@ -8,6 +8,15 @@ import { createApiRoutes } from '../src/host/api/routes.js'
 
 function harness(t) {
   const home = mkdtempSync(join(tmpdir(), 'dsb-api-input-'))
+  let routes
+  // Node's t.after hooks run FIFO: await async routes.dispose() before removing `home`.
+  t.after(async () => {
+    try {
+      await routes?.dispose()
+    } finally {
+      rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
+    }
+  })
   const calls = []
   const bot = { id: 'b1', name: 'Worker' }
   const room = { id: 'r1', name: 'Team', members: [] }
@@ -23,8 +32,7 @@ function harness(t) {
     keyId: 'test', hasScope: () => true,
     assertBotAccess: () => ({ ok: true }), assertRoomAccess: () => ({ ok: true }),
   }
-  const routes = createApiRoutes(rt, { auth: {}, runs: {}, sseClients: new Set() })
-  t.after(() => { routes.dispose(); rmSync(home, { recursive: true, force: true }) })
+  routes = createApiRoutes(rt, { auth: {}, runs: {}, sseClients: new Set() })
   const request = async (path, body, type = 'application/json') => {
     const req = Readable.from(body === undefined ? [] : [Buffer.isBuffer(body) ? body : Buffer.from(JSON.stringify(body))])
     req.method = body === undefined ? 'GET' : 'POST'

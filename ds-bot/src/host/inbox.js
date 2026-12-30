@@ -12,8 +12,43 @@
 
 import { groupBlockSession, pendingPartSwitchSession } from './store.js'
 
-// The channel endpoints that act on the inbox's fix items. `dismiss-blocked` is a
-// registered route (channel.js keeps no inline case for it): a write, so read-only
+function parseEventAlertTargets(body) {
+  if (body === null || typeof body !== 'object' || Array.isArray(body)) return null
+  if (Array.isArray(body.items)) {
+    const out = []
+    for (const entry of body.items.slice(0, 200)) {
+      if (typeof entry === 'string' && entry.trim() !== '') {
+        out.push({ ref: entry.trim() })
+      } else if (entry !== null && typeof entry === 'object' && !Array.isArray(entry) && typeof entry.ref === 'string' && entry.ref.trim() !== '') {
+        out.push({
+          ref: entry.ref.trim(),
+          ...(typeof entry.at === 'number' && Number.isFinite(entry.at) ? { at: entry.at } : {}),
+        })
+      } else {
+        return null
+      }
+    }
+    return out
+  }
+  if (Array.isArray(body.refs)) {
+    const out = []
+    for (const ref of body.refs.slice(0, 200)) {
+      if (typeof ref === 'string' && ref.trim() !== '') out.push({ ref: ref.trim() })
+      else return null
+    }
+    return out
+  }
+  if (typeof body.ref === 'string' && body.ref.trim() !== '') {
+    return [{
+      ref: body.ref.trim(),
+      ...(typeof body.at === 'number' && Number.isFinite(body.at) ? { at: body.at } : {}),
+    }]
+  }
+  return null
+}
+
+// The channel endpoints that act on the inbox's dismissible items. Both routes are
+// registered here (channel.js keeps no inline cases for them): writes, so read-only
 // windows are refused by the registry's default.
 export function inboxRoutes(rt) {
   return {
@@ -29,6 +64,17 @@ export function inboxRoutes(rt) {
             : null
         if (targets === null) throw Object.assign(new Error('Choose a Bot first'), { code: 'bot/invalid' })
         return rt.dismissBlocked(targets)
+      },
+    },
+    'dismiss-event-alert': {
+      readOnly: false,
+      handler: async ({ body }) => {
+        await rt.load()
+        // Dismiss one or more event-alert notices (watch pause alerts or notify alerts).
+        const targets = parseEventAlertTargets(body)
+        if (targets === null) throw Object.assign(new Error('Choose an alert first'), { code: 'bot/invalid' })
+        if (typeof rt.dismissEventAlert !== 'function') return { dismissed: [] }
+        return rt.dismissEventAlert(targets)
       },
     },
   }
@@ -139,7 +185,7 @@ export function install(rt) {
     pending(state.secretRequests, (botId, request, sessionId) => {
       if (request.roomId !== undefined && sessionId === undefined) return
       const [place, extra] = request.roomId === undefined ? requestPlace(botId, request) : [{ botId }, {}]
-      add('secret', request.id, request.askedAt, place, { text: clip(request.name), need: request.kind === 'fill' ? 'fill' : 'allow', ...extra })
+      add('secret', request.id, request.askedAt, place, { text: clip(request.name), need: request.kind === 'replace' ? 'replace' : request.kind === 'fill' ? 'fill' : 'allow', ...extra })
     }, (botId, request) => request.roomId === undefined ? request.sessionId : rt.actionableGroupSecretSession(botId, request))
     pending(state.connectorRequests, (botId, request) => {
       const [place, extra] = requestPlace(botId, request)

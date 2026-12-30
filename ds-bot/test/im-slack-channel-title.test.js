@@ -246,12 +246,12 @@ test('a block_actions press in a channel is a group action titled by the channel
   // A container-only payload (message_action-style) still resolves its channel.
   press({ ...base, container: { type: 'message', channel_id: 'G2' }, channel: undefined })
   await until(() => actions.length === 4)
-  assert.deepEqual(actions.map(action => action.chat.kind), ['group', 'group', 'direct', 'group'], 'the id prefix decides the kind')
-  assert.deepEqual(actions.map(action => action.chat.key), ['C1', 'C9', 'D1', 'G2'])
-  assert.equal(actions[0].chat.title, 'engineering', 'the payload name is used as-is')
-  assert.equal(actions[1].chat.title, 'from-api', 'a missing name is resolved through conversations.info')
-  assert.equal(actions[2].chat.title, '', 'a DM press keeps the empty title')
-  assert.equal(actions[3].chat.title, 'from-api', 'the container channel id is a fallback key')
+  const byKey = key => actions.find(action => action.chat.key === key)
+  assert.deepEqual(['C1', 'C9', 'D1', 'G2'].map(k => byKey(k)?.chat.kind), ['group', 'group', 'direct', 'group'], 'the id prefix decides the kind')
+  assert.equal(byKey('C1').chat.title, 'engineering', 'the payload name is used as-is')
+  assert.equal(byKey('C9').chat.title, 'from-api', 'a missing name is resolved through conversations.info')
+  assert.equal(byKey('D1').chat.title, '', 'a DM press keeps the empty title')
+  assert.equal(byKey('G2').chat.title, 'from-api', 'the container channel id is a fallback key')
   assert.equal(lookups(fake, 'C1').length, 0, 'the payload name saves the lookup')
   assert.equal(lookups(fake, 'C9').length, 1)
   assert.equal(lookups(fake, 'D1').length, 0, 'no lookup for a direct channel')
@@ -299,21 +299,30 @@ test('the title cache is bounded: the least recently used channel is read again'
   const handle = slack.connect(FIELDS, env(fake), { onMessage: async msg => { messages.push(msg) }, onAction: () => {}, onStatus: () => {} })
   t.after(() => { handle.stop(); fake.close() })
   const ws = await until(() => fake.sockets[0])
-  // 501 distinct channels overflow the 500-entry cache, evicting C0 — the oldest.
-  for (let index = 0; index <= 500; index += 1) {
-    fake.push(ws, mention(`C${index}`, `<@U81> m${index}`, `${index}.0`))
+  // Keep the fake HTTP server's listen queue out of the cache test. Wait for
+  // each batch to reach the handler before sending any more socket events.
+  const capacity = 500
+  const batchSize = 32
+  for (let start = 0; start < capacity; start += batchSize) {
+    const end = Math.min(start + batchSize, capacity)
+    for (let index = start; index < end; index += 1) {
+      fake.push(ws, mention(`C${index}`, `<@U81> m${index}`, `${index}.0`))
+    }
+    assert.ok(await until(() => messages.length === end), `received the first ${end} messages`)
   }
-  await until(() => messages.length === 501, 200)
-  assert.equal(lookups(fake).length, 501, 'every new channel is read once')
-  // A repeat of the newest channel hits the cache; a repeat of the evicted
-  // oldest one is read again.
-  fake.push(ws, mention('C500', '<@U81> again', '600.0'))
-  await until(() => messages.length === 502)
-  assert.equal(lookups(fake, 'C500').length, 1, 'the cached channel is not read again')
-  fake.push(ws, mention('C0', '<@U81> again', '601.0'))
-  await until(() => messages.length === 503, 200)
-  assert.equal(lookups(fake, 'C0').length, 2, 'the evicted channel is read again')
-  assert.equal(messages[502].chat.title, 'room-C0')
+  assert.equal(lookups(fake).length, capacity, 'every new channel is read once')
+  const visit = async channel => {
+    const next = messages.length + 1
+    fake.push(ws, mention(channel, '<@U81> again', `${next}.0`))
+    assert.ok(await until(() => messages.length === next), `received ${channel}`)
+    assert.equal(messages.at(-1).chat.title, `room-${channel}`)
+    return lookups(fake, channel).length
+  }
+  // Refresh the oldest entry before overflowing the cache. FIFO would evict C0.
+  assert.equal(await visit('C0'), 1, 'all 500 entries still fit')
+  assert.equal(await visit('C500'), 1, 'the new channel is read once')
+  assert.equal(await visit('C0'), 1, 'the refreshed channel is still cached')
+  assert.equal(await visit('C1'), 2, 'the least recently used channel is read again')
 })
 
 test('im/index.js upgrades a stored chat title from the id fallback to the resolved name', async (t) => {

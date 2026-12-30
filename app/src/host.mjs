@@ -5,8 +5,8 @@
 // Follows DeepSeek Harness apps/desktop-host/src/index.ts (MIT); see NOTICE.
 import './install-socket-tos-guard.mjs'
 import './install-h2-idle-guard.mjs'
-import { readFileSync, realpathSync, statSync } from 'node:fs'
-import { join, resolve, win32 } from 'node:path'
+import { copyFileSync, existsSync, readFileSync, realpathSync, statSync } from 'node:fs'
+import { dirname, join, resolve, win32 } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { inspect } from 'node:util'
 import { loadLayeredEnv, reportSkippedBundles } from '@deepseek-ai/dsh-app-boot'
@@ -43,6 +43,34 @@ const send = (message) => new Promise((resolve, reject) => {
   })
 })
 
+// DSH 0.4.0 upgrades storages/workspace.json and storages/schedule.json from
+// domain version 2 to version 3 (environments + typed creation targets) in place.
+// Snapshot pre-v3 files once as `<name>.v2.bak` before runProfile boots so a user
+// who rolls back to an earlier release retains an intact v2 copy.
+const LEGACY_V2_STORAGE_FILES = ['workspace.json', 'schedule.json']
+
+export function backupLegacyStorageUnits(dshHome) {
+  if (typeof dshHome !== 'string' || dshHome === '') return []
+  const storagesDir = join(dshHome, 'storages')
+  if (!existsSync(storagesDir)) return []
+  const backedUp = []
+  for (const name of LEGACY_V2_STORAGE_FILES) {
+    const src = join(storagesDir, name)
+    const dst = `${src}.v2.bak`
+    if (!existsSync(src) || existsSync(dst)) continue
+    try {
+      const parsed = JSON.parse(readFileSync(src, 'utf8'))
+      const version = Number(parsed?.unit?.version)
+      if (!Number.isFinite(version) || version >= 3) continue
+      copyFileSync(src, dst)
+      backedUp.push(dst)
+    } catch {
+      // Never block Host startup on a best-effort rollback backup.
+    }
+  }
+  return backedUp
+}
+
 // Boots the engine and returns the application promise and what the profile does once it is up.
 // Kept apart from the lifecycle in serve() so both halves run under the test's own seam.
 // finish() reports through the same sendMessage seam serve() uses, so a test's broken channel
@@ -51,6 +79,7 @@ async function bootHost(sendMessage = send) {
   const pnpm = process.argv[2]
   const check = process.env.DS_BOT_CHECK || undefined
   const profile = check === undefined ? loadAppProfile() : loadCheckProfile()
+  if (check === undefined) backupLegacyStorageUnits(dirname(dirname(profile.dir)))
   reportSkippedBundles('dsh', profile)
   // The Office payload is the app's own, for the team profile; the first-run check reads
   // chats without it.
@@ -96,8 +125,10 @@ async function bootHost(sendMessage = send) {
     // process attaches the engine log tail — the real cause — to this message.
     const missing = ['sessionController', 'workspaceRegistry'].filter(name => ctx.get(name) === undefined)
     if (missing.length > 0) throw new Error(`The profile in ${profile.dir} did not start ${missing.join(', ')}; the engine log has the cause`)
-    const url = connection.authenticatedUrl(`http://127.0.0.1:${String(webServer.port)}`)
-    // The window is the owner's page; DSH 0.2.2 builds the injections for the Peer they serve.
+    const entries = []
+    ctx.emit(webServer, 'webserver/entry-url', `${webServer.getOrigin()}/`, entries)
+    const url = entries.find(entry => entry.label === 'dsh web')?.url
+    if (url === undefined) throw new Error(`The profile in ${profile.dir} does not provide a browser login URL`)
     await sendMessage({ type: 'ready', url, injections: webServer.collectIndexInjections(connection.browserPeer) })
   }
   return { application, finish }

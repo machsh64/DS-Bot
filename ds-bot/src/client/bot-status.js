@@ -9,22 +9,56 @@ const MINUTE = 60_000
 const listeners = new Set()
 let now = Date.now()
 let timer = null
+let visibilityDoc = null
+
+const tick = () => {
+  now = Date.now()
+  for (const fn of listeners) fn()
+}
+
+const stopTimer = () => {
+  if (timer !== null) {
+    clearInterval(timer)
+    timer = null
+  }
+}
+
+const startTimer = () => {
+  if (timer !== null || listeners.size === 0) return
+  if (typeof document !== 'undefined' && document.hidden === true) return
+  timer = setInterval(tick, MINUTE)
+}
+
+const onVisibility = () => {
+  if (listeners.size === 0) return
+  if (typeof document !== 'undefined' && document.hidden === true) {
+    stopTimer()
+  } else {
+    tick()
+    startTimer()
+  }
+}
 
 // One timer for every row, so a long roster does not run one interval per row.
 const subscribe = (listener) => {
+  const wasEmpty = listeners.size === 0
   listeners.add(listener)
-  if (timer === null) {
+  if (wasEmpty) {
     now = Date.now()
-    timer = setInterval(() => {
-      now = Date.now()
-      for (const fn of listeners) fn()
-    }, MINUTE)
+    if (visibilityDoc === null && typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      visibilityDoc = document
+      visibilityDoc.addEventListener('visibilitychange', onVisibility)
+    }
+    startTimer()
   }
   return () => {
     listeners.delete(listener)
-    if (listeners.size === 0 && timer !== null) {
-      clearInterval(timer)
-      timer = null
+    if (listeners.size === 0) {
+      stopTimer()
+      if (visibilityDoc !== null) {
+        visibilityDoc.removeEventListener?.('visibilitychange', onVisibility)
+        visibilityDoc = null
+      }
     }
   }
 }

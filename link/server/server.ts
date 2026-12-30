@@ -140,11 +140,12 @@ export async function startRelayServer(options: RelayServerOptions = {}): Promis
     }
     if (req.method === 'GET' && pathname === '/v1/auth-info') {
       const info = accountAuth?.info() ?? { authMode: 'off' }
+      const capacityCode = gateway.capacityCodeFor(req)
       res.writeHead(200, {
         'content-type': 'application/json; charset=utf-8',
         'cache-control': 'no-store',
         'x-content-type-options': 'nosniff',
-      }).end(JSON.stringify(info))
+      }).end(JSON.stringify(capacityCode === undefined ? info : { ...info, capacityCode }))
       return
     }
     if (webDir && serveWeb(req, res, webDir, { authOrigin: accountAuth?.authOrigin })) return

@@ -46,8 +46,8 @@ test('scaleCss safely transforms app/ui/src/*.css while preserving @keyframes, @
   assert.match(appCss, /\.dsb-dsh-user-bubble\{[^}]*font-size:var\(--bt-content-fs,14px\)/)
   assert.match(appCss, /\.dsb-dsh-asst\{[^}]*font-size:var\(--bt-content-fs,14px\)/)
   assert.match(appCss, /\.dsb-dsh-asst \.md_markdown\{[^}]*font-size:var\(--bt-content-fs,14px\)/)
-  assert.match(appCss, /\.dsb-frame\[data-surface=agent\],\.dsb-main\[data-classic\]\{--dsb-dsh-bg:var\(--bt-pane,var\(--bt-main,#fff\)\)/)
-  assert.match(appCss, /\.dsb-classic-chat \[data-bt-composer\] \.dsb-send\{[^}]*background:var\(--bt-accent,#4d6bfe\);color:var\(--bt-accent-ink,#fff\)\}/)
+  assert.match(appCss, /\.dsb-frame\[data-surface=agent\],\.dsb-main\[data-classic\]\{--dsb-dsh-bg:var\(--bt-pane,var\(--bt-main\)\)/)
+  assert.match(appCss, /\.dsb-classic-chat \[data-bt-composer\] \.dsb-send\{[^}]*background:var\(--bt-accent\);color:var\(--bt-accent-ink\)\}/)
 
   const materialCss = readFileSync(new URL('../src/material.css', import.meta.url), 'utf8')
   assert.match(materialCss, /\.dsb-main\[data-classic\] \.dsb-classic-bar:not\(\[data-blank\]\)/)

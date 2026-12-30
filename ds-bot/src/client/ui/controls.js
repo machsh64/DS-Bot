@@ -1,11 +1,11 @@
 // Canonical form & settings controls (`Switch`, `SwitchRow`, `InlineText`,
-// `SettingSection`, `SettingCard`, `SettingRow`, `Choice`, `StatusAlert`, `EmptyState`,
+// `SettingSection`, `SettingCard`, `SettingRow`, `AddRow`, `Choice`, `StatusAlert`, `EmptyState`,
 // `SearchInput`, `MiddleEllipsis`, `useStableBusyWidth`). Re-exports `SelectMenu` and
 // `Segmented` so business pages import all standard controls from one place.
 import { createElement as h, useEffect, useLayoutEffect, useRef, useState } from 'react'
-import { CloseIcon, SearchIcon } from '../icons.js'
+import { CloseIcon, PlusIcon, SearchIcon } from '../icons.js'
 import { t } from '../i18n.js'
-import { Segmented } from '../motion.js'
+import { SPRING_SLIDE, Segmented, spring } from '../motion.js'
 import { SelectMenu } from '../select-menu.js'
 
 export { Segmented, SelectMenu }
@@ -183,7 +183,16 @@ export function SettingSection({ title = null, action = null, className = '', to
     'data-setting': settingId || undefined,
   },
   action ? h('div', { className: 'bt-la-sec-head' }, title ? h('h3', null, title) : null, action) : title ? h('h3', null, title) : null,
-  h('div', { className: 'bt-set-card' }, children))
+  [children].flat(Infinity).some(child => child !== null && child !== undefined && typeof child !== 'boolean' && child !== '')
+    ? h('div', { className: 'bt-set-card' }, children)
+    : null)
+}
+
+/** The last line of a list of settings: adds one more. */
+export function AddRow({ label, tour = undefined, disabled = false, onClick }) {
+  return h('button', { type: 'button', className: 'bt-set-row bt-set-add', 'data-tour': tour, disabled, onClick },
+    h('span', { className: 'bt-set-add-mark', 'aria-hidden': true }, h(PlusIcon)),
+    h('span', { className: 'bt-set-copy' }, label))
 }
 
 export function SettingCard({ title = null, children }) {
@@ -257,6 +266,7 @@ export function SearchInput({ value, onChange, placeholder = '', label = '', cla
 }
 
 export const CONTROLS_CSS = `
+:root{--bt-spring-slide:${SPRING_SLIDE.duration}ms ${SPRING_SLIDE.easing}}
 :where(.bt-ui-search){display:flex;align-items:center;gap:6px;height:32px;padding:0 8px 0 10px;border:1px solid var(--bt-line);border-radius:8px;background:var(--bt-card);box-sizing:border-box;transition:border-color .12s ease}
 :where(.bt-ui-search:focus-within){border-color:var(--bt-accent)}
 :where(.bt-ui-search-ico){flex:none;display:inline-flex;color:var(--bt-ink-3)}
@@ -267,4 +277,11 @@ export const CONTROLS_CSS = `
 :where(.bt-ui-search-clear){flex:none;display:inline-flex;align-items:center;justify-content:center;width:20px;height:20px;padding:0;border:0;border-radius:50%;corner-shape:round;background:none;color:var(--bt-ink-3);cursor:pointer}
 :where(.bt-ui-search-clear:hover){background:var(--bt-hover);color:var(--bt-ink)}
 :where(.bt-ui-search-clear svg){width:12px;height:12px}
+.bt-collapse{display:grid;grid-template-rows:0fr;opacity:0;grid-template-columns:minmax(0,1fr);transition:${spring(SPRING_SLIDE, 'grid-template-rows')},opacity .15s ease}
+.bt-collapse[data-open]{grid-template-rows:1fr;opacity:1}
+.bt-collapse:not([data-open]){pointer-events:none}
+.bt-collapse-in{min-width:0;min-height:0;overflow:hidden}
+.bt-collapse[data-settled]>.bt-collapse-in{min-width:0;overflow:visible}
+body[data-bt-effects=off] .bt-collapse{transition:none}
+@media (prefers-reduced-motion:reduce){.bt-collapse{transition:none}}
 `

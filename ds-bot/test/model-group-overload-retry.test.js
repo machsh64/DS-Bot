@@ -97,8 +97,10 @@ async function runGroupTurn(t, {
     return originalSnapshotEvents()
   }
   if (stopAtAttempt !== undefined) {
-    ctx.on('agent/request-error', (_, next) => {
-      if (attempts === stopAtAttempt) setImmediate(() => agent.cancel({ kind: 'user' }))
+    ctx.on('agent/request-finish', (payload, next) => {
+      if ((payload?.reason?.kind === 'error' || payload?.reason?.kind === 'aborted') && attempts === stopAtAttempt) {
+        setImmediate(() => agent.cancel({ kind: 'user' }))
+      }
       return next()
     }, { prepend: true })
   }
@@ -421,4 +423,242 @@ test('group turn honors Retry-After even when the user set a small llmRetryBacko
   assert.equal(attempts, 1)
   assert.ok(warnings.some(line => /wait 45000ms/.test(line)), `Retry-After must be honored, got: ${warnings.join('\n')}`)
   assert.ok(Date.now() - start < 2000, 'abort must interrupt the honored Retry-After wait promptly')
+})
+
+test('switching a group Bot model interrupts in-flight group overload retry wait and stops retrying the old model', async (t) => {
+  const ctx = new Context()
+  t.after(() => ctx.fiber.dispose())
+  await mountAgentLoopTestDependencies(ctx)
+  const policy = resolveRetryPolicy({ mode: 'normal', maxRetries: 1, backoff: fastBackoff }, 'mock')
+  const usedRoutes = []
+  let enteredGroupWait = false
+  let onEnteredGroupWait
+  const waitEntered = new Promise(resolve => { onEnteredGroupWait = resolve })
+  class DualAdapter extends LlmAdapter {
+    providerRetryPolicy = () => policy
+    async listModels(provider) {
+      if (provider === 'mock') {
+        return [
+          { provider, id: 'exhausted', name: 'exhausted', inputModalities: ['text'], context: { contextWindow: 100000 } },
+          { provider, id: 'fresh', name: 'fresh', inputModalities: ['text'], context: { contextWindow: 100000 } },
+        ]
+      }
+      return []
+    }
+    async resolveModel(provider, id) {
+      return { provider, id, name: id, inputModalities: ['text'], context: { contextWindow: 100000 } }
+    }
+    async *stream(request) {
+      usedRoutes.push(`${request.provider}/${request.model}`)
+      if (request.model === 'exhausted') {
+        yield {
+          type: 'finish',
+          reason: {
+            kind: 'error',
+            failure: { code: 'RATE_LIMIT', status: 429, message: 'quota exhausted', providerRetryAfterMs: 45_000 },
+          },
+        }
+        return
+      }
+      yield { type: 'block-start', index: 0, blockType: 'text' }
+      yield { type: 'text-delta', index: 0, text: 'Answered on fresh model' }
+      yield { type: 'block-end', index: 0, block: { type: 'text', text: 'Answered on fresh model' } }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    }
+  }
+  ctx.llm.registerAdapter(['mock'], new DualAdapter())
+  await ctx.plugin(llmRetry).await()
+  const sessionId = SessionId('group-switch-during-retry')
+  const rt = {
+    ctx,
+    state: { bots: {} },
+    chatOwners: new Map(),
+    groupOwners: new Map([[sessionId, { roomId: 'room-1', botId: 'bot-1' }]]),
+    isBotSession: () => true,
+    isLocalAgentRoute: () => false,
+    touchRoomTurn: () => {
+      if (!enteredGroupWait) {
+        enteredGroupWait = true
+        onEnteredGroupWait?.()
+      }
+    },
+    save: async () => {},
+    warn: () => {},
+    config: { llmRetryBackoff: fastBackoff },
+  }
+  installModels(rt)
+  const harness = await mountAgentLoopTestHarness(ctx)
+  const agent = await harness.create(sessionId, { provider: 'mock', model: 'exhausted' })
+  rt.resolveAgent = async id => (id === sessionId ? agent : undefined)
+
+  const start = Date.now()
+  agent.followup(createUserMessage({ content: [{ type: 'text', text: 'first try' }], source: { kind: 'user' } }))
+  await waitEntered
+  // Switch model while the group overload retry is sleeping on the 45s Retry-After.
+  await rt.selectSessionModel(sessionId, { provider: 'mock', model: 'fresh' }, { force: true })
+  await agent.whenIdle()
+  assert.ok(Date.now() - start < 2000, 'switching model must wake and cancel the old-model group retry wait promptly')
+  // DSH's own 1 short retry ran before entering group wait; once switched, no further attempt may hit the exhausted model.
+  const exhaustedAttempts = usedRoutes.filter(route => route === 'mock/exhausted').length
+  assert.ok(exhaustedAttempts <= 2, `old exhausted model must stop retrying after model switch, got ${exhaustedAttempts}`)
+
+  // The next turn immediately uses the switched model.
+  agent.followup(createUserMessage({ content: [{ type: 'text', text: 'after switch' }], source: { kind: 'user' } }))
+  await agent.whenIdle()
+  assert.equal(usedRoutes.at(-1), 'mock/fresh')
+})
+
+test('same-model background selectSessionModel with a cold sessionSelections cache does not abort an active group overload retry', async (t) => {
+  const ctx = new Context()
+  t.after(() => ctx.fiber.dispose())
+  await mountAgentLoopTestDependencies(ctx)
+  const policy = resolveRetryPolicy({ mode: 'normal', maxRetries: 1, backoff: fastBackoff }, 'mock')
+  let attempts = 0
+  let onEnteredGroupWait
+  const waitEntered = new Promise(resolve => { onEnteredGroupWait = resolve })
+  class FlakyAdapter extends LlmAdapter {
+    providerRetryPolicy = () => policy
+    async listModels(provider) {
+      if (provider === 'mock') {
+        return [{ provider, id: 'same-model', name: 'same-model', inputModalities: ['text'], context: { contextWindow: 100000 } }]
+      }
+      return []
+    }
+    async resolveModel(provider, id) {
+      return { provider, id, name: id, inputModalities: ['text'], context: { contextWindow: 100000 } }
+    }
+    async *stream() {
+      attempts += 1
+      if (attempts <= 2) {
+        yield {
+          type: 'finish',
+          reason: {
+            kind: 'error',
+            failure: { code: 'RATE_LIMIT', status: 429, message: 'busy', providerRetryAfterMs: 60 },
+          },
+        }
+        return
+      }
+      yield { type: 'block-start', index: 0, blockType: 'text' }
+      yield { type: 'text-delta', index: 0, text: 'Recovered on same model' }
+      yield { type: 'block-end', index: 0, block: { type: 'text', text: 'Recovered on same model' } }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    }
+  }
+  ctx.llm.registerAdapter(['mock'], new FlakyAdapter())
+  await ctx.plugin(llmRetry).await()
+  const sessionId = SessionId('group-same-model-cold-sync')
+  let entered = false
+  const rt = {
+    ctx,
+    state: { bots: {} },
+    chatOwners: new Map(),
+    groupOwners: new Map([[sessionId, { roomId: 'room-1', botId: 'bot-1' }]]),
+    isBotSession: () => true,
+    isLocalAgentRoute: () => false,
+    touchRoomTurn: () => {
+      if (!entered) {
+        entered = true
+        onEnteredGroupWait?.()
+      }
+    },
+    save: async () => {},
+    warn: () => {},
+    config: { llmRetryBackoff: fastBackoff },
+  }
+  installModels(rt)
+  const harness = await mountAgentLoopTestHarness(ctx)
+  const agent = await harness.create(sessionId, { provider: 'mock', model: 'same-model' })
+  rt.resolveAgent = async id => (id === sessionId ? agent : undefined)
+
+  agent.followup(createUserMessage({ content: [{ type: 'text', text: 'hello' }], source: { kind: 'user' } }))
+  await waitEntered
+  // Cold sessionSelections cache + same model sync: must NOT abort the legitimate group retry.
+  await rt.selectSessionModel(sessionId, { provider: 'mock', model: 'same-model' }, { force: true })
+  await agent.whenIdle()
+  const ends = agent.session.snapshotEvents().filter(e => e.type === 'turn/end').map(e => e.data.reason.kind)
+  assert.deepEqual(ends, ['completed'])
+  assert.equal(attempts, 3)
+})
+
+test('switching to another model on the same provider while a request is still in-flight prevents 429 retries on the old model', async (t) => {
+  const ctx = new Context()
+  t.after(() => ctx.fiber.dispose())
+  await mountAgentLoopTestDependencies(ctx)
+  const policy = resolveRetryPolicy({ mode: 'normal', maxRetries: 1, backoff: fastBackoff }, 'mock')
+  const usedRoutes = []
+  let onFirstRequestStarted
+  const firstRequestStarted = new Promise(resolve => { onFirstRequestStarted = resolve })
+  let releaseFirstRequest
+  const firstRequestGate = new Promise(resolve => { releaseFirstRequest = resolve })
+
+  class InFlightSwitchAdapter extends LlmAdapter {
+    providerRetryPolicy = () => policy
+    async listModels(provider) {
+      if (provider === 'mock') {
+        return [
+          { provider, id: 'exhausted', name: 'exhausted', inputModalities: ['text'], context: { contextWindow: 100000 } },
+          { provider, id: 'fresh', name: 'fresh', inputModalities: ['text'], context: { contextWindow: 100000 } },
+        ]
+      }
+      return []
+    }
+    async resolveModel(provider, id) {
+      return { provider, id, name: id, inputModalities: ['text'], context: { contextWindow: 100000 } }
+    }
+    async *stream(request) {
+      const route = `${request.provider}/${request.model}`
+      usedRoutes.push(route)
+      if (route === 'mock/exhausted') {
+        onFirstRequestStarted?.()
+        await firstRequestGate
+        yield {
+          type: 'finish',
+          reason: {
+            kind: 'error',
+            failure: { code: 'RATE_LIMIT', status: 429, message: 'quota exhausted', providerRetryAfterMs: 45_000 },
+          },
+        }
+        return
+      }
+      yield { type: 'block-start', index: 0, blockType: 'text' }
+      yield { type: 'text-delta', index: 0, text: 'Switched same-provider reply' }
+      yield { type: 'block-end', index: 0, block: { type: 'text', text: 'Switched same-provider reply' } }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    }
+  }
+  ctx.llm.registerAdapter(['mock'], new InFlightSwitchAdapter())
+  await ctx.plugin(llmRetry).await()
+
+  const sessionId = SessionId('group-inflight-same-provider-switch')
+  const rt = {
+    ctx,
+    state: { bots: {} },
+    chatOwners: new Map(),
+    groupOwners: new Map([[sessionId, { roomId: 'room-1', botId: 'bot-1' }]]),
+    isBotSession: () => true,
+    isLocalAgentRoute: () => false,
+    touchRoomTurn: () => {},
+    save: async () => {},
+    warn: () => {},
+    config: { llmRetryBackoff: fastBackoff },
+  }
+  installModels(rt)
+  const harness = await mountAgentLoopTestHarness(ctx)
+  const agent = await harness.create(sessionId, { provider: 'mock', model: 'exhausted' })
+  rt.resolveAgent = async id => (id === sessionId ? agent : undefined)
+
+  const start = Date.now()
+  agent.followup(createUserMessage({ content: [{ type: 'text', text: 'in-flight request' }], source: { kind: 'user' } }))
+  await firstRequestStarted
+  // Switch to another model on the SAME provider BEFORE the 429 lands in agent/request-error.
+  await rt.selectSessionModel(sessionId, { provider: 'mock', model: 'fresh' }, { force: true })
+  releaseFirstRequest()
+  await agent.whenIdle()
+  assert.ok(Date.now() - start < 2000, 'late 429 after an in-flight same-provider switch must not enter DSH or group retry wait')
+  assert.deepEqual(usedRoutes, ['mock/exhausted'], 'old exhausted model must never be retried after in-flight same-provider switch')
+
+  agent.followup(createUserMessage({ content: [{ type: 'text', text: 'next turn' }], source: { kind: 'user' } }))
+  await agent.whenIdle()
+  assert.deepEqual(usedRoutes, ['mock/exhausted', 'mock/fresh'])
 })

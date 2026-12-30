@@ -7,6 +7,7 @@ import { after, before, describe, test } from 'node:test'
 import { pathToFileURL } from 'node:url'
 import { Context } from '@deepseek-ai/cordis'
 import * as connectionPlugin from '@deepseek-ai/dsh-client-connection'
+import * as tokenPlugin from '@deepseek-ai/dsh-host-authentication-token'
 import WebServer from '@deepseek-ai/dsh-host-webserver'
 import * as enginePlugin from '../engine/index.js'
 import { createUiPluginsResource, discoverUiPlugins, grantLocalUiPluginConsent, inspectPackageUiMeta } from '../engine/ui-plugins.js'
@@ -172,6 +173,7 @@ describe('dsbot-engine UI static resource', () => {
     const ctx = new Context()
     const records = new Map()
     ctx.provide('credentials', {
+      readRecord: async key => records.get(key),
       modifyRecord: async (key, fn) => {
         const next = await fn(records.get(key))
         if (next !== undefined) records.set(key, next)
@@ -201,6 +203,7 @@ describe('dsbot-engine UI static resource', () => {
       const conn = ctx.plugin(connectionPlugin, { trustedHosts: [] })
       const eng = ctx.plugin(enginePlugin, { distDir, uiPluginsDir, botHome })
       await Promise.all([ws.await(), conn.await(), eng.await()])
+      await ctx.plugin(tokenPlugin).await()
       // Wait one turn for child plugin (`NativeDirectoryPicker`/`BrowseDirectoryPicker`) mounted inside `eng`.
       await new Promise(resolve => setImmediate(resolve))
 
@@ -219,12 +222,17 @@ describe('dsbot-engine UI static resource', () => {
         }),
       })
       try {
-        const launchUrl = ctx.connection.authenticatedUrl(`http://127.0.0.1:${String(ctx.webServer.port)}`)
-        const origin = new URL(launchUrl).origin
+        const origin = ctx.webServer.getOrigin()
+        const entries = []
+        ctx.emit(ctx.webServer, 'webserver/entry-url', `${origin}/`, entries)
+        const launchUrl = entries.find(entry => entry.label === 'dsh web')?.url
+        assert.ok(launchUrl, 'token provider must contribute a launch URL')
 
-        // 1. Unauthenticated / and /Index.html both return 401.
+        // 1. Unauthenticated /, /Index.html, trailing-slash HTML, and malformed percent-encoded paths all fail closed (401).
         assert.equal((await fetch(`${origin}/`)).status, 401)
         assert.equal((await fetch(`${origin}/Index.html`)).status, 401)
+        assert.equal((await fetch(`${origin}/index.html/`)).status, 401)
+        assert.equal((await fetch(`${origin}/%E0%A4%A`)).status, 401)
 
         // 2. Real launch token exchanges for HttpOnly cookie + 303 redirect to /.
         const exchange = await fetch(launchUrl, { redirect: 'manual' })
@@ -235,6 +243,12 @@ describe('dsbot-engine UI static resource', () => {
         const workspaceUrl = `${origin}/api/ui-plugins/workspaces`
         assert.equal((await fetch(workspaceUrl)).status, 401)
         assert.equal((await fetch(workspaceUrl, { headers: { cookie, origin: 'https://evil.example' } })).status, 403)
+        assert.equal((await fetch(`${workspaceUrl}?token=bad`, { headers: { cookie } })).status, 401)
+        const guestWorkspaceRes = await ctx.webServer.readResource(
+          new Request(workspaceUrl),
+          { principal: { kind: 'guest' } },
+        )
+        assert.equal(guestWorkspaceRes.status, 403)
         const workspaceRes = await fetch(workspaceUrl, { headers: { cookie } })
         assert.equal(workspaceRes.status, 200)
         assert.equal(workspaceRes.headers.get('cache-control'), 'no-store')

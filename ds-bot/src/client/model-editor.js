@@ -4,8 +4,9 @@
 // list is a draft; the page saves it with everything else.
 import { createElement as h, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { BoltIcon, CheckIcon, ChevronDownIcon, CloseIcon, GripIcon, ImageIcon, PlusIcon, RefreshIcon, SearchIcon, SpinnerIcon, TextIcon, TrashIcon } from './icons.js'
-import { SPRING_SHAPE, reducedMotion, useFlip, useMorph } from './motion.js'
+import { SPRING_SHAPE, glideHome, reducedMotion, stopGlide, useFlip, useMorph } from './motion.js'
 import { t } from './i18n.js'
+import { Collapse } from './ui/collapse.js'
 import { SelectMenu, Switch } from './ui/controls.js'
 export { Switch }
 
@@ -514,8 +515,15 @@ export function ModelsEditor({
   const list = useRef(null)
   const box = useRef(null)
   const mounted = useRef(true)
+  const askEpoch = useRef(0)
   useEffect(() => { mounted.current = true; return () => { mounted.current = false } }, [])
-  useEffect(() => { setAskError(''); setAskSource(null); setPicker(null) }, [draft.baseURL, draft.api, draft.key])
+  useEffect(() => {
+    askEpoch.current += 1
+    setAsking(false)
+    setAskError('')
+    setAskSource(null)
+    setPicker(null)
+  }, [draft.baseURL, draft.api, draft.key])
   const order = view.rows.map(row => row.id).join('\u0000')
   useFlip(list, order, '[data-flip]:not([data-dragging])')
   useMorph(box, picker === null ? 'list' : 'picker')
@@ -600,13 +608,15 @@ export function ModelsEditor({
       onNeedEndpoint?.()
       return
     }
+    const epoch = ++askEpoch.current
+    const current = () => mounted.current && askEpoch.current === epoch
     setAsking(true)
     setAskError('')
     setAskSource(source)
     const runDiscover = source === 'catalog' && typeof discoverCatalog === 'function' ? discoverCatalog : discover
     void Promise.resolve(runDiscover())
       .then((candidates) => {
-        if (!mounted.current) return
+        if (!current()) return
         // Gateways can list an id twice; the first entry stands.
         const seen = new Set()
         const found = (Array.isArray(candidates) ? candidates : []).filter((model) => {
@@ -618,8 +628,8 @@ export function ModelsEditor({
         setAskSource(null)
         setPicker(found)
       })
-      .catch((error) => { if (mounted.current) setAskError(error?.message ?? String(error)) })
-      .finally(() => { if (mounted.current) setAsking(false) })
+      .catch((error) => { if (current()) setAskError(error?.message ?? String(error)) })
+      .finally(() => { if (current()) setAsking(false) })
   }
   // A catalog the user never edited is not a list of their choices: what the picker
   // checks becomes the list. An edited list keeps the ids the endpoint does not name.
@@ -759,28 +769,42 @@ function DragList({
     if (!node) return
     event.preventDefault()
     event.currentTarget.setPointerCapture?.(event.pointerId)
-    drag.current = { id: row.id, node, startY: event.clientY, startTop: node.offsetTop, dy: 0 }
+    // A row caught on its way, back from a drag or aside for another row, is held where it
+    // is on screen.
+    const caught = stopGlide(node, 'drag').offset + stopGlide(node).offset
+    drag.current = { id: row.id, node, startY: event.clientY, startTop: node.offsetTop + caught, dy: 0, at: event.timeStamp, from: 0, v: 0 }
     setDragging(row.id)
   }
   const move = (event) => {
     const state = drag.current
     if (!state) return
-    state.dy = event.clientY - state.startY
+    const dy = event.clientY - state.startY
+    const up = dy < state.dy
+    const down = dy > state.dy
+    state.dy = dy
+    // Events can come a fraction of a millisecond apart, too close to tell a speed from.
+    const elapsed = event.timeStamp - state.at
+    if (elapsed >= 8) {
+      state.v = state.v * 0.4 + (state.dy - state.from) / elapsed * 600
+      Object.assign(state, { at: event.timeStamp, from: state.dy })
+    }
     const container = listRef.current
     const nodes = container ? [...container.querySelectorAll('[data-row]')] : []
     const from = nodes.indexOf(state.node)
     const center = state.startTop + state.dy + state.node.offsetHeight / 2
+    // It only trades places the way it is dragged: a row caught while it steps aside may
+    // still lie over the one it made room for.
     let to = from
     nodes.forEach((node, index) => {
       if (node === state.node) return
       const middle = node.offsetTop + node.offsetHeight / 2
-      if (index < from && center < middle) to = Math.min(to, index)
-      if (index > from && center > middle) to = Math.max(to, index)
+      if (up && index < from && center < middle) to = Math.min(to, index)
+      if (down && index > from && center > middle) to = Math.max(to, index)
     })
     if (to !== from && from >= 0) onMove(rows[from].index, rows[to].index)
     else positionDragged()
   }
-  const end = () => {
+  const end = (event) => {
     const state = drag.current
     if (!state) return
     drag.current = null
@@ -788,7 +812,9 @@ function DragList({
     const offset = state.startTop + state.dy - node.offsetTop
     node.style.translate = ''
     if (Math.abs(offset) > 0.5 && !reducedMotion()) {
-      node.animate([{ translate: `0 ${offset}px` }, { translate: '0 0' }], { duration: SPRING_SHAPE.duration, easing: SPRING_SHAPE.easing })
+      // Let go mid-throw, the row keeps the pointer's speed; held still first, it has none.
+      const velocity = event.type === 'pointerup' && event.timeStamp - state.at < 60 ? state.v : 0
+      glideHome(node, offset, SPRING_SHAPE, y => ({ translate: `0 ${y}px` }), { velocity, track: 'drag' })
     }
     setDragging(null)
   }
@@ -864,7 +890,7 @@ function DragList({
           'aria-label': t('Dismiss'), title: t('Dismiss'),
           onClick: () => onDismissTest(row.id),
         }, h(CloseIcon)) : null) : null,
-      expanded ? renderEditor(row, index) : null)
+      h(Collapse, { open: expanded }, expanded ? renderEditor(row, index) : null))
     }))
 }
 

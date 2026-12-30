@@ -25,7 +25,7 @@ export function formatHost(host) {
 }
 
 export function parseIpv6Bytes(address) {
-  const bare = stripBrackets(address)
+  const bare = stripBrackets(address).replace(/%.*$/u, '')
   if (!bare || isIP(bare) !== 6) return null
   const [leftRaw, rightRaw] = bare.split('::')
   const left = leftRaw ? leftRaw.split(':').filter(Boolean) : []
@@ -71,7 +71,7 @@ export function canonicalizeHost(hostname) {
 }
 
 export function isLoopbackHost(hostname) {
-  const bare = canonicalizeHost(hostname)
+  const bare = canonicalizeHost(stripBrackets(hostname).replace(/%.*$/u, ''))
   if (!bare) return false
   if (bare === 'localhost' || bare.endsWith('.localhost') || bare === '0.0.0.0') return true
   if (isIP(bare) === 4) return bare.startsWith('127.') || bare === '0.0.0.0'
@@ -98,6 +98,69 @@ export function isLoopbackHost(hostname) {
     const d = v6[15]
     if (a === 127) return true
     if (a === 0 && b === 0 && c === 0 && d === 0) return true
+  }
+  return false
+}
+
+function isMetadataIpv4(a, b, c, d) {
+  return (a === 169 && b === 254)
+    || (a === 168 && b === 63 && c === 129 && d === 16)
+    || (a === 100 && b === 100 && c === 100 && d === 200)
+}
+
+export function isMetadataHost(hostname) {
+  const host = canonicalizeHost(stripBrackets(hostname).replace(/%.*$/u, ''))
+  if (!host) return false
+  if (host === 'metadata.google.internal') return true
+  if (isIP(host) === 4) {
+    const [a, b, c, d] = host.split('.').map(Number)
+    return isMetadataIpv4(a, b, c, d)
+  }
+  const v6 = parseIpv6Bytes(host)
+  if (!v6) return false
+  // fe80::/10 (IPv6 link-local, covers fe80:: through febf::)
+  if (v6[0] === 0xfe && (v6[1] & 0xc0) === 0x80) return true
+  // fd00:ec2::254 (AWS EC2 IPv6 IMDS)
+  if (
+    v6[0] === 0xfd && v6[1] === 0x00 && v6[2] === 0x0e && v6[3] === 0xc2
+    && v6[4] === 0 && v6[5] === 0 && v6[6] === 0 && v6[7] === 0
+    && v6[8] === 0 && v6[9] === 0 && v6[10] === 0 && v6[11] === 0
+    && v6[12] === 0 && v6[13] === 0 && v6[14] === 0x02 && v6[15] === 0x54
+  ) {
+    return true
+  }
+  // RFC 6052 well-known NAT64 (64:ff9b::/96)
+  if (
+    v6[0] === 0x00 && v6[1] === 0x64 && v6[2] === 0xff && v6[3] === 0x9b
+    && v6[4] === 0x00 && v6[5] === 0x00
+    && v6[6] === 0 && v6[7] === 0 && v6[8] === 0 && v6[9] === 0 && v6[10] === 0 && v6[11] === 0
+  ) {
+    return isMetadataIpv4(v6[12], v6[13], v6[14], v6[15])
+  }
+  // RFC 8215 local-use NAT64 (64:ff9b:1::/48): check all RFC 6052 §2.2 layouts
+  // valid within a /48 allocation (/48, /56, /64 with zero u-octet at byte 8, and /96).
+  if (
+    v6[0] === 0x00 && v6[1] === 0x64 && v6[2] === 0xff && v6[3] === 0x9b
+    && v6[4] === 0x00 && v6[5] === 0x01
+  ) {
+    if (v6[8] === 0) {
+      if (isMetadataIpv4(v6[6], v6[7], v6[9], v6[10])) return true
+      if (isMetadataIpv4(v6[7], v6[9], v6[10], v6[11])) return true
+      if (isMetadataIpv4(v6[9], v6[10], v6[11], v6[12])) return true
+    }
+    return isMetadataIpv4(v6[12], v6[13], v6[14], v6[15])
+  }
+  // IPv4-mapped (::ffff:0:0/96), IPv4-compatible (::/96), and SIIT IPv4-translated (::ffff:0:0:0/96)
+  let first8Zero = true
+  for (let i = 0; i < 8; i += 1) {
+    if (v6[i] !== 0) { first8Zero = false; break }
+  }
+  if (!first8Zero) return false
+  const isV4Mapped = v6[8] === 0 && v6[9] === 0 && v6[10] === 0xff && v6[11] === 0xff
+  const isV4Compat = v6[8] === 0 && v6[9] === 0 && v6[10] === 0 && v6[11] === 0
+  const isV4Translated = v6[8] === 0xff && v6[9] === 0xff && v6[10] === 0 && v6[11] === 0
+  if (isV4Mapped || isV4Compat || isV4Translated) {
+    return isMetadataIpv4(v6[12], v6[13], v6[14], v6[15])
   }
   return false
 }

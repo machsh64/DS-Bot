@@ -4,6 +4,7 @@
 // open, can be replayed from About DS Bot, and every section has its own focused guide.
 import { createElement as h, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { CloseIcon } from './icons.js'
+import { hasRelevantModalMutation } from './focus-trap.js'
 import { ESCAPE_PRIORITY, acquireInert, releaseInert, settingsOwnsKeyboard } from './overlay-hooks.js'
 import { Dialog } from './ui/dialog.js'
 import { isImeComposing } from './enter-key.js'
@@ -53,8 +54,8 @@ const SECTION_TOURS = {
     { target: 'bm-bar', title: 'Choose a model', cue: 'Click "Select all" or pick a model here to apply it in one click.' },
   ],
   'local-agents': [
-    { target: 'la-detected', title: 'Detected agents', cue: 'Click "Refresh" to scan local CLIs, or "Sign in" to log in through the official page.' },
-    { target: 'la-add', title: 'Custom agents', cue: 'Click "+ Add agent" to register an ACP-compatible command.' },
+    { target: 'la-detected', title: 'Local agents', cue: 'Click the refresh icon to scan local CLIs, or "Sign in" to log in through the official page.' },
+    { target: 'la-add', title: 'Add agent', cue: 'Click "+ Add agent" to register an ACP-compatible command.' },
   ],
   'deepseek-services': [
     { target: 'svc-key', title: 'DeepSeek API', cue: 'Confirm the API key is ready, or click "Manage models" to set it up.' },
@@ -83,8 +84,8 @@ const SECTION_TOURS = {
     },
   ],
   connectors: [
-    { target: 'conn-search', title: 'Search connectors', cue: 'Search an app here, or click "+ Custom" to add your own MCP server.' },
-    { target: 'conn-grid', title: 'Connectors', cue: 'Click "Connect" on any card to sign in or paste credentials.' },
+    { target: 'conn-grid', title: 'Connectors', cue: 'Click + on any app to sign in or paste credentials.' },
+    { target: 'conn-custom', title: 'Custom', cue: 'Click "+ Custom" to add your own MCP server.' },
   ],
   im: [
     { target: 'im-platforms', title: 'Add an IM bot', cue: 'Click a platform below and follow its steps to bind a Bot.' },
@@ -121,7 +122,7 @@ export const hasSectionTour = page => Object.hasOwn(SECTION_TOURS, page)
 export function stepsForTour(mode, { hasProviders = true } = {}) {
   if (mode === 'full') {
     return [
-      { page: 'overview', target: 'search', title: 'Search settings', cue: 'Click here to search any setting, Bot, or model.' },
+      { page: 'overview', target: 'search', title: 'Say what to change', cue: 'Type what you want to change in your own words, or the name of any setting, Bot, or model.' },
       hasProviders
         ? { page: 'models', target: 'provider-list', title: 'Models', cue: 'Click a provider to enter your API key, or click "+ Add a provider".' }
         : { page: 'bot-models', target: 'bm-bar', title: 'Bot models', cue: 'Select Bots below and pick a model here to switch them together.' },
@@ -312,6 +313,7 @@ export function SettingsTour({ tour, currentPage, dialogRef, hasProviders, onNav
     const externalModalOpen = () => !settingsOwnsKeyboard(dialog, doc)
     const allowed = element => interactive.some(root => root.contains(element))
     const sync = () => {
+      if (disposed) return
       // Yield inertness and focus-trapping while a higher-layer modal (such as
       // ShortcutsDialog, PresetConfigModal, or a DSH modal) is mounted above Settings.
       if (externalModalOpen()) {
@@ -347,9 +349,18 @@ export function SettingsTour({ tour, currentPage, dialogRef, hasProviders, onNav
       }
       if (!allowed(doc.activeElement)) card.focus({ preventScroll: true })
     }
+    let syncQueued = false
+    const scheduleSync = () => {
+      if (disposed || syncQueued) return
+      syncQueued = true
+      queueMicrotask(() => {
+        syncQueued = false
+        if (!disposed) sync()
+      })
+    }
     const onFocus = () => {
       // React autofocus runs before the enclosing portal's ref has been attached.
-      queueMicrotask(() => { if (!disposed) sync() })
+      scheduleSync()
     }
     const onTab = event => {
       if (event.key !== 'Tab') return
@@ -365,13 +376,20 @@ export function SettingsTour({ tour, currentPage, dialogRef, hasProviders, onNav
       ;(controls[nextIndex] ?? card).focus({ preventScroll: true })
     }
     sync()
-    const observer = new MutationObserver(sync)
-    observer.observe(doc.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['data-leaving'] })
+    const onMutate = (records) => {
+      if (disposed || !hasRelevantModalMutation(records, doc)) return
+      scheduleSync()
+    }
+    let observer = null
+    if (typeof MutationObserver === 'function') {
+      observer = new MutationObserver(onMutate)
+      observer.observe(doc.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['data-leaving'] })
+    }
     doc.addEventListener('focusin', onFocus, true)
     doc.addEventListener('keydown', onTab, true)
     return () => {
       disposed = true
-      observer.disconnect()
+      observer?.disconnect()
       doc.removeEventListener('focusin', onFocus, true)
       doc.removeEventListener('keydown', onTab, true)
       restore()

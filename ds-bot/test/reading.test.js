@@ -358,7 +358,7 @@ test('sidebar resize updates the mounted pill synchronously via ResizeObserver w
   assert.equal(pillNode.style.left, '400px')
 
   // Equal-height heading replacement or in-place KaTeX update with ZERO resize and ZERO scroll
-  // must still refresh the pill label and TOC menu via MutationObserver.
+  // must coalesce via rAF and refresh the pill label and TOC menu via MutationObserver.
   assert.ok(mutated.has(box), 'visible pill must observe heading mutations inside the active reply')
   stateWrites = 0
   h2.textContent = 'Rendered Fraction 1/2'
@@ -366,8 +366,15 @@ test('sidebar resize updates the mounted pill synchronously via ResizeObserver w
   h3.textContent = 'Appendix'
   h3.getBoundingClientRect = () => ({ top: 900, bottom: 930, left: 400, right: 900 })
   box.appendChild(h3)
+  const rafsBeforeMutation = nextFrame
   moCallback([{ type: 'childList', target: box }])
-  assert.equal(stateWrites, 1, 'heading mutation without resize/scroll must refresh React state')
+  moCallback([{ type: 'characterData', target: h2 }])
+  moCallback([{ type: 'childList', target: box }])
+  assert.equal(stateWrites, 0, 'MutationObserver updates must defer to rAF instead of forcing synchronous reflow')
+  assert.equal(nextFrame - rafsBeforeMutation, 1, 'burst of mutations must coalesce into a single rAF')
+  assert.equal(localFrames.size, 1)
+  flushRafs()
+  assert.equal(stateWrites, 1, 'heading mutation without resize/scroll must refresh React state on rAF flush')
   const refreshed = render()
   assert.equal(findClass(refreshed, 'bt-reading-label')?.children.join(''), 'Rendered Fraction 1/2')
   // Opening the menu shows both the updated heading text and the newly added section.
@@ -383,8 +390,14 @@ test('sidebar resize updates the mounted pill synchronously via ResizeObserver w
   collectMenu(withMenu)
   assert.deepEqual(menuLabels, ['Intro', 'Rendered Fraction 1/2', 'Appendix'])
 
-  // Cleanup unobserves ResizeObserver targets and disconnects MutationObserver.
+  // Cleanup cancels any pending mutation rAF, unobserves ResizeObserver targets, and disconnects MutationObserver.
+  stateWrites = 0
+  h2.textContent = 'Changed right before unmount'
+  moCallback([{ type: 'characterData', target: h2 }])
+  assert.equal(localFrames.size, 1, 'pending outline rAF queued before unmount')
   stateful.unmount()
+  assert.equal(localFrames.size, 0, 'unmount must cancel pending outline rAF')
+  assert.equal(stateWrites, 0)
   assert.equal(observed.size, 0, 'unmount must unobserve all ResizeObserver targets')
   assert.equal(mutated.size, 0, 'unmount must disconnect MutationObserver')
 })

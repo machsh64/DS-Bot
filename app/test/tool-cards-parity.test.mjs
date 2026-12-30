@@ -547,6 +547,36 @@ test('Browser and Computer Use tools render action, target, screenshot thumbnail
   }
 })
 
+test('a waiting handoff and app access card are at the call that asked, not at a later call with its id', () => {
+  const h = createHarness()
+  const { BrowserToolView, ComputerToolView } = h.exports
+  const place = { callId: 'call_0', callSeq: 9, callTime: 2000, sessionId: 'b1' }
+  const hold = { ...place, id: 'hold-1', by: 'bot', reason: 'login', note: 'Sign in' }
+  const roster = { byId: { b1: { id: 'b1', name: 'Helper' } } }
+  const noted = []
+  const actions = { browserGiveBack() {}, computerHoldAnswer() {}, computerAppAnswer() {}, noteCards: (...args) => noted.push(args) }
+  const drawn = (View, name, hooks, known) => {
+    const block = { ...h.makeBlock(name, {}), ...known }
+    const inst = h.mount(View, { toolName: name, callId: block.callId, block, phase: 'result', useDisclosure: () => ({ expanded: false, toggle() {} }), botId: 'b1', sessionId: 'b1', roster, actions, heldCards: {}, hooks })
+    const text = h.textOf(inst.render())
+    inst.unmount()
+    return text
+  }
+  const asked = { callId: 'call_0@1.1', modelCallId: 'call_0', callSeq: 9, callTime: 2000 }
+  const later = { callId: 'call_0', modelCallId: undefined, callSeq: 20, callTime: 3000 }
+  const computer = live => ({ useComputer: select => select({ bots: {}, holds: {}, asks: {}, ...live }) })
+  for (const [View, name, waits, hooks] of [
+    [BrowserToolView, 'browser_handoff', /I'm done/, { useBrowserHolds: select => select({ b1: hold }) }],
+    [ComputerToolView, 'computer_handoff', /I'm done/, computer({ holds: { b1: hold } })],
+    [ComputerToolView, 'cua', /This time/, computer({ asks: { ask: { ...place, id: 'ask', botId: 'b1', appName: 'Notes' } } })],
+  ]) {
+    assert.match(drawn(View, name, hooks, asked), waits, name)
+    assert.doesNotMatch(drawn(View, name, hooks, later), waits, name)
+  }
+  // The card itself tells the tail, by its own id.
+  assert.deepEqual([...new Set(noted.map(([, ids]) => ids.join()))], ['hold-1', 'ask'])
+})
+
 test('Subagent card opens child session in viewer, and background job card streams live output with two-press Stop', async () => {
   const h = createHarness()
   const {

@@ -17,7 +17,7 @@ Always pick the simplest extension layer that satisfies the user's requirement:
 2. **Desktop Side App, UI Plugin, or Theme (`sidebar.right.pane.tab` / `<DSH_HOME>/ui-plugins/` / `dsBot.ui`):**
    - Best when the user asks for an interactive right-hand panel app (Side App), custom tool/chat UI, or color theme in DS Bot Desktop — without modifying core `ds-bot` or patching DSH.
    - Author zero-build ESM plugins (`manifest.json` + `index.js`, reusing `ctx.get('react')` and `--bt-*` tokens) or pure JSON themes, and pair with `ds-bot/plugin-sdk` (`defineBotPlugin`) when backend tools or routes are also needed.
-3. **Team Connector (`list_connectors` / `request_connector` / `Settings → Connect → Connectors`):**
+3. **Team Connector (`list_connectors` / `request_connector` / `Settings → Extensions → Connectors`):**
    - Best when integrating one of the built-in catalog services (OAuth, API key, or keyless) or a user-managed HTTP MCP server routed through DS Bot's loopback connector gateway (`readOnly` policy, OAuth token refresh, per-Bot `offFor`).
 4. **Custom Local Agent CLI (`local-acp-<id>`):**
    - Best when connecting an external ACP-compatible coding CLI (`Settings → Models → Local agents`, validated via `validateCustom`) that should receive DS Bot team tools over `LoopbackMcp` / `mcp-stdio.js`.

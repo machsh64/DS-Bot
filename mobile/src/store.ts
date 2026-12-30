@@ -69,11 +69,25 @@ export async function listComputers(): Promise<ComputerList> {
   return list
 }
 
+const LEGACY_OFFICIAL_RELAY = 'wss://relay.dsbot.app/v1/link'
+
 export async function addComputer(offer: PairingOffer): Promise<SavedComputer> {
   const list = await listComputers()
-  // Pairing again with a known computer (new Server address, new key) replaces its entry in place.
-  const known = list.computers.find(item => item.hostDeviceId === offer.hostDeviceId)
-  const computer: StoredComputer = { server: offer.server, hostDeviceId: offer.hostDeviceId, hostKey: offer.hostKey, name: offer.name, addedAt: known?.addedAt ?? Date.now() }
+  // Pairing again with a known computer (new Server address, new key, or an official-relay
+  // upgrade from legacy relay.dsbot.app to DSH Remote with the same host identity key)
+  // replaces its entry in place without leaving a dead duplicate behind.
+  const known = list.computers.find(item =>
+    item.hostDeviceId === offer.hostDeviceId
+    || (offer.protocol === 'dsh-remote' && item.hostKey === offer.hostKey && item.server === LEGACY_OFFICIAL_RELAY),
+  )
+  const computer: StoredComputer = {
+    ...(offer.protocol !== undefined ? { protocol: offer.protocol } : {}),
+    server: offer.server,
+    hostDeviceId: offer.hostDeviceId,
+    hostKey: offer.hostKey,
+    name: offer.name,
+    addedAt: known?.addedAt ?? Date.now(),
+  }
   list.computers = known === undefined ? [...list.computers, computer] : list.computers.map(item => item === known ? computer : item)
   list.activeId = computer.hostDeviceId
   await SecureStore.setItemAsync(COMPUTERS, JSON.stringify(list), LOCAL)

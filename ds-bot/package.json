@@ -1,6 +1,6 @@
 {
   "name": "ds-bot",
-  "version": "0.4.15",
+  "version": "0.5.0-alpha.3",
   "description": "DS Bot: a team of long-lived Bots for DeepSeek Harness, with Main Bots, Bot-to-Bot messages and group chats",
   "keywords": [
     "dsh-plugin",
@@ -27,6 +27,7 @@
     ".": "./plugin.js",
     "./socket-tos-guard": "./src/host/socket-tos-guard.js",
     "./h2-idle-guard": "./src/host/h2-idle-guard.js",
+    "./process-identity": "./src/host/process-identity.js",
     "./client": "./client.js",
     "./deep-view/core": "./src/deep-view/core.js",
     "./deep-view/fence-languages": "./src/deep-view/fence-languages.js",
@@ -44,9 +45,6 @@
     "plugin.js",
     "index.js",
     "src/host/",
-    "src/client/agent-logos.js",
-    "src/client/agent-routes.js",
-    "src/client/inks.js",
     "src/shared/",
     "src/deep-view/",
     "src/office/",
@@ -63,9 +61,10 @@
   ],
   "scripts": {
     "build": "node scripts/build-client.mjs && node scripts/build-link.mjs",
-    "test": "node --import ./test/harness-resolve.mjs --test --test-timeout=120000 --test-force-exit \"test/*.test.js\"",
+    "test": "node ../scripts/run-node-tests.mjs --import ./test/harness-resolve.mjs --test --test-timeout=120000 --test-force-exit \"test/*.test.js\"",
     "test:windows": "node --import ./test/harness-resolve.mjs --test --test-concurrency=2 --test-timeout=120000 --test-force-exit \"test/*.test.js\"",
     "test:windows:shard": "node scripts/run-tests-shard.mjs",
+    "test:changed": "node scripts/test-changed.mjs",
     "test:browser": "node --import ./test/harness-resolve.mjs --test --test-concurrency=1 --test-timeout=120000 --test-force-exit \"test/browser/*.test.js\"",
     "lint": "node scripts/lint.mjs",
     "harness": "npm ci --prefix dev/harness --legacy-peer-deps=false --no-fund --no-audit",
@@ -73,17 +72,16 @@
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "*",
-    "@deepseek-ai/dsh-fs-patch": "*",
-    "@deepseek-ai/dsh-llm": ">=0.2.2-rc.5",
-    "@deepseek-ai/dsh-ptc-runtime": "*",
-    "@deepseek-ai/dsh-sandbox": "*",
-    "@deepseek-ai/dsh-sandbox-policy": "*",
-    "@deepseek-ai/dsh-scope": "*",
-    "@deepseek-ai/dsh-tool-executor-native": "*",
-    "@deepseek-ai/dsh-tool-executor-ptc": "*",
-    "@deepseek-ai/dsh-tools": ">=0.2.2-rc.5",
-    "@deepseek-ai/dsh-typert-protocol": ">=0.2.2-rc.5",
-    "@deepseek-ai/dsh-web": "*",
+    "@deepseek-ai/dsh-fs-patch": ">=0.4.0-rc.1",
+    "@deepseek-ai/dsh-llm": ">=0.4.0-rc.1",
+    "@deepseek-ai/dsh-ptc-runtime": ">=0.4.0-rc.1",
+    "@deepseek-ai/dsh-sandbox": ">=0.4.0-rc.1",
+    "@deepseek-ai/dsh-sandbox-policy": ">=0.4.0-rc.1",
+    "@deepseek-ai/dsh-scope": ">=0.4.0-rc.1",
+    "@deepseek-ai/dsh-session-store": ">=0.4.0-rc.1",
+    "@deepseek-ai/dsh-tools": ">=0.4.0-rc.1",
+    "@deepseek-ai/dsh-typert-protocol": ">=0.4.0-rc.1",
+    "@deepseek-ai/dsh-web": ">=0.4.0-rc.1",
     "@deepseek-ai/schemastery": "*"
   },
   "peerDependenciesMeta": {
@@ -91,12 +89,6 @@
       "optional": true
     },
     "@deepseek-ai/dsh-ptc-runtime": {
-      "optional": true
-    },
-    "@deepseek-ai/dsh-tool-executor-native": {
-      "optional": true
-    },
-    "@deepseek-ai/dsh-tool-executor-ptc": {
       "optional": true
     },
     "@deepseek-ai/schemastery": {
@@ -115,6 +107,7 @@
     "@xmldom/xmldom": "0.9.12",
     "@xyflow/react": "12.12.1",
     "esbuild": "0.28.2",
+    "koffi": "3.1.1",
     "mafs": "0.21.0",
     "maplibre-gl": "6.18.0",
     "qrcode-generator": "2.0.4",

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { join } from 'node:path'
 import { test } from 'node:test'
+import { maintenanceProvider } from '../src/host/maintenance-skills.js'
 import { manualDirectory } from '../src/host/manual-skills.js'
 import { install } from '../src/host/prompt.js'
 import { fakeContext } from './fake-ctx.js'
@@ -18,11 +19,12 @@ function start() {
     botOf: id => bots.get(id),
     roomOf: id => id === 'room' ? {} : undefined,
     isMain: id => id === 'main',
+    contextRuntime: { isLocal: session => session?.local === true },
   })
-  const prompt = id => [
-    ctx.sections.get('bot-team-rules').text({ agent: { id } }),
-    ctx.sections.get('bot-identity').text({ agent: { id } }),
-  ].filter(Boolean).join('\n\n')
+  const prompt = (id, local = false) => {
+    const context = { agent: { id, session: { id, local } } }
+    return ['bot-team-rules', 'bot-identity'].map(name => ctx.sections.get(name).text(context)).filter(Boolean).join('\n\n')
+  }
   return { ctx, prompt }
 }
 
@@ -41,6 +43,15 @@ test('Bots get a scoped progress rule without changing the private/group prompt 
     }
   }
   assert.equal(prompt('group-worker'), prompt('worker'))
+})
+
+test('a Bot in its own chat is told to carry the work to a result, stop only for the user, and come back by itself', (t) => {
+  const { ctx, prompt } = start()
+  t.after(() => ctx.dispose())
+  const own = prompt('worker').split('\n').filter(line => /own the result|stop for the user only|otherwise come_back/.test(line))
+  assert.equal(own.length, 3)
+  // The rules sit in the shared part of the prompt, the same for every Bot.
+  for (const line of own) assert.ok(prompt('main').split('\n').includes(line))
 })
 
 test('the shared Bot prompt distinguishes user mentions from same-group delegation', (t) => {
@@ -67,7 +78,7 @@ test('Bots are told how to open a PDF the user attached, once, in the shared pre
     assert.match(rule[0], /read tool opens text files only/)
     assert.match(rule[0], /scanned or not/)
     assert.match(rule[0], /office skill/)
-    assert.match(rule[0], /office_render/)
+    assert.match(rule[0], /\bdocument_render or office_render\b/)
     assert.match(rule[0], /never answer only that the file cannot be read/)
   }
   assert.equal(prompt('group-worker'), prompt('worker'))
@@ -103,6 +114,25 @@ test('only Main Bot gets the ds-bot-maintenance and ds-bot-plugin-dev rules whil
   assert.doesNotMatch(worker, /ds-bot-maintenance/)
   assert.doesNotMatch(worker, /ds-bot-plugin-dev/)
   assert.equal(prompt('group-worker'), worker)
+})
+
+test('#3534: only local Main Bots get file fallbacks for maintenance and plugin guidance', async (t) => {
+  const { ctx, prompt } = start()
+  t.after(() => ctx.dispose())
+  const packed = join('opt', 'app.asar', 'node_modules', 'ds-bot', 'src', 'host', 'skills')
+  const unpacked = join('opt', 'app.asar.unpacked', 'node_modules', 'ds-bot', 'src', 'host', 'skills')
+  const skills = await maintenanceProvider().list()
+  const main = prompt('main', true)
+  for (const { name, locator } of skills) {
+    assert.ok(main.includes(JSON.stringify(locator)), `Local Main Bot has a direct file path for ${name}`)
+    assert.ok(!prompt('main').includes(JSON.stringify(locator)), 'Native Main retains its original guidance')
+    assert.ok(!prompt('worker', true).includes(JSON.stringify(locator)), 'Local worker has no Main-only guidance')
+  }
+  assert.match(main, /if you have no skill loader, use your read tool/i)
+  const { maintenanceSkillPath } = await import('../src/host/maintenance-skills.js')
+  for (const { name } of skills) {
+    assert.equal(maintenanceSkillPath(name, packed), join(unpacked, name, 'SKILL.md'))
+  }
 })
 
 test('Main Bot is told to give a new Bot a short role label, not a two-to-four character one', (t) => {

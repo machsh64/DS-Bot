@@ -1,15 +1,18 @@
 // Serves the lazy Deep View rich component bundle (`assets/deep-view-rich.js`)
-// and the static sandboxed HTML frame document (`api/bot/deep-view-html-frame.html`),
+// and the static document page cards run in (`api/bot/deep-view-html-frame.html`),
 // so on-demand Flow/Math/Map views and sandboxed `deepui-html` / `{ type: 'html' }`
 // cards work offline under strict parent `script-src 'self'` CSP.
 import { createHash } from 'node:crypto'
 import { readFile, stat } from 'node:fs/promises'
 import { INLINE_SELF_CONTAINED_CSP_POLICY } from '../deep-view/react/canvas/bootstrap.js'
+import { createShellDocument, HASH_SLOT, HTML_SHELL_PATH } from '../deep-view/react/canvas/card-shell.js'
 import { createStaticStreamingHtmlDocument } from '../deep-view/react/canvas/stream-bootstrap.js'
 
 export const DEEP_VIEW_RICH_ROUTE = 'api/bot/deep-view-rich.js'
 export const DEEP_VIEW_RICH_FILE = new URL('../../assets/deep-view-rich.js', import.meta.url)
-export const DEEP_VIEW_HTML_FRAME_ROUTE = 'api/bot/deep-view-html-frame.html'
+export const DEEP_VIEW_HTML_FRAME_ROUTE = HTML_SHELL_PATH.slice(1)
+// `sandbox` keeps the document out of this origin wherever it is opened from.
+const HTML_FRAME_POLICY = `sandbox allow-scripts; ${INLINE_SELF_CONTAINED_CSP_POLICY}`
 
 export function createDeepViewRichRoute(fileUrl = DEEP_VIEW_RICH_FILE) {
   return {
@@ -32,7 +35,7 @@ export function createDeepViewRichRoute(fileUrl = DEEP_VIEW_RICH_FILE) {
 let cachedHtmlFrame = null
 function staticHtmlFramePayload() {
   if (cachedHtmlFrame) return cachedHtmlFrame
-  const body = createStaticStreamingHtmlDocument()
+  const body = createShellDocument(createStaticStreamingHtmlDocument(JSON.stringify(HASH_SLOT)), { hashSlot: HASH_SLOT })
   const etag = `"${createHash('sha256').update(body).digest('base64url').slice(0, 16)}"`
   cachedHtmlFrame = { body, etag }
   return cachedHtmlFrame
@@ -47,7 +50,7 @@ export function createDeepViewHtmlFrameRoute() {
       const { body, etag } = staticHtmlFramePayload()
       const headers = {
         'content-type': 'text/html; charset=utf-8',
-        'content-security-policy': INLINE_SELF_CONTAINED_CSP_POLICY,
+        'content-security-policy': HTML_FRAME_POLICY,
         'referrer-policy': 'no-referrer',
         'x-content-type-options': 'nosniff',
         'cache-control': 'no-cache',

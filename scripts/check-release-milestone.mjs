@@ -10,7 +10,6 @@
 //   2. PR merge guard (--mode pr-guard):
 //      node scripts/check-release-milestone.mjs --mode pr-guard --pr <num> --current-version 0.4.1
 //        [--repo Fei-Craft/DS-Bot] [--allow-missing-token] [--json]
-import { spawnSync } from 'node:child_process'
 import { realpathSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -22,23 +21,39 @@ export const UI_SLOT_APPROVED_LABEL = 'ui-slot-approved'
 export const COMPOSER_SLOT_ALLOWLIST_FILE = 'ds-bot/test/composer-slot-allowlist.json'
 export const UI_ARCH_DEBT_FILE = 'ds-bot/test/ui-architecture-debt.json'
 export const STYLE_DEBT_FILE = 'ds-bot/test/style-debt.json'
+export const RT_CONTRACT_BASELINE_FILE = 'ds-bot/test/rt-contract-baseline.json'
 export const UI_GUARD_ENFORCEMENT_FILES = Object.freeze([
-  // Guard scripts, shared AST parser/facts, guard tests, and merge-guard
-  // workflow. Debt/allowlist JSONs already have dedicated increase-only
-  // checks (`composer-slot-allowlist-expansion` / `ui-debt-increase`), so
-  // shrinking debt or allowlists stays frictionless while weakening any
+  // Guard scripts, shared AST parser/facts, UI/repo/docs guard tests,
+  // ownership rules, and guard workflows. Debt/allowlist/baseline JSONs have
+  // dedicated increase-only checks (`ui-slot-allowlist-expansion`,
+  // `ui-debt-increase`, `style-debt-increase`, `rt-contract-baseline-expansion`),
+  // so shrinking debt or baselines stays frictionless while weakening any
   // guard still requires maintainer `ui-slot-approved`.
   'ds-bot/scripts/ui-architecture-guard.mjs',
   'ds-bot/scripts/composer-slot-guard.mjs',
   'ds-bot/scripts/style-debt.mjs',
+  'ds-bot/scripts/rt-contract.mjs',
+  'ds-bot/scripts/host-cycles.mjs',
   'ds-bot/scripts/lib/acorn.mjs',
   'ds-bot/scripts/lib/ast-facts.mjs',
   'ds-bot/test/ui-architecture-guard.test.js',
+  'ds-bot/test/ui-standard-guards.test.js',
   'ds-bot/test/composer-slot-guard.test.js',
   'ds-bot/test/style-debt.test.js',
+  'ds-bot/test/rt-contract.test.js',
+  'ds-bot/test/host-cycles.test.js',
+  'ds-bot/test/repo-invariants.test.js',
+  'ds-bot/test/docs-hygiene.test.js',
   'app/test/composer-slot-guard.test.mjs',
+  'app/test/ui-cycles.test.mjs',
+  'scripts/check-desktop-selectors.mjs',
+  'scripts/check-docs.mjs',
+  'scripts/check-pr-hygiene.mjs',
   'scripts/check-release-milestone.mjs',
+  'mobile/src/ui/architecture-guard.test.ts',
   '.github/workflows/pr-merge-guard.yml',
+  '.github/workflows/pr-triage-labels.yml',
+  '.github/CODEOWNERS',
 ])
 export const RELEASE_BLOCKER_LABEL = 'release-blocker'
 export const P0_LABEL = 'p0'
@@ -149,7 +164,6 @@ export function extractClosingIssueNumbers(text, repo = DEFAULT_REPO) {
   return numbers
 }
 
-const REVERT_COMMIT_RE = /^\s*(?:This\s+)?reverts?\s+commit\s+([0-9a-f]{7,40})\b/gimu
 const REVERT_PREFIX_RE = /^(?:Revert|Reapply)\s+"/u
 const THIS_REVERTS_LINE_RE = /^\s*(?:This\s+)?reverts?\s+commit\s+[^\r\n]*$/iu
 const BLOCKQUOTE_LINE_RE = /^\s*>/u
@@ -501,19 +515,6 @@ function scanMarkdownCodeLines(text, { stripBlockquotes, sentinel }) {
   return { cleanedLines, masked }
 }
 
-function readGitCommitSubject(refSha, cwd = process.cwd(), cache = null) {
-  if (!refSha || !/^[0-9a-f]{7,40}$/iu.test(refSha)) return ''
-  const key = refSha.toLowerCase()
-  if (cache?.has(key)) return cache.get(key)
-  const subjectRes = spawnSync('git', ['show', '-s', '--format=%s', key], {
-    cwd,
-    encoding: 'utf8',
-  })
-  const subject = subjectRes.status === 0 ? (subjectRes.stdout || '').trim() : ''
-  cache?.set(key, subject)
-  return subject
-}
-
 /**
  * Strip the leading quoted original-subject span from a Git-generated `Revert "..."` /
  * `Reapply "..."` subject line (including nested reverts, subjects containing unescaped
@@ -569,22 +570,6 @@ function stripRevertSubjectSpan(line, targetSubjects = []) {
 }
 
 /**
- * Strip auto-generated `Revert "<original subject>"` / `Reapply "<original subject>"` spans
- * (including edited subjects with trailing explanations, GitHub squash PR suffixes ` (#N)`,
- * bulleted squash lists, and merge-commit PR title lines), `This reverts commit <sha>.`
- * lines, and Markdown `>` blockquote lines so quoted original subjects or PR descriptions
- * never leak reverted closing keywords while author-written `Fixes #N` outside the quoted
- * span or in commit bodies still count.
- *
- * Stripped lines are replaced with a non-whitespace boundary sentinel (`\x1f`) rather than
- * deleted so surrounding lines (e.g. `## Follow-up fix` above a blockquote and `#123` below)
- * can never be joined across a removed line into a spurious closing directive.
- */
-function stripRevertBoilerplate(body, targetSubjects = []) {
-  return sanitizeClosingText(body, targetSubjects)
-}
-
-/**
  * Strip Markdown code blocks (fenced, unclosed fenced, long fenced, 4-space/tab indented),
  * inline code spans, HTML comments, Markdown blockquotes, negated closing phrases
  * (`does not close #N`, `暂不 close #N`), `This reverts commit` / `Reverts commit` trailers,
@@ -627,132 +612,6 @@ export function sanitizeClosingText(text, targetSubjects = []) {
 
 export function extractEffectiveClosingIssueNumbers(text, repo = DEFAULT_REPO, targetSubjects = []) {
   return extractClosingIssueNumbers(sanitizeClosingText(text, targetSubjects), repo)
-}
-
-/**
- * Inspect `baseRef..headRef` chronologically (`git log --reverse`) to collect effective closing
- * issue numbers and effective reverted commit SHAs (respecting revert and re-revert chains).
- * Never throws when git history or refs are unavailable.
- */
-export function collectGitRangeState({
-  baseRef = 'origin/main',
-  headRef = 'HEAD',
-  repo = DEFAULT_REPO,
-  cwd = process.cwd(),
-} = {}) {
-  const empty = { closingIssues: new Set(), revertedShas: new Set() }
-  if (!headRef || !baseRef) return empty
-  // --topo-order guarantees parents are listed before their children once reversed, so a
-  // revert is always processed strictly after its target even across skewed committer clocks
-  // (the default date order can emit a parent after its child inside merge topologies).
-  const res = spawnSync('git', ['log', '--reverse', '--topo-order', '--format=%H%x1f%B%x1e', `${baseRef}..${headRef}`], {
-    cwd,
-    encoding: 'utf8',
-    maxBuffer: 16 * 1024 * 1024,
-  })
-  if (res.status !== 0 || !res.stdout) return empty
-
-  const commits = []
-  const bySha = new Map()
-  const externalReverts = new Map()
-
-  const findCommit = (refSha) => {
-    const exact = bySha.get(refSha)
-    if (exact) return exact
-    let matched = null
-    for (const c of commits) {
-      if (c.sha.startsWith(refSha)) {
-        if (matched !== null) return null
-        matched = c
-      }
-    }
-    return matched
-  }
-
-  for (const record of res.stdout.split('\x1e')) {
-    if (!record) continue
-    const sep = record.indexOf('\x1f')
-    if (sep <= 0) continue
-    const sha = record.slice(0, sep).trim().toLowerCase()
-    const body = record.slice(sep + 1)
-    if (!/^[0-9a-f]{7,40}$/u.test(sha)) continue
-    const revertedTargets = []
-    for (const match of body.matchAll(REVERT_COMMIT_RE)) {
-      revertedTargets.push(match[1].toLowerCase())
-    }
-    const entry = {
-      sha,
-      subject: body.split(/\r?\n/u, 1)[0] || '',
-      body,
-      revertedTargets,
-      active: true,
-      reverters: [],
-    }
-    const seenTargets = new Set()
-    for (const refSha of revertedTargets) {
-      if (sha.startsWith(refSha)) continue
-      const target = findCommit(refSha)
-      const key = target ? target.sha : refSha
-      if (seenTargets.has(key)) continue
-      seenTargets.add(key)
-      if (target) {
-        target.reverters.push(entry)
-      } else {
-        if (!externalReverts.has(key)) externalReverts.set(key, [])
-        externalReverts.get(key).push(entry)
-      }
-    }
-    commits.push(entry)
-    bySha.set(sha, entry)
-  }
-
-  // Effective-revert graph (no parity toggles): a commit stays reverted while any effective
-  // revert points at it; a revert stops counting once it is effectively reverted itself.
-  for (let idx = commits.length - 1; idx >= 0; idx -= 1) {
-    commits[idx].active = !commits[idx].reverters.some((r) => r.active)
-  }
-
-  const externalSubjectCache = new Map()
-
-  const closingIssues = new Set()
-  const revertedShas = new Set()
-  for (const c of commits) {
-    if (!c.active) {
-      revertedShas.add(c.sha)
-    } else {
-      // Strip auto-quoted Revert/Reapply subject lines (including GitHub squash/merge
-      // revert PR titles), `This reverts commit` trailers, and Markdown quote lines
-      // while keeping author-written closing keywords in commit bodies intact.
-      const targetSubjects = []
-      for (const refSha of c.revertedTargets) {
-        const target = findCommit(refSha)
-        const subject = target?.subject || readGitCommitSubject(refSha, cwd, externalSubjectCache)
-        if (subject) targetSubjects.push(subject)
-      }
-      const text = stripRevertBoilerplate(c.body, targetSubjects)
-      for (const num of extractClosingIssueNumbers(text, repo)) {
-        closingIssues.add(num)
-      }
-    }
-  }
-  for (const [sha, reverters] of externalReverts.entries()) {
-    if (reverters.some((r) => r.active)) revertedShas.add(sha)
-  }
-  return { closingIssues, revertedShas }
-}
-
-/**
- * Collect effective issue numbers closed by commits in `baseRef..headRef` in a local git checkout
- * (excluding commits reverted later in the same range).
- * Never throws when git history or refs are unavailable (returns an empty Set).
- */
-export function collectClosingIssuesFromGit({
-  baseRef = 'origin/main',
-  headRef = 'HEAD',
-  repo = DEFAULT_REPO,
-  cwd = process.cwd(),
-} = {}) {
-  return collectGitRangeState({ baseRef, headRef, repo, cwd }).closingIssues
 }
 
 /**
@@ -1107,6 +966,10 @@ export function evaluateUiGuardChanges({
   baseStyleDebtError = false,
   headStyleDebt = null,
   styleDebtTouched = false,
+  baseRtContractBaseline = null,
+  baseRtContractBaselineError = false,
+  headRtContractBaseline = null,
+  rtContractBaselineTouched = false,
   uiSlotApprovedVerified = null,
   labels = [],
 } = {}) {
@@ -1120,6 +983,7 @@ export function evaluateUiGuardChanges({
   const expandedSlots = []
   const increasedDebt = []
   const increasedStyleDebt = []
+  const expandedRtContractBaseline = []
 
   if (truncatedFileList) {
     reasons.push({
@@ -1280,6 +1144,84 @@ export function evaluateUiGuardChanges({
     bucket: increasedStyleDebt,
   })
 
+  if (rtContractBaselineTouched || files.has(RT_CONTRACT_BASELINE_FILE)) {
+    if (baseRtContractBaselineError) {
+      reasons.push({
+        code: 'ui-guard-read-error',
+        message: `Failed to read base ${RT_CONTRACT_BASELINE_FILE}; refusing fail-open merge.`,
+      })
+    } else if (
+      !headRtContractBaseline
+      || typeof headRtContractBaseline !== 'object'
+      || Array.isArray(headRtContractBaseline)
+      || !headRtContractBaseline.overwrites
+      || typeof headRtContractBaseline.overwrites !== 'object'
+      || Array.isArray(headRtContractBaseline.overwrites)
+      || !headRtContractBaseline.externalHooks
+      || typeof headRtContractBaseline.externalHooks !== 'object'
+      || Array.isArray(headRtContractBaseline.externalHooks)
+    ) {
+      reasons.push({
+        code: 'rt-contract-baseline-expansion',
+        message: `${RT_CONTRACT_BASELINE_FILE} was deleted or has an invalid schema; restore a valid baseline.`,
+      })
+    } else {
+      const baseOverwrites = (
+        baseRtContractBaseline?.overwrites
+        && typeof baseRtContractBaseline.overwrites === 'object'
+        && !Array.isArray(baseRtContractBaseline.overwrites)
+      ) ? baseRtContractBaseline.overwrites : {}
+      const baseHooks = (
+        baseRtContractBaseline?.externalHooks
+        && typeof baseRtContractBaseline.externalHooks === 'object'
+        && !Array.isArray(baseRtContractBaseline.externalHooks)
+      ) ? baseRtContractBaseline.externalHooks : {}
+      let invalidSchema = false
+
+      for (const [key, headProviders] of Object.entries(headRtContractBaseline.overwrites)) {
+        if (!Array.isArray(headProviders) || headProviders.some(p => typeof p !== 'string' || p.trim() === '')) {
+          invalidSchema = true
+          expandedRtContractBaseline.push(`overwrites:${key}:<invalid-schema>`)
+          continue
+        }
+        const baseProviders = Object.hasOwn(baseOverwrites, key) && Array.isArray(baseOverwrites[key])
+          ? new Set(baseOverwrites[key])
+          : null
+        if (!baseProviders) {
+          expandedRtContractBaseline.push(`overwrites:${key} (new: ${headProviders.join(', ')})`)
+        } else {
+          const addedProviders = [...new Set(headProviders.filter(p => !baseProviders.has(p)))]
+          if (addedProviders.length > 0) {
+            expandedRtContractBaseline.push(`overwrites:${key} (+${addedProviders.join(', ')})`)
+          }
+        }
+      }
+
+      for (const [key, headDesc] of Object.entries(headRtContractBaseline.externalHooks)) {
+        if (typeof headDesc !== 'string' || headDesc.trim() === '') {
+          invalidSchema = true
+          expandedRtContractBaseline.push(`externalHooks:${key}:<invalid-schema>`)
+          continue
+        }
+        if (!Object.hasOwn(baseHooks, key)) {
+          expandedRtContractBaseline.push(`externalHooks:${key}`)
+        }
+      }
+
+      if (invalidSchema) {
+        reasons.push({
+          code: 'rt-contract-baseline-expansion',
+          message: `${RT_CONTRACT_BASELINE_FILE} contains invalid entries (${expandedRtContractBaseline.join(', ')}); fix the schema before merging.`,
+        })
+      } else if (expandedRtContractBaseline.length > 0 && !hasUiSlotApproved) {
+        reasons.push({
+          code: 'rt-contract-baseline-expansion',
+          message: `PR expands host rt contract baseline (${expandedRtContractBaseline.join(', ')}). Adding new overwrites or externalHooks in ${RT_CONTRACT_BASELINE_FILE} requires maintainer-verified "${UI_SLOT_APPROVED_LABEL}" label.`,
+        })
+      }
+    }
+  }
+
   const touchedEnforcement = UI_GUARD_ENFORCEMENT_FILES.filter(f => files.has(f))
   if (touchedEnforcement.length > 0 && !hasUiSlotApproved) {
     reasons.push({
@@ -1294,6 +1236,7 @@ export function evaluateUiGuardChanges({
     expandedSlots,
     increasedDebt,
     increasedStyleDebt,
+    expandedRtContractBaseline,
     touchedEnforcement,
     reasons,
   }
@@ -1669,10 +1612,11 @@ export async function runPrMergeGuard({
     const allowlistTouched = changedFiles.includes(COMPOSER_SLOT_ALLOWLIST_FILE)
     const debtTouched = changedFiles.includes(UI_ARCH_DEBT_FILE)
     const styleDebtTouched = changedFiles.includes(STYLE_DEBT_FILE)
+    const rtContractBaselineTouched = changedFiles.includes(RT_CONTRACT_BASELINE_FILE)
     const enforcementTouched = UI_GUARD_ENFORCEMENT_FILES.some(f => changedFiles.includes(f))
 
     let uiGuard = null
-    if (truncatedFileList || allowlistTouched || debtTouched || styleDebtTouched || enforcementTouched) {
+    if (truncatedFileList || allowlistTouched || debtTouched || styleDebtTouched || rtContractBaselineTouched || enforcementTouched) {
       const baseRef = String(pr?.base?.sha || pr?.base?.ref || 'dev')
       const headRepoSlug = pr?.head?.repo?.full_name || repo
       const headRef = String(pr?.head?.sha || '')
@@ -1694,6 +1638,12 @@ export async function runPrMergeGuard({
       const headSD = styleDebtTouched && headRef
         ? await fetchRepoJsonContent({ base, repoSlug: headRepoSlug, filePath: STYLE_DEBT_FILE, ref: headRef, token, allowedOrigin, fetchImpl })
         : { value: null, error: false }
+      const baseRt = rtContractBaselineTouched
+        ? await fetchRepoJsonContent({ base, repoSlug: repo, filePath: RT_CONTRACT_BASELINE_FILE, ref: baseRef, token, allowedOrigin, fetchImpl })
+        : { value: null, error: false }
+      const headRt = rtContractBaselineTouched && headRef
+        ? await fetchRepoJsonContent({ base, repoSlug: headRepoSlug, filePath: RT_CONTRACT_BASELINE_FILE, ref: headRef, token, allowedOrigin, fetchImpl })
+        : { value: null, error: false }
       uiGuard = {
         changedFiles,
         truncatedFileList,
@@ -1709,6 +1659,10 @@ export async function runPrMergeGuard({
         baseStyleDebt: baseSD.value,
         baseStyleDebtError: baseSD.error,
         headStyleDebt: headSD.error ? null : headSD.value,
+        rtContractBaselineTouched,
+        baseRtContractBaseline: baseRt.value,
+        baseRtContractBaselineError: baseRt.error,
+        headRtContractBaseline: headRt.error ? null : headRt.value,
       }
     }
 

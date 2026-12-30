@@ -142,12 +142,30 @@ export function FolderMenu({
   const [sessionFolders, setSessionFolders] = useState([])
 
   const rememberedRef = useRef([])
+  const mountedRef = useRef(true)
+  const openEpochRef = useRef(0)
+  const browseSeqRef = useRef(0)
   const activeRef = useRef(false)
   const initialRef = useRef(committedSel)
   const draftRef = useRef(committedSel)
   const multiRef = useRef(multiMode)
   const onCommitRef = useRef(onCommit)
   onCommitRef.current = onCommit
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      openEpochRef.current += 1
+      browseSeqRef.current += 1
+    }
+  }, [])
+
+  const closeSession = () => {
+    activeRef.current = false
+    openEpochRef.current += 1
+    browseSeqRef.current += 1
+  }
 
   const rememberEntries = (entries) => {
     const next = mergeFolderEntries(rememberedRef.current, entries)
@@ -179,7 +197,7 @@ export function FolderMenu({
 
   const commitStaged = () => {
     if (!activeRef.current) return
-    activeRef.current = false
+    closeSession()
     if (!allowMultiple) return
     const finalSel = multiRef.current
       ? draftRef.current
@@ -194,7 +212,7 @@ export function FolderMenu({
 
   const cancelStaged = () => {
     if (!activeRef.current) return
-    activeRef.current = false
+    closeSession()
     draftRef.current = initialRef.current
     setDraftSel(initialRef.current)
   }
@@ -233,24 +251,33 @@ export function FolderMenu({
 
   const openMenu = () => {
     const startMulti = allowMultiple && committedSel.extraDirs.length > 0
+    const openEpoch = ++openEpochRef.current
+    browseSeqRef.current += 1
     initialRef.current = committedSel
     draftRef.current = committedSel
     multiRef.current = startMulti
     activeRef.current = true
     setView('list')
     setProblem('')
+    setCreatingBusy(false)
+    setCreatingFolder(false)
+    setNewFolderName('')
     setDraftSel(committedSel)
     setMultiMode(startMulti)
     setSessionFolders(snapshotFolders(info, committedSel))
     // Projects added in DSH meanwhile show up; append only so visible rows never shift.
     if (typeof actions?.folders === 'function') {
       void Promise.resolve(actions.folders()).then((next) => {
+        if (!mountedRef.current || !activeRef.current || openEpochRef.current !== openEpoch) return
         if (!next) return
         rememberEntries(next.folders ?? [])
         setInfo(next)
         const skip = !group && !team && next.team ? next.team : ''
         setSessionFolders(prev => mergeFolderEntries(prev, next.folders ?? [], skip))
-      }).catch(() => setInfo(last => last ?? { team: null, picker: null, folders: [] }))
+      }).catch(() => {
+        if (!mountedRef.current || !activeRef.current || openEpochRef.current !== openEpoch) return
+        setInfo(last => last ?? { team: null, picker: null, folders: [] })
+      })
     }
     open()
   }
@@ -265,7 +292,7 @@ export function FolderMenu({
   }
 
   const commitSingle = (path) => {
-    activeRef.current = false
+    closeSession()
     const next = applyFolderOp(initialRef.current, { type: 'pickSingle', path, teamPath })
     draftRef.current = next
     setDraftSel(next)
@@ -328,27 +355,42 @@ export function FolderMenu({
 
   const browse = (path, hiddenOverride) => {
     const nextHidden = hiddenOverride !== undefined ? hiddenOverride : showHidden
+    const openEpoch = openEpochRef.current
+    const seq = ++browseSeqRef.current
     setProblem('')
+    setCreatingBusy(false)
     setCreatingFolder(false)
     setNewFolderName('')
     void Promise.resolve(actions.folderList(path, nextHidden ? { includeHidden: true } : undefined))
-      .then((next) => { setListing(next); setView('browse') })
-      .catch(failure => setProblem(failure?.message ?? String(failure)))
+      .then((next) => {
+        if (!mountedRef.current || !activeRef.current || openEpochRef.current !== openEpoch || browseSeqRef.current !== seq) return
+        setListing(next)
+        setView('browse')
+      })
+      .catch((failure) => {
+        if (!mountedRef.current || !activeRef.current || openEpochRef.current !== openEpoch || browseSeqRef.current !== seq) return
+        setProblem(failure?.message ?? String(failure))
+      })
   }
 
   const createFolder = () => {
     const name = newFolderName.trim()
     if (!name || !listing?.path || creatingBusy || typeof actions?.folderMkdir !== 'function') return
+    const openEpoch = openEpochRef.current
+    const seq = ++browseSeqRef.current
+    const basePath = listing.path
     setProblem('')
     setCreatingBusy(true)
-    void Promise.resolve(actions.folderMkdir(listing.path, name)).then(
+    void Promise.resolve(actions.folderMkdir(basePath, name)).then(
       (res) => {
+        if (!mountedRef.current || !activeRef.current || openEpochRef.current !== openEpoch || browseSeqRef.current !== seq) return
         setCreatingBusy(false)
         setCreatingFolder(false)
         setNewFolderName('')
-        browse(res?.path || listing.path)
+        browse(res?.path || basePath)
       },
       (failure) => {
+        if (!mountedRef.current || !activeRef.current || openEpochRef.current !== openEpoch || browseSeqRef.current !== seq) return
         setCreatingBusy(false)
         setProblem(failure?.message ?? String(failure))
       },
@@ -364,7 +406,7 @@ export function FolderMenu({
     const initial = initialRef.current
     const tp = teamPath
     const isMulti = multiRef.current
-    activeRef.current = false
+    closeSession()
     close()
     const invoke = typeof run === 'function' ? run : task => Promise.resolve(task).catch(() => {})
     void invoke(Promise.resolve(actions.folderPick()).then((path) => {
@@ -477,7 +519,7 @@ export function FolderMenu({
     (info?.picker === 'browse' || (!isLocalElectron && typeof actions?.folderList === 'function') || (info?.picker !== 'native' && typeof actions?.folderList === 'function'))
       ? h('button', { type: 'button', role: 'menuitem', onClick: () => browse(menuSel.workDir || (teamPath || undefined)) }, h(FolderIcon), h('span', { className: 'bt-menu-label' }, t('Browse folders…')))
       : null,
-    h('button', { type: 'button', role: 'menuitem', disabled: atLimit, onClick: () => { setProblem(''); setTypedDraft(multi ? '' : (menuSel.workDir || '')); setView('type') } }, h(PencilIcon), h('span', { className: 'bt-menu-label' }, multi ? t('Enter paths…') : t('Enter a path…'))),
+    h('button', { type: 'button', role: 'menuitem', disabled: atLimit, onClick: () => { browseSeqRef.current += 1; setProblem(''); setCreatingBusy(false); setCreatingFolder(false); setNewFolderName(''); setTypedDraft(multi ? '' : (menuSel.workDir || '')); setView('type') } }, h(PencilIcon), h('span', { className: 'bt-menu-label' }, multi ? t('Enter paths…') : t('Enter a path…'))),
     atLimit ? h('div', { className: 'bt-folder-limit' }, t('Up to {count} extra folders.', { count: maxExtra })) : null)
 
   const typeView = h('div', { key: 'type', className: 'bt-folder-view' },
@@ -519,7 +561,7 @@ export function FolderMenu({
   const canMkdir = typeof actions?.folderMkdir === 'function'
   const browseView = listing ? h('div', { key: `browse:${listing.path}`, className: 'bt-folder-view' },
     h('div', { className: 'bt-folder-browse-head' },
-      h('button', { type: 'button', className: 'bt-folder-back', onClick: () => { setProblem(''); setCreatingFolder(false); setView('list') } }, h(ChevronLeftIcon), h('span', { className: 'bt-menu-label' }, t('Back'))),
+      h('button', { type: 'button', className: 'bt-folder-back', onClick: () => { browseSeqRef.current += 1; setProblem(''); setCreatingBusy(false); setCreatingFolder(false); setNewFolderName(''); setView('list') } }, h(ChevronLeftIcon), h('span', { className: 'bt-menu-label' }, t('Back'))),
       h('div', { className: 'bt-folder-browse-tools' },
         h('button', {
           type: 'button',

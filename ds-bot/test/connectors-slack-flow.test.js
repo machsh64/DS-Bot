@@ -1,8 +1,8 @@
-// The Slack-shaped OAuth flow end to end, as a user meets it: the service only
-// takes a hand-typed client (no CIMD, no DCR), the browser answers on the
-// loopback address, and the token request must sign with the client secret.
-// The steps a user retries -- reopen the form, sign in again -- must keep one
-// callback address, or Slack refuses the redirect the app has configured.
+// A manual-client OAuth flow end to end (via Custom OAuth), as a user meets
+// it when a server takes only a pre-registered client (no CIMD, no DCR): the
+// browser answers on the loopback address, and the token request must sign with
+// the client secret. Retrying the form keeps one callback address so the
+// remote app does not refuse the redirect.
 import assert from 'node:assert/strict'
 import { once } from 'node:events'
 import net from 'node:net'
@@ -104,6 +104,10 @@ const setup = async (t) => {
   const rt = createRuntime(ctx, { home, github: false })
   t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true }) })
   await rt.load()
+  // Register a custom OAuth connector pointing at the Slack-shaped test server.
+  const added = await rt.connectorEndpoint('connector-add', { name: 'Slack', url: `${AS_ORIGIN}/mcp`, oauth: true })
+  const id = added.connectors.find(c => c.custom && c.name === 'Slack')?.id
+  assert.equal(id, 'slack')
   const saved = () => JSON.parse(readFileSync(join(home, 'state.json'), 'utf8')).connectors?.slack ?? {}
   return { rt, internals: rt.connectorsInternals, tokens: server.tokens, saved }
 }
@@ -133,7 +137,7 @@ test('a hand-typed Slack client signs the token request and the flow connects', 
 
   // Mounting the real server cannot run here, so that failure is expected: only
   // an attempt that stored nothing counts as finished.
-  const done = () => Number.isFinite(saved().connectedAt)
+  const done = () => saved().oauth?.authorizationServerUrl !== undefined
     || (internals.statuses.get('slack')?.state === 'error' && rt.secretValue('CONNECTOR_SLACK_TOKEN') === undefined)
   assert.ok(await within(done))
   assert.doesNotMatch(String(internals.statuses.get('slack')?.error ?? ''), /bad_client_secret|invalid_client/)
@@ -175,7 +179,7 @@ test('reopening the form keeps the one callback address and the one listener', a
   back.searchParams.set('code', CODE)
   back.searchParams.set('state', third.expectedState)
   assert.equal((await fetch(back)).status, 200)
-  assert.ok(await within(() => Number.isFinite(saved().connectedAt)), 'sign-in persisted the tokens and connection state')
+  assert.ok(await within(() => saved().oauth?.authorizationServerUrl !== undefined), 'sign-in persisted the tokens and connection state')
   assert.ok(rt.secretValue('CONNECTOR_SLACK_TOKEN') !== undefined)
 })
 

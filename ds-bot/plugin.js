@@ -9,43 +9,52 @@ export { name, inject } from './src/host/entry.js'
 
 export async function apply(ctx, config = {}) {
   const host = await import('./index.js')
-  const explicitEnabled = config.codeMode?.enabled === true
+  // On unless switched off. A profile's own `bot` row replaces the whole config of the shipped
+  // one, so a row that only sets `workspace` (the Docker image has one) says nothing about it.
+  // `mode: off` is what the setting of a Bot calls it.
+  const { enabled: enabledSetting, mode, ...options } = config.codeMode ?? {}
+  const enabled = enabledSetting !== false && mode !== 'off'
   let codeMode
+  let codeConfig
   let installBotCodeMode
-  if (explicitEnabled) {
+  let failure
+  // Code Mode needs packages that an older host lacks. It is on by default, so whoever runs
+  // that host never asked for it: their Bots start without it and call tools directly.
+  try {
     ;[codeMode, { installBotCodeMode }] = await Promise.all([
       import('./code-mode.js'),
       import('./src/host/bot-code-mode.js'),
     ])
-  } else {
-    // Allow per-Bot `bot.codeMode` opt-in on compatible DSH hosts without failing older hosts.
-    try {
-      ;[codeMode, { installBotCodeMode }] = await Promise.all([
-        import('./code-mode.js'),
-        import('./src/host/bot-code-mode.js'),
-      ])
-    } catch {
-      codeMode = undefined
-    }
+    codeConfig = codeMode.Config(mode === undefined || mode === 'off' ? options : { ...options, mode })
+  } catch (error) {
+    failure = error
   }
-  if (codeMode !== undefined && typeof ctx.plugin === 'function') {
-    const { enabled: _enabled, ...options } = config.codeMode ?? {}
-    const codeConfig = codeMode.Config(options)
+  if (codeConfig !== undefined && typeof ctx.plugin === 'function') {
     const rt = host.apply(ctx, config)
     const pending = ctx.plugin({
       name: 'ds-bot-code-mode-scopes',
       inject: codeMode.inject,
       apply(child) {
+        // DS Bot's Code Mode mounts a NativeToolRegistry root through DSH 0.4 `tools.setRoot()`
+        // and serves its entries from `getAll()`/`get()`. An older host (0.2.2 `setExecutor()`
+        // executor packages) lacks these, so nothing could be mounted.
+        const missing = ['setRoot', 'getAll', 'get'].filter(name => typeof child.tools?.[name] !== 'function')
+        if (missing.length > 0) {
+          rt.warn('ds-bot: Code Mode is off, the tool registry of this DSH has no %s', missing.map(name => `${name}()`).join(', '))
+          return
+        }
         installBotCodeMode(rt, {
           ctx: child,
           plugin: codeMode,
           config: codeConfig,
-          defaultEnabled: explicitEnabled,
+          defaultEnabled: enabled,
         })
       },
     })
     await pending
     return
   }
-  host.apply(ctx, config)
+  const rt = host.apply(ctx, config)
+  // Said when it is switched off as well: a Bot with a mode of its own does not get it either.
+  if (failure !== undefined) rt.warn('ds-bot: Code Mode is off, it could not load: %s', failure)
 }

@@ -1,6 +1,6 @@
 import { createElement as h, Fragment, useState } from 'react'
 import { BotMark, RoomAvatar, colorOf, toolState } from './mark.js'
-import { inkText } from './inks.js'
+import { inkText } from '../shared/inks.js'
 import { ChevronDownIcon, ChevronRightIcon } from './icons.js'
 import { Elapsed, Shimmer, workPhrase } from './cells.js'
 import { SPRING_TAP, spring } from './motion.js'
@@ -114,7 +114,7 @@ export function memberWorkIslandModel({ sessionId, roster, work = NO_WORK, compu
       room,
       items,
       expandable,
-      dotTone: asks.length > 0 ? 'star' : 'green',
+      dotTone: asks.length > 0 ? 'star' : 'accent',
       waiting,
       doing,
       count: expandable ? items.length : null,
@@ -138,7 +138,7 @@ export function memberWorkIslandModel({ sessionId, roster, work = NO_WORK, compu
     bot,
     groups,
     expandable,
-    dotTone: 'green',
+    dotTone: 'accent',
     waiting: '',
     doing,
     count: expandable ? groups.length : null,
@@ -356,7 +356,8 @@ export function StopMemberWork({ entry, bot, room, actions }) {
 // round, and a member the round moved on from keeps working.
 export function StopRoomWork({ room, entries, actions }) {
   const [stopping, setStopping] = useState(false)
-  if (!entries.some(entry => entry.here)) return null
+  if (!entries.some(entry => entry.here)
+    && !room.workers?.some(w => ['queued', 'starting', 'running', 'stopping', 'needs_input', 'blocked'].includes(w.status))) return null
   const stop = () => {
     setStopping(true)
     void Promise.resolve(actions.stopRoomWork(room.id))
@@ -407,9 +408,10 @@ export function ApprovalIslandPod({ approvals, open, room, targetId = room?.id, 
       onClick: () => actions.toggleApproval?.(targetId),
     },
     h('span', { className: 'bt-apv-dot', 'aria-hidden': true }),
-    h('span', { className: 'bt-apv-label' }, label),
+    h('span', { className: 'bt-apv-label' }, h('span', { className: 'bt-island-fit' }, label)),
     approvals.length > 1 ? h('span', { className: 'bt-apv-count' }, approvals.length) : null,
-    bots.length > 0 ? h('span', { className: 'bt-goal-faces', 'aria-hidden': true },
+    // One Bot is named in the label already.
+    bots.length > 1 ? h('span', { className: 'bt-goal-faces', 'aria-hidden': true },
       bots.slice(0, FACES_MAX).map(bot => h('span', { key: bot.id, className: 'bt-goal-face' },
         h(BotMark, { bot, size: 18, state: 'alert' }))),
       bots.length > FACES_MAX ? h('span', { className: 'bt-goal-more' }, `+${bots.length - FACES_MAX}`) : null) : null,
@@ -424,14 +426,11 @@ export function useMemberWork(room, useWork, useComputer) {
 }
 
 export const MEMBER_CSS = `
-.bt-mw-island-bar{min-height:30px;padding:4px 14px;font-size:12px;line-height:16px}
-.bt-mw-island-bar .bt-island-pod-dot{width:8px;height:8px}
-.bt-mw-island-bar .bt-island-pod-label{font-weight:400;color:var(--bt-ink-2)}
 .bt-mw-island-bar .bt-goal-faces{margin-left:0}
 .bt-mw-island-bar[aria-expanded=true] .bt-goal-faces{display:none}
 .bt-mw-bar-text{display:flex;align-items:center;gap:5px;min-width:0;max-width:100%}
 .bt-mw-bar-text>*{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.bt-mw-ask{color:var(--bt-warn)}
+.bt-mw-ask{color:var(--bt-ink);font-weight:500}
 .bt-mw-bar-text>.bt-mw-ask{flex:0 1 auto}
 .bt-mw-dot{flex:none;color:var(--bt-ink-3)}
 .bt-mw-doing{flex:0 1 auto}
@@ -441,6 +440,7 @@ export const MEMBER_CSS = `
 .bt-mw-island-list{display:flex;flex-direction:column;gap:2px}
 .bt-mw-island-row{display:flex;align-items:center;gap:8px;min-width:0;border-radius:10px;padding:0 6px;transition:background-color .12s ease}
 .bt-mw-island-row:hover{background:var(--bt-hover)}
+@media (hover:hover){.bt-mw-island-row:not(:hover,:focus-within) .bt-member-stop{opacity:0}}
 .bt-mw-island-btn{flex:1;min-width:0;display:flex;align-items:center;gap:8px;padding:6px 2px;border:0;background:none;color:var(--bt-ink);font:inherit;text-align:left;cursor:pointer;border-radius:8px}
 .bt-mw-island-btn:focus-visible{outline:2px solid var(--bt-accent);outline-offset:-2px}
 .bt-mw-island-btn>.bt-mark{flex:none}

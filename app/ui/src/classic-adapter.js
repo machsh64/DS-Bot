@@ -188,6 +188,7 @@ export function createClassicAdapter({
       groupActivity: null,
       settings: null,
       releaseNotes: null,
+      announcements: null,
       shortcuts: false,
     }))
     writeMode(nextMode)

@@ -28,6 +28,13 @@ const defaultLoadEngineSettings = createChunkLoader(
   () => import('./engine-settings.js'),
   ENGINE_SETTINGS_CHUNK_RE,
 )
+let registeredEngineLazies = []
+export function preloadEngineSettingsChunk() {
+  if (registeredEngineLazies.length > 0) {
+    return Promise.all(registeredEngineLazies.map(lazy => lazy.preload?.().catch(() => null)))
+  }
+  return defaultLoadEngineSettings(0).catch(() => null)
+}
 const LazySelectMenu = createRetryableLazy(
   createChunkLoader(
     () => import('../../../ds-bot/src/client/select-menu.js'),
@@ -165,6 +172,20 @@ export function applyEngineSettingsPlugin(ctx, { loadEngineSettings = defaultLoa
   const LazyArchivedSessionsSection = createRetryableLazy(loadWithRetry, mod => mod.ArchivedSessionsPage)
   const LazyDefaultPermissionItem = createRetryableLazy(loadWithRetry, mod => mod.DefaultPermissionPresetItem)
   const LazyNotificationsItem = createRetryableLazy(loadWithRetry, mod => mod.NotificationsRow)
+  let ownedLazies = null
+  if (loadEngineSettings === defaultLoadEngineSettings) {
+    ownedLazies = [
+      LazyAccountSection,
+      LazyWebSearchSection,
+      LazyPluginsSection,
+      LazyEngineDiagnosticsSection,
+      LazyAgentPresetsSection,
+      LazyArchivedSessionsSection,
+      LazyDefaultPermissionItem,
+      LazyNotificationsItem,
+    ]
+    registeredEngineLazies = ownedLazies
+  }
 
   ctx.slot({ name: SETTINGS_SECTION_SLOT, id: 'account', priority: 10, meta: { labelKey: 'Account' } }, LazyAccountSection)
   ctx.slot({ name: SETTINGS_SECTION_SLOT, id: 'web-search', priority: 15, meta: { labelKey: 'Web search' } }, LazyWebSearchSection)
@@ -176,6 +197,9 @@ export function applyEngineSettingsPlugin(ctx, { loadEngineSettings = defaultLoa
   ctx.slot({ name: SETTINGS_GENERAL_ITEM_SLOT, id: 'notifications', priority: 5 }, LazyNotificationsItem)
   ctx.slot({ name: SETTINGS_GENERAL_ITEM_SLOT, id: 'permission', priority: 10 }, LazyDefaultPermissionItem)
   ctx.slot({ name: SETTINGS_ACTION_SLOT, id: 'open-document', priority: 0, meta: { sync: true } }, OpenDocumentAction)
+  return () => {
+    if (ownedLazies !== null && registeredEngineLazies === ownedLazies) registeredEngineLazies = []
+  }
 }
 
 /**
@@ -196,12 +220,22 @@ export function registerEngineSettingsPlugin(runtime, { pages, loadEngineSetting
  * Sets `ownWindow: true` so `AppearancePage` retains desktop-owned theme/font/material controls.
  */
 const ALL_GENERAL_SLOTS = [SETTINGS_GENERAL_ITEM_SLOT, ...SETTINGS_GENERAL_GROUP_ITEM_SLOTS]
+if (ALL_GENERAL_SLOTS.length !== 6) {
+  throw new Error(`useDshSettingsBridge expects 6 general slots, got ${ALL_GENERAL_SLOTS.length}; update explicit useSlotEntries calls`)
+}
 
 export function useDshSettingsBridge(registry = defaultSlots, extraProps = {}) {
   const sectionEntries = useSlotEntries(registry, SETTINGS_SECTION_SLOT)
   const iconEntries = useSlotEntries(registry, SETTINGS_SECTION_ICON_SLOT)
-  // Fixed 6-slot list: call count and order are constant across every render.
-  const groupItemLists = ALL_GENERAL_SLOTS.map(slot => useSlotEntries(registry, slot))
+  // Fixed 6-slot list: explicit hook calls satisfy static react/rules-of-hooks linting.
+  const groupItemLists = [
+    useSlotEntries(registry, ALL_GENERAL_SLOTS[0]),
+    useSlotEntries(registry, ALL_GENERAL_SLOTS[1]),
+    useSlotEntries(registry, ALL_GENERAL_SLOTS[2]),
+    useSlotEntries(registry, ALL_GENERAL_SLOTS[3]),
+    useSlotEntries(registry, ALL_GENERAL_SLOTS[4]),
+    useSlotEntries(registry, ALL_GENERAL_SLOTS[5]),
+  ]
   const actionEntries = useSlotEntries(registry, SETTINGS_ACTION_SLOT)
   const runtime = extraProps.runtime ?? pluginRuntime
   const plugins = usePlugins(runtime)
@@ -232,7 +266,7 @@ export function useDshSettingsBridge(registry = defaultSlots, extraProps = {}) {
       [SETTINGS_ACTION_SLOT]: actionEntries,
     }
     ALL_GENERAL_SLOTS.forEach((slot, i) => {
-      const list = groupItemLists[i]
+      const list = groupItemLists[i] ?? []
       byName[slot] = list
       for (const entry of list) {
         if (typeof entry.id === 'string' && entry.id !== '') seenItems.set(entry.id, { id: entry.id, slot })
@@ -240,9 +274,15 @@ export function useDshSettingsBridge(registry = defaultSlots, extraProps = {}) {
     })
     const items = [...seenItems.values()]
 
+    const locale = getAppLocale()
     return {
       ownWindow: true,
       pluginSubTarget: true,
+      language: locale?.getLocale ? {
+        value: locale.getLocale().preference,
+        options: LANGUAGE_OPTIONS.map(([id, nativeLabel]) => [id, nativeLabel ?? t('System default')]),
+        save: id => locale.setLocale(id),
+      } : undefined,
       surfaceMode,
       sections,
       items,

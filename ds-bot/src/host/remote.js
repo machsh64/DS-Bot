@@ -9,6 +9,7 @@
 // their `@Remote` markers (its source mode): simple parameter names, JSON values.
 import { Remote, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
 import { computerOnlyError, unclassifiedRemoteError } from '../shared/remote-endpoints.js'
+import { STATE_VIEW_ENDPOINTS, remoteState } from './phone.js'
 
 export const RPC_NAMESPACE = 'dsBot'
 const RPC_ENDPOINTS = Object.freeze({ call: `${RPC_NAMESPACE}/call`, feed: `${RPC_NAMESPACE}/feed` })
@@ -137,33 +138,6 @@ export async function* feedEvents(subscribe, signal, stopSignal) {
   }
 }
 
-function stripRemoteLive(value) {
-  if (!value || typeof value !== 'object') return value
-  let next = value
-  if (Object.hasOwn(next, 'userQuestions') || Object.hasOwn(next, 'sessionQueues')) {
-    next = { ...next }
-    delete next.userQuestions
-    delete next.sessionQueues
-  }
-  if (next.phone && typeof next.phone === 'object' && Object.hasOwn(next.phone, 'pairing')) {
-    const phone = { ...next.phone }
-    delete phone.pairing
-    next = { ...next, phone }
-  }
-  if (Array.isArray(next.work?.approvals) && next.work.approvals.some(entry => entry && Object.hasOwn(entry, 'alwaysAllow'))) {
-    next = {
-      ...next,
-      work: {
-        ...next.work,
-        approvals: next.work.approvals.map(entry => (entry && Object.hasOwn(entry, 'alwaysAllow')
-          ? (({ alwaysAllow: _, ...rest }) => rest)(entry)
-          : entry)),
-      },
-    }
-  }
-  return next
-}
-
 export function createRemoteService(rt) {
   class DsBotRemote extends TypertRemoteService {
     constructor(ctx) {
@@ -175,7 +149,11 @@ export function createRemoteService(rt) {
     }
 
     // Simple identifier parameters with no defaults match DSH Gateway source-mode parsing.
-    // Computer-only actions (phone pairing, the native desktop folder dialog, Session logs) stay local.
+    // DSH Typert Gateway serves DSH-authenticated native remote clients (e.g. dsh-go) with
+    // phone-grade parity (docs/plans/2026-10-24-mobile-api.md), NOT the low-trust `/web/`
+    // paired browser link (`phone.js` `device.kind === 'browser'`). Computer-only actions
+    // (phone pairing, native folder dialog, Session logs, always-allow, full computer access)
+    // stay local, while state/live responses share `remoteState()` sanitization with phone.js.
     async call(endpoint, payload, signal) {
       const name = typeof endpoint === 'string' ? endpoint : ''
       const denied = computerOnlyError(name) ?? unclassifiedRemoteError(name)
@@ -190,8 +168,8 @@ export function createRemoteService(rt) {
         return { ok: false, error: { code: 'bot/refused', message: 'Full access is available on the computer', details: {} } }
       }
       const answer = plain(await rt.channelCall(name, payload ?? {}, signal, true))
-      if (name === 'state' && answer?.ok === true && answer.value && typeof answer.value === 'object') {
-        return { ...answer, value: stripRemoteLive(answer.value) }
+      if (STATE_VIEW_ENDPOINTS.has(name) && answer?.ok === true && answer.value && typeof answer.value === 'object' && !Array.isArray(answer.value)) {
+        return { ...answer, value: remoteState(answer.value) }
       }
       if (name === 'folders' && answer?.ok === true && answer.value && typeof answer.value === 'object' && Object.hasOwn(answer.value, 'data')) {
         const value = { ...answer.value }
@@ -204,7 +182,7 @@ export function createRemoteService(rt) {
     feed(signal) {
       return feedEvents((listener) => rt.subscribeFeed((event, data) => {
         if (event === 'terminal' || event === 'terminal-exit' || event === 'jobs' || event === 'workspace-changed') return
-        listener(event, event === 'live' ? stripRemoteLive(data) : data)
+        listener(event, event === 'live' ? remoteState(data) : data)
       }), signal, this[STOP])
     }
   }

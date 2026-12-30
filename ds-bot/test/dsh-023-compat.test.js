@@ -9,7 +9,6 @@ import { install as installSteer } from '../src/host/steer.js'
 import { install as installSecrets } from '../src/host/secrets.js'
 import { install as installCoordDb } from '../src/host/coordination-db.js'
 import { install as installAdapter } from '../src/host/dsh-adapter.js'
-import { CodeModeExecutor } from '../src/host/code-mode.js'
 import { knownFailure } from '../src/client/diagnostics.js'
 import { createAutoSearchProvider } from '../web-search.js'
 import { mkdtempSync, rmSync } from 'node:fs'
@@ -348,14 +347,13 @@ test('prompt and office skills name both document_* and office_* tools', async (
   assert.match(loaded.content, /`office_render`/)
 })
 
-test('lookupExecutableTool honors toolStep on DSH 0.2.3, vault_shell works on 0.2.3, and code-mode fails closed without 0.2.2 toolSet API', async (t) => {
+test('lookupExecutableTool and vault_shell honor toolStep on DSH 0.2.3', async (t) => {
   const agent = { id: 'g-b1', session: { id: 'g-b1' } }
   const nativeName = process.platform === 'win32' ? 'pwsh' : 'bash'
   const shellDef = { name: nativeName, from: 'live-shell' }
   const replacedShellDef = { name: nativeName, from: 'replaced-after-step' }
   const readDef = { name: 'read', from: 'live-read' }
   const shadowedDef = { name: 'grep', from: 'shadowed-grep' }
-  const nonProgramDef = { name: 'custom_non_program', from: 'custom' }
   const makeToolStep = (defs) => {
     const map = new Map(defs.map(d => [d.name, d]))
     return { declares: def => map.get(def.name) === def }
@@ -371,8 +369,8 @@ test('lookupExecutableTool honors toolStep on DSH 0.2.3, vault_shell works on 0.
   assert.equal(lookupExecutableTool(v022, 'grep', { agent }), undefined)
 
   const v023Direct = {
-    getAll: () => [shellDef, readDef, shadowedDef, nonProgramDef],
-    get: (name) => (name === nativeName ? shellDef : name === 'read' ? readDef : name === 'custom_non_program' ? nonProgramDef : undefined),
+    getAll: () => [shellDef, readDef, shadowedDef],
+    get: (name) => (name === nativeName ? shellDef : name === 'read' ? readDef : undefined),
     registered: (name) => (name === 'grep' ? shadowedDef : undefined),
   }
   // Direct call outside a model step (toolStep omitted) resolves live selected root.
@@ -391,30 +389,7 @@ test('lookupExecutableTool honors toolStep on DSH 0.2.3, vault_shell works on 0.
   assert.equal(lookupExecutableTool(v023NoRegistered, nativeName, { agent, callId: 'c4', rootCallId: 'rc1', parent: Symbol('ptc') }), undefined)
   assert.equal(lookupExecutableTool({ get: () => { throw new Error('UNAVAILABLE') } }, nativeName, { agent }), undefined)
 
-  // 2. CodeModeExecutor.prototype.programToolSet when input.toolSet is omitted:
-  // - DSH 0.2.2 (`definitions` + `executable`) filters admitted program tools normally.
-  const fakeCodeMode022 = { ctx: { tools: v022 }, filterTools: undefined }
-  const set022 = CodeModeExecutor.prototype.programToolSet.call(fakeCodeMode022, { agent }, { hybrid: true })
-  assert.deepEqual([...set022.view(agent).keys()], [nativeName, 'read'])
-  assert.equal(set022.view({ id: 'other' }).size, 0)
-  // - DSH 0.2.3 (no `definitions`/`executable`, PTC/composable root): fails closed (empty Map, no TypeError)
-  //   instead of approximating program bindings from `tools.getAll()`.
-  const ptcRoot023 = {
-    getAll: () => [{ name: 'run_code' }],
-    get: (name) => (name === 'run_code' ? { name: 'run_code' } : undefined),
-  }
-  const fakeCodeMode023 = { ctx: { tools: ptcRoot023 }, filterTools: undefined }
-  const set023 = CodeModeExecutor.prototype.programToolSet.call(fakeCodeMode023, { agent }, { hybrid: true })
-  assert.equal(set023.view(agent).size, 0)
-  // - Explicit input.toolSet still works regardless of registry shape.
-  const explicitSet = CodeModeExecutor.prototype.programToolSet.call(
-    fakeCodeMode023,
-    { agent, toolSet: { view: () => new Map([[nativeName, shellDef], ['custom_non_program', nonProgramDef]]) } },
-    { hybrid: true },
-  )
-  assert.deepEqual([...explicitSet.view(agent).keys()], [nativeName])
-
-  // 3. End-to-end vault_shell execution on a 0.2.3 registry (no tools.executable), verifying toolStep enforcement.
+  // End-to-end vault_shell execution on a 0.2.3 registry (no tools.executable), verifying toolStep enforcement.
   const home = mkdtempSync(join(tmpdir(), 'dsb-023-vault-shell-'))
   let shellAvailable = true
   let executedSpec

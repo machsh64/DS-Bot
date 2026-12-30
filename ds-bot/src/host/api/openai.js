@@ -1,11 +1,8 @@
 // Thin opt-in OpenAI-compatible adapter (/compat/openai/v1/*) backed by the exact same
 // Run coordinator, auth, scopes, and privacy filters as /v1/*.
-import { createRequestAbortSignal, createSsePacer, httpError, MULTIMODAL_JSON_BODY_LIMIT, readJsonBody, sendJson } from './routes.js'
-import { createSseEnder, createSseLeaseManager } from './sse-leases.js'
-
-// Shared no-op 'error' absorber: keeps late EPIPE/ECONNRESET events on torn-down
-// SSE responses from surfacing as unhandled 'error' events that crash the host.
-function noopErrorListener() {}
+import { createRequestAbortSignal, httpError, MULTIMODAL_JSON_BODY_LIMIT, readJsonBody, sendJson } from './routes.js'
+import { createSseLeaseManager } from './sse-leases.js'
+import { createSseStreamLifecycle } from './sse-stream.js'
 
 const BOT_PREFIX = 'dsbot/bot/'
 const GROUP_PREFIX = 'dsbot/group/'
@@ -60,8 +57,9 @@ function waitingNotice(run) {
   return `[DS Bot paused (waiting_human · ${action.kind}): ${action.summary}. Run ID: ${run.runId}]`
 }
 
-export function createOpenAiHandler({ auth, service, runs, sseClients, sseLeases, onStateChange } = {}) {
+export function createOpenAiHandler({ auth, service, runs, sseClients, sseLeases, onStateChange, bodyBudget } = {}) {
   sseLeases ??= createSseLeaseManager()
+  const resolvedBodyBudget = bodyBudget ?? service?.bodyBudget
   async function handleOpenAi(req, res, url, principal, audit) {
     if (!url.pathname.startsWith('/compat/openai/v1/')) return false
     if (auth.getConfig().openaiCompat !== true) {
@@ -97,7 +95,7 @@ export function createOpenAiHandler({ auth, service, runs, sseClients, sseLeases
       if (!principal.hasScope('message')) {
         throw httpError(403, 'api/scope-required', 'This endpoint requires the "message" scope')
       }
-      const body = await readJsonBody(req, MULTIMODAL_JSON_BODY_LIMIT)
+      const body = await readJsonBody(req, MULTIMODAL_JSON_BODY_LIMIT, resolvedBodyBudget !== undefined ? { budget: resolvedBodyBudget } : undefined)
       const target = parseModelTarget(body.model)
       if (target === null) {
         throw httpError(400, 'api/invalid-model', 'model must be "dsbot/bot/<id>" or "dsbot/group/<id>"')
@@ -157,11 +155,6 @@ export function createOpenAiHandler({ auth, service, runs, sseClients, sseLeases
           return true
         }
         let unsub
-        let offTokenChange
-        let offSaved
-        let expiryTimer
-        let cleaned = false
-        let pacer
         // The lease taken before the run launched is already bound to the
         // connection lifecycle (first bind wins, so this is a no-op); a
         // writeHead failure releases it manually because such a response may
@@ -182,83 +175,34 @@ export function createOpenAiHandler({ auth, service, runs, sseClients, sseLeases
         // Same handshake discipline as the /v1 streams: headers flush at once
         // instead of waiting for the first completion chunk.
         res.flushHeaders?.()
-        const dead = () => cleaned || res.writableEnded || res.destroyed === true
         const canAccessTarget = () => {
           if (run.target?.kind === 'bot') return principal.canAccessBot?.(run.target.id) !== false
           if (run.target?.kind === 'group') return principal.canAccessRoom?.(run.target.id) !== false
           return true
         }
-        const authorized = () => principal.isCurrent?.() !== false && canAccessTarget()
-        // Every closing path of this stream — normal completion, revocation,
-        // expiry, shutdown — goes through this ender so a stalled socket is
-        // always destroyed after the grace window and its lease evicted.
-        const ender = createSseEnder({ res, req, lease: streamLease, isCurrent: authorized })
+        const authorized = (opts) => principal.isCurrent?.(opts) !== false && canAccessTarget()
+        const { pacer, ender, client, cleanup, dead, isCleaned } = createSseStreamLifecycle({
+          res,
+          req,
+          lease: streamLease,
+          sseLeases,
+          sseClients,
+          auth,
+          principal,
+          authorized,
+          shutdownFrame: 'data: [DONE]\n\n',
+          onStateChange,
+          onCleanup: () => {
+            unsub?.()
+            unsub = undefined
+          },
+        })
         const sendDoneAndEnd = () => {
           if (!res.writableEnded) {
             pacer.writeRaw('data: [DONE]\n\n')
           }
           ender.end()
         }
-        // Same two-phase teardown discipline as the /v1 streams (see
-        // routes.js openSse): producers stop the instant the stream ends,
-        // but the revocation/authorization listeners survive end() for
-        // exactly as long as already-committed frames can still flush, so a
-        // token revoked mid-flush still reaches client.close() — whose
-        // terminate() destroys the response and socket, guaranteeing zero
-        // frames reach the revoked client. The response's real end (finish,
-        // close, destroy, or the lease release that always accompanies
-        // connection death) runs teardown(), which detaches them.
-        let tornDown = false
-        const teardown = () => {
-          if (tornDown) return
-          tornDown = true
-          if (expiryTimer !== undefined) {
-            clearTimeout(expiryTimer)
-            expiryTimer = undefined
-          }
-          offTokenChange?.()
-          offTokenChange = undefined
-          offSaved?.()
-          offSaved = undefined
-          res.removeListener?.('finish', teardown)
-          res.removeListener?.('close', teardown)
-          res.removeListener?.('error', cleanup)
-          // A half-closed socket can still emit 'error' (EPIPE/ECONNRESET) after
-          // the stream is torn down; absorb it so the host never crashes.
-          res.on?.('error', noopErrorListener)
-        }
-        const cleanup = () => {
-          if (cleaned) return
-          cleaned = true
-          pacer?.reset()
-          unsub?.()
-          unsub = undefined
-          sseClients.delete(client)
-          if (res.writableFinished === true || res.destroyed === true || res.closed === true) teardown()
-        }
-        const client = {
-          res,
-          close: () => {
-            pacer.reset()
-            // terminate() runs even when the stream already ended: its bytes
-            // may still be unsent (queued behind a pipelined predecessor or
-            // flushing on a slow socket), and eviction must retract them
-            // instead of letting them reach a revoked or expired client.
-            if (!res.writableEnded && !ender.isPreFlush()) {
-              pacer.writeRaw('data: [DONE]\n\n')
-            }
-            ender.terminate()
-            cleanup()
-          },
-        }
-        pacer = createSsePacer(res, {
-          isDead: dead,
-          onCleanup: cleanup,
-          isCurrent: authorized,
-          onUnauthorized: () => client.close(),
-          onDestroy: () => sseLeases.evict(streamLease),
-          req,
-        })
         const sendChunk = (delta, finishReason = null, opts) => {
           if (!authorized()) { client.close(); return }
           if (dead()) { cleanup(); return }
@@ -270,48 +214,8 @@ export function createOpenAiHandler({ auth, service, runs, sseClients, sseLeases
             choices: [{ index: 0, delta, finish_reason: finishReason }],
           })}\n\n`, opts)
         }
-        sseClients.add(client)
-        offTokenChange = auth?.onTokenChange?.(() => {
-          if (!authorized()) client.close()
-        })
-        offSaved = onStateChange?.(() => {
-          if (!authorized()) client.close()
-        })
-        const scheduleExpiry = () => {
-          if (typeof principal?.expiresAt !== 'number' || !Number.isFinite(principal.expiresAt)) return
-          const remaining = principal.expiresAt - Date.now()
-          if (remaining <= 0) {
-            client.close()
-            return
-          }
-          const delayMs = Math.min(2_147_483_647, remaining)
-          expiryTimer = setTimeout(() => {
-            expiryTimer = undefined
-            if (!authorized()) client.close()
-            else if (!tornDown) scheduleExpiry()
-          }, delayMs)
-          expiryTimer.unref?.()
-        }
-        scheduleExpiry()
-        // The lifecycle listeners are registered once every teardown piece
-        // exists; the lease release is the catch-all teardown trigger because
-        // it is bound to every connection-death signal, including pipelined
-        // shapes whose response object never emits close by itself.
-        res.once?.('finish', teardown)
-        res.once?.('close', teardown)
-        streamLease.onRelease?.(() => {
-          cleanup()
-          teardown()
-        })
-        if (!cleaned && !authorized()) {
-          client.close()
-        } else if (!cleaned) {
-          // No req close listener: a consumed POST body closes the request
-          // stream on healthy connections, so it is not a disconnect signal.
-          res.on?.('error', cleanup)
-        }
         sendChunk({ role: 'assistant' })
-        if (cleaned || res.writableEnded) {
+        if (isCleaned() || res.writableEnded) {
           cleanup()
           return true
         }
@@ -362,7 +266,7 @@ export function createOpenAiHandler({ auth, service, runs, sseClients, sseLeases
           return true
         }
         pacer.endReplay()
-        if (cleaned || res.writableEnded) {
+        if (isCleaned() || res.writableEnded) {
           unsub?.()
           unsub = undefined
           cleanup()

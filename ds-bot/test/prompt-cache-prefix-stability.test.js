@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { test } from 'node:test'
 import { Context } from '@deepseek-ai/cordis'
-import LlmRuntime, { LlmAdapter, createUserMessage } from '@deepseek-ai/dsh-llm'
+import LlmRuntime, { LlmAdapter, LlmError, createUserMessage } from '@deepseek-ai/dsh-llm'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { install as installChatGPT } from '../src/host/chatgpt.js'
@@ -27,7 +27,7 @@ import {
 import { install as installImages } from '../src/host/images.js'
 import { install as installParts } from '../src/host/parts.js'
 import { install as installUsage } from '../src/host/usage.js'
-import { fakeContext } from './fake-ctx.js'
+import { fakeContext, fakePiAiImageRequestTarget } from './fake-ctx.js'
 import { inspect, review, setupV2 } from './approval-v2-helpers.js'
 
 function chatGPTCacheHook() {
@@ -35,7 +35,10 @@ function chatGPTCacheHook() {
   const rewritten = []
   const ctx = {
     on(name, listener) { if (name === 'llm/stream') listeners.push(listener) },
-    llm: {},
+    llm: {
+      listConfigurableProviders: () => [{ provider: 'mock', settingsNs: 'llm-pi-ai', settingsPath: ['providers', 'mock'], declared: true }],
+      imageRequestTarget: fakePiAiImageRequestTarget(['mock']),
+    },
   }
   const rt = {
     ctx,
@@ -47,7 +50,7 @@ function chatGPTCacheHook() {
   const listener = listeners.find(fn => fn.name === 'cacheAffinitySession')
   assert.ok(listener)
   const invoke = options => {
-    const request = { messages: [{ role: 'user', content: [] }], ...options }
+    const request = { provider: 'mock', messages: [{ role: 'user', content: [] }], ...options }
     if (isPrefixReusableCompaction(options)) markPrefixReusableCompaction(request)
     listener(request, () => { rewritten.push(request); return 'passed' })
     return request
@@ -151,12 +154,20 @@ test('a frozen session-title request re-enters the official llm/stream path with
   t.after(() => llmContext.fiber.dispose())
   const delivered = []
   class TitleAdapter extends LlmAdapter {
+    providerInfo(provider) { return { id: provider, name: 'Mock' } }
+    imageRequestTarget(provider, model, image) {
+      if (model === '') throw new LlmError(`pi-ai provider "${provider}" has no configured model ""`, 'UNKNOWN_MODEL')
+      return super.imageRequestTarget(provider, model, image)
+    }
     async *stream(options) {
       delivered.push(options)
       yield { type: 'finish', reason: { kind: 'stop' } }
     }
   }
   llmContext.llm.registerAdapter(['mock'], new TitleAdapter())
+  llmContext.llm.registerConfigurableProviders([
+    { provider: 'mock', displayName: 'Mock', settingsNs: 'llm-pi-ai', settingsPath: ['providers', 'mock'], declared: true },
+  ])
   const rt = {
     ctx: llmContext,
     cacheAffinityOf: () => undefined,
@@ -181,7 +192,7 @@ test('a frozen session-title request re-enters the official llm/stream path with
   // its private adapter boundary completely untouched, with nothing to leak or unload.
   const patchSymbol = Symbol.for('ds-bot.cache-affinity-dispatch')
   assert.equal(Object.getOwnPropertySymbols(llmContext.llm).includes(patchSymbol), false, 'no dispatch patch symbol is ever installed')
-  assert.equal(Object.prototype.hasOwnProperty.call(llmContext.llm, 'adapterStream'), false, 'adapterStream is never monkey-patched')
+  assert.equal(Object.hasOwn(llmContext.llm, 'adapterStream'), false, 'adapterStream is never monkey-patched')
   assert.equal(patchSymbol in llmContext.llm, false)
 })
 
@@ -192,6 +203,11 @@ test('real Agent Loop frozen main chat and prefix-preserving compaction share on
   let prepares = 0
   const delivered = []
   class LoopAdapter extends LlmAdapter {
+    providerInfo(provider) { return { id: provider, name: provider === 'mock' ? 'Mock' : 'Other' } }
+    imageRequestTarget(provider, model, image) {
+      if (model === '') throw new LlmError(`pi-ai provider "${provider}" has no configured model ""`, 'UNKNOWN_MODEL')
+      return super.imageRequestTarget(provider, model, image)
+    }
     async prepareCall(provider, model, signal) {
       prepares += 1
       return super.prepareCall(provider, model, signal)
@@ -205,6 +221,10 @@ test('real Agent Loop frozen main chat and prefix-preserving compaction share on
     }
   }
   ctx.llm.registerAdapter(['mock', 'other'], new LoopAdapter())
+  ctx.llm.registerConfigurableProviders([
+    { provider: 'mock', displayName: 'Mock', settingsNs: 'llm-pi-ai', settingsPath: ['providers', 'mock'], declared: true },
+    { provider: 'other', displayName: 'Other', settingsNs: 'llm-pi-ai', settingsPath: ['providers', 'other'], declared: true },
+  ])
   const frozenAtEntry = []
   ctx.on('llm/stream', (options, next) => { frozenAtEntry.push(Object.isFrozen(options)); return next() })
   const rt = {
@@ -292,7 +312,7 @@ test('real Agent Loop frozen main chat and prefix-preserving compaction share on
   // leaves the exact runtime DSH shipped, with no dispatch substitution left behind.
   const patchSymbol = Symbol.for('ds-bot.cache-affinity-dispatch')
   assert.equal(patchSymbol in ctx.llm, false, 'no dispatch patch symbol is ever installed on the shared runtime')
-  assert.equal(Object.prototype.hasOwnProperty.call(ctx.llm, 'adapterStream'), false, 'adapterStream keeps its prototype implementation')
+  assert.equal(Object.hasOwn(ctx.llm, 'adapterStream'), false, 'adapterStream keeps its prototype implementation')
 })
 
 test('/btw on a forked child inherits the clamped parent affinity key while usage stays on the child', async t => {
@@ -303,6 +323,9 @@ test('/btw on a forked child inherits the clamped parent affinity key while usag
   const delivered = []
   ctx.llm = {
     ...ctx.llm,
+    listProviders: () => [{ id: 'mock', name: 'Mock' }],
+    listConfigurableProviders: () => [{ provider: 'mock', displayName: 'Mock', settingsNs: 'llm-pi-ai', settingsPath: ['providers', 'mock'], declared: true }],
+    imageRequestTarget: fakePiAiImageRequestTarget(['mock']),
     stream(options) {
       const chain = ctx.listeners.get('llm/stream') ?? []
       const terminal = async function* () {
@@ -388,6 +411,7 @@ test('browser_task uses one stable isolated cache key per tool loop while usage 
   const tags = []
   const ctx = { get: () => undefined, llm: { resolveModelInfo: async () => ({}) } }
   const rt = {
+    isPiAiProvider: provider => provider === 'mock',
     assembleLlm: async options => {
       requests.push(options)
       return { finish: { kind: 'stop' }, blocks: () => [] }
@@ -409,6 +433,21 @@ test('browser_task uses one stable isolated cache key per tool loop while usage 
     { sessionId: 'real-browser-session', kind: 'browser-task' },
     { sessionId: 'real-browser-session', kind: 'browser-task' },
   ])
+
+  // Non-pi-ai adapters (e.g. dsh-neartoken) keep the real Bot sessionId so
+  // per-session routing preferences still apply to nested browser_task calls.
+  const nonPiAiRequests = []
+  const nonPiAiSession = { id: 'real-browser-session', requestHeader: () => ({ config: { provider: 'neartoken', model: 'vision' } }) }
+  const nonPiAiComplete = sessionComplete(ctx, { agent: { session: nonPiAiSession }, callId, signal: new AbortController().signal }, {
+    isPiAiProvider: () => false,
+    assembleLlm: async options => {
+      nonPiAiRequests.push(options)
+      return { finish: { kind: 'stop' }, blocks: () => [] }
+    },
+    tagUsage: messages => messages,
+  })
+  await nonPiAiComplete({ messages: [{ role: 'user', content: 'open' }], tools: [] })
+  assert.equal(nonPiAiRequests[0].sessionId, 'real-browser-session', 'non-pi-ai provider keeps real sessionId for browser_task')
 })
 
 test('bot-extra-folders renders after the static DSH prefix and per-Bot identity', t => {
@@ -504,6 +543,12 @@ test('approval inspections are append-only on a stable isolated key with real us
   ], 'usage attribution remains the real owner session on every round')
   assert.equal(tags[0].messages, first.messages, 'round 1 usage follows its immutable transcript prefix')
   assert.equal(tags[1].messages, second.messages, 'round 2 usage follows its append-only transcript')
+
+  // Non-pi-ai adapters (e.g. dsh-neartoken) receive the real owner sessionId
+  // so per-session group preferences and lineage still resolve on approval reviews.
+  const nonPiAi = setupV2(t, { script: [review({ risk: 'low', auth: 'unknown' })], isPiAiProvider: () => false })
+  assert.equal(await nonPiAi.outcome(nonPiAi.ask()), 'allowed-once')
+  assert.equal(nonPiAi.calls[0].sessionId, 'b', 'non-pi-ai approval review preserves real owner sessionId')
 })
 
 
@@ -570,6 +615,11 @@ test('prefix-reusable compaction mark survives earlier llm/stream cloning hooks 
 
   const observed = []
   class CaptureAdapter extends LlmAdapter {
+    providerInfo(provider) { return { id: provider, name: 'Mock' } }
+    imageRequestTarget(provider, model, image) {
+      if (model === '') throw new LlmError(`pi-ai provider "${provider}" has no configured model ""`, 'UNKNOWN_MODEL')
+      return super.imageRequestTarget(provider, model, image)
+    }
     async *stream(options) {
       observed.push({ sessionId: options.sessionId, tools: (options.tools ?? []).map(tool => tool.name) })
       yield { type: 'block-start', index: 0, blockType: 'text' }
@@ -579,6 +629,9 @@ test('prefix-reusable compaction mark survives earlier llm/stream cloning hooks 
     }
   }
   ctx.llm.registerAdapter(['mock'], new CaptureAdapter())
+  ctx.llm.registerConfigurableProviders([
+    { provider: 'mock', displayName: 'Mock', settingsNs: 'llm-pi-ai', settingsPath: ['providers', 'mock'], declared: true },
+  ])
 
   const rt = {
     ctx,

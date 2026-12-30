@@ -16,8 +16,8 @@ import { syncDirSync } from './files.js'
 import { HISTORY_TIMEOUT_MS, SEND_CONFIRM_CLAIM_WAIT_MS, SOURCE_KIND, safeSendConfirmErrorCode } from './constants.js'
 import { cleanText } from './diagnostics.js'
 import { threadCurrentOfPart, threadOfPart } from './threads.js'
+import { isTerminalTaskStatus } from '../shared/task-status.js'
 
-const TERMINAL_TASK_STATUSES = new Set(['done', 'completed', 'cancelled', 'failed', 'interrupted', 'stopped'])
 const MAX_INSPECTED_SESSIONS = 128
 const MAX_REISSUED_RPC_IDS = 128
 const MAX_SETTLED_TASKS = 50
@@ -321,6 +321,21 @@ export function install(rt) {
       if (set !== undefined) {
         set.delete(rpcId)
         if (set.size === 0) admittedRpcIds.delete(sessionId)
+      }
+      const durability = sessionRpcDurability.get(sessionId)
+      if (durability !== undefined) {
+        const entry = durability.get(rpcId)
+        if (entry !== undefined && entry.userMessage !== true) {
+          durability.delete(rpcId)
+          if (durability.size === 0) sessionRpcDurability.delete(sessionId)
+        }
+      }
+    } else {
+      for (const [sid, durability] of sessionRpcDurability) {
+        const entry = durability.get(rpcId)
+        if (entry === undefined || entry.userMessage === true) continue
+        durability.delete(rpcId)
+        if (durability.size === 0) sessionRpcDurability.delete(sid)
       }
     }
     for (const [ownerKey, logical] of admittedLogicalRpcIds) {
@@ -799,8 +814,10 @@ export function install(rt) {
             for (const msg of inserted) {
               if (matches(msg)) {
                 everInserted = true
-                claimedInTurn = false
-                turnError = undefined
+                // DSH 0.3+/0.4 returns an unopened claim to the inbox before turn/end.
+                // That re-insertion belongs to the still-open failed turn, so keep
+                // its claim attribution until turn/end reports the turn error.
+                if (!claimedInTurn) turnError = undefined
               }
               if (msg?.source?.kind === 'user') {
                 dropFrom(recoverableAborted, msg?.id)
@@ -1062,7 +1079,14 @@ export function install(rt) {
       const check = () => {
         if (holds()) return finish(true)
         if (hostStopped()) return finish(false)
-        if (inFlight()) sawInFlight = true
+        if (inFlight()) {
+          sawInFlight = true
+          return
+        }
+        // DSH 0.3+/0.4 returns a failed pre-step claim and its cleanup removes it
+        // before/after turn/end; once an observed in-flight prompt is gone
+        // without a user/message, it can never land on this flush wait.
+        if (sawInFlight) finish(false)
       }
       try {
         offs.push(ctx.on('session/event', (evSession, ev) => {
@@ -1881,7 +1905,7 @@ export function install(rt) {
       if (typeof src.exchangeId === 'string' && src.exchangeId !== '') {
         rt.forgetDelivery?.(src.exchangeId)
       }
-      if (src.role === 'post') {
+      if (src.role === 'post' || src.role === 'goal') {
         rt.roomRelayDiscarded?.(src, discardSid)
         return
       }
@@ -1979,7 +2003,7 @@ export function install(rt) {
   // no longer have any UI entry after #2808, so every settled legacy task session
   // migrates its schedules back to the Bot/room chat and archives cleanly.
   const unarchivedSettledHandoffIds = (task) => {
-    if (!task || !TERMINAL_TASK_STATUSES.has(task.status)) return []
+    if (!task || !isTerminalTaskStatus(task.status)) return []
     return ownedTaskSessionIds(task).filter(id => !hasLiveSessionOwner(id) && !isInherited(id) && !sessionAlreadyArchived(id))
   }
   const retirementTarget = ({ botId, roomId }) => {
@@ -1998,7 +2022,7 @@ export function install(rt) {
     rt.forgetSessionTurn?.(id)
     rt.forgetSessionModel?.(id)
     rt.releaseSession?.(id, { reason: 'task-pruned' })
-    return rt.deleteSegmentNotes?.([id])
+    return Promise.all([rt.deleteSegmentNotes?.([id]), rt.deleteRestNote?.(id), rt.deleteResolvedViews?.([id])]).then(() => {})
   }
   const sessionBusy = (id) => {
     const agent = ctx.get?.('agents')?.get?.(id)
@@ -2008,7 +2032,7 @@ export function install(rt) {
   }
 
   function pruneSettledTasks(bot, keepSessions = new Set()) {
-    const settled = tasksOf(bot).filter(task => task && TERMINAL_TASK_STATUSES.has(task.status))
+    const settled = tasksOf(bot).filter(task => task && isTerminalTaskStatus(task.status))
     const excess = settled.length - MAX_SETTLED_TASKS
     if (excess <= 0) return []
     const dropped = new Set()
@@ -2229,7 +2253,7 @@ export function install(rt) {
       botsWithTasks.push(bot)
       for (const task of bot.tasks) {
         const owned = markers.ownedSessions.get(task) ?? []
-        if (!task || TERMINAL_TASK_STATUSES.has(task.status)) continue
+        if (!task || isTerminalTaskStatus(task.status)) continue
         task.status = 'stopped'
         task.retired = true
         task.finishedAt ??= now
@@ -2347,6 +2371,8 @@ export function install(rt) {
     return { retiredStateTasks, retiredCoordWorks }
   }
 
+  rt.onBeforeLockRelease?.(() => stopRetiringTasks())
+
   Object.assign(rt, {
     startTask: async () => { throw retiredError() },
     canMoveForeground: () => false,
@@ -2403,7 +2429,6 @@ export function install(rt) {
       }
     },
     retireTasks,
-    stopRetiringTasks,
     retireSettledTasksAfterIdle: () => {},
     onTaskEvent: () => () => {},
   })

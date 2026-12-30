@@ -4,26 +4,17 @@ import { Component, Suspense, createElement as h, useEffect } from 'react'
 import { noteClientError } from '../../../ds-bot/src/client/diagnostics.js'
 import { t } from '../../../ds-bot/src/client/i18n.js'
 import { createChunkLoader, createRetryableLazy, reloadWindowSafely, scheduleIdlePreload } from './retryable-lazy.js'
+import { loadEngineSettingsBridgeChunk } from './engine-settings-loader.js'
 import { slots } from './slots.js'
 import { pluginRuntime } from './plugin-runtime.js'
 import { Dialog } from '../../../ds-bot/src/client/ui/dialog.js'
 
+export { loadEngineSettingsBridgeChunk }
+
 const loadSettingsChunk = createChunkLoader(
-  () => import('../../../ds-bot/src/client/settings.js'),
-  /\/settings(?:-[^/?#]+)?\.js(?:$|[?#])/i,
+  () => import('../../../ds-bot/src/client/settings-home.js'),
+  /\/settings-home(?:-[^/?#]+)?\.js(?:$|[?#])/i,
 )
-const loadEngineSettingsBridgeRaw = createChunkLoader(
-  () => import('./engine-settings-bridge.js'),
-  /\/engine-settings-bridge(?:-[^/?#]+)?\.js(?:$|[?#])/i,
-)
-let cachedEngineSettingsBridge = null
-export function loadEngineSettingsBridgeChunk(attempt = 0) {
-  if (cachedEngineSettingsBridge !== null) return Promise.resolve(cachedEngineSettingsBridge)
-  return loadEngineSettingsBridgeRaw(attempt).then((mod) => {
-    cachedEngineSettingsBridge = mod
-    return mod
-  })
-}
 
 // The Settings entry and the `ds-bot.engine-settings` plugin load the same chunk through
 // two paths, but only the plugin owns retry() state. When the entry's own Retry recovers
@@ -157,22 +148,17 @@ export function preloadSettingsDialog() {
 }
 
 export function SettingsDialog(props) {
-  useEffect(() => scheduleIdlePreload(() => {
-    import('./settings-pages-lazy.js')
-      .then((mod) => {
-        mod.OverviewPage?.preload?.()
-        mod.SettingsPalette?.preload?.()
-        mod.AppearancePage?.preload?.()
-        mod.BotModelsPage?.preload?.()
-        mod.ProvidersPage?.preload?.()
-        mod.ShortcutsPage?.preload?.()
-        // One level into Team: a Bot's or a group's page, and New Bot.
-        mod.BotSettingsForm?.preload?.()
-        mod.GroupSettingsForm?.preload?.()
-        mod.CreateBot?.preload?.()
-      })
-      .catch(() => {})
-  }, 120, 400), [])
+  useEffect(() => {
+    let alive = true
+    let stopRest = null
+    const stop = scheduleIdlePreload(() => {
+      import('./settings-pages-lazy.js').then((mod) => {
+        if (!alive) return
+        stopRest = mod.preloadSettingsPages?.(loadEngineSettingsBridgeChunk) ?? null
+      }).catch(() => {})
+    }, 80, 300)
+    return () => { alive = false; stop?.(); stopRest?.() }
+  }, [])
   return h(SettingsEntryBoundary, { onClose: props.actions?.closeSettings },
     h(Suspense, { fallback: null }, h(LazySettingsDialog, props)))
 }

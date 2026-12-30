@@ -3,6 +3,7 @@
 // 2. Same-turn assistant reply + workspace/changes unify into one visual group with one trailing timestamp.
 // 3. Consecutive identical turn failures collapse into one FailureCell with a ×N count badge.
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { runInNewContext } from 'node:vm'
@@ -13,14 +14,15 @@ const utilValues = fileURLToPath(import.meta.resolve('@deepseek-ai/dsh-util-valu
 
 const stubs = {
   'cells.js': `
-    export const Bubbles = ({ texts, time }) => ({ type: 'bubbles', props: { texts, time, children: [
-      ...(texts ?? []),
-      ...(Number.isFinite(time) ? [{ type: 'div', props: { className: 'bt-utime', children: ['time:' + time] } }] : []),
+    export const Bubbles = ({ texts, time, tooltipTime }) => ({ type: 'bubbles', props: { texts, time, tooltipTime, children: [
+      ...(texts ?? []).map((text, index) => ({ type: 'div', key: index, props: { className: 'bt-bubble', title: Number.isFinite(tooltipTime) ? 'bubble:' + tooltipTime : undefined, children: [text] } })),
+      ...(Number.isFinite(time) ? [{ type: 'div', props: { className: 'bt-utime', title: 'strip:' + time, children: [] } }] : []),
     ] } })
     export const ThinkingRow = () => null
     export const AgentActivityRow = () => null
     export const EarlierParts = () => null
     export const PartLine = () => null
+    export const ReadAloudButton = () => null
     export const NewDivider = () => ({ type: 'div', props: { className: 'bt-new-sep', children: ['New'] } })
     export const unseenSince = (visit, time) => typeof visit?.seen === 'number' && Number.isFinite(time) && time > visit.seen && time <= visit.entered
     export const ChatRows = () => null
@@ -289,13 +291,22 @@ test('SessionTranscript folds consecutive events, attaches ChangesCard with unif
     assert.ok(groupList, 'clicking EventGroup pill must expand nested events')
     assert.equal(all(groupList, n => n.props?.className === 'bt-event').length, 3)
 
-    // 2. Assistant bubble has NO intermediate timestamp; unified timestamp renders once inside .dsb-changes-group
+    // 2. Assistant bubble keeps its exact time on the visible bubble and empty
+    // hover strip (preserving the toolbar corridor); the attached changes group
+    // carries the exact time as a title without adding another strip.
     const bubbles = all(expandedTree, n => n.type === 'bubbles')[0]
-    assert.equal(bubbles.props.time, undefined, 'assistant bubble suppresses intermediate time when followed by same-turn changes')
+    assert.equal(typeof bubbles.props.time, 'number', 'assistant bubble keeps the hover bridge strip when followed by same-turn changes')
+    assert.equal(typeof bubbles.props.tooltipTime, 'number', 'assistant bubble keeps hover time on the visible bubble')
+    const bubbleEl = all(bubbles, n => n.props?.className === 'bt-bubble')[0]
+    assert.equal(typeof bubbleEl.props.title, 'string', 'visible bubble carries the exact-time hover title')
+    const stripEl = all(bubbles, n => n.props?.className === 'bt-utime')[0]
+    assert.equal(stripEl.props.children.length, 0, 'hover strip stays empty with no visible per-message clock')
+    assert.equal(textOf(stripEl), '', 'hover strip carries no visible clock text')
     const changesGroup = all(expandedTree, n => n.props?.className === 'dsb-changes-group')[0]
     assert.ok(changesGroup, 'changes row renders inside .dsb-changes-group')
     assert.equal(all(changesGroup, n => n.type === 'button' && n.props?.['data-bt-changes'] === '').length, 1)
-    assert.equal(all(changesGroup, n => n.props?.className === 'bt-utime').length, 1)
+    assert.equal(typeof changesGroup.props.title, 'string', 'changes row keeps exact time as hover title')
+    assert.equal(all(changesGroup, n => n.props?.className === 'bt-utime').length, 0, 'changes row renders no trailing empty clock strip')
 
     // 3. Consecutive identical LOCAL_AGENT_SIGNIN errors merge into 1 .bt-fail with ×2 badge + .bt-sr text
     const fails = all(expandedTree, n => n.props?.className === 'bt-fail')
@@ -452,4 +463,15 @@ test('SessionTranscript uses event-group endTime for subsequent time-separator g
   } finally {
     inst.unmount()
   }
+})
+
+test('app.css isolates ::details-content inside @supports and preserves borderless Classic tool rows and single diag divider', () => {
+  const css = readFileSync(new URL('../ui/src/app.css', import.meta.url), 'utf8')
+  const detailsLines = css.split('\n').filter(line => line.includes('::details-content'))
+  assert.ok(detailsLines.length >= 3, 'expected @supports rules for ::details-content transitions and motion disables')
+  for (const line of detailsLines) {
+    assert.match(line, /^@supports selector\(::details-content\)\{/, `::details-content must not be mixed into legacy selector lists: ${line}`)
+  }
+  assert.match(css, /\.dsb-classic-chat \.dsb-tool\[data-open\]:not\(\[data-error\]\),\.dsb-classic-chat \.dsb-tool\[data-error\]\{box-shadow:none\}/)
+  assert.match(css, /\.dsb-diag-body\{display:flex;flex-direction:column;min-width:0\}/)
 })

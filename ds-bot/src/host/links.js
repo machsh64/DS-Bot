@@ -24,12 +24,10 @@ function fileTarget(destination) {
   }
   const control = [...path].some(char => char.charCodeAt(0) < 32 || char.charCodeAt(0) === 127)
   if (control || /^[\\/]{2}/.test(path) || (!ABSOLUTE.test(path) && SCHEME.test(path))) return undefined
-  return { path, fragment }
-}
-
-function relativeFile(destination) {
-  const file = fileTarget(destination)
-  return file === undefined || ABSOLUTE.test(file.path) || file.path.startsWith('~') ? undefined : file
+  // Resolving a URL pathname like /G:/src/a.ts on C: checks C:\G:\src\a.ts.
+  // Use the actual drive for both the file check and the clickable link.
+  const drivePathname = process.platform === 'win32' && /^\/[A-Za-z]:[\\/](?![\\/])/.test(path)
+  return { path: drivePathname ? path.slice(1) : path, fragment, drivePathname }
 }
 
 // File checks read the same decoded destination that the chat opens.
@@ -46,9 +44,13 @@ export function fileLinks(text) {
 const href = path => path.replace(/\\/g, '/').replace(/[%\s()<>#?]/g, char => `%${char.charCodeAt(0).toString(16).toUpperCase().padStart(2, '0')}`)
 
 export function absoluteLinks(text, folder) {
-  if (typeof text !== 'string' || !folder || !text.includes('](')) return text
+  if (typeof text !== 'string' || (!folder && process.platform !== 'win32') || !text.includes('](')) return text
   return splitMarkdownCode(text).map((part, index) => (index % 2 === 1 ? part : part.replace(LINK, (whole, open, destination, close) => {
-    const file = relativeFile(destination.startsWith('<') ? destination.slice(1, -1) : destination)
-    return file === undefined ? whole : `${open}${href(resolve(folder, file.path))}${file.fragment}${close}`
+    const file = fileTarget(destination)
+    if (file === undefined) return whole
+    // Keep the original escapes (including UTF-8 whitespace), angle brackets and line range.
+    if (file.drivePathname) return `${open}${destination.replace(/^(<?)(?:\/|%2f)/i, '$1')}${close}`
+    if (!folder || ABSOLUTE.test(file.path) || file.path.startsWith('~')) return whole
+    return `${open}${href(resolve(folder, file.path))}${file.fragment}${close}`
   }))).join('')
 }

@@ -692,6 +692,26 @@ test('Unified right sidebar coexists across Details, Side chat, Files, Preview, 
     assert.equal(snap.view, 'details')
     assert.equal(snap.rightPanel, null)
 
+    // A file opened from a Worker Session goes back to it, whatever else is open.
+    for (const others of [[], ['files']]) {
+      if (others.length > 0) team.actions.openFiles()
+      team.actions.openWorker('b1', { id: 'w1', title: 'Draft' })
+      team.actions.openFile('src/app.js')
+      assert.equal(probe.render().props.view, 'workspace')
+      team.actions.closeWorkspaceTab(appPreviewId)
+      snap = probe.render().props
+      assert.equal(snap.view, 'worker')
+      assert.equal(team.snapshots.ui().worker, 'w1')
+      assert.deepEqual(plain(snap.rightPanel?.tabs ?? []), others)
+    }
+    // Once that Worker's tab is closed, there is nothing to go back to.
+    team.actions.openFile('src/app.js')
+    team.actions.closeWorker('b1', 'w1')
+    team.actions.closeWorkspaceTab(appPreviewId)
+    assert.equal(probe.render().props.view, 'workspace')
+    team.actions.closeWorkspaceTab('files')
+    assert.equal(probe.render().props.view, 'details')
+
     team.actions.openFiles()
     team.actions.openFile('src/app.js')
     team.actions.closeWorkspaceTab(appPreviewId)
@@ -705,12 +725,17 @@ test('Unified right sidebar coexists across Details, Side chat, Files, Preview, 
     snap = probe.render().props
     assert.equal(snap.details, 'b1')
     assert.equal(snap.view, 'workspace')
-    assert.deepEqual(plain(snap.rightPanel.tabs), [appPreviewId])
+    assert.deepEqual(plain(snap.rightPanel.tabs), ['files', appPreviewId], 'the closed panel kept its Files tab')
     team.actions.closeWorkspaceTab(appPreviewId)
-    assert.equal(probe.render().props.details, null, 'closing the only preview restores the collapsed panel')
+    assert.equal(probe.render().props.details, null, 'closing the preview restores the collapsed panel')
     assert.equal(probe.render().props.rightPanel, null)
     assert.equal(team.snapshots.ui().panelYield, false)
     assert.equal(team.snapshots.shown(), 'b1')
+
+    // From here the closed panel holds nothing.
+    team.actions.openFiles()
+    team.actions.closeWorkspaceTab('files')
+    team.actions.closePanel()
 
     team.actions.openFile('src/app.js')
     team.actions.openFile('README.md')
@@ -782,9 +807,10 @@ test('Unified right sidebar coexists across Details, Side chat, Files, Preview, 
     assert.equal(probe.render().props.details, null, 'the preview opened from collapsed still restores collapse when closed last')
     assert.equal(probe.render().props.rightPanel, null)
 
-    // Toggle closes unified panel when viewing workspace, and opens Files otherwise.
+    // Toggle opens the panel (on Details when it held nothing) and closes it from any view.
     team.actions.toggleRightPanel()
-    assert.equal(probe.render().props.view, 'workspace')
+    assert.equal(probe.render().props.details, 'b1')
+    assert.equal(probe.render().props.view, 'details')
     team.actions.toggleRightPanel()
     assert.equal(probe.render().props.details, null)
     assert.equal(probe.render().props.rightPanel, null)
@@ -4419,7 +4445,7 @@ test('Per-session right panel preview tabs persist across Bot switches and reloa
   team.actions.openSession('b1')
   const probe = mount(() => ({
     type: 'probe',
-    props: team.hooks.useUi(s => ({ details: s.details, view: s.view, rightPanel: s.rightPanel })),
+    props: team.hooks.useUi(s => ({ details: s.details, view: s.view, rightPanel: s.rightPanel, panelYield: s.panelYield })),
   }), {})
   try {
     team.actions.openFiles()
@@ -4441,13 +4467,69 @@ test('Per-session right panel preview tabs persist across Bot switches and reloa
     assert.equal(probe.render().props.rightPanel.tab, tabC)
     assert.ok(storageMap.get('dsb.workspace.tabs.v1')?.includes('src/a.js'))
 
-    // Close to Right from tabA removes tabB and tabC, keeping files and tabA.
-    team.actions.closeWorkspaceTabsToRight(tabA)
-    assert.deepEqual(plain(probe.render().props.rightPanel.tabs), ['files', tabA])
+    // Closing the panel puts it away: the same tabs come back, with the same one in front,
+    // whichever opener brings it back.
+    team.actions.setRightPanelTab(tabB)
+    team.actions.toggleRightPanel()
+    assert.equal(probe.render().props.details, null)
+    team.actions.toggleRightPanel()
+    assert.equal(probe.render().props.view, 'workspace')
+    assert.equal(probe.render().props.rightPanel.tab, tabB)
+    assert.deepEqual(plain(probe.render().props.rightPanel.tabs), ['files', tabA, tabB, tabC])
+    team.actions.closeOverlay()
+    team.actions.toggleDetails('b1')
+    assert.equal(probe.render().props.view, 'details')
+    assert.deepEqual(plain(probe.render().props.rightPanel.tabs), ['files', tabA, tabB, tabC])
 
-    // Close Others on tabA keeps only tabA.
-    team.actions.closeOtherWorkspaceTabs(tabA)
-    assert.deepEqual(plain(probe.render().props.rightPanel.tabs), [tabA])
+    // A file opened over the closed panel closes it again and leaves its tabs alone.
+    team.actions.closePanel()
+    team.actions.openFile('src/peek.js')
+    const peek = probe.render().props.rightPanel.tab
+    assert.deepEqual(plain(probe.render().props.rightPanel.tabs), ['files', tabA, tabB, tabC, peek])
+    team.actions.closeWorkspaceTab(peek)
+    assert.equal(probe.render().props.details, null)
+    team.actions.toggleRightPanel()
+    assert.deepEqual(plain(probe.render().props.rightPanel.tabs), ['files', tabA, tabB, tabC])
+
+    // A window too narrow for the open panel folds it away: the toggle brings it back, then closes it.
+    // The mounted shell drops the yield while the panel fits.
+    team.actions.setPanelYield(false)
+    sandbox.window.innerWidth = 390
+    try {
+      assert.equal(probe.render().props.details, 'b1')
+      team.actions.toggleRightPanel()
+      assert.equal(probe.render().props.details, 'b1')
+      assert.equal(probe.render().props.panelYield, true)
+      assert.deepEqual(plain(probe.render().props.rightPanel.tabs), ['files', tabA, tabB, tabC])
+      team.actions.toggleRightPanel()
+      assert.equal(probe.render().props.details, null)
+    } finally {
+      sandbox.window.innerWidth = 1280
+      team.actions.toggleRightPanel()
+    }
+
+    // It also leaves the panel on the page it was closed on, not on the last tab.
+    team.actions.setRightPanelTab(tabA)
+    team.actions.closePanel()
+    team.actions.openFile('src/peek.js')
+    team.actions.closeWorkspaceTab(probe.render().props.rightPanel.tab)
+    team.actions.toggleRightPanel()
+    assert.equal(probe.render().props.view, 'workspace')
+    assert.equal(probe.render().props.rightPanel.tab, tabA)
+    team.actions.setPanelView('details')
+    team.actions.closePanel()
+    team.actions.openFile('src/peek.js')
+    team.actions.closeWorkspaceTab(probe.render().props.rightPanel.tab)
+    team.actions.toggleRightPanel()
+    assert.equal(probe.render().props.view, 'details')
+
+    // Once another tab was opened after it, it closes like any other tab.
+    team.actions.closePanel()
+    team.actions.openFile('src/peek.js')
+    team.actions.openFiles()
+    team.actions.setRightPanelTab(peek)
+    team.actions.closeWorkspaceTab(peek)
+    assert.equal(probe.render().props.details, 'b1')
   } finally {
     probe.unmount()
   }
@@ -5983,5 +6065,306 @@ test('Open absolute file preview re-evaluates outsideWorkspace badge, watch regi
     uiProbe.unmount()
     if (prevDesktopApi === undefined) delete sandbox.window.dsBotDesktop
     else sandbox.window.dsBotDesktop = prevDesktopApi
+  }
+})
+
+test('R4 P1: string-form openFile stamps active Bot sessionId/botId and WorkspacePaneBody never forges data-bt-session on unowned preview entries', async () => {
+  const prevCall = sandbox.__testCall
+  const rosterSnap = {
+    bots: [
+      { id: 'bot-priv', sessionId: 'bot-priv', name: 'Private', private: true, workDir: '/work/private' },
+      { id: 'bot-pub', sessionId: 'bot-pub', name: 'Public', private: false, workDir: '/work/public' },
+    ],
+    byId: {
+      'bot-priv': { id: 'bot-priv', sessionId: 'bot-priv', name: 'Private', private: true, workDir: '/work/private' },
+      'bot-pub': { id: 'bot-pub', sessionId: 'bot-pub', name: 'Public', private: false, workDir: '/work/public' },
+    },
+    rooms: [],
+    roomsById: {},
+  }
+  sandbox.__testCall = async (endpoint) => {
+    if (endpoint === 'state') {
+      return {
+        revision: 1,
+        mainBotId: 'bot-pub',
+        bots: rosterSnap.bots,
+        rooms: [],
+      }
+    }
+    if (endpoint === 'workspace-read') {
+      return { kind: 'text', name: 'notes.md', path: '/outside/notes.md', size: 12, text: 'hello world' }
+    }
+    return {}
+  }
+  const baseTeam = createTeam()
+  const uiProbe = mount(() => ({ type: 'probe', props: baseTeam.hooks.useUi(s => s.rightPanel) }), {})
+  let body = null
+  try {
+    await baseTeam.actions.refreshLocale()
+    baseTeam.actions.openSession('bot-priv')
+    // String-form openFile must stamp the currently active chat's sessionId and owning botId.
+    baseTeam.actions.openFile('/outside/notes.md')
+    const rp = uiProbe.render().props
+    const entry = rp.previews[rp.tab]
+    assert.equal(entry.sessionId, 'bot-priv')
+    assert.equal(entry.botId, 'bot-priv')
+    assert.equal(rp.fileSessionId, 'bot-priv')
+    assert.equal(rp.fileBotId, 'bot-priv')
+
+    // Legacy unowned preview entry (sessionId: null, botId: null) rendered under bot-pub's WorkspacePaneBody
+    // MUST NOT have data-bt-session forged from WorkspacePaneBody's sessionId prop!
+    const legacyPanel = {
+      tabs: ['preview:/outside/legacy.md', 'preview:/outside/owned.md'],
+      tab: 'preview:/outside/legacy.md',
+      previews: {
+        'preview:/outside/legacy.md': { id: 'preview:/outside/legacy.md', path: '/outside/legacy.md', sessionId: null, botId: null },
+        'preview:/outside/owned.md': { id: 'preview:/outside/owned.md', path: '/outside/owned.md', sessionId: 'bot-pub', botId: 'bot-pub' },
+      },
+    }
+    const team = { ...baseTeam, useRoster: (selector = s => s) => selector(rosterSnap) }
+    body = mount(WorkspacePaneBody, { sessionId: 'bot-pub', panel: legacyPanel, team, visible: true })
+    const tree = body.render()
+    const panes = all(tree, n => typeof n.props?.['data-preview-tab'] === 'string')
+    const legacyPane = panes.find(n => n.props['data-preview-tab'] === 'preview:/outside/legacy.md')
+    const ownedPane = panes.find(n => n.props['data-preview-tab'] === 'preview:/outside/owned.md')
+    assert.ok(legacyPane, 'legacy preview pane rendered')
+    assert.equal(legacyPane.props['data-bt-session'], undefined, 'unowned preview pane must NOT forge current sessionId')
+    assert.equal(legacyPane.props['data-bt-bot'], undefined, 'unowned preview pane must NOT forge current botId')
+    assert.ok(ownedPane, 'owned preview pane rendered')
+    assert.equal(ownedPane.props['data-bt-session'], 'bot-pub')
+    assert.equal(ownedPane.props['data-bt-bot'], 'bot-pub')
+
+    // Relative openFile stores resolvedRoot (while keeping root: null for primary host resolution),
+    // and switching to bot-pub + opening a same-path preview scopes matchedExisting by (sessionId, botId)
+    // and never carries over bot-priv's botId, root, or fallback onto bot-pub's entry.
+    baseTeam.actions.openSession('bot-priv')
+    const privFallback = () => {}
+    baseTeam.actions.openFile({ path: 'notes.md', onUnavailable: privFallback })
+    const rpPrivRel = uiProbe.render().props
+    const privRelEntry = rpPrivRel.previews[rpPrivRel.tab]
+    assert.equal(privRelEntry.root, null, 'relative openFile keeps root null for primary workspace resolution')
+    assert.equal(privRelEntry.resolvedRoot, '/work/private', 'relative openFile records effectiveRoot in resolvedRoot')
+    assert.equal(rpPrivRel.fileRoot, null)
+    assert.equal(rpPrivRel.fileResolvedRoot, '/work/private', 'syncActivePreviewFields must mirror resolvedRoot into fileResolvedRoot')
+    assert.equal(privRelEntry.sessionId, 'bot-priv')
+    assert.equal(privRelEntry.botId, 'bot-priv')
+    assert.equal(privRelEntry.fallback, privFallback)
+
+    baseTeam.actions.openFile({ path: '/shared/common.md', root: '/work/private', onUnavailable: privFallback })
+    const rpPrivAbs = uiProbe.render().props
+    const sharedTabId = rpPrivAbs.tab
+    assert.equal(rpPrivAbs.previews[sharedTabId].sessionId, 'bot-priv')
+    assert.equal(rpPrivAbs.previews[sharedTabId].root, '/work/private')
+
+    // Opening the same canonical absolute path for a different explicit owner while bot-priv's
+    // entry still occupies `preview:/shared/common.md` MUST allocate a distinct owner-scoped tabId
+    // instead of clobbering bot-priv's preview entry, and subsequent calls reuse it.
+    baseTeam.actions.openFile({ path: '/shared/common.md', sessionId: 'bot-pub', botId: 'bot-pub' })
+    const rpCollision = uiProbe.render().props
+    const pubScopedTabId = rpCollision.tab
+    assert.notEqual(pubScopedTabId, sharedTabId, 'occupiedByOther must allocate a distinct owner-scoped tabId for absolute canonical paths')
+    assert.equal(rpCollision.previews[sharedTabId]?.sessionId, 'bot-priv', 'existing bot-priv absolute preview entry must remain intact')
+    assert.equal(rpCollision.previews[sharedTabId]?.root, '/work/private')
+    assert.equal(rpCollision.previews[pubScopedTabId]?.sessionId, 'bot-pub')
+    assert.equal(rpCollision.previews[pubScopedTabId]?.botId, 'bot-pub')
+    assert.equal(rpCollision.previews[pubScopedTabId]?.root, null)
+    baseTeam.actions.openFile({ path: '/shared/common.md', sessionId: 'bot-pub', botId: 'bot-pub', line: 12 })
+    const rpCollisionReuse = uiProbe.render().props
+    assert.equal(rpCollisionReuse.tab, pubScopedTabId, 'matchedExisting must reuse the owner-scoped absolute tabId')
+    assert.equal(rpCollisionReuse.previews[pubScopedTabId]?.line, 12)
+
+    baseTeam.actions.openSession('bot-pub')
+    baseTeam.actions.openFile('/shared/common.md')
+    const rpPubAbs = uiProbe.render().props
+    const pubAbsEntry = rpPubAbs.previews[rpPubAbs.tab]
+    assert.equal(pubAbsEntry.sessionId, 'bot-pub')
+    assert.equal(pubAbsEntry.botId, 'bot-pub')
+    assert.equal(pubAbsEntry.root, null, 'must not inherit bot-priv root across session owners')
+    assert.equal(pubAbsEntry.fallback, null, 'must not inherit bot-priv fallback across session owners')
+
+    // saveSessionWorkspace & loadSavedWorkspaceMap must persist and restore resolvedRoot across
+    // session switches and full app reloads (recreating createTeam from localStorage).
+    baseTeam.actions.openSession('bot-priv')
+    const rpPrivAfterSwitch = uiProbe.render().props
+    const switchedRelEntry = Object.values(rpPrivAfterSwitch.previews).find(p => p.path === 'notes.md')
+    assert.equal(switchedRelEntry?.resolvedRoot, '/work/private', 'resolvedRoot must survive switching sessions via saveSessionWorkspace')
+
+    const persistedRaw = storageMap.get('dsb.workspace.tabs.v1')
+    assert.ok(persistedRaw, 'workspace tabs should be persisted to localStorage')
+    const persisted = JSON.parse(persistedRaw)
+    const savedPrivRel = Object.values(persisted['bot-priv']?.previews ?? {}).find(p => p.path === 'notes.md')
+    assert.equal(savedPrivRel?.root, null)
+    assert.equal(savedPrivRel?.resolvedRoot, '/work/private', 'saveSessionWorkspace must persist resolvedRoot')
+
+    const reloadedTeam = createTeam()
+    const reloadedProbe = mount(() => ({ type: 'probe', props: reloadedTeam.hooks.useUi(s => s.rightPanel) }), {})
+    try {
+      await reloadedTeam.actions.refreshLocale()
+      reloadedTeam.actions.openFiles()
+      reloadedTeam.actions.openSession('bot-priv')
+      const rpReloaded = reloadedProbe.render().props
+      const reloadedRelEntry = Object.values(rpReloaded.previews).find(p => p.path === 'notes.md')
+      assert.equal(reloadedRelEntry?.root, null)
+      assert.equal(reloadedRelEntry?.resolvedRoot, '/work/private', 'resolvedRoot must survive reload via loadSavedWorkspaceMap')
+    } finally {
+      reloadedProbe.unmount()
+    }
+  } finally {
+    body?.unmount()
+    uiProbe.unmount()
+    sandbox.__testCall = prevCall
+  }
+})
+
+test('peek collapse clears across session switches and persists restored from.tab before closing', async () => {
+  const prevCall = sandbox.__testCall
+  storageMap.clear()
+  sandbox.__testCall = async (endpoint) => {
+    if (endpoint === 'state') {
+      return {
+        revision: 1,
+        modelsKey: 'm1',
+        mainBotId: 'b1',
+        bots: [
+          { id: 'b1', name: 'Alpha', sessions: ['b1'], workDir: '/repo/a' },
+          { id: 'b2', name: 'Beta', sessions: ['b2'], workDir: '/repo/b' },
+        ],
+        rooms: [],
+      }
+    }
+    return {}
+  }
+  const team = createTeam()
+  const probe = mount(() => ({
+    type: 'probe',
+    props: team.hooks.useUi(s => ({ details: s.details, view: s.view, rightPanel: s.rightPanel })),
+  }), {})
+  try {
+    await team.actions.refreshLocale()
+    team.actions.openSession('b1')
+
+    // 1. Open Files + two previews on b1, select the first preview, then close the panel.
+    team.actions.openFiles()
+    team.actions.openFile('README.md')
+    const readmePreviewId = probe.render().props.rightPanel.tab
+    team.actions.openFile('docs/guide.md')
+    const guidePreviewId = probe.render().props.rightPanel.tab
+    team.actions.setRightPanelTab(readmePreviewId)
+    team.actions.closePanel()
+    assert.equal(probe.render().props.details, null)
+
+    // 2. Peek a third file over b1's closed panel, then close that peeked preview tab:
+    // panel collapses and localStorage persists restored `from.tab` (readmePreviewId), not last tab (guidePreviewId).
+    team.actions.openFile('src/app.js')
+    const appPreviewId = probe.render().props.rightPanel.tab
+    assert.equal(probe.render().props.rightPanel.peek, appPreviewId)
+    team.actions.closeWorkspaceTab(appPreviewId)
+    assert.equal(probe.render().props.details, null, 'closing peeked file collapses panel back')
+    const savedAfterCollapse = JSON.parse(storageMap.get('dsb.workspace.tabs.v1') || '{}')
+    assert.equal(savedAfterCollapse.b1?.tab, readmePreviewId, 'peek collapse must persist restored from.tab to localStorage')
+    assert.deepEqual(savedAfterCollapse.b1?.tabs, [readmePreviewId, guidePreviewId])
+
+    // Reloading a fresh team instance and switching into b1 with the panel open restores readmePreviewId.
+    const reloaded = createTeam()
+    const reloadedProbe = mount(() => ({
+      type: 'probe',
+      props: reloaded.hooks.useUi(s => ({ details: s.details, view: s.view, rightPanel: s.rightPanel })),
+    }), {})
+    try {
+      await reloaded.actions.refreshLocale()
+      reloaded.actions.openSession('b2')
+      reloaded.actions.openFiles()
+      reloaded.actions.openSession('b1')
+      assert.equal(reloadedProbe.render().props.rightPanel?.tab, readmePreviewId)
+    } finally {
+      reloadedProbe.unmount()
+    }
+
+    // 3. Peek state on b1 must NEVER leak into b2 after switching sessions.
+    team.actions.openSession('b1')
+    team.actions.openFile('src/app.js')
+    assert.equal(probe.render().props.rightPanel.peek, appPreviewId)
+    team.actions.openSession('b2')
+    const b2Snap = probe.render().props
+    assert.equal(b2Snap.rightPanel?.peek ?? null, null, 'switching sessions must clear b1 peek')
+    assert.equal(b2Snap.rightPanel?.peekFrom ?? null, null, 'switching sessions must clear b1 peekFrom')
+
+    // 4. Opening a same-path file for another Bot while the panel is closed inspects closedPanels
+    // so it allocates a distinct owner-scoped tab instead of overwriting the preserved tab.
+    team.actions.openSession('b1')
+    team.actions.openFile({ path: '/shared/notes.md', sessionId: 'b1', botId: 'b1' })
+    const b1SharedTab = probe.render().props.rightPanel.tab
+    team.actions.closePanel()
+    assert.equal(probe.render().props.details, null)
+    team.actions.openFile({ path: '/shared/notes.md', sessionId: 'b1', botId: 'b2' })
+    const afterClosedCollision = probe.render().props.rightPanel
+    assert.notEqual(afterClosedCollision.tab, b1SharedTab, 'closed-panel collision must allocate a distinct scoped tabId')
+    assert.equal(afterClosedCollision.previews[b1SharedTab]?.botId, 'b1', 'preserved b1 preview entry must stay intact')
+    assert.equal(afterClosedCollision.previews[afterClosedCollision.tab]?.botId, 'b2')
+    assert.equal(afterClosedCollision.peek, afterClosedCollision.tab, 'new cross-Bot preview over closed panel arms peek collapse')
+
+    // 5. Switching to a non-workspace tab or manually closing/reopening clears peek & collapsedPreviewTabs
+    // so closing that preview behaves like a normal tab instead of collapsing the panel.
+    team.actions.closePanel()
+    team.actions.openSession('b2')
+    team.actions.openFile('solo.md')
+    const soloTab = probe.render().props.rightPanel.tab
+    assert.equal(probe.render().props.rightPanel.peek, soloTab)
+    team.actions.openWorker('b2', { id: 'w-peek', title: 'Draft' })
+    assert.equal(probe.render().props.rightPanel.peek, null, 'switching to Worker clears peek')
+    assert.deepEqual(plain(probe.render().props.rightPanel.collapsedPreviewTabs), [], 'switching to Worker clears collapsedPreviewTabs')
+    team.actions.setPanelView('workspace')
+    team.actions.closeWorkspaceTab(soloTab)
+    assert.equal(probe.render().props.details, 'b2', 'closing preview after visiting Worker keeps panel open')
+
+    team.actions.closePanel()
+    team.actions.openFile('solo2.md')
+    const soloTab2 = probe.render().props.rightPanel.tab
+    team.actions.closePanel()
+    team.actions.openPanel('b2')
+    assert.equal(probe.render().props.rightPanel.peek, null, 'manual close/reopen clears peek')
+    assert.deepEqual(plain(probe.render().props.rightPanel.collapsedPreviewTabs), [], 'manual close/reopen clears collapsedPreviewTabs')
+    team.actions.closeWorkspaceTab(soloTab2)
+    assert.equal(probe.render().props.details, 'b2', 'closing preview after manual reopen keeps panel open on Details')
+
+    // 6. Opening Files after peeking a file clears peek so opening a second preview does NOT re-arm peek
+    // or collapse the panel while Files is still open.
+    team.actions.closePanel()
+    team.actions.openFile('peek1.md')
+    const peek1 = probe.render().props.rightPanel.tab
+    team.actions.openFiles()
+    assert.equal(probe.render().props.rightPanel.peek, null)
+    team.actions.setRightPanelTab(peek1)
+    team.actions.openFile('peek2.md')
+    const peek2 = probe.render().props.rightPanel.tab
+    assert.equal(probe.render().props.rightPanel.peek, null, 'opening a second preview after Files must not re-arm peek')
+    team.actions.closeWorkspaceTab(peek2)
+    team.actions.closeWorkspaceTab(peek1)
+    assert.equal(probe.render().props.details, 'b2', 'panel must stay open because Files is still open')
+    assert.deepEqual(plain(probe.render().props.rightPanel.tabs), ['files'])
+
+    // 7. Visiting Details during a peeked preview preserves `peekFrom` alongside `collapsedPreviewTabs`,
+    // so switching back to that preview and closing it still restores the original closed view (e.g. Browser).
+    team.actions.closeWorkspaceTab('files')
+    team.actions.setPanelView('browser')
+    assert.equal(probe.render().props.view, 'browser')
+    team.actions.closePanel()
+    assert.equal(probe.render().props.details, null)
+    team.actions.openFile('solo-from-browser.md')
+    const soloFromBrowser = probe.render().props.rightPanel.tab
+    assert.equal(probe.render().props.rightPanel.peek, soloFromBrowser)
+    assert.equal(probe.render().props.rightPanel.peekFrom?.view, 'browser')
+    team.actions.setPanelView('details')
+    assert.equal(probe.render().props.rightPanel.peek, null, 'visiting Details clears peek')
+    assert.equal(probe.render().props.rightPanel.peekFrom?.view, 'browser', 'visiting Details keeps peekFrom alongside collapsedPreviewTabs')
+    team.actions.setRightPanelTab(soloFromBrowser)
+    assert.equal(probe.render().props.rightPanel.peekFrom?.view, 'browser', 'returning to peeked preview keeps peekFrom')
+    team.actions.closeWorkspaceTab(soloFromBrowser)
+    assert.equal(probe.render().props.details, null, 'closing preview collapses panel again')
+    team.actions.openPanel('b2')
+    assert.equal(probe.render().props.view, 'browser', 'reopening panel after collapse restores original closed view (browser)')
+  } finally {
+    probe.unmount()
+    sandbox.__testCall = prevCall
   }
 })

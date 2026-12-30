@@ -182,7 +182,7 @@ function numericLiteralOf(node: ts.Expression): number | null {
 
 const ALLOWED_BEFORE_EXPR = new Set(['header'])
 const ALLOWED_LIST_CHILDREN = new Set(['FlatList', 'ActivityIndicator', 'Text', 'Pressable', 'ChatAlertToast', 'EmptyChat'])
-const ALLOWED_AFTER_TAGS = new Set(['Actions', 'Modal', 'PhotoViewer'])
+const ALLOWED_AFTER_TAGS = new Set(['Actions', 'Modal', 'ModelSheet', 'PhotoViewer'])
 
 export function checkChatZones(source: ts.SourceFile): string[] {
   const errors: string[] = []
@@ -335,7 +335,7 @@ const BANNED_SHELL_STYLE_NAMES = new Set(['settledCard', 'settledBadge', 'blocke
 // Form controls and non-card chrome that legitimately combine borderRadius + borderWidth + padding*.
 const ALLOWED_BORDERED_STYLES = new Set([
   'secretInput', 'segmentRow', 'optionRow', 'stepper',
-  'readerClose', 'toLatestPill', 'alertToast', 'goal', 'tableBtn', 'imgFallback',
+  'toLatestPill', 'alertToast', 'goal', 'tableBtn', 'imgFallback',
 ])
 
 export function checkPrivateCardShells(source: ts.SourceFile, { allowBorderedNames = ALLOWED_BORDERED_STYLES }: { allowBorderedNames?: Set<string> } = {}): string[] {

@@ -20,6 +20,7 @@
     "expo-local-authentication": "~58.0.2",
     "expo-secure-store": "~58.0.2",
     "expo-sharing": "~58.0.23",
+    "expo-splash-screen": "~58.0.16",
     "expo-status-bar": "~58.0.4",
     "expo-system-ui": "~58.0.6",
     "fflate": "0.8.3",
@@ -48,8 +49,12 @@
     "ios": "expo run:ios",
     "android": "expo run:android",
     "typecheck": "tsc --noEmit",
-    "test": "node --test src/team/*.test.ts src/nav/*.test.ts src/screens/chat/*.test.ts src/ui/*.test.ts src/ui/avatar/*.test.ts plugins/*.test.js",
+    "lint": "node ../ds-bot/scripts/lint.mjs --mobile-only",
+    "test": "node scripts/run-tests.mjs",
     "ios:archive": "sh scripts/ios-archive.sh"
+  },
+  "engines": {
+    "node": ">=22.18.0"
   },
   "private": true,
   "license": "Apache-2.0"

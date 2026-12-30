@@ -841,8 +841,6 @@ test('PanelStrip uses tab.title ?? tab.label tooltip, supports tab context menu 
   const h = createHarness()
   const { PanelStrip, BrowserView } = h.exports
   const closed = []
-  const closedOthers = []
-  const closedRight = []
 
   const wsTabs = [
     { id: 'preview:a', label: 'a.js', title: 'src/a.js', closable: true },
@@ -860,8 +858,6 @@ test('PanelStrip uses tab.title ?? tab.label tooltip, supports tab context menu 
       active: 'preview:a',
       onSelect() {},
       onCloseTab: key => closed.push(key),
-      onCloseOtherTabs: key => closedOthers.push(key),
-      onCloseTabsToRight: key => closedRight.push(key),
     },
     useBrowserPages: sel => sel({}),
     actions: { canOpenTerminal: () => false, canOpenFiles: () => false },
@@ -880,13 +876,13 @@ test('PanelStrip uses tab.title ?? tab.label tooltip, supports tab context menu 
   const items = allNodes(tree, n => n.type === 'button' && n.props?.role === 'menuitem')
   assert.deepEqual(items.map(i => textOf(i).trim()), ['Close', 'Close Others', 'Close to Right'])
   items[1].props.onClick()
-  assert.deepEqual(closedOthers, ['preview:a'])
+  assert.deepEqual(closed.splice(0), ['preview:b', 'preview:c'])
 
-  // Reopen context menu on preview:a and trigger Close to Right.
-  tabEls[1].props.onContextMenu({ preventDefault() {}, stopPropagation() {}, clientX: 120, clientY: 36 })
+  // Reopen context menu on preview:b and trigger Close to Right.
+  tabEls[2].props.onContextMenu({ preventDefault() {}, stopPropagation() {}, clientX: 120, clientY: 36 })
   tree = inst.render()
   allNodes(tree, n => n.type === 'button' && n.props?.role === 'menuitem')[2].props.onClick()
-  assert.deepEqual(closedRight, ['preview:a'])
+  assert.deepEqual(closed, ['preview:c'])
   inst.unmount()
 
   // BrowserView toolbar exposes Open in system browser for http/https URLs.
@@ -916,4 +912,160 @@ test('PanelStrip uses tab.title ?? tab.label tooltip, supports tab context menu 
   openSysBtn.props.onClick()
   assert.deepEqual(openedExternal, ['https://example.com/docs'])
   bInst.unmount()
+})
+
+test('closing the shown tab goes back to the one used before it, for every kind of tab', () => {
+  const h = createHarness()
+  const { PanelStrip } = h.exports
+  const did = []
+  const state = { view: 'workspace', side: null, ws: 'files', sides: [{ id: 's1' }] }
+  const closeActiveRef = { current: null }
+  const props = () => ({
+    bot: { id: 'mru', name: 'Bot' }, subject: 'mru', view: state.view, side: state.side, sides: state.sides, ids: [], active: null,
+    workspace: {
+      tabs: [{ id: 'files', label: 'Files' }, { id: 'terminal', label: 'Terminal' }], active: state.ws, closeActiveRef,
+      onSelect: (id) => { did.push(`select ${id}`); state.ws = id }, onCloseTab: id => did.push(`close ${id}`),
+    },
+    useBrowserPages: sel => sel({}),
+    onView: (view) => { did.push(`view ${view}`); state.view = view },
+    actions: { openSideChat: (_, id) => { state.view = 'side'; state.side = id }, closeSideChat: id => did.push(`close ${id}`), closePanel() {} },
+  })
+  const inst = h.mount(PanelStrip, props())
+  inst.render()
+  state.view = 'side'; state.side = 's1'
+  Object.assign(inst.props, props())
+  inst.render()
+  assert.equal(closeActiveRef.current('ws:files'), false, 'mismatched expectedKey must not close an unrelated active tab')
+  assert.deepEqual(did, [])
+  assert.equal(closeActiveRef.current(), true)
+  assert.deepEqual(did, ['view workspace', 'select files', 'close s1'])
+  inst.unmount()
+})
+
+test('PanelStrip keeps focus and strip slot when worker:new promotes in-place to worker:<id>', () => {
+  const h = createHarness()
+  const { PanelStrip } = h.exports
+  const did = []
+  const state = {
+    view: 'worker',
+    worker: 'new',
+    workers: [{ id: 'new', title: 'New worker' }],
+    ws: 'files',
+  }
+  const props = () => ({
+    bot: { id: 'promo', name: 'Bot' },
+    subject: 'promo',
+    view: state.view,
+    worker: state.worker,
+    workers: state.workers,
+    sides: [],
+    ids: [],
+    active: null,
+    workspace: {
+      tabs: [{ id: 'files', label: 'Files' }],
+      active: state.ws,
+      onSelect: (id) => { did.push(`select ${id}`); state.ws = id },
+      onCloseTab: id => did.push(`close ${id}`),
+    },
+    useBrowserPages: sel => sel({}),
+    onView: (view) => { did.push(`view ${view}`); state.view = view },
+    actions: {
+      openWorker: (_, tab) => { did.push(`worker ${tab.id}`); state.view = 'worker'; state.worker = tab.id },
+      closeWorker: (_, id) => did.push(`close-worker ${id}`),
+      closePanel() {},
+    },
+  })
+  const inst = h.mount(PanelStrip, props())
+  // Start on Details, then open New Worker Session (order: [worker:new, ws:files]).
+  state.view = 'details'
+  Object.assign(inst.props, props())
+  inst.render()
+  state.view = 'worker'; state.worker = 'new'
+  Object.assign(inst.props, props())
+  inst.render()
+  // Promote worker:new -> worker:w-42 in-place (as actions.startWorker does).
+  state.worker = 'w-42'
+  state.workers = [{ id: 'w-42', title: 'Build fix' }]
+  Object.assign(inst.props, props())
+  inst.render()
+  const tree = inst.render()
+  assert.deepEqual(did, [], 'in-place worker:new promotion must NOT redirect back to Details or another tab')
+  assert.equal(state.view, 'worker')
+  assert.equal(state.worker, 'w-42')
+  const tabKeys = allNodes(tree, n => Boolean(n.props?.['data-worker'] || n.props?.['data-ws-tab']))
+    .map(n => n.props['data-worker'] ? `worker:${n.props['data-worker']}` : `ws:${n.props['data-ws-tab']}`)
+  assert.deepEqual(tabKeys, ['worker:w-42', 'ws:files'], 'promoted worker keeps worker:new slot in the strip')
+  inst.unmount()
+})
+
+test('PanelStrip skips external-close redirect when closingRef marks an explicit WorkerPane Back close', () => {
+  const h = createHarness()
+  const { PanelStrip } = h.exports
+  const did = []
+  const closingRef = { current: new Map() }
+  const state = {
+    view: 'workspace',
+    worker: null,
+    workers: [{ id: 'w1', title: 'Worker 1' }],
+    ws: 'files',
+  }
+  const props = () => ({
+    bot: { id: 'backbot', name: 'Bot' },
+    subject: 'backbot',
+    view: state.view,
+    worker: state.worker,
+    workers: state.workers,
+    sides: [],
+    ids: [],
+    active: null,
+    closingRef,
+    workspace: {
+      tabs: [{ id: 'files', label: 'Files' }],
+      active: state.ws,
+      onSelect: (id) => { did.push(`select ${id}`); state.ws = id },
+      onCloseTab: id => did.push(`close ${id}`),
+    },
+    useBrowserPages: sel => sel({}),
+    onView: (view) => { did.push(`view ${view}`); state.view = view },
+    actions: {
+      openWorker: (_, tab) => { state.view = 'worker'; state.worker = tab.id },
+      closeWorker: (_, id) => did.push(`close-worker ${id}`),
+      closePanel() {},
+    },
+  })
+  const inst = h.mount(PanelStrip, props())
+  // Visit Files first so trailOf(owner) puts ws:files after details, then open worker:w1.
+  inst.render()
+  state.view = 'worker'; state.worker = 'w1'
+  Object.assign(inst.props, props())
+  inst.render()
+  // Simulate WorkerPane onBack: mark worker:w1 closing and switch back to Details.
+  closingRef.current.set('backbot', new Set(['worker:w1']))
+  state.view = 'details'; state.worker = null; state.workers = []
+  Object.assign(inst.props, props())
+  inst.render()
+  assert.deepEqual(did, [], 'explicit WorkerPane Back close must stay on Details instead of jumping back to Files')
+  assert.equal(state.view, 'details')
+  inst.unmount()
+})
+
+test('PanelStrip omits browser tabs when canBrowse is false even if stale ids remain', () => {
+  const h = createHarness()
+  const { PanelStrip } = h.exports
+  const inst = h.mount(PanelStrip, {
+    bot: { id: 'nobrowse', name: 'Bot' },
+    subject: 'nobrowse',
+    view: 'details',
+    ids: ['t1', 't2'],
+    active: 't1',
+    sides: [],
+    side: null,
+    canBrowse: false,
+    useBrowserPages: sel => sel({ t1: { title: 'Ghost' }, t2: { title: 'Ghost 2' } }),
+    onView() {},
+    actions: { browserActivate() {}, browserCloseTab() {}, closePanel() {} },
+  })
+  const tree = inst.render()
+  assert.equal(allNodes(tree, n => Boolean(n.props?.['data-tab'])).length, 0, 'disabled browser must render zero ghost browser tabs')
+  inst.unmount()
 })

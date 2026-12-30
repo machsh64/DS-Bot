@@ -3,13 +3,18 @@ import { readFileSync } from 'node:fs'
 import test from 'node:test'
 import { runInNewContext } from 'node:vm'
 import ts from 'typescript'
+import * as characters from '../../../ds-bot/src/shared/characters.js'
 import { roomTitle } from '../ui/phrases.ts'
+import { memorySummaryText } from './memory.ts'
 
 type Node = { type: unknown; props: Record<string, any> }
 
-const source = ts.transpileModule(readFileSync(new URL('../screens/manage.tsx', import.meta.url), 'utf8'), {
+const compiled = (path: string) => ts.transpileModule(readFileSync(new URL(path, import.meta.url), 'utf8'), {
   compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX },
 }).outputText
+const source = compiled('../screens/manage.tsx')
+// The rows, switches and choices the screens are built from run as they ship.
+const formSource = compiled('../ui/form.tsx')
 
 const OPTIONS = [
   { value: 'read-only', name: 'Read only' },
@@ -29,10 +34,12 @@ function screen(
   let cursor = 0
   const jsx = (type: unknown, props: Node['props']) => ({ type, props })
   const modules: Record<string, unknown> = {
-    'react/jsx-runtime': { jsx, jsxs: jsx },
+    'react/jsx-runtime': { jsx, jsxs: jsx, Fragment: 'fragment' },
     react: {
+      Fragment: 'fragment',
+      isValidElement: (value: unknown) => typeof value === 'object' && value !== null && 'props' in value,
       Children: {
-        toArray: (children: unknown): unknown[] => (Array.isArray(children) ? children : children === undefined || children === null ? [] : [children]),
+        toArray: (children: unknown): unknown[] => (Array.isArray(children) ? children.flat(Infinity) : children === undefined || children === null ? [] : [children]),
       },
       useCallback: (fn: unknown) => fn,
       useMemo: (fn: () => unknown) => fn(),
@@ -57,9 +64,26 @@ function screen(
     '../ui/avatar/LiveMark.tsx': { MarksShown: { Provider: 'marks-provider' } },
     '../team/mark-state.ts': { botMarkState: () => undefined, isTopBlockInView: () => true },
     '../ui/i18n.ts': { t: (value: string) => value },
+    '../../../ds-bot/src/shared/characters.js': characters,
     '../../../ds-bot/src/shared/browser-endpoints.js': { canCallEndpoint: () => true },
     '../ui/phrases.ts': { roomTitle },
+    '../team/memory.ts': { memorySummaryText },
   }
+  const animated = {
+    default: { View: 'animated-view' }, __esModule: true,
+    useSharedValue: (value: unknown) => ({ value }), useAnimatedStyle: () => ({}), useReducedMotion: () => true, withSpring: (value: unknown) => value,
+  }
+  // The sheet draws its options only while open; here they are always in reach, as they
+  // are for a user after one tap on the row.
+  const OptionSheet = ({ options, value, onPick }: { options: { id: string; label: string }[]; value?: string; onPick: (id: string) => void }) =>
+    options.map(option => jsx('option', { accessibilityRole: 'radio', accessibilityState: { checked: option.id === value }, onPress: () => onPick(option.id), children: option.label }))
+  const form: Record<string, unknown> = {}
+  const formModules: Record<string, unknown> = {
+    ...modules, 'react-native-reanimated': animated, './press.tsx': { Press: 'press' }, './icons.tsx': { CheckIcon: 'check' },
+    './bottom-sheet.tsx': { OptionSheet }, './tokens.ts': modules['../ui/tokens.ts'], '../nav/in-sheet.ts': { useInSheet: () => false },
+  }
+  runInNewContext(formSource, { exports: form, require: (name: string) => formModules[name] ?? {} })
+  Object.assign(modules, { '../ui/form.tsx': form, '../ui/press.tsx': { Press: 'press', IconButton: 'icon-button' } })
   const exports: Record<string, any> = {}
   runInNewContext(source, { exports, require: (name: string) => modules[name] ?? {} })
   const render = (name: string, props: unknown) => {
@@ -86,9 +110,9 @@ function nodes(node: unknown): Node[] {
   return [element, ...nodes(element.props.children)]
 }
 
-// The label a radio shows, whether it is a preset segment or a mode segment.
+// The label a radio shows, whether it is a preset's line, an option of a sheet or a mode segment.
 const radioLabel = (radio: Node): string | undefined => {
-  const inner = radio.props?.children
+  const inner = [radio.props?.children].flat()[0]
   if (typeof inner === 'string') return inner
   return inner?.props?.children
 }
@@ -273,11 +297,9 @@ test('a delete confirm left open when the host turns read-only deletes nothing',
     const team: Record<string, unknown> = settingsTeam({})
     let confirmDelete: (() => void) | undefined
     const { render } = screen(team, async (name, body) => { writes.push([name, body]); return {} }, (_confirm, _label, onConfirm) => { confirmDelete = onConfirm })
-    const danger = nodes(render('GroupSettings', groupProps)).find(node => node.props.label === 'Delete group' && typeof node.props.onConfirm === 'function')
+    const danger = nodes(render('GroupSettings', groupProps)).find(node => node.props.label === 'Delete group' && typeof node.props.onPress === 'function')
     assert.ok(danger)
-    const row = nodes(danger).find(node => typeof node.props.onPress === 'function')
-    assert.ok(row)
-    row.props.onPress()
+    danger.props.onPress()
     assert.ok(confirmDelete, 'the confirm is open')
     // The computer turns read-only while the confirm still shows.
     if (turnsReadOnly) team.readOnly = 'Opened in another window'
@@ -307,29 +329,133 @@ test('BotDetails passes the read-only state through to its permission picker', (
   team.bots = [{ id: 'b1', name: 'Chief', permission: 'workspace-write', sessionId: 's-1' }]
   const { render } = screen(team)
   const tree = render('BotDetails', { route: { params: { botId: 'b1' } }, navigation: { navigate: () => {}, goBack: () => {} } })
-  const radios = nodes(tree).filter(node => node.props.accessibilityRole === 'radio')
-  assert.ok(radios.length > 0, 'the picker renders')
-  for (const radio of radios) assert.equal(radio.props.accessibilityState.disabled, true)
+  const row = nodes(tree).find(node => node.type === 'press' && nodes(node).some(inner => inner.props.children === 'Permissions'))
+  assert.ok(row, 'the picker renders')
+  assert.equal(row.props.disabled, true, 'and cannot be opened')
 })
 
-test('four or more presets wrap into two fixed columns that never grow back onto one line', () => {
-  const { render } = screen(settingsTeam({ permission: 'review' }))
-  const radios = permissionRadios(render('GroupSettings', groupProps))
-  assert.equal(radios.length, 4)
-  const flat = (style: unknown): Record<string, unknown> => Array.isArray(style) ? Object.assign({}, ...style.map(flat)) : (style && typeof style === 'object' ? style as Record<string, unknown> : {})
-  for (const radio of radios) {
-    const style = flat(radio.props.style)
-    assert.equal(style.flexGrow, 0, 'a wrapped segment does not grow')
-    assert.equal(style.flexBasis, '48%', 'a wrapped segment takes half the row')
+test('a read-only host leaves what a Bot takes care of as it is', () => {
+  for (const [name, params] of [['BotDetails', { botId: 'b1' }], ['BotEdit', { botId: 'b1' }]] as const) {
+    for (const readOnly of [undefined, 'Opened in another window']) {
+      const team: Record<string, unknown> = settingsTeam({}, { readOnly })
+      team.bots = [{ id: 'b1', name: 'Chief', sessionId: 's-1', duty: { text: 'The mail', on: true }, ownToday: { done: 0, tokens: 900 } }]
+      const opened: unknown[] = []
+      const tree = nodes(screen(team).render(name, { route: { params }, navigation: { navigate: (to: unknown) => opened.push(to), goBack: () => {} } }))
+      const off = readOnly !== undefined
+      const duty = tree.find(node => node.props.accessibilityLabel === 'Finds its own work' || (node.props.label === 'Finds its own work' && node.props.on !== undefined))
+      assert.equal(duty?.props.disabled ?? duty?.props.accessibilityState?.disabled, off, `${name}: the switch`)
+      const text = name === 'BotEdit'
+        ? tree.find(node => node.props.label === 'What it takes care of')
+        : tree.find(node => node.props.accessibilityRole === 'button' && nodes(node.props.children).some(child => child.props.children === 'The mail'))
+      assert.equal(text?.props.disabled, off, `${name}: the text`)
+      // What it took shows on a day without a result, too.
+      if (name === 'BotDetails') assert.ok(tree.some(node => node.props.children === '{tokens} tokens'))
+    }
   }
-  const group = nodes(render('GroupSettings', groupProps)).find(node => node.props.accessibilityRole === 'radiogroup' && node.props.children?.length === 4)!
-  assert.equal(flat(group.props.style).flexWrap, 'wrap')
-  // Three presets or fewer stay on one line, each sharing it equally.
-  const three = screen(settingsTeam({ permission: 'read-only' }, { permissions: { options: OPTIONS.slice(0, 3), defaultPreset: 'read-only' } }))
-  for (const radio of permissionRadios(three.render('GroupSettings', groupProps))) {
-    const style = flat(radio.props.style)
-    assert.equal(style.flex, 1)
-    assert.equal('flexBasis' in style, false)
+})
+
+test('a memory the computer refuses stays open with the reason, under the topic it has', async () => {
+  let refuse = true
+  const sent: [string, any][] = []
+  const view = screen(settingsTeam({}), async (name, body) => {
+    if (name === 'memory-view') return { entries: [{ scope: 'own', topic: 'Work', text: 'First' }] }
+    sent.push([name, body])
+    if (refuse) throw new Error('Already in memory')
+    return {}
+  })
+  const props = { route: { params: { id: 'b1' } }, navigation: { goBack: () => {} } }
+  const tick = () => new Promise(resolve => setTimeout(resolve))
+  const page = () => nodes(view.render('Memory', props))
+  const save = () => page().find(node => node.props.label === 'Save' && node.props.onPress !== undefined)!
+  const sheet = () => page().find(node => node.props.onClose !== undefined && node.props.visible !== undefined)!
+  page(); await tick()
+  page().find(node => node.type === 'press' && nodes(node.props.children).some(child => child.props.children === 'First'))!.props.onPress()
+  assert.ok(!page().some(node => node.props.label === 'Topic'), 'an entry stays in its topic')
+  save().props.onPress(); await tick()
+  assert.equal(sheet().props.visible, true)
+  assert.ok(page().some(node => node.props.text === 'Already in memory'))
+  refuse = false
+  save().props.onPress(); await tick()
+  assert.equal(sheet().props.visible, false)
+  assert.deepEqual(sent.map(([name, body]) => [name, body.topic, body.text]), [['memory-edit', 'Work', 'First'], ['memory-edit', 'Work', 'First']])
+})
+
+test('a Bot or group being deleted is not deleted again', async () => {
+  for (const [name, params, label] of [['BotEdit', { botId: 'b1' }, 'Delete Bot'], ['GroupSettings', { roomId: 'room-1' }, 'Delete group']] as const) {
+    const team: Record<string, unknown> = settingsTeam({})
+    team.bots = [{ id: 'b1', name: 'Chief', sessionId: 's-1' }]
+    const sent: string[] = []
+    const view = screen(team, name => { sent.push(name); return new Promise(() => {}) })
+    const row = () => nodes(view.render(name, { route: { params }, navigation: { navigate: () => {}, goBack: () => {} } })).find(node => node.props.label === label && node.props.onPress !== undefined)!
+    const first = row()
+    first.props.onPress(); first.props.onPress()
+    assert.equal(sent.length, 1, label)
+    assert.equal(row().props.disabled, true, label)
+  }
+})
+
+test('a read-only host leaves nothing on the Bot page to change', () => {
+  for (const readOnly of [undefined, 'Opened in another window']) {
+    const team: Record<string, unknown> = settingsTeam({}, { readOnly })
+    team.bots = [{ id: 'b1', name: 'Chief', sessionId: 's-1', avatar: { image: 'x' }, capabilities: [] }]
+    team.capabilities = [{ name: 'Browse the web' }]
+    const tree = nodes(screen(team).render('BotEdit', { route: { params: { botId: 'b1' } }, navigation: { navigate: () => {}, goBack: () => {} } }))
+    for (const label of ['Name', 'Label', 'What this Bot does', 'Upload photo', 'Remove photo', 'Finds its own work', 'Private', 'Main Bot', 'Browse the web', 'Duplicate', 'Delete Bot']) {
+      const row = tree.find(node => node.props.label === label && (node.props.onPress ?? node.props.onChange ?? node.props.onSave) !== undefined)
+      assert.ok(row, label)
+      assert.equal(Boolean(row.props.disabled), readOnly !== undefined, label)
+    }
+    const grids = tree.filter(node => Array.isArray(node.props.ids))
+    assert.equal(grids.length, 2)
+    for (const grid of grids) assert.equal(grid.props.disabled, readOnly !== undefined)
+  }
+})
+
+test('a memory being edited keeps naming the entry it was opened on when the list changes under it', async () => {
+  const entry = (text: string) => ({ scope: 'own', topic: null, text })
+  let entries = [entry('First'), entry('Second')]
+  const sent: [string, any][] = []
+  const view = screen(settingsTeam({}), async (name, body) => { if (name !== 'memory-view') sent.push([name, body]); return { entries } })
+  const props = { route: { params: { id: 'b1' } }, navigation: { goBack: () => {} } }
+  const tick = () => new Promise(resolve => setTimeout(resolve))
+  const page = () => nodes(view.render('Memory', props))
+  page(); await tick()
+  page().find(node => node.type === 'press' && nodes(node.props.children).some(child => child.props.children === 'Second'))!.props.onPress()
+  // One removed a moment ago leaves the list only now.
+  entries = [entry('Second')]
+  page().find(node => node.props.label === 'Remove from memory')!.props.onPress(); await tick()
+  sent.length = 0
+  page().find(node => node.props.label === 'Save' && node.props.onPress !== undefined)!.props.onPress(); await tick()
+  assert.equal(sent.length, 1)
+  assert.equal(sent[0][0], 'memory-edit')
+  assert.equal(sent[0][1].text, 'Second')
+})
+
+test('words still being typed do not switch back on what was just switched off', async () => {
+  const team: Record<string, unknown> = settingsTeam({})
+  const chief = { id: 'b1', name: 'Chief', duty: { text: 'Check mail', on: true } }
+  team.bots = [chief]
+  const sent: any[] = []
+  const view = screen(team, async (_name, body) => { sent.push(body); return {} })
+  const props = { route: { params: { botId: 'b1' } }, navigation: { navigate: () => {}, goBack: () => {} } }
+  const field = nodes(view.render('BotEdit', props)).find(node => node.props.label === 'What it takes care of' && node.props.onSave !== undefined)!
+  await field.props.onSave('Check invoices')
+  chief.duty = { text: 'Check mail', on: false }
+  view.render('BotEdit', props)
+  await field.props.onSave('Check receipts')
+  assert.deepEqual(sent.map(body => ({ ...body.duty })), [{ text: 'Check invoices', on: true }, { text: 'Check receipts', on: false }])
+})
+
+test('each preset takes a line of its own and shows its whole name, however many there are', () => {
+  for (const options of [OPTIONS, OPTIONS.slice(0, 3)]) {
+    const { render } = screen(settingsTeam({ permission: 'read-only' }, { permissions: { options, defaultPreset: 'read-only' } }))
+    const radios = permissionRadios(render('GroupSettings', groupProps))
+    assert.equal(radios.length, options.length)
+    for (const radio of radios) {
+      const text = nodes(radio).find(node => node.type !== 'press' && PRESET_TEXT.has(node.props.children))!
+      assert.ok(text)
+      assert.equal(text.props.numberOfLines, undefined, 'the name wraps rather than ending in an ellipsis')
+    }
   }
 })
 
@@ -340,11 +466,11 @@ test('a demo permission pick keeps every Bot named, so the new Bot sheet still c
   demoUpdateBot(state.bots.find(bot => bot.id === 'b-chief')!, { id: 'b-chief', permission: 'read-only' }, state.permissions?.options?.map(option => option.value))
   const { render } = screen(state as unknown as Record<string, unknown>)
   const props = { navigation: { navigate: () => {}, goBack: () => {} } }
-  const create = (tree: Node) => nodes(tree).find(node => node.props.right?.label === 'Create')!
+  const create = (tree: Node) => nodes(tree).find(node => node.props.action?.label === 'Create')!
   const first = render('NewBot', props)
-  assert.equal(create(first).props.right.disabled, false)
+  assert.equal(create(first).props.action.disabled, false)
   nodes(first).find(node => node.props.placeholder === 'New Bot')!.props.onChangeText('chief')
-  assert.equal(create(render('NewBot', props)).props.right.disabled, true, 'a taken name is caught')
+  assert.equal(create(render('NewBot', props)).props.action.disabled, true, 'a taken name is caught')
 })
 
 test('group settings still lets the user clear a saved permission when the host serves no preset catalog', () => {

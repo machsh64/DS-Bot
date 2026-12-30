@@ -1,14 +1,17 @@
 import { createElement as h, useEffect, useRef, useState } from 'react'
 import { CellEmpty } from './cell-empty.js'
 import { t } from './i18n.js'
-import { reducedMotion, useMorph } from './motion.js'
-import { AnsweredCell, clearJustAnswered, closedLabel, noteJustAnswered, sameCardContainer, useAnswerMorph, useFoldCard } from './questions.js'
+import { reducedEffects, reducedMotion, useMorph } from './motion.js'
+import { AnsweredCell, cardScene, clearJustAnswered, closedLabel, noteJustAnswered, sameCardContainer, useAnswerMorph, useFoldCard } from './questions.js'
 import { useDockHold } from './card-hold.js'
 import { SettledHandoff } from './handoff-card.js'
 import { SettledComputerHandoff } from './computer.js'
 import { heldCardKey } from './sources.js'
 import { DEEP_VIEW_CSS } from '../deep-view/styles.js'
-import { asText, choiceValue, inputDefault, resolve, resolveViewInput, viewInputs, viewScope } from '../deep-view/core.js'
+import { isWaitingCall } from '../shared/closed-cards.js'
+import { savedView, savedViewQuery } from '../shared/view-in-place.js'
+import { useResolvedViews } from './resolved-views.js'
+import { asText, choiceValue, groupedText, inputDefault, resolve, resolveViewInput, viewInputs, viewScope } from '../deep-view/core.js'
 import { BlueprintCard, SettledViewBody, ViewMenuList, WidgetView } from './deep-view-blueprint.js'
 import { wrapCellBoundary } from './error-boundary.js'
 import { DeepView } from './ui/deep-view.js'
@@ -76,7 +79,8 @@ function collectInputRows(view, sentInputs) {
     } else if (node.type === 'math' && raw !== null && typeof raw === 'object') {
       value = Object.entries(raw).map(([key, pair]) => `${key}=(${Array.isArray(pair) ? pair.join(', ') : asText(pair)})`).join(', ')
     } else {
-      value = `${asText(raw)}${node.unit ? ` ${node.unit}` : ''}`
+      // As the field showed it: a slider groups and rounds its number, a number field does not.
+      value = `${node.type === 'slider' ? groupedText(raw) : asText(raw)}${node.unit ? ` ${node.unit}` : ''}`
     }
     return { key: node.label || node.id, value }
   })
@@ -162,7 +166,7 @@ export function SettledView({ id, title, view, answer = null, closed, sessionId 
       summary.kvRows.map((row, index) => h('div', { key: `${row.key}-${index}`, className: 'bt-q-kv-row' },
         h('span', { className: 'bt-q-kv-key' }, row.key),
         h('span', { className: 'bt-q-kv-val' }, row.value)))) : null,
-  }, h(SettledViewBody, { view, answer, sessionId }))
+  }, h(SettledViewBody, { title: prompt, view, answer, sessionId }))
 }
 
 // A view waiting for its answer, inline at its call or in the conversation tail.
@@ -199,7 +203,7 @@ export function PendingView({ sessionId, view, actions, inline, bare = false }) 
         if (current.dataset) current.dataset.claimed = ''
         setAnswered(view.id)
         return true
-      })
+      }, reducedEffects() ? null : cardScene(boxRef.current?.firstElementChild))
     }
     void runAction({
       make: () => actions.answerView(sessionId, view.id, action, values),
@@ -217,25 +221,65 @@ export function PendingView({ sessionId, view, actions, inline, bare = false }) 
     h(BlueprintCard, { key: view.id, title: view.title ?? '', view: view.view, onSubmit, onDismiss, busy, sessionId }))
 }
 
+// Which call draws a card is saved by the host, and a page that asks for it now and then has it
+// late. A call that ran while the page was open asks at once. Until the answer is in, an update
+// is not known to be one of a card further up, and would draw a second one below it. A call is an
+// update if it says so, or if the page already has a call of that view in that turn.
+const viewCells = new Map()
+function useCardWait({ sessionId, turn, viewId, baseRevision, done, actions }) {
+  const ranHere = useRef(false)
+  const key = viewId === undefined || turn === undefined ? undefined : JSON.stringify([sessionId, turn, viewId])
+  useEffect(() => {
+    if (key === undefined) return undefined
+    const cells = viewCells.get(key) ?? new Set()
+    viewCells.set(key, cells.add(ranHere))
+    return () => {
+      cells.delete(ranHere)
+      if (cells.size === 0 && viewCells.get(key) === cells) viewCells.delete(key)
+    }
+  }, [key])
+  const [first = ranHere] = viewCells.get(key) ?? []
+  const isUpdate = baseRevision !== undefined || first !== ranHere
+  if (!done) ranHere.current = true
+  const isAsking = done && ranHere.current && viewId !== undefined
+  const [isKnown, setKnown] = useState(false)
+  useEffect(() => {
+    if (!isAsking) return undefined
+    let isGone = false
+    void Promise.resolve(actions?.refreshCards?.()).catch(() => {}).then(() => { if (!isGone) setKnown(true) })
+    return () => { isGone = true; setKnown(false) }
+  }, [isAsking, actions])
+  return viewId !== undefined && isUpdate && (!done || (isAsking && !isKnown))
+}
+
 // The show_view call in the transcript.
-export function WidgetCell({ sessionId, callId, args, done, isError, roster, actions, heldCards }) {
+export function WidgetCell({ sessionId, turn, step, callSeq, callTime, revision, refused, callId, modelCallId = callId, closedAs, args, done, isError, roster, actions, heldCards }) {
   const record = roster.views?.[sessionId]
-  const isPending = record !== undefined && (record.callSessionId ?? sessionId) === sessionId && record.callId === callId
+  const isPending = record !== undefined && (record.callSessionId ?? sessionId) === sessionId && isWaitingCall(record, { callId, modelCallId, callSeq, callTime })
   const held = isPending && heldCards?.[heldCardKey('view', record.id)] > 0
   const skipShown = isPending || (done && isError)
   // Display-only and closed interactive cards draw from the recorded call arguments,
-  // or the persisted resolved snapshot when the call was a `view_id` + `base_revision` patch.
-  const savedResolved = !skipShown && callId !== undefined ? roster.resolvedViews?.[sessionId]?.[callId] : undefined
+  // or the persisted resolved snapshot loaded on demand when the call drew or updated a view with a `view_id`.
+  const viewId = args?.text?.('view_id')
+  const baseRevision = args?.value?.('base_revision')
+  const viewCall = { turn, step, callTime, revision, refused, done, viewId, baseRevision, callId: modelCallId }
+  const query = !skipShown && callId !== undefined ? savedViewQuery(viewCall) : null
+  const refreshKey = done ? `${modelCallId ?? ''}:${step ?? revision ?? callTime ?? ''}:${revision ?? ''}` : ''
+  const { saved, loading: loadingSaved } = useResolvedViews({ sessionId, query, roster, actions, done, refreshKey })
+  const isWaiting = useCardWait({ sessionId, turn, viewId, baseRevision, done, actions })
+  const known = loadingSaved ? null : savedView(saved, viewCall)
+  const savedResolved = known === undefined && isWaiting && closedAs === undefined ? null : known
   const rawView = skipShown || savedResolved !== undefined ? null : (args?.value?.('view') ?? args?.text?.('view'))
-  const resolved = skipShown ? null : (savedResolved !== undefined ? { shown: savedResolved } : resolveViewInput(args?.text?.('title'), rawView))
+  const resolved = skipShown || savedResolved === null ? null : (savedResolved !== undefined ? { shown: savedResolved } : resolveViewInput(args?.text?.('title'), rawView))
   const shown = resolved === null ? null : (resolved.error === undefined ? resolved.shown : { error: resolved.error })
-  const interactive = !skipShown && shown.error === undefined && (shown.interactive || args?.value?.('await_reply') === true)
-  const closed = interactive && callId !== undefined ? roster.closedCards?.[sessionId]?.[callId] : undefined
+  const interactive = shown !== null && shown.error === undefined && (shown.interactive || args?.value?.('await_reply') === true)
+  const closed = interactive ? closedAs : undefined
   const phase = held ? 'held'
     : isPending ? `pending:${record.id}`
       : (done && isError) || shown?.error !== undefined ? 'error'
-        : interactive ? (closed !== undefined ? `closed:${closed}` : 'gone')
-          : 'display'
+        : shown === null ? 'gone'
+          : interactive ? (closed !== undefined ? `closed:${closed}` : 'gone')
+            : 'display'
   const cellRef = useRef(null)
   useMorph(cellRef, phase)
   if (held) return h(CellEmpty)
@@ -243,8 +287,7 @@ export function WidgetCell({ sessionId, callId, args, done, isError, roster, act
     return h('div', { ref: cellRef, className: 'bt-q-inline' },
       h(PendingView, { key: JSON.stringify([sessionId, record.id]), sessionId, view: record, actions, inline: true, bare: true }))
   }
-  if (done && isError) return h(CellEmpty, { className: 'bt-q-gone' })
-  if (shown.error !== undefined) return h(CellEmpty, { className: 'bt-q-gone' })
+  if (shown === null || shown.error !== undefined) return h(CellEmpty, { className: 'bt-q-gone' })
   if (interactive) {
     if (closed === undefined) return h(CellEmpty, { className: 'bt-q-gone' })
     return h('div', { ref: cellRef, className: 'bt-q-inline' },
@@ -266,7 +309,7 @@ export function ClosedView({ title, view, closed, sessionId }) {
 export function ViewTail({ ctx }) {
   const { sessionId, actions, use } = ctx
   const view = use.roster(value => value.views?.[sessionId])
-  const drawn = ctx.useDrawn(view?.callId)
+  const drawn = ctx.useDrawn(view?.id)
   const held = ctx.useHeld('view', view?.id)
   const inPart = (view?.callSessionId ?? sessionId) === sessionId
   const handedOff = inPart && Boolean(view?.callId) && drawn && !held
@@ -360,6 +403,19 @@ body[data-bt-layout=flat] .bt-q-inline .bt-q{max-width:calc(var(--bt-flat-w,1) *
 .bt-view-card>.bt-q-head:has(+.dv-view-body>.dv-q-list:first-child){padding-bottom:10px;border-bottom:1px solid var(--bt-q-rule)}
 .bt-view-card :is(button.dv-q-opt:hover,.dv-q-opt[aria-pressed=true]) .dv-key{background:var(--bt-card);color:var(--bt-ink)}
 .bt-view-card>.bt-q-head .dv-view-tools{margin:-4px -6px -4px 0}
+.bt-view-card{position:relative}
+.bt-view-card>.bt-q-head:has(>.bt-q-text:empty):not(:has(>.bt-q-x)){margin-bottom:-6px}
+.bt-view-card>.bt-q-head:has(>.bt-q-text:empty):not(:has(>.bt-q-x)):has(+.dv-view-body>.dvui-chart:not([data-dvui-table]):first-child,+.dv-view-body>.dvui-stack:first-child>.dvui-chart:not([data-dvui-table]):first-child){position:absolute;z-index:7;top:var(--bt-q-py);right:var(--bt-q-px);margin:0}
+.bt-view-card>.bt-q-head:has(>.bt-q-text:empty):not(:has(>.bt-q-x))+.dv-view-body>.dvui-chart:first-child .dvui-chart-donut-beside,.bt-view-card>.bt-q-head:has(>.bt-q-text:empty):not(:has(>.bt-q-x))+.dv-view-body>.dvui-stack:first-child>.dvui-chart:first-child .dvui-chart-donut-beside{padding-right:32px}
+.dvui-root :is(.bt-md,.md-compact)>:first-child{margin-top:0}
+.dvui-root :is(.bt-md,.md-compact)>:last-child{margin-bottom:0}
+.bt-view-card:not(.bt-view-settled):has(>.dv-view-body>.dvui-stack){gap:14px}
+.bt-view-card .dv-view-body>.dvui-stack{gap:18px}
+.bt-view-card .dvui-canvas-inline-shell{width:100%;border:0;border-radius:0;background:none}
+.bt-view-card .dvui-root.dvui-canvas.dvui-canvas-inline{--dvui-page-inset:0px;min-height:0}
+.bt-view-card .dvui-canvas-inline .dvui-canvas-frame{min-height:0;background:none}
+.bt-view-card .dvui-stack>.bt-md,.bt-view-card .dvui-callout .bt-md{font-size:15px;line-height:23px}
+.bt-view-card .dvui-callout-icon{padding-top:4px}
 .bt-view-card.bt-q-settled .dv-q-list:has(.dv-q-check){counter-reset:bt-opt}
 .bt-view-card.bt-q-settled .dv-q-list:has(.dv-q-check)>.dv-q-opt{counter-increment:bt-opt;gap:16px;align-items:center}
 .bt-view-card.bt-q-settled .dv-q-list:has(.dv-q-check)>.dv-q-opt:not(:has(.dv-q-check)){visibility:hidden;height:0;min-height:0;padding-block:0;overflow:hidden}
@@ -375,6 +431,7 @@ body[data-bt-layout=flat] .bt-q-inline .bt-q{max-width:calc(var(--bt-flat-w,1) *
 .bt-q-expand .dv-view-body .dv-q-list>.dv-q-opt:has(.dv-q-check) .dv-q-label{color:var(--bt-ink)}
 .dv-seg.dv-view-seg{flex-wrap:wrap}
 .dv-seg.dv-view-seg button{flex:0 1 auto;height:auto;min-height:30px;min-width:0;padding-block:5px;white-space:normal;overflow-wrap:anywhere}
+@media (pointer:coarse){.dv-seg.dv-view-seg button{min-height:40px}}
 .dv-widget-stack:has(>.dv-widget-form){gap:8px}
 .dv-widget-stack>.dv-widget-form{display:contents}
 .dv-widget-stack>.dv-widget-form>.dv-q-foot{order:2;padding-top:4px}

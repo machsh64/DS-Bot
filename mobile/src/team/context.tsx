@@ -6,11 +6,12 @@ import * as SecureStore from '../storage'
 import type { TeamState } from '../connection.ts'
 import { offline, useTeamLink, type TeamLinkHooks } from './link.ts'
 import { onCloudAuthChange } from './cloud-auth.ts'
+import { onDshAuthChange } from './dsh-auth.ts'
 import { loadNoticeCursor, saveNoticeCursor } from './notice-cursor-store.ts'
 import { registerHostPushEndpoint, setForegroundLinkDialing, setForegroundLinkOnline, syncBackgroundConnectionSubtitle, syncPushEndpointWithHost, unregisterHostPushEndpoint } from './notification-bridge.ts'
 import { readNotifyPrefsFromRecord } from './notifications.ts'
 import { onUnifiedPushEvent } from './notifications-native'
-import { DEMO_HELLO, demoLink } from './demo.ts'
+import { DEMO_HELLO, useDemoLink } from './demo.ts'
 
 export const DEMO = process.env.EXPO_PUBLIC_DSB_DEMO === '1'
 
@@ -52,7 +53,11 @@ export function TeamProvider({ computer, identity, children }: { computer: Saved
   }, [])
   const hooks = useMemo<TeamLinkHooks>(() => ({
     keepAliveInBackground: () => Platform.OS === 'web' || keepAliveBg.current,
-    subscribeCloudAuth: onCloudAuthChange,
+    subscribeCloudAuth: (listener) => {
+      const offCloud = onCloudAuthChange(listener)
+      const offDsh = onDshAuthChange(listener)
+      return () => { offCloud(); offDsh() }
+    },
     onDialState: (dialing) => {
       setForegroundLinkDialing(computer.hostDeviceId, dialing)
     },
@@ -104,7 +109,7 @@ export function TeamProvider({ computer, identity, children }: { computer: Saved
 }
 
 export function DemoProvider({ children }: { children: ReactNode }) {
-  const link = demoLink()
+  const link = useDemoLink()
   const computer = useMemo<SavedComputer>(() => ({ server: 'demo', hostDeviceId: 'demo', hostKey: 'demo', name: 'Demo team' }), [])
   useEffect(() => { void seedDemoComputers() }, [])
   const value = useMemo<TeamCtx>(() => ({ team: link.team, online: true, error: null, call: link.call, computer, hello: DEMO_HELLO }), [link.team, link.call, computer])

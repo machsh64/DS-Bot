@@ -42,7 +42,7 @@ export interface DeepViewCardProps {
   dismissDisabled?: boolean
   error?: string | null
   actions?: DeepViewActionItem[]
-  /** Transcript long-press (copy/select text) hangs on the card itself, so no outer full-width wrapper can break the 92% alignment. */
+  /** Transcript long-press (copy/select text) hangs on the card itself, so the whole card answers it. */
   onLongPress?: () => void
   p: Palette
   children?: React.ReactNode
@@ -89,10 +89,10 @@ export function DeepViewActions({ items, p }: { items: DeepViewActionItem[]; p: 
   )
 }
 
-// The dashed capsule of a settled card (Answered by message, Dismissed, Skipped…).
+// The quiet tag that says where a card stands (Awaiting approval, Dismissed, Skipped…).
 export function DeepViewBadge({ label, p }: { label: string; p: Palette }) {
   return (
-    <View style={[styles.badge, { borderColor: p.line2 }]}>
+    <View style={[styles.badge, { backgroundColor: p.hover }]}>
       <Text style={[typeScale.caption, { color: p.ink2 }]}>{label}</Text>
     </View>
   )
@@ -140,34 +140,31 @@ export function DeepViewCard({ variant = 'active', indent = false, tone = 'defau
   ) : (
     <View accessibilityRole={tone === 'alert' ? 'alert' : undefined} style={[styles.card, shadow(1), { backgroundColor: p.card, borderColor: tone === 'alert' ? p.danger : p.line }]}>{framed}</View>
   )
-  // Settled and unframed cards fill the chat column width (matching desktop SettledQuestion),
-  // while active interactive cards stay at 92% (capped at 560px) flush with Bot bubbles.
+  // Every card fills the chat column; an active one stops at 560px, so its buttons stay
+  // within a thumb's reach on a tablet.
   const fullColumn = unframed || variant === 'settled'
   const inner = onLongPress !== undefined ? (
     <Pressable onLongPress={onLongPress} style={fullColumn ? styles.unframedWidth : styles.inFlow}>{body}</Pressable>
   ) : (
     <View style={fullColumn ? styles.unframedWidth : styles.inFlow}>{body}</View>
   )
-  // Group indent as outer padding, never a margin on the card: the card's own 92%
-  // width then measures against the space after the indent, so the right edge keeps
-  // the same gutter a direct chat does instead of overflowing it.
+  // Group indent as outer padding, never a margin on the card: the card's width then
+  // measures against the space after the indent instead of overflowing the column.
   return indent ? <View style={styles.indent}>{inner}</View> : inner
 }
 
 const styles = StyleSheet.create({
-  // Left edge flush with a Bot bubble, never narrower than the wide tables and
-  // charts can use, capped on tablets.
-  inFlow: { alignSelf: 'flex-start', width: '92%', maxWidth: 560, marginVertical: 4 },
+  // Both edges flush with the chat column, capped on tablets.
+  inFlow: { alignSelf: 'flex-start', width: '100%', maxWidth: 560, marginVertical: 6 },
   indent: { paddingLeft: 30, width: '100%' },
-  // Display-only cards flow full width like a Bot's text: a 92% squeeze would
-  // cramp tables and charts for no frame they do not have.
+  // Display-only cards flow full width like a Bot's text, tablets included.
   unframedWidth: { alignSelf: 'stretch', width: '100%', marginVertical: 6 },
-  card: { borderRadius: radius.card, borderWidth: StyleSheet.hairlineWidth, padding: 14, gap: 10 },
+  card: { borderRadius: radius.card, borderWidth: StyleSheet.hairlineWidth, padding: 16, gap: 10 },
   settled: { borderRadius: radius.dialog, borderWidth: StyleSheet.hairlineWidth, paddingHorizontal: 16, paddingVertical: 12, gap: 8 },
   unframed: { gap: 10 },
   head: { flexDirection: 'row', alignItems: 'flex-start', justifyContent: 'space-between', gap: 10 },
   dismiss: { width: 44, height: 44, marginVertical: -10, marginRight: -12, alignItems: 'center', justifyContent: 'center', flexShrink: 0 },
-  badge: { paddingHorizontal: 8, paddingVertical: 2, borderRadius: radius.pill, borderWidth: 1, borderStyle: 'dashed', flexShrink: 0 },
+  badge: { paddingHorizontal: 8, paddingVertical: 3, borderRadius: radius.tag, flexShrink: 0 },
   actions: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 8, marginTop: 12 },
   button: {
     minHeight: DEEP_VIEW_ACTION_HEIGHT, borderRadius: radius.pill,

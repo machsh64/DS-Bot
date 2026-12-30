@@ -171,8 +171,13 @@ test('Remote feed subscriptions replay active replies after hello without HTTP l
   t.after(stop)
   await rt.channelCall('state', {})
   rt.chatOwners.set('s1', 'b1')
-  const onStream = ctx.listeners.get('agent/assistant-stream').at(-1)
-  const emit = frame => onStream({ agent: { id: 's1' }, frame: { attemptId: 'active', ...frame } })
+  // Fire at every plain listener, as a real emit does; the last registered listener
+  // is events/internal's hook, not feed.js's, so picking `.at(-1)` starves the feed.
+  const emit = frame => {
+    for (const listener of ctx.listeners.get('agent/assistant-stream') ?? []) {
+      if (listener.length < 2) listener({ agent: { id: 's1' }, frame: { attemptId: 'active', ...frame } })
+    }
+  }
   emit({ type: 'start', turn: 1 })
   const empty = []
   rt.subscribeFeed((event, data) => empty.push({ event, data }))()
@@ -184,7 +189,7 @@ test('Remote feed subscriptions replay active replies after hello without HTTP l
   const target = { botId: 'b1', sessionId: 's1', attemptId: 'active' }
   assert.equal(events[0].event, 'hello')
   assert.deepEqual(events.slice(1), [
-    { event: 'stream', data: { ...target, phase: 'start' } },
+    { event: 'stream', data: { ...target, phase: 'start', turn: 1 } },
     { event: 'stream', data: { ...target, text: 'In flight' } },
   ])
   emit({ type: 'end', outcome: { kind: 'abandoned' } })
@@ -528,9 +533,15 @@ test('full ds-bot runtime serves real hello, state and live feed through TypertG
   assert.deepEqual(rpcHello.value.value.rpc, { call: 'dsBot/call', feed: 'dsBot/feed' })
 
   const basePhoneView = rt.phoneView
+  const baseCloudAuthView = rt.cloudAuthView
   rt.phoneView = () => ({
     ...basePhoneView(),
     pairing: { uri: 'dsbot://pair?code=test-only', browserUri: 'https://relay.example/web/#code=test-only', expiresAt: Date.now() + 60_000 },
+  })
+  rt.cloudAuthView = () => ({
+    signedIn: false,
+    issuer: 'https://auth.dsbot.app',
+    pending: { authorizeUrl: 'https://auth.dsbot.app/device?code=REAL-9999', userCode: 'REAL-9999', expiresAt: Date.now() + 60_000 },
   })
   const rpcState = await gateway.dispatchRpc(
     'dsBot/call',
@@ -542,10 +553,15 @@ test('full ds-bot runtime serves real hello, state and live feed through TypertG
   assert.equal(rpcState.value.ok, true)
   assert.ok(rpcState.value.value.bots.length >= 1)
   assert.equal(Object.hasOwn(rpcState.value.value, 'api'), false)
-  assert.equal(Object.hasOwn(rpcState.value.value.phone, 'pairing'), false)
+  assert.equal(Object.hasOwn(rpcState.value.value, 'cloudAuth'), false)
+  for (const field of ['pairing', 'customServer', 'ssh', 'probe', 'tailscale', 'listening']) {
+    assert.equal(Object.hasOwn(rpcState.value.value.phone, field), false, `full runtime rpc state must strip phone.${field}`)
+  }
   const localState = (await rt.channelCall('state', {})).value
   assert.ok(Object.hasOwn(localState, 'api'))
+  assert.equal(localState.cloudAuth.pending.userCode, 'REAL-9999')
   assert.ok(Object.hasOwn(localState.phone, 'pairing'))
+  assert.ok(Object.hasOwn(localState.phone, 'ssh'))
   const remotePoll = await gateway.dispatchRpc(
     'dsBot/call',
     { args: { endpoint: 'state', payload: { since: rt.state.revision, live: 'old' } } },
@@ -554,8 +570,12 @@ test('full ds-bot runtime serves real hello, state and live feed through TypertG
   )
   assert.equal(remotePoll.value.value.unchanged, true)
   assert.equal(Object.hasOwn(remotePoll.value.value, 'api'), false)
-  assert.equal(Object.hasOwn(remotePoll.value.value.phone, 'pairing'), false)
+  assert.equal(Object.hasOwn(remotePoll.value.value, 'cloudAuth'), false)
+  for (const field of ['pairing', 'customServer', 'ssh', 'probe', 'tailscale', 'listening']) {
+    assert.equal(Object.hasOwn(remotePoll.value.value.phone, field), false, `full runtime rpc poll must strip phone.${field}`)
+  }
   rt.phoneView = basePhoneView
+  rt.cloudAuthView = baseCloudAuthView
 
   // Updating a Bot saves state and emits a `revision` frame over `dsBot/feed`.
   const beforeUpdateRev = rt.state.revision
@@ -828,6 +848,125 @@ test('dsBot Remote RPC refuses Always allow and subagent parent image reads, str
   assert.equal(next.value.event, 'live')
   assert.equal(next.value.data.phone.pairing, undefined)
   assert.equal(next.value.data.work.approvals[0].alwaysAllow, undefined)
+  ctrl.abort()
+  await assert.rejects(() => iter.next(), error => error?.code === 'gateway/cancelled')
+})
+
+test('dsBot Remote RPC state and live feed strip cloudAuth and sensitive phone transport fields', async (t) => {
+  const root = new Context()
+  await startGatewayHost(root)
+  t.after(async () => { await root.fiber.dispose() })
+
+  const feedListeners = new Set()
+  const sensitiveCloudAuth = {
+    signedIn: false,
+    email: 'owner@example.com',
+    issuer: 'https://auth.dsbot.app',
+    pending: {
+      authorizeUrl: 'https://auth.dsbot.app/device?user_code=ABCD-1234',
+      userCode: 'ABCD-1234',
+      expiresAt: Date.now() + 300_000,
+    },
+  }
+  const sensitivePhone = {
+    mode: 'ssh',
+    server: 'wss://public.example/v1/link',
+    customServer: 'wss://internal-relay.corp/v1/link',
+    on: true,
+    status: 'online',
+    webSupported: false,
+    listening: { host: '127.0.0.1', port: 38787 },
+    tailscale: { useServe: true, servePort: 8443, localPort: 38787, publicUrl: '' },
+    ssh: {
+      managed: true,
+      target: 'ops@bastion.internal',
+      sshPort: 2222,
+      identityFile: '~/.ssh/id_ed25519',
+      remoteBind: '127.0.0.1',
+      remotePort: 9443,
+      localPort: 38787,
+      publicUrl: 'wss://public.example/v1/link',
+      commands: { tunnel: 'ssh -i ~/.ssh/id_ed25519 ops@bastion.internal' },
+    },
+    probe: {
+      tailscale: { installed: true, cliPath: '/usr/local/bin/tailscale', running: true, ip: '100.64.0.1', dnsName: 'desk.tail123.ts.net' },
+      ssh: { available: true, version: 'OpenSSH_9.9' },
+      checkedAt: Date.now(),
+    },
+    phones: [{ id: 'dev-1', name: 'Pixel', kind: 'phone', connected: true, pairedAt: 1 }],
+    pairing: { uri: 'dsbot://pair?code=secret-qr', browserUri: 'https://relay.example/web/#code=secret-web', expiresAt: Date.now() + 60_000 },
+  }
+  const livePayload = {
+    revision: 7,
+    cloudAuth: sensitiveCloudAuth,
+    phone: sensitivePhone,
+    userQuestions: [{ id: 'uq-1' }],
+    sessionQueues: { s1: [{ id: 'q-1' }] },
+    api: { on: true, tokens: [{ id: 't1' }] },
+    work: { approvals: [{ id: 'ap-1', botId: 'm1', alwaysAllow: { kind: 'all' } }] },
+  }
+  const rt = {
+    async channelCall(endpoint) {
+      if (['state', 'set-main', 'delete-bot', 'delete-room', 'pin-order'].includes(endpoint)) {
+        return { ok: true, value: structuredClone(livePayload) }
+      }
+      return { ok: true, value: true }
+    },
+    subscribeFeed(listener) {
+      feedListeners.add(listener)
+      listener('hello', { revision: 7 })
+      return () => feedListeners.delete(listener)
+    },
+  }
+  await root.plugin((sub) => { installRemote({ ...rt, ctx: sub }) })
+  await tick()
+
+  const gateway = root.typertGateway
+
+  const assertSanitized = (view, label) => {
+    assert.equal(Object.hasOwn(view, 'cloudAuth'), false, `${label}: cloudAuth must be stripped`)
+    assert.equal(Object.hasOwn(view, 'userQuestions'), false, `${label}: userQuestions must be stripped`)
+    assert.equal(Object.hasOwn(view, 'sessionQueues'), false, `${label}: sessionQueues must be stripped`)
+    assert.equal(Object.hasOwn(view, 'api'), false, `${label}: api must be stripped`)
+    assert.ok(view.phone && typeof view.phone === 'object', `${label}: public phone summary kept`)
+    for (const secretField of ['pairing', 'customServer', 'ssh', 'probe', 'tailscale', 'listening']) {
+      assert.equal(Object.hasOwn(view.phone, secretField), false, `${label}: phone.${secretField} must be stripped`)
+    }
+    assert.equal(view.phone.mode, 'ssh', `${label}: safe phone.mode preserved`)
+    assert.equal(view.phone.status, 'online', `${label}: safe phone.status preserved`)
+    assert.equal(view.work.approvals[0].alwaysAllow, undefined, `${label}: alwaysAllow stripped`)
+    const serialized = JSON.stringify(view)
+    for (const leaked of ['ABCD-1234', 'owner@example.com', 'id_ed25519', 'bastion.internal', '100.64.0.1', 'internal-relay.corp', 'secret-qr', '38787']) {
+      assert.equal(serialized.includes(leaked), false, `${label}: must not leak ${leaked}`)
+    }
+  }
+
+  // 1. `dsBot/call('state')` and view-returning mutations (`set-main`, `delete-bot`, `delete-room`, `pin-order`)
+  //    all strip sensitive cloudAuth and phone transport fields.
+  for (const endpoint of ['state', 'set-main', 'delete-bot', 'delete-room', 'pin-order']) {
+    const viewReply = await gateway.dispatchRpc(
+      `${RPC_NAMESPACE}/call`,
+      { args: { endpoint, payload: {} } },
+      new AbortController().signal,
+      ownerPeer(),
+    )
+    assert.equal(viewReply.ok, true)
+    assert.equal(viewReply.value.ok, true)
+    assertSanitized(viewReply.value.value, `dsBot/call(${endpoint})`)
+  }
+
+  // 2. `dsBot/feed` live frames strip the exact same fields without mutating the source payload.
+  const ctrl = new AbortController()
+  const stream = await gateway.openWireStream(`${RPC_NAMESPACE}/feed`, { args: {} }, undefined, ownerPeer(), ctrl.signal, ctrl, undefined)
+  const iter = stream[Symbol.asyncIterator]()
+  assert.equal((await iter.next()).value.event, 'hello')
+  for (const listener of feedListeners) listener('live', livePayload)
+  const liveEvent = await iter.next()
+  assert.equal(liveEvent.value.event, 'live')
+  assertSanitized(liveEvent.value.data, 'dsBot/feed(live)')
+  assert.equal(livePayload.cloudAuth.pending.userCode, 'ABCD-1234', 'source payload must not be mutated')
+  assert.equal(livePayload.phone.ssh.identityFile, '~/.ssh/id_ed25519', 'source phone.ssh must not be mutated')
+
   ctrl.abort()
   await assert.rejects(() => iter.next(), error => error?.code === 'gateway/cancelled')
 })

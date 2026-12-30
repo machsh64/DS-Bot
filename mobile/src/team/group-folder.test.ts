@@ -33,6 +33,7 @@ function screen(room: Record<string, unknown>, call = async (_name: string, _bod
       useEffect: (effect: () => void) => { if (runEffects && !mounted) effects.push(effect) },
     },
     'react-native': { StyleSheet: { create: (styles: unknown) => styles }, Platform: { OS: 'android' } },
+    'react-native-safe-area-context': { useSafeAreaInsets: () => ({ top: 0, bottom: 0, left: 0, right: 0 }) },
     '../team/context.tsx': { useTeam: () => ({ team: { rooms: [room], bots: [], readOnly: live.readOnly }, call }) },
     '../ui/tokens.ts': { useTheme: () => ({ p: {}, dark: false }), type: {}, radius: {}, shadow: () => ({}) },
     '../ui/i18n.ts': { t: (value: string) => value },
@@ -83,7 +84,7 @@ test('the group folder picker saves or clears through update-room and returns on
     render('Folder', props)
     await new Promise(setImmediate)
     const tree = render('Folder', props)
-    const row = nodes(tree).find(node => clear ? node.props.label === "Each Bot's own folder" : node.props.accessibilityRole === 'button')!
+    const row = nodes(tree).find(node => clear ? node.props.label === "Each Bot's own folder" : node.props.label === 'Use this folder')!
     assert.notEqual(row.props.disabled, true)
     row.props.onPress()
     await new Promise(setImmediate)
@@ -103,10 +104,10 @@ test('the group folder picker keeps the screen open and shows a rejected write',
   render('Folder', props)
   await new Promise(setImmediate)
   const tree = render('Folder', props)
-  nodes(tree).find(node => node.props.accessibilityRole === 'button')!.props.onPress()
+  nodes(tree).find(node => node.props.label === 'Use this folder')!.props.onPress()
   await new Promise(setImmediate)
   assert.equal(back, 0)
-  assert.ok(nodes(render('Folder', props)).some(node => node.props.children === 'Folder is not accessible'))
+  assert.ok(nodes(render('Folder', props)).some(node => node.props.text === 'Folder is not accessible'))
 })
 
 test('folder navigation uses host crumbs to reach the parent and a sibling', async () => {
@@ -154,11 +155,11 @@ test('an unset folder selects the resolved host directory rather than clearing t
   }, true)
   const props = { route: { params: { onPick: 'room', roomId: 'room-1' } }, navigation: { goBack: () => {} } }
   const loading = render('Folder', props)
-  assert.equal(nodes(loading).find(node => node.props.accessibilityRole === 'button')!.props.disabled, true)
+  assert.equal(nodes(loading).find(node => node.props.label === 'Use this folder')!.props.disabled, true)
   await new Promise(setImmediate)
   const tree = render('Folder', props)
   assert.ok(nodes(tree).some(node => node.props.label === '/home/user'))
-  const choose = nodes(tree).find(node => node.props.accessibilityRole === 'button')!
+  const choose = nodes(tree).find(node => node.props.label === 'Use this folder')!
   assert.equal(choose.props.disabled, false)
   choose.props.onPress()
   await new Promise(setImmediate)
@@ -174,8 +175,8 @@ test('a failed initial folder listing cannot submit an unresolved path', async (
   render('Folder', props)
   await new Promise(setImmediate)
   const tree = render('Folder', props)
-  assert.equal(nodes(tree).find(node => node.props.accessibilityRole === 'button')!.props.disabled, true)
-  nodes(tree).find(node => node.props.accessibilityRole === 'button')!.props.onPress()
+  assert.equal(nodes(tree).find(node => node.props.label === 'Use this folder')!.props.disabled, true)
+  nodes(tree).find(node => node.props.label === 'Use this folder')!.props.onPress()
   assert.ok(nodes(tree).find(node => node.props.label === "Each Bot's own folder"))
 })
 
@@ -204,7 +205,7 @@ test('hosts that cannot list folders never ask to list and take a typed or known
     nodes(render('Folder', props)).find(node => node.props.label === 'Recent project')!.props.onPress()
     assert.equal(nodes(render('Folder', props)).find(node => node.props.placeholder === 'Full path of a folder')!.props.value, '/work/recent')
     nodes(render('Folder', props)).find(node => node.props.placeholder === 'Full path of a folder')!.props.onChangeText('  /work/brand-new ')
-    nodes(render('Folder', props)).find(node => node.props.accessibilityRole === 'button')!.props.onPress()
+    nodes(render('Folder', props)).find(node => node.props.label === 'Use this folder')!.props.onPress()
     await new Promise(setImmediate)
     assert.deepEqual(JSON.parse(JSON.stringify(writes)), [body('/work/brand-new')])
     assert.deepEqual(asked, ['folders', endpoint])
@@ -218,7 +219,7 @@ test('a host that cannot list folders and knows none offers only the path field'
   await new Promise(setImmediate)
   const tree = nodes(render('Folder', props))
   assert.equal(tree.some(node => node.props.children === 'Pick a folder from Folders.' || node.props.label === 'Folders'), false)
-  assert.equal(tree.find(node => node.props.accessibilityRole === 'button')!.props.disabled, true)
+  assert.equal(tree.find(node => node.props.label === 'Use this folder')!.props.disabled, true)
   assert.ok(tree.some(node => node.props.placeholder === 'Full path of a folder'))
 })
 
@@ -255,7 +256,7 @@ test('a second tap while a folder write is in flight is ignored, and a failure f
     await new Promise(setImmediate)
     const tap = () => {
       const tree = nodes(render('Folder', props))
-      tree.find(node => clear ? node.props.label === "Each Bot's own folder" : node.props.accessibilityRole === 'button')!.props.onPress()
+      tree.find(node => clear ? node.props.label === "Each Bot's own folder" : node.props.label === 'Use this folder')!.props.onPress()
     }
     tap()
     await new Promise(setImmediate)
@@ -298,7 +299,7 @@ test('a late folder listing cannot replace a newer recent-folder selection', asy
   const tree = render('Folder', props)
   assert.ok(nodes(tree).some(node => node.props.label === '/project-b/resolved'))
   assert.equal(nodes(tree).some(node => node.props.label === 'stale'), false)
-  nodes(tree).find(node => node.props.accessibilityRole === 'button')!.props.onPress()
+  nodes(tree).find(node => node.props.label === 'Use this folder')!.props.onPress()
   await new Promise(setImmediate)
   assert.deepEqual(JSON.parse(JSON.stringify(writes)), [['update-room', { id: 'room-1', workDir: '/project-b/resolved' }]])
 })
@@ -338,7 +339,7 @@ test('an open group folder page stops saving once the computer turns read-only',
   const props = { route: { params: { current: '/work/project', onPick: 'room', roomId: 'room-1' } }, navigation: { goBack: () => { back++ } } }
   render('Folder', props)
   await new Promise(setImmediate)
-  const use = (tree: unknown) => nodes(tree).find(node => node.props.accessibilityRole === 'button')!
+  const use = (tree: unknown) => nodes(tree).find(node => node.props.label === 'Use this folder')!
   const own = (tree: unknown) => nodes(tree).find(node => node.props.label === "Each Bot's own folder")!
   const open = render('Folder', props)
   assert.equal(use(open).props.disabled, false)
@@ -347,7 +348,6 @@ test('an open group folder page stops saving once the computer turns read-only',
   live.readOnly = 'Opened in another window'
   const locked = render('Folder', props)
   assert.equal(use(locked).props.disabled, true)
-  assert.equal(use(locked).props.accessibilityState.disabled, true)
   assert.equal(own(locked).props.disabled, true)
   // A tap that still lands writes nothing and keeps the page open.
   use(locked).props.onPress()

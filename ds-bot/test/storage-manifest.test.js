@@ -161,6 +161,10 @@ test('storage-manifest is a zero-dependency pure module with valid, unique entri
   assert.equal(manifestEntry('secrets.json')?.writeLeaseRequired, true)
   assert.equal(manifestEntry('phone.json')?.hideFromBots, true)
   assert.equal(manifestEntry('phone.json')?.writeLeaseRequired, true)
+  assert.equal(manifestEntry('dsh-remote-auth.json')?.hideFromBots, true)
+  assert.equal(manifestEntry('dsh-remote-auth.json')?.writeLeaseRequired, true)
+  assert.equal(manifestEntry('dsh-remote-auth.json')?.privacyClass, 'unambiguous')
+  assert.equal(manifestEntry('dsh-remote-auth.json')?.privacyTier, 'host')
   assert.equal(manifestEntry('state.lock')?.moveWithData, false)
   assert.equal(manifestEntry('inflight.json')?.moveWithData, false)
   assert.equal(manifestEntry('workspace')?.moveWithData, false)
@@ -190,9 +194,10 @@ test('privacy.js derives host protection lists from storage-manifest.js and prot
   for (const suffix of ['', ...SQLITE_SIDECAR_SUFFIXES]) {
     assert.ok(lists.apiProtectedFiles.includes(`coordination.sqlite${suffix}`), `apiProtectedFiles missing coordination.sqlite${suffix}`)
   }
-  for (const file of ['state.json', 'state.lock', 'secrets.json', 'secrets.lock', 'phone.json', 'plugin-kill-list.json', 'ui-plugin-consent.json', '.env']) {
+  for (const file of ['state.json', 'state.lock', 'secrets.json', 'secrets.lock', 'phone.json', 'dsh-remote-auth.json', 'plugin-kill-list.json', 'ui-plugin-consent.json', '.env']) {
     assert.ok(lists.hostProtectedBotHomeFiles.includes(file), `hostProtectedBotHomeFiles missing ${file}`)
   }
+  assert.ok(lists.hostUnambiguousFiles.includes('dsh-remote-auth.json'), 'hostUnambiguousFiles missing dsh-remote-auth.json')
   assert.equal(manifestEntry('connectors')?.privacyTier, 'host', 'connector credential stores are host-owned in every team')
   assert.equal(manifestEntry('connectors')?.privacyClass, 'home-generic', 'connectors must be a home-generic name so inline-interpreter dynamic paths are anchored')
   assert.equal(manifestEntry('connectors')?.bareKnownHostDir, true, 'connectors must be a bare-known host dir like credentials')
@@ -202,6 +207,7 @@ test('privacy.js derives host protection lists from storage-manifest.js and prot
   assert.ok(lists.hostGenericFiles.includes('connectors'), 'hostGenericFiles missing connectors')
   assert.equal(lists.hostRunCodeHomeFileNames.includes('.env'), false, '.env stays excluded from bare run_code fallback')
   assert.ok(lists.hostRunCodeHomeFileNames.includes('phone.json'))
+  assert.ok(lists.hostRunCodeHomeFileNames.includes('dsh-remote-auth.json'))
   assert.ok(lists.hostRunCodeHomeFileNames.includes('plugin-kill-list.json'))
   assert.ok(lists.hostRunCodeHomeFileNames.includes('ui-plugin-consent.json'))
   assert.ok(lists.hostRunCodeHomeFileNames.includes('connectors'), 'hostRunCodeHomeFileNames covers host-owned dirs, mirroring hostRunCodeDshFileNames')
@@ -222,6 +228,7 @@ test('privacy.js derives host protection lists from storage-manifest.js and prot
   const { ctx, home, call } = startHost(t, { team: makeTeam({ prefs: { workspace } }) })
   await call('state')
   writeFileSync(join(home, 'phone.json'), '{"secret":"relay-token"}')
+  writeFileSync(join(home, 'dsh-remote-auth.json'), '{"accessToken":"dsh-host-token"}')
   writeFileSync(join(home, 'plugin-kill-list.json'), '{"issuedAt":"2026-12-04T00:00:00Z","entries":[]}')
 
   const middleware = ctx.listeners.get('tools/execute')
@@ -246,6 +253,9 @@ test('privacy.js derives host protection lists from storage-manifest.js and prot
   const blockedPhone = await runRead(join(home, 'phone.json'))
   assert.equal(blockedPhone.ran, false, '<home>/phone.json must be blocked')
   assert.match(blockedPhone.error, /cannot read or modify DS Bot host state/i)
+  const blockedDshAuth = await runRead(join(home, 'dsh-remote-auth.json'))
+  assert.equal(blockedDshAuth.ran, false, '<home>/dsh-remote-auth.json must be blocked')
+  assert.match(blockedDshAuth.error, /cannot read or modify DS Bot host state/i)
   const blockedKillList = await runRead(join(home, 'plugin-kill-list.json'))
   assert.equal(blockedKillList.ran, false, '<home>/plugin-kill-list.json must be blocked')
   assert.match(blockedKillList.error, /cannot read or modify DS Bot host state/i)

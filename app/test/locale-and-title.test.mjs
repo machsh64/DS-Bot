@@ -262,4 +262,10 @@ test('preload onSystemLanguage preserves sibling listeners and only unsubscribes
 
   offB()
   assert.equal(ipc.listenerCount('ds-bot:system-language'), 0)
+
+  const invokes = []
+  ipc.invoke = async (...args) => { invokes.push(args); return { ok: true } }
+  assert.equal(typeof exposed.copyText, 'function')
+  exposed.copyText('WDJB-MJHT')
+  assert.deepEqual(invokes, [['ds-bot:copy-text', 'WDJB-MJHT']])
 })

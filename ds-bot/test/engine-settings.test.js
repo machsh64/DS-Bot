@@ -341,12 +341,15 @@ test('engine-plugins, engine-presets, engine-archived, and engine-classic-sessio
 
   await rt.channelCall('engine-plugins-toggle-bundle', { name: '@example/bundle', enabled: false })
   await rt.channelCall('engine-plugins-toggle-plugin', { id: 'p1', enabled: false })
-  await rt.channelCall('engine-plugins-install', { spec: '@example/new', enabled: true })
+  const refusedUngatedInstall = await rt.channelCall('engine-plugins-install', { spec: '@example/new', enabled: true })
+  assert.equal(refusedUngatedInstall.ok, false)
+  assert.equal(refusedUngatedInstall.error.code, 'bot/refused')
+  await rt.channelCall('engine-plugins-install', { spec: '@example/new', enabled: false })
   await rt.channelCall('engine-plugins-remove', { name: '@example/bundle' })
   assert.deepEqual(calls, [
     ['bundle', '@example/bundle', false],
     ['plugin', 'p1', false],
-    ['install', '@example/new', true],
+    ['install', '@example/new', false],
     ['remove', '@example/bundle'],
   ])
 

@@ -8,7 +8,7 @@ export const INBOX_SECTIONS = [['decide', 'Your call'], ['fix', 'Needs a fix'], 
 const TAGS = {
   approval: 'Approval', question: 'Question', view: 'Form', secret: 'Secret', connector: 'Connector', mail: 'Email',
   computer: 'Computer', handoff: 'Hand-off', goal: 'Goal', blocked: 'Stopped', model: 'No model', paused: 'Paused',
-  'room-paused': 'Paused', learning: 'Proposal',
+  'room-paused': 'Paused', learning: 'Proposal', 'event-alert': 'Alert',
 }
 
 /** The item's tag key, before `t`: what kind of thing waits. */
@@ -28,7 +28,7 @@ export function inboxSummary(item, t, nameOf = () => undefined) {
       const what = text ? `${item.tool}: ${text}` : String(item.tool ?? '')
       return item.taskTitle ? `${item.taskTitle} · ${what}` : what
     }
-    case 'secret': return t('Asks for the secret {name}', { name: text })
+    case 'secret': return item.need === 'replace' ? t('Asks to update the secret {name}', { name: text }) : t('Asks for the secret {name}', { name: text })
     case 'connector': return t('Asks to connect {name}', { name: text })
     case 'mail': return item.to ? t('Wants to send “{subject}” to {to}', { subject: text, to: item.to }) : t('Wants to send “{subject}”', { subject: text })
     case 'computer': return t('Wants to use {app}', { app: text })
@@ -41,6 +41,7 @@ export function inboxSummary(item, t, nameOf = () => undefined) {
       return [to ? t('Hand-off to {name} paused', { name: to }) : t('Hand-off paused'), text].filter(Boolean).join(' · ')
     }
     case 'room-paused': return t('Paused after {count} relays', { count: item.count ?? item.limit ?? 0 })
+    case 'event-alert': return text || t('Alert')
     default: return text
   }
 }

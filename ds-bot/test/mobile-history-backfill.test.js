@@ -180,7 +180,8 @@ async function startRealDsh(t) {
 
   unit = startUnit()
   const origResolveAgent = unit.ctx.sessionController.resolveAgent
-  unit.ctx.sessionController.page = (req, signal) => root.sessionController.page(req, signal)
+  delete unit.ctx.sessionController.page
+  unit.ctx.sessionController.events = (req, signal) => root.sessionController.events(req, signal)
   unit.ctx.sessionController.resolveAgent = async (sessionId) => {
     if (String(sessionId).startsWith('s-real-')) {
       throw new RemoteError('session/not-found', 'cold archived part', { sessionId })

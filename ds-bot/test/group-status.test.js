@@ -623,3 +623,146 @@ test('recorded Cursor ACP anonymous MCP placeholder defers counting until provid
   await result.wait()
   assert.deepEqual(result().replies.map(reply => [reply.kind, reply.name]), [['working', 'Writer']])
 })
+
+for (const eventOrder of ['turn-first', 'message-first']) {
+  test(`first claim of a queued group message resets the 240s reply budget once (${eventOrder}) (#4563)`, async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    const host = await start()
+    t.after(host.stop)
+
+    let result
+    const stop = new AbortController()
+    t.after(() => stop.abort())
+    const done = host.tool('group_relay', {}, 'r1', { callId: 'c1', signal: stop.signal })
+      .then(async (value) => (result = await afterRound(rt, 'r1', value)))
+    done.catch(() => {})
+
+    await settle(() => host.agentOf('gb').calls.length === 1)
+    const message = host.agentOf('gb').calls[0]
+    const { exchangeId } = message.source
+    assert.equal(host.rt.roomWaiters.has(exchangeId), true)
+
+    // Message sits queued for 239s before the member picks it up.
+    t.mock.timers.tick(ROOM_REPLY_TIMEOUT_MS - 1000)
+    await settle(() => true)
+    assert.equal(result, undefined)
+    assert.equal(host.rt.roomWaiters.has(exchangeId), true)
+
+    // Member claims the queued message in either event order.
+    host.agentOf('gb').inbox.nextTurn.length = 0
+    if (eventOrder === 'turn-first') {
+      host.emit('gb', 'turn/start', { turn: 1 })
+      host.emit('gb', 'user/message', { content: message.content, source: message.source })
+    } else {
+      host.emit('gb', 'user/message', { content: message.content, source: message.source })
+      host.emit('gb', 'turn/start', { turn: 1 })
+    }
+
+    // 2s later (241s total since delivery), waiter must still be alive with full 240s budget from claim.
+    t.mock.timers.tick(2_000)
+    await settle(() => true)
+    assert.equal(result, undefined, 'queue time before claim must not trigger false missed after 2s')
+    assert.equal(host.rt.roomWaiters.has(exchangeId), true)
+
+    // Still alive at 239s after claim (no model/tool progress yet).
+    t.mock.timers.tick(ROOM_REPLY_TIMEOUT_MS - 3_000)
+    await settle(() => true)
+    assert.equal(result, undefined)
+    assert.equal(host.rt.roomWaiters.has(exchangeId), true)
+
+    // At 240s after claim with zero progress, waiter expires cleanly as missed.
+    t.mock.timers.tick(1_000)
+    await waitForRound(done)
+    assert.equal(host.rt.roomWaiters.has(exchangeId), false)
+    assert.deepEqual(result.replies.map(reply => [reply.kind, reply.name]), [['missed', 'Writer']])
+  })
+}
+
+test('group claim-time reset is one-shot per matched waiter, ignores retries/mismatches, and still times out unclaimed messages at 240s (#4563)', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const host = await start()
+  t.after(host.stop)
+
+  // 1) Unclaimed control: message never taken up still expires at 240s.
+  {
+    let result
+    const stop = new AbortController()
+    t.after(() => stop.abort())
+    const done = host.tool('group_relay', {}, 'r1', { callId: 'c-unclaimed', signal: stop.signal })
+      .then(async (value) => (result = await afterRound(rt, 'r1', value)))
+    done.catch(() => {})
+    await settle(() => host.agentOf('gb').calls.length === 1)
+    const { exchangeId } = host.agentOf('gb').calls[0].source
+
+    t.mock.timers.tick(ROOM_REPLY_TIMEOUT_MS - 1_000)
+    await settle(() => true)
+    assert.equal(result, undefined)
+    assert.equal(host.rt.roomWaiters.has(exchangeId), true)
+
+    t.mock.timers.tick(1_000)
+    await waitForRound(done)
+    assert.equal(host.rt.roomWaiters.has(exchangeId), false)
+    assert.deepEqual(result.replies.map(reply => [reply.kind, reply.name]), [['missed', 'Writer']])
+  }
+
+  // 2) Mismatched room/session/exchange never resets the waiter; second/retried/unrelated turns never extend again.
+  {
+    let result
+    const stop = new AbortController()
+    t.after(() => stop.abort())
+    const done = host.tool('group_relay', {}, 'r1', { callId: 'c-oneshot', signal: stop.signal })
+      .then(async (value) => (result = await afterRound(rt, 'r1', value)))
+    done.catch(() => {})
+    await settle(() => host.agentOf('gb').calls.length === 2)
+    const message = host.agentOf('gb').calls[1]
+    const { exchangeId } = message.source
+
+    // Advance 200s before claim; emit mismatched-room, mismatched-member/session, and unrelated-exchange turns first — must not reset waiter.
+    t.mock.timers.tick(200_000)
+    host.rt.groupOwners.set('ga', { roomId: 'r1', botId: 'a' })
+    host.emit('ga', 'turn/start', { turn: 9 })
+    host.emit('ga', 'user/message', { content: message.content, source: message.source })
+    host.rt.groupOwners.set('gb-stale', { roomId: 'r1', botId: 'b' })
+    host.emit('gb-stale', 'turn/start', { turn: 9 })
+    host.emit('gb-stale', 'user/message', { content: message.content, source: message.source })
+    host.emit('gb', 'turn/start', { turn: 10 })
+    host.emit('gb', 'user/message', { content: message.content, source: { ...message.source, roomId: 'r-other' } })
+    host.emit('gb', 'turn/start', { turn: 11 })
+    host.emit('gb', 'user/message', { content: message.content, source: { ...message.source, exchangeId: 'ex-unrelated' } })
+    // Also a retried claim before genuine claim must not reset waiter.
+    host.emit('gb', 'turn/start', { turn: 12 })
+    host.emit('gb', 'user/message', { content: message.content, source: { ...message.source, retried: true } })
+
+    // Advance 39s (239s since delivery): still alive; if any of the mismatched turns had reset, budget would be ~440s.
+    t.mock.timers.tick(39_000)
+    await settle(() => true)
+    assert.equal(result, undefined)
+    assert.equal(host.rt.roomWaiters.has(exchangeId), true)
+
+    // Genuine first claim at t=239s resets deadline once to t=479s.
+    host.agentOf('gb').inbox.nextTurn.length = 0
+    host.emit('gb', 'turn/start', { turn: 13 })
+    host.emit('gb', 'user/message', { content: message.content, source: message.source })
+
+    // Advance 100s (t=339s): emit repeat claims and unrelated turns — must NOT extend beyond t=479s.
+    t.mock.timers.tick(100_000)
+    host.emit('gb', 'turn/start', { turn: 14 })
+    host.emit('gb', 'user/message', { content: message.content, source: message.source })
+    host.emit('gb', 'turn/start', { turn: 15 })
+    host.emit('gb', 'user/message', { content: message.content, source: { ...message.source, retried: true } })
+    host.emit('gb', 'turn/start', { turn: 16 })
+    host.emit('gb', 'user/message', { content: message.content, source: { ...message.source, exchangeId: 'ex-other-2' } })
+
+    // At t=478s (239s after the single valid claim), still alive.
+    t.mock.timers.tick(139_000)
+    await settle(() => true)
+    assert.equal(result, undefined)
+    assert.equal(host.rt.roomWaiters.has(exchangeId), true)
+
+    // At t=479s (240s after the single valid claim), expires as missed — no second reset occurred!
+    t.mock.timers.tick(1_000)
+    await waitForRound(done)
+    assert.equal(host.rt.roomWaiters.has(exchangeId), false)
+    assert.deepEqual(result.replies.map(reply => [reply.kind, reply.name]), [['missed', 'Writer']])
+  }
+})

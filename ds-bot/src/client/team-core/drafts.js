@@ -433,7 +433,7 @@ function commitFailedSendOps(chatKeys = null, storage = globalThis.localStorage)
         }
       }
       if (nextList.length > 0) disk[key] = nextList
-      else if (Object.prototype.hasOwnProperty.call(disk, key)) { delete disk[key]; diskChanged = true }
+      else if (Object.hasOwn(disk, key)) { delete disk[key]; diskChanged = true }
     }
 
     const rollbackCreatedRecs = () => {

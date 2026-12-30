@@ -76,7 +76,9 @@ function readBody(req, limitBytes = MAX_BODY_BYTES) {
       resolve(Buffer.concat(chunks))
     })
     req.on('error', fail)
-    req.on('aborted', () => fail(Object.assign(new Error('Client aborted.'), { status: 499, code: 'xai_plan_aborted' })))
+    req.on('close', () => {
+      if (!req.complete) fail(Object.assign(new Error('Client aborted.'), { status: 499, code: 'xai_plan_aborted' }))
+    })
   })
 }
 

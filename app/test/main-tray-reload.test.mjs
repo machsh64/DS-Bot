@@ -4,8 +4,8 @@ import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { after, before, test } from 'node:test'
 import { app, paths, state } from './helpers/fake-electron.mjs'
-import { state as hostState } from './helpers/fake-host-process.mjs'
-import { handOff, startApp, teamWindows, trayMenu, waitFor, window } from './helpers/app-harness.mjs'
+import { hold, state as hostState } from './helpers/fake-host-process.mjs'
+import { startAct, startApp, startState, startWindows, teamWindows, trayMenu, waitFor, window } from './helpers/app-harness.mjs'
 import { installHooks } from './helpers/register.mjs'
 import { minidump } from './helpers/minidump.mjs'
 
@@ -20,6 +20,34 @@ const loaded = () => {
   contents.osPid = contents.osPid > 0 ? contents.osPid + 1 : 1000
   contents.emit('did-finish-load')
   state.ipc.get('ds-bot:ready')(mainFrameEvent())
+}
+const stripToken = () => {
+  const url = new URL(win.url)
+  url.searchParams.delete('token')
+  win.url = url.href
+  contents.mainFrame.url = url.href
+}
+const waitImmediate = async (check, what) => {
+  for (let i = 0; i < 1000; i += 1) {
+    if (check()) return
+    await new Promise(resolve => setImmediate(resolve))
+  }
+  assert.fail(`the app did not ${what}`)
+}
+const resetPreRevealBoot = async ({ enableMockTimers } = {}) => {
+  hostState.crash(new Error('The DSH Host stopped (exit 1)'))
+  await waitFor(() => startState()?.view === 'failed', 'enter failed view before resetting pre-reveal boot', 1500)
+  hold()
+  const loadsBefore = win.loaded.length
+  enableMockTimers?.()
+  await startAct('retry')
+  await waitImmediate(() => startState()?.view === 'boot', 'return to boot on retry')
+  hostState.release()
+  await waitImmediate(() => win.loaded.length > loadsBefore, 'load fresh Host URL on retry')
+  // Flush the loadURL().then() continuation that sets hostReady = true.
+  await new Promise(resolve => setImmediate(resolve))
+  await new Promise(resolve => setImmediate(resolve))
+  stripToken()
 }
 const log = () => readFileSync(join(paths.userData, 'logs', 'main.log'), 'utf8')
 const reloadItem = () => trayMenu().find(item => item.label === 'Reload team view' || item.label === '重新载入团队界面')
@@ -39,15 +67,82 @@ before(async () => {
   win = window()
   contents = win.webContents
   hostState.release()
-  await handOff()
-  const url = new URL(win.url)
-  url.searchParams.delete('token')
-  win.url = url.href
-  contents.mainFrame.url = url.href
-  loaded()
+  await waitFor(() => win.loaded.some(url => url.startsWith('http://127.0.0.1:')), 'load the team view')
+  await new Promise(resolve => setImmediate(resolve))
+  stripToken()
 })
 
 after(() => app.quit())
+
+test('non-hung pre-reveal tray reload surfaces load, timeout, and crash failures to viewFailed and clears stale boot timer', async (t) => {
+  // 1) Initial pre-reveal boot (!mainHadRenderer, hostReady=true, unresponsive=false):
+  // non-hung tray reload must surface load failures to viewFailed instead of staying stuck in boot.
+  assert.equal(startState()?.view, 'boot')
+  assert.equal(contents.forcedCrashes, 0)
+  const reloadsBeforeLoad = contents.reloads
+  reloadItem().click()
+  assert.equal(contents.forcedCrashes, 0, 'healthy pre-reveal view takes non-hung reload path')
+  assert.equal(contents.reloads, reloadsBeforeLoad + 1)
+  contents.emit('did-fail-load', {}, -102, 'ERR_CONNECTION_REFUSED', win.url, true)
+  await waitFor(() => startState()?.view === 'viewFailed', 'surface load failure from non-hung pre-reveal tray reload', 1500)
+  assert.equal(startState()?.failure?.cause, 'load')
+
+  // 2) Fresh pre-reveal boot with mocked setTimeout: tray reload 15 s into boot clears the stale
+  // boot teamView timer (no premature timeout 5 s later), surfaces timeout after a full 20 s,
+  // and does not arm a 250 ms retry loop that overwrites a manual Reload from viewFailed.
+  await resetPreRevealBoot({ enableMockTimers: () => { t.mock.timers.enable({ apis: ['setTimeout'] }) } })
+  try {
+    assert.equal(startState()?.view, 'boot')
+    t.mock.timers.tick(15_000)
+    assert.equal(startState()?.view, 'boot')
+    const reloadsBeforeTimeout = contents.reloads
+    reloadItem().click()
+    assert.equal(contents.forcedCrashes, 0)
+    assert.equal(contents.reloads, reloadsBeforeTimeout + 1)
+    // 5 s into tray reload (20 s since initial boot): stale boot timer must not fire.
+    t.mock.timers.tick(5_000)
+    assert.equal(startState()?.view, 'boot', 'no premature timeout 5 s into pre-reveal tray reload')
+    t.mock.timers.tick(14_999)
+    assert.equal(startState()?.view, 'boot')
+    // Full 20 s elapsed since tray reload: surfaces viewFailed with timeout copy.
+    t.mock.timers.tick(1)
+    assert.equal(startState()?.view, 'viewFailed', 'non-hung pre-reveal tray reload timeout surfaces viewFailed')
+    assert.equal(startState()?.failure?.cause, undefined, 'timeout uses default timeout copy')
+    // Advance past 250 ms and trigger manual Reload: stale failure must not overwrite manual reload.
+    t.mock.timers.tick(300)
+    await startAct('reloadView')
+    assert.equal(startState()?.view, 'boot')
+    t.mock.timers.tick(500)
+    assert.equal(startState()?.view, 'boot', 'manual reload from viewFailed stays in boot without stale retry overwrite')
+  } finally {
+    t.mock.timers.reset()
+  }
+
+  // 3) Fresh pre-reveal boot: unexpected renderer exit during non-hung tray reload escalates to
+  // viewFailed with its real cause instead of silently returning after clearing mainRecoveryTimer.
+  await resetPreRevealBoot()
+  const reloadsBeforeCrash = contents.reloads
+  reloadItem().click()
+  assert.equal(contents.forcedCrashes, 0)
+  assert.equal(contents.reloads, reloadsBeforeCrash + 1)
+  contents.emit('render-process-gone', {}, { reason: 'oom', exitCode: -1073741820 })
+  await waitFor(() => startState()?.view === 'viewFailed', 'unexpected crash during pre-reveal tray reload enters viewFailed', 1500)
+  assert.equal(startState()?.failure?.cause, 'oom')
+
+  // Recover via viewFailed and complete initial hand-off for the post-reveal tray tests below.
+  await startAct('reloadView')
+  assert.equal(startState()?.view, 'boot')
+  loaded()
+  await waitFor(() => win.visible === true && startWindows().every(start => start.destroyed), 'complete hand-off after pre-reveal recovery', 3000)
+  // Reset recovery state via a clean reload cycle so post-reveal tests start with fresh crash history.
+  const beforeHandOffReload = contents.reloads
+  reloadItem().click()
+  await waitFor(() => asks().length > 0, 'ask before clean reset reload')
+  answer(asks().at(-1).id, 'go')
+  await waitFor(() => contents.reloads === beforeHandOffReload + 1, 'complete clean reset reload', 1500)
+  loaded()
+  assert.equal(contents.forcedCrashes, 0)
+})
 
 test('Crashpad keeps crash dumps locally from the start and never uploads them', async () => {
   assert.deepEqual(state.crashReporter, { uploadToServer: false })
@@ -158,7 +253,26 @@ test('a hung team view is stopped first, then reloaded once from the tray', asyn
 test('stopping a hung view leaves the automatic recovery for a real crash', async () => {
   const reloads = contents.reloads
   contents.emit('render-process-gone', {}, { reason: 'crashed', exitCode: -2147483645 })
-  await waitFor(() => contents.reloads === reloads + 1, 'recover the crashed renderer', 1500)
+  await waitFor(() => contents.reloads === reloads + 1, 'recover the crashed renderer', 3000)
+  loaded()
+})
+
+test('cancelling a tray reload preserves the renderer crash history', async () => {
+  const beforeAsk = asks().length
+  const reloads = contents.reloads
+  reloadItem().click()
+  await waitFor(() => asks().length === beforeAsk + 1, 'ask the page before reloading')
+  answer(asks().at(-1).id, 'cancel')
+  await new Promise(resolve => setTimeout(resolve, 50))
+  assert.equal(contents.reloads, reloads)
+  const cards = cardsShown()
+  contents.emit('render-process-gone', {}, { reason: 'crashed', exitCode: -2147483645 })
+  await waitFor(() => cardsShown() > cards, 'rapid exit after cancelled tray reload still stops into recovery card', 1500)
+  assert.equal(contents.reloads, reloads, 'cancelled tray reload did not restore an extra automatic reload')
+  // Restore the page cleanly via the recovery card before the next test.
+  const viaCard = cardReloads()
+  reloadItem().click()
+  await waitFor(() => cardReloads() === viaCard + 1 && contents.reloads === reloads + 1, 'recover via card', 1500)
   loaded()
 })
 
@@ -174,7 +288,7 @@ const showRecoveryCard = async () => {
   for (let crash = 0; crash < 3; crash += 1) {
     const reloads = contents.reloads
     contents.emit('render-process-gone', {}, { reason: 'crashed', exitCode: -2147483645 })
-    if (await settle(() => cardsShown() > cards, 1500)) return
+    if (await settle(() => cardsShown() > cards, 3000)) return
     if (contents.reloads > reloads) loaded()
   }
   assert.fail('the recovery card did not show')

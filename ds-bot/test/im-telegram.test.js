@@ -102,7 +102,8 @@ test('private text, group mention and photo become adapter messages', async () =
   const api = await fakeApi()
   const got = { messages: [], actions: [] }
   try {
-    api.files['photos/p1.jpg'] = Buffer.from('jpeg-bytes')
+    const jpegBytes = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46])
+    api.files['photos/p1.jpg'] = jpegBytes
     const handle = telegram.connect({ token: 'TOKEN' }, env(api.api), {
       onMessage: msg => got.messages.push(msg),
       onAction: action => got.actions.push(action),
@@ -120,7 +121,7 @@ test('private text, group mention and photo become adapter messages', async () =
     assert.equal(gm.mentioned, true)
     assert.equal(gm.text, 'look', 'the mention is stripped')
     assert.equal(photo.images.length, 1)
-    assert.equal(photo.images[0].data, Buffer.from('jpeg-bytes').toString('base64'))
+    assert.equal(photo.images[0].data, jpegBytes.toString('base64'))
     assert.ok(api.calls.some(call => call.method === 'getFile' && call.params.file_id === 'big'))
     handle.stop()
   } finally { await api.close() }
@@ -780,11 +781,16 @@ test('Telegram keeps file link destinations in HTML and in the plain-text retry'
   ])
 })
 
-test('429 is honored with retry_after and 409 becomes a status error', async () => {
+test('429 is honored with retry_after and webhook 409 becomes an immediate status error', async () => {
   const api = await fakeApi()
   try {
     let hits = 0
-    api.replies.getUpdates = () => { hits += 1; return hits === 1 ? { error: 429, description: 'Too Many', parameters: { retry_after: 0 } } : { error: 409, description: 'Conflict' } }
+    api.replies.getUpdates = () => {
+      hits += 1
+      return hits === 1
+        ? { error: 429, description: 'Too Many', parameters: { retry_after: 0 } }
+        : { error: 409, description: "Conflict: can't use getUpdates method while webhook is active" }
+    }
     const statuses = []
     const handle = telegram.connect({ token: 'TOKEN' }, env(api.api), { onMessage: () => {}, onAction: () => {}, onStatus: next => statuses.push(next) })
     await until(() => statuses.some(next => next.state === 'error' && /webhook or another program/i.test(next.error ?? '')))
@@ -1115,4 +1121,562 @@ test('an unaddressed group photo whose download keeps failing does not hold back
   assert.equal(group.text, 'holiday')
   assert.deepEqual(group.images, [])
   assert.equal(api.calls.some(call => call.method === 'getFile'), false)
+})
+
+test('Telegram Forum Topics encode chat_id:thread_id, route outbound thread_id (omitting edit), and exclude forum_topic_created from mentions/quotes (#1373)', async (t) => {
+  assert.equal(telegram.quote, true)
+  assert.equal(telegram.imageMaxBytes, 10 * 1024 * 1024)
+  assert.equal(telegram.fileMaxBytes, 50 * 1024 * 1024)
+  const api = await fakeApi()
+  const got = []
+  const actions = []
+  let seq = 100
+  api.replies.sendMessage = () => ({ result: { message_id: ++seq } })
+  api.replies.sendDocument = () => ({ result: { message_id: ++seq } })
+  const handle = telegram.connect({ token: 'TOKEN' }, env(api.api), {
+    onMessage: msg => got.push(msg),
+    onAction: action => actions.push(action),
+    onStatus: () => {},
+  })
+  t.after(async () => { handle.stop(); await api.close() })
+
+  // A casual topic message whose reply_to_message is the synthetic forum_topic_created
+  // event authored by the bot must NOT trigger a false mention or quote.
+  api.updates.push({
+    update_id: 1,
+    message: {
+      message_id: 50,
+      is_topic_message: true,
+      message_thread_id: 42,
+      chat: { id: -100123, type: 'supergroup', title: 'Forum' },
+      from: { id: 9, first_name: 'Ann' },
+      text: 'just chatting in topic',
+      reply_to_message: {
+        message_id: 42,
+        from: { id: 7, is_bot: true, username: 'fakebot' },
+        forum_topic_created: { name: 'Build' },
+      },
+    },
+  })
+  // A real quoted reply inside the topic addressing @FAKEBOT (case-insensitive)
+  api.updates.push({
+    update_id: 2,
+    message: {
+      message_id: 51,
+      is_topic_message: true,
+      message_thread_id: 42,
+      chat: { id: -100123, type: 'supergroup', title: 'Forum' },
+      from: { id: 9, first_name: 'Ann' },
+      text: '@FAKEBOT explain this',
+      entities: [{ type: 'mention', offset: 0, length: 8 }],
+      reply_to_message: { message_id: 49, text: 'earlier context' },
+      quote: { text: 'selected snippet' },
+    },
+  })
+  // Callback query inside a topic preserves the topic key
+  api.updates.push({
+    update_id: 3,
+    callback_query: {
+      id: 'cq-topic',
+      from: { id: 9, first_name: 'Ann' },
+      data: 'ok',
+      message: {
+        message_id: 51,
+        is_topic_message: true,
+        message_thread_id: 42,
+        chat: { id: -100123, type: 'supergroup', title: 'Forum' },
+      },
+    },
+  })
+
+  await until(() => got.length === 2 && actions.length === 1)
+  assert.equal(got[0].chat.key, '-100123:42')
+  assert.equal(got[0].mentioned, false, 'forum_topic_created must not falsely trigger mention')
+  assert.equal(got[0].quote, undefined, 'forum_topic_created must not emit quote')
+
+  assert.equal(got[1].chat.key, '-100123:42')
+  assert.equal(got[1].mentioned, true, 'case-insensitive @FAKEBOT triggers mention')
+  assert.equal(got[1].text, 'explain this', 'case-insensitive @FAKEBOT is stripped')
+  assert.deepEqual(got[1].quote, { ids: ['49'], text: 'selected snippet' })
+  assert.equal(actions[0].chat.key, '-100123:42')
+
+  // Outbound send, sendFile, typing carry message_thread_id; edit omits it.
+  const sent = await handle.send({ key: '-100123:42', kind: 'group' }, { text: 'hello topic' })
+  assert.equal(sent.messageId, 101)
+  assert.deepEqual(sent.parts, [{ ids: ['101'], text: 'hello topic' }])
+  const sendCall = api.calls.find(c => c.method === 'sendMessage')
+  assert.equal(sendCall.params.chat_id, '-100123')
+  assert.equal(sendCall.params.message_thread_id, 42)
+
+  await handle.typing({ key: '-100123:42', kind: 'group' })
+  const typingCall = api.calls.find(c => c.method === 'sendChatAction')
+  assert.equal(typingCall.params.chat_id, '-100123')
+  assert.equal(typingCall.params.message_thread_id, 42)
+
+  await handle.edit({ key: '-100123:42', kind: 'group' }, 101, { text: 'updated' })
+  const editCall = api.calls.find(c => c.method === 'editMessageText')
+  assert.equal(editCall.params.chat_id, '-100123')
+  assert.equal(editCall.params.message_thread_id, undefined, 'editMessageText omits message_thread_id')
+})
+
+test('Telegram sendFile uploads multipart via sendDocument with sanitized filename and enforces size/empty caps (#1373)', async (t) => {
+  const received = []
+  const server = createServer((req, res) => {
+    const chunks = []
+    req.on('data', c => chunks.push(c))
+    req.on('end', () => {
+      const buf = Buffer.concat(chunks)
+      const method = req.url.split('/').pop()
+      received.push({ method, buf: buf.toString('latin1') })
+      res.writeHead(200, { 'content-type': 'application/json' })
+      if (method === 'getMe') { res.end(JSON.stringify({ ok: true, result: { id: 7, username: 'fakebot' } })); return }
+      if (method === 'getUpdates') { res.end(JSON.stringify({ ok: true, result: [] })); return }
+      res.end(JSON.stringify({ ok: true, result: { message_id: 555 } }))
+    })
+  })
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  const apiUrl = `http://127.0.0.1:${server.address().port}`
+  const handle = telegram.connect({ token: 'TOKEN' }, env(apiUrl), { onMessage: () => {}, onAction: () => {}, onStatus: () => {} })
+  t.after(async () => { handle.stop(); server.closeAllConnections?.(); await new Promise(done => server.close(done)) })
+
+  const sent = await handle.sendFile({ key: '-100:9', kind: 'group' }, {
+    name: '../../notes\r\n.pdf',
+    data: Buffer.from('%PDF-1.4'),
+    mediaType: 'application/pdf',
+  })
+  assert.equal(sent.messageId, 555)
+  const doc = received.find(r => r.method === 'sendDocument')
+  assert.ok(doc, 'sendDocument called')
+  assert.ok(doc.buf.includes('filename="notes.pdf"'), 'filename is sanitized in multipart form')
+  assert.ok(doc.buf.includes('name="message_thread_id"\r\n\r\n9'), 'forum topic message_thread_id included in multipart form')
+
+  await assert.rejects(() => handle.sendFile({ key: '5', kind: 'direct' }, { name: 'empty.pdf', data: Buffer.alloc(0) }), err => err.permanent === true)
+  await assert.rejects(() => handle.sendFile({ key: '5', kind: 'direct' }, { name: 'huge.bin', data: Buffer.alloc(telegram.fileMaxBytes + 1) }), err => err.permanent === true)
+})
+
+test('Telegram multi-chunk send resumes without duplicating earlier chunks on retry and reports partial parts on error', async (t) => {
+  const api = await fakeApi()
+  let attempts = 0
+  api.replies.sendMessage = () => {
+    attempts += 1
+    if (attempts === 2) return { error: 502, description: 'Bad Gateway' }
+    return { result: { message_id: 200 + attempts } }
+  }
+  const handle = telegram.connect({ token: 'TOKEN' }, env(api.api), { onMessage: () => {}, onAction: () => {}, onStatus: () => {} })
+  t.after(async () => { handle.stop(); await api.close() })
+
+  const msg = { text: 'word '.repeat(1200) } // 2 chunks
+  let firstErr
+  try {
+    await handle.send({ key: '5', kind: 'direct' }, msg)
+  } catch (error) {
+    firstErr = error
+  }
+  assert.ok(firstErr, 'second chunk failure throws')
+  assert.equal(firstErr.parts?.length, 1, 'delivered chunk 1 is exposed on error.parts for quote memory')
+  assert.deepEqual(firstErr.parts[0].ids, ['201'])
+
+  const retried = await handle.send({ key: '5', kind: 'direct' }, msg)
+  const sends = api.calls.filter(c => c.method === 'sendMessage')
+  assert.equal(sends.length, 3, 'retry sends only chunk 2 (1 ok + 1 failed + 1 retry), never duplicating chunk 1')
+  assert.equal(retried.messageId, 203)
+  assert.equal(retried.parts.length, 2)
+})
+
+test('Telegram non-webhook 409 retries transiently and recovers, or fails permanently after conflictTimeoutMs', async (t) => {
+  // Case 1: transient 409 recovers
+  const api1 = await fakeApi()
+  let hits = 0
+  api1.replies.getUpdates = () => {
+    hits += 1
+    if (hits <= 2) return { error: 409, description: 'Conflict: terminated by other getUpdates request' }
+    return { result: [] }
+  }
+  const statuses1 = []
+  const h1 = telegram.connect({ token: 'TOKEN' }, env(api1.api), {
+    onMessage: () => {}, onAction: () => {}, onStatus: s => statuses1.push(s),
+  })
+  t.after(async () => { h1.stop(); await api1.close() })
+  await until(() => hits >= 3 && statuses1.at(-1)?.state === 'ready')
+  assert.ok(statuses1.some(s => s.state === 'retrying'), 'non-webhook 409 enters retrying')
+  assert.equal(statuses1.some(s => s.state === 'error'), false, 'transient 409 recovers without permanent error')
+
+  // Case 2: persistent non-webhook 409 fails permanently once conflictTimeoutMs elapses
+  const api2 = await fakeApi()
+  api2.replies.getUpdates = () => ({ error: 409, description: 'Conflict: terminated by other getUpdates request' })
+  const statuses2 = []
+  const h2 = telegram.connect({ token: 'TOKEN' }, { ...env(api2.api), config: { api: api2.api, conflictTimeoutMs: 120 } }, {
+    onMessage: () => {}, onAction: () => {}, onStatus: s => statuses2.push(s),
+  })
+  t.after(async () => { h2.stop(); await api2.close() })
+  await until(() => statuses2.some(s => s.state === 'error'))
+  assert.ok(statuses2.some(s => s.state === 'retrying'))
+  assert.match(statuses2.find(s => s.state === 'error')?.error ?? '', /webhook or another program/i)
+})
+
+test('Telegram delivery HTTP 200 stalled body throws unknown while non-2xx stalled body preserves status/permanent/retryAfter', async (t) => {
+  const stalledSockets = new Set()
+  let mode = 'ok200'
+  const server = createServer((req, res) => {
+    req.resume()
+    req.on('end', () => {
+      const method = req.url.split('/').pop()
+      if (method === 'getMe') { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ ok: true, result: { id: 7, username: 'fakebot' } })); return }
+      if (method === 'getUpdates') { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ ok: true, result: [] })); return }
+      stalledSockets.add(res.socket)
+      if (mode === 'ok200') {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.write('{"ok":')
+        res.flushHeaders()
+      } else if (mode === '429') {
+        res.writeHead(429, { 'content-type': 'application/json', 'retry-after': '4' })
+        res.write('{"ok":false,')
+        res.flushHeaders()
+      } else {
+        res.writeHead(403, { 'content-type': 'application/json' })
+        res.write('{"ok":false,')
+        res.flushHeaders()
+      }
+    })
+  })
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  const apiUrl = `http://127.0.0.1:${server.address().port}`
+  const handle = telegram.connect(
+    { token: 'TOKEN' },
+    { ...env(apiUrl), config: { api: apiUrl, fetchTimeoutMs: 120 } },
+    { onMessage: () => {}, onAction: () => {}, onStatus: () => {} },
+  )
+  t.after(async () => {
+    handle.stop()
+    for (const s of stalledSockets) { try { s.destroy() } catch { /* down */ } }
+    server.closeAllConnections?.()
+    await new Promise(done => server.close(done))
+  })
+
+  mode = 'ok200'
+  await assert.rejects(() => handle.send({ key: '5', kind: 'direct' }, { text: 'hi' }), err => err?.unknown === true && err?.permanent !== true)
+  await assert.rejects(() => handle.sendFile({ key: '5', kind: 'direct' }, { name: 'a.txt', data: Buffer.from('x') }), err => err?.unknown === true)
+
+  mode = '429'
+  await assert.rejects(() => handle.send({ key: '5', kind: 'direct' }, { text: 'hi' }), err => err?.status === 429 && err?.retryAfter === 4 && err?.permanent === false && err?.unknown !== true)
+
+  mode = '403'
+  await assert.rejects(() => handle.send({ key: '5', kind: 'direct' }, { text: 'hi' }), err => err?.status === 403 && err?.permanent === true && err?.unknown !== true)
+})
+
+test('Telegram photo selection prefers largest dimensions without file_size, sniffs magic bytes, reads caption_entities, handles edit not-modified, and skips malformed frames', async (t) => {
+  const api = await fakeApi()
+  const got = []
+  api.replies.getFile = ({ file_id }) => ({ result: { file_id, file_path: `photos/${file_id}.bin` } })
+  api.files['photos/large-dims.bin'] = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+  api.files['photos/bad-img.bin'] = Buffer.from('<svg></svg>')
+  api.replies.editMessageText = () => ({ error: 400, description: 'Bad Request: message is not modified: specified new message content and reply markup are exactly the same' })
+  const handle = telegram.connect({ token: 'TOKEN' }, env(api.api), {
+    onMessage: msg => got.push(msg),
+    onAction: () => {},
+    onStatus: () => {},
+  })
+  t.after(async () => { handle.stop(); await api.close() })
+
+  // Malformed message missing chat.id is skipped without throwing.
+  api.updates.push({ update_id: 1, message: { message_id: 1, chat: {}, from: { id: 9 }, text: 'bad' } })
+  // Photo without file_size picks largest width*height; caption_entities detects mention.
+  api.updates.push({
+    update_id: 2,
+    message: {
+      message_id: 2,
+      chat: { id: -9, type: 'supergroup', title: 'Grp' },
+      from: { id: 9, first_name: 'Ann' },
+      caption: '@FakeBot check',
+      caption_entities: [{ type: 'mention', offset: 0, length: 8 }],
+      photo: [
+        { file_id: 'small-dims', width: 90, height: 90 },
+        { file_id: 'large-dims', width: 1280, height: 720 },
+      ],
+    },
+  })
+  // Unsupported photo bytes (SVG) downgrade cleanly to files[].
+  api.updates.push({
+    update_id: 3,
+    message: {
+      message_id: 3,
+      chat: { id: 5, type: 'private' },
+      from: { id: 9, first_name: 'Ann' },
+      photo: [
+        // 320x320 missing file_size (102400 pixels) must NOT beat 800x800 with 65KB file_size.
+        { file_id: 'small-no-size', width: 320, height: 320 },
+        { file_id: 'bad-img', width: 800, height: 800, file_size: 65000 },
+      ],
+    },
+  })
+  // Group messages mentioning @fakebot_helper or /cmd@fakebot_helper must NOT match @fakebot.
+  api.updates.push({
+    update_id: 4,
+    message: {
+      message_id: 4,
+      chat: { id: -200, type: 'supergroup', title: 'Ops' },
+      from: { id: 9, first_name: 'Ann' },
+      text: 'ask @fakebot_helper or /status@fakebot_helper or mail user@fakebot.com',
+    },
+  })
+  api.updates.push({
+    update_id: 5,
+    message: {
+      message_id: 5,
+      chat: { id: -200, type: 'supergroup', title: 'Ops' },
+      from: { id: 9, first_name: 'Ann' },
+      text: 'Thanks, @fakebot.',
+    },
+  })
+
+  await until(() => got.length === 4)
+  assert.equal(got[0].mentioned, true)
+  assert.equal(got[0].text, 'check')
+  assert.equal(got[0].images.length, 1)
+  assert.equal(got[0].images[0].mediaType, 'image/png', 'MIME type sniffed from magic bytes')
+  assert.ok(api.calls.some(c => c.method === 'getFile' && c.params.file_id === 'large-dims'))
+  assert.equal(got[1].images.length, 0, 'non-image bytes never poison images[]')
+  assert.equal(got[1].files.length, 1, 'unsupported image downgrades to files[]')
+  assert.equal(got[1].files[0].name, 'bad-img.bin', 'higher pixel area beats smaller variant lacking file_size')
+  assert.equal(got[2].mentioned, false, 'prefix-colliding @fakebot_helper and email must not trigger mention')
+  assert.equal(got[3].mentioned, true, 'sentence-ending @fakebot. still triggers mention')
+
+  // "message is not modified" 400 on edit is a benign no-op.
+  await handle.edit({ key: '5', kind: 'direct' }, 77, { text: 'same' })
+})
+
+test('Telegram stop() exits an active backoff retryWait immediately and ignores malformed retry_after values', async (t) => {
+  const api = await fakeApi()
+  let polls = 0
+  api.replies.getUpdates = () => {
+    polls += 1
+    if (polls === 1) return { error: 429, description: 'Too Many', parameters: { retry_after: 'abc' } }
+    return { error: 429, description: 'Too Many', parameters: { retry_after: 60 } }
+  }
+  const statuses = []
+  const handle = telegram.connect({ token: 'TOKEN' }, env(api.api), {
+    onMessage: () => {},
+    onAction: () => {},
+    onStatus: s => statuses.push(s),
+  })
+  t.after(async () => { handle.stop(); await api.close() })
+  // Poll 1 gets malformed 'abc' -> falls back to retryDelay(0) = 250ms (not NaN) -> poll 2 enters 60s wait.
+  await until(() => polls >= 2)
+  const stopAt = Date.now()
+  handle.stop()
+  await new Promise(done => setTimeout(done, 80))
+  assert.ok(Date.now() - stopAt < 500, 'stop() aborts active 60s retryWait promptly')
+  assert.equal(polls, 2, 'no further polls fire after stop()')
+})
+
+test('Telegram marks pre-headers TCP reset on sendMessage as unknown: true while keeping ECONNREFUSED retryable', async (t) => {
+  const api = await fakeApi()
+  const resetServer = createServer((req) => {
+    req.resume()
+    req.on('end', () => req.socket.destroy())
+  })
+  await new Promise(resolve => resetServer.listen(0, '127.0.0.1', resolve))
+  const resetUrl = `http://127.0.0.1:${resetServer.address().port}/reset`
+  t.after(async () => { resetServer.close(); await api.close() })
+
+  const base = env(api.api)
+  let mode = 'reset'
+  const fetchImpl = async (url, init) => {
+    if (String(url).endsWith('/sendMessage')) {
+      if (mode === 'reset') return globalThis.fetch(resetUrl, init)
+      if (mode === 'refused') {
+        throw Object.assign(new TypeError('fetch failed'), {
+          cause: Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:1'), { code: 'ECONNREFUSED' }),
+        })
+      }
+    }
+    return base.fetch(url, init)
+  }
+  const handle = telegram.connect({ token: 'TOKEN' }, { ...base, fetch: fetchImpl }, { onMessage: () => {}, onAction: () => {}, onStatus: () => {} })
+  t.after(() => handle.stop())
+
+  await assert.rejects(
+    () => handle.send({ key: '5', kind: 'direct' }, { text: 'hello' }),
+    error => error.unknown === true && error.cause !== undefined,
+  )
+  mode = 'refused'
+  await assert.rejects(
+    () => handle.send({ key: '5', kind: 'direct' }, { text: 'hello' }),
+    error => error.unknown !== true && error.permanent !== true,
+  )
+})
+
+test('Telegram stop() lets in-flight deliveries finish cleanly, preserves non-2xx verdicts, and aborts pre-commit boundaries', async (t) => {
+  const api = await fakeApi()
+  t.after(async () => { await api.close() })
+  const base = env(api.api)
+  let entered
+  const inFlightReady = new Promise(resolve => { entered = resolve })
+
+  // Case 1: in-flight sendMessage is NOT aborted mid-POST by stop(), finishing cleanly without duplicating;
+  // subsequent sends after stop() still reject immediately with stopped: true.
+  let releaseInFlight
+  const inFlightHold = new Promise(resolve => { releaseInFlight = resolve })
+  let sendAborted = false
+  const handle1 = telegram.connect({ token: 'TOKEN' }, {
+    ...base,
+    fetch: async (url, init) => {
+      if (String(url).endsWith('/sendMessage')) {
+        entered()
+        init?.signal?.addEventListener('abort', () => { sendAborted = true }, { once: true })
+        await inFlightHold
+        return new Response(JSON.stringify({ ok: true, result: { message_id: 700 } }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      return base.fetch(url, init)
+    },
+  }, { onMessage: () => {}, onAction: () => {}, onStatus: () => {} })
+  const sending1 = handle1.send({ key: '5', kind: 'direct' }, { text: 'in flight' })
+  await inFlightReady
+  handle1.stop()
+  releaseInFlight()
+  const delivered1 = await sending1
+  assert.equal(sendAborted, false, 'stop() must not abort an in-flight Telegram sendMessage mid-POST')
+  assert.equal(delivered1.messageId, 700)
+  // Subsequent send after stop() still throws stopped: true.
+  await assert.rejects(() => handle1.send({ key: '5', kind: 'direct' }, { text: 'after stop' }), err => err.stopped === true)
+
+  // Case 2: stop() racing a stalled 403 error body on sendFile preserves status: 403 and permanent: true.
+  let entered2
+  const inFlightReady2 = new Promise(resolve => { entered2 = resolve })
+  const handle2 = telegram.connect({ token: 'TOKEN' }, {
+    ...base,
+    fetch: async (url, init) => {
+      if (String(url).endsWith('/sendDocument')) {
+        entered2()
+        return new Response(new ReadableStream({ start() {} }), { status: 403, headers: { 'content-type': 'application/json' } })
+      }
+      return base.fetch(url, init)
+    },
+  }, { onMessage: () => {}, onAction: () => {}, onStatus: () => {} })
+  const sending2 = handle2.sendFile({ key: '5', kind: 'direct' }, { name: 'a.txt', data: Buffer.from('x') })
+  await inFlightReady2
+  handle2.stop()
+  await assert.rejects(sending2, err => err.status === 403 && err.permanent === true && err.stopped !== true && err.unknown !== true)
+
+  // Case 3: stop() between chunk 0 and chunk 1 rejects retryably (stopped !== true) with parts preserved,
+  // and stop() between sendPhoto rejection and sendDocument fallback also rejects retryably.
+  let chunkCalls = 0
+  let handle3
+  handle3 = telegram.connect({ token: 'TOKEN' }, {
+    ...base,
+    fetch: async (url, init) => {
+      if (String(url).endsWith('/sendMessage')) {
+        chunkCalls += 1
+        if (chunkCalls === 1) {
+          return {
+            ok: true,
+            status: 200,
+            headers: new Headers({ 'content-type': 'application/json' }),
+            bodyUsed: false,
+            text: async () => JSON.stringify({ ok: true, result: { message_id: 701 } }),
+            body: { cancel: () => { handle3.stop() } },
+          }
+        }
+      }
+      return base.fetch(url, init)
+    },
+  }, { onMessage: () => {}, onAction: () => {}, onStatus: () => {} })
+  const longMsg = { text: `${'a'.repeat(3900)}\n\n${'b'.repeat(600)}` }
+  await assert.rejects(
+    () => handle3.send({ key: '5', kind: 'direct' }, longMsg),
+    err => err.stopped !== true && err.unknown !== true && Array.isArray(err.parts) && err.parts.length === 1,
+  )
+  assert.equal(chunkCalls, 1, 'stopped Telegram adapter must not post chunk 1')
+  await assert.rejects(() => handle3.edit({ key: '5', kind: 'direct' }, 701, { text: 'edited' }), err => err.stopped === true)
+  await assert.rejects(() => handle3.sendImage({ key: '5', kind: 'direct' }, { name: 'a.png', data: Buffer.from('x') }), err => err.stopped === true)
+  await assert.rejects(() => handle3.sendFile({ key: '5', kind: 'direct' }, { name: 'a.txt', data: Buffer.from('x') }), err => err.stopped === true)
+
+  let fallbackCalls = 0
+  let handle4
+  handle4 = telegram.connect({ token: 'TOKEN' }, {
+    ...base,
+    fetch: async (url, init) => {
+      if (String(url).endsWith('/sendPhoto')) {
+        return {
+          ok: false,
+          status: 400,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          bodyUsed: false,
+          text: async () => JSON.stringify({ ok: false, description: 'Bad Request: PHOTO_INVALID_DIMENSIONS' }),
+          body: { cancel: () => { handle4.stop() } },
+        }
+      }
+      if (String(url).endsWith('/sendDocument')) fallbackCalls += 1
+      return base.fetch(url, init)
+    },
+  }, { onMessage: () => {}, onAction: () => {}, onStatus: () => {} })
+  await assert.rejects(
+    () => handle4.sendImage({ key: '5', kind: 'direct' }, { name: 'tall.png', data: Buffer.from('pngbytes'), mediaType: 'image/png' }),
+    err => err.stopped !== true && err.permanent !== true && /stopped before delivery/i.test(err.message),
+  )
+  assert.equal(fallbackCalls, 0, 'stopped adapter aborts before issuing sendDocument fallback')
+
+  // Case 5: in-flight edit() interrupted by stop() rejects retryably without stopped: true.
+  let editEntered
+  const editReady = new Promise(resolve => { editEntered = resolve })
+  const handle5 = telegram.connect({ token: 'TOKEN' }, {
+    ...base,
+    fetch: async (url, init) => {
+      if (String(url).endsWith('/editMessageText')) {
+        return new Promise((_, reject) => {
+          editEntered()
+          init.signal?.addEventListener('abort', () => reject(init.signal.reason), { once: true })
+        })
+      }
+      return base.fetch(url, init)
+    },
+  }, { onMessage: () => {}, onAction: () => {}, onStatus: () => {} })
+  const editing = handle5.edit({ key: '5', kind: 'direct' }, 701, { text: 'updated' })
+  await editReady
+  handle5.stop()
+  await assert.rejects(editing, err => err.stopped !== true && err.permanent !== true && /stopped before delivery/i.test(err.message))
+
+  // Case 6: cleanly closed HTTP 200 with invalid JSON on sendMessage or sendDocument must mark unknown: true.
+  const handle6 = telegram.connect({ token: 'TOKEN' }, {
+    ...base,
+    fetch: async (url, init) => {
+      if (String(url).endsWith('/sendMessage') || String(url).endsWith('/sendDocument')) {
+        return new Response('{"ok":true,"result":{"message_id":1', { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      return base.fetch(url, init)
+    },
+  }, { onMessage: () => {}, onAction: () => {}, onStatus: () => {} })
+  t.after(() => handle6.stop())
+  await assert.rejects(() => handle6.send({ key: '5', kind: 'direct' }, { text: 'truncated' }), err => err.unknown === true)
+  await assert.rejects(() => handle6.sendFile({ key: '5', kind: 'direct' }, { name: 'a.txt', data: Buffer.from('x') }), err => err.unknown === true)
+
+  // Case 7: malformed update object missing numeric update_id is skipped before onMessage so it cannot replay forever.
+  const delivered = []
+  let pollPass = 0
+  let deliveredDone
+  const gotValid = new Promise(resolve => { deliveredDone = resolve })
+  const handle7 = telegram.connect({ token: 'TOKEN' }, {
+    ...base,
+    fetch: async (url, init) => {
+      if (String(url).endsWith('/getUpdates')) {
+        pollPass += 1
+        if (pollPass > 1) {
+          return new Promise((_, reject) => {
+            if (init?.signal?.aborted) { reject(init.signal.reason); return }
+            init?.signal?.addEventListener('abort', () => reject(init.signal.reason), { once: true })
+          })
+        }
+        const result = [
+          { message: { message_id: 1, chat: { id: 5, type: 'private' }, from: { id: 9, first_name: 'A' }, text: 'no-update-id' } },
+          { update_id: 10, message: { message_id: 2, chat: { id: 5, type: 'private' }, from: { id: 9, first_name: 'A' }, text: 'valid' } },
+        ]
+        return new Response(JSON.stringify({ ok: true, result }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      return base.fetch(url, init)
+    },
+  }, { onMessage: m => { delivered.push(m); deliveredDone() }, onAction: () => {}, onStatus: () => {} })
+  t.after(() => handle7.stop())
+  await Promise.race([gotValid, new Promise((_, reject) => setTimeout(() => reject(new Error('timed out waiting for valid telegram update')), 2000))])
+  handle7.stop()
+  assert.deepEqual(delivered.map(m => m.text), ['valid'], 'update missing numeric update_id must be skipped')
 })

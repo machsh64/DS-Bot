@@ -117,6 +117,7 @@ const stubs = {
     export const AgentActivityRow = ({ items }) => h('div', { className: 'stub-activity' }, ...(Array.isArray(items) ? items : []))
     export const EarlierParts = () => null
     export const PartLine = () => null
+    export const ReadAloudButton = () => null
     export const NewDivider = () => h('div', { className: 'bt-new-sep' })
     export const unseenSince = () => false
     export const ChatRows = () => null

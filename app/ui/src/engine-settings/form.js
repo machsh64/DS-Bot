@@ -106,7 +106,7 @@ export function StagedSchemaGroupForm({
     const compound = `${descriptor.ns}:${field.key}`
     setSaved(false)
     setOverrides((prev) => {
-      if (!Object.prototype.hasOwnProperty.call(prev, compound)) return prev
+      if (!Object.hasOwn(prev, compound)) return prev
       const next = { ...prev }
       delete next[compound]
       return next
@@ -131,7 +131,7 @@ export function StagedSchemaGroupForm({
       const serverDisplay = field.kind === 'boolean'
         ? (typeof curRaw === 'boolean' ? curRaw : Boolean(field.value))
         : fieldInputString(curRaw ?? field.value)
-      const hasOverride = Object.prototype.hasOwnProperty.call(overrides, compound)
+      const hasOverride = Object.hasOwn(overrides, compound)
       const draftVal = resets[compound]
         ? (field.kind === 'boolean' ? Boolean(defVal) : fieldInputString(defVal))
         : (hasOverride ? overrides[compound] : serverDisplay)

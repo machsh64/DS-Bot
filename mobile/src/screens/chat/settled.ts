@@ -1,5 +1,6 @@
 import { failureReasonText, t } from '../../ui/i18n.ts'
 import { viewAnswerText } from '../../../../ds-bot/src/deep-view/core-lite.js'
+import { stripLiveVoiceHeader } from '../../../../ds-bot/src/shared/live-voice-header.js'
 import type { ChatItem } from './items.tsx'
 
 export interface SettledQuestionData {
@@ -25,11 +26,18 @@ export interface RelayReplyData {
 
 export const stripLongNote = (text: string) => text.replace(/^\[A long message: \d+ characters\.[^\]\n]*\]\r?\n/, '')
 
+export function cleanItemText(kind: ChatItem['kind'], raw: string | undefined, hasWholeFile: boolean): string {
+  const base = raw ?? ''
+  if (kind !== 'user') return hasWholeFile ? stripLongNote(base) : base
+  const afterLive = stripLiveVoiceHeader(hasWholeFile ? stripLongNote(base) : base)
+  return hasWholeFile ? stripLongNote(afterLive) : afterLive
+}
+
 // Host previews come from historyEntry/replyText, which frame card replies as
 // "[Browser handoff] …" or "[Answer to question card] …" for compaction context.
 export function cleanPreview(raw?: string): string | undefined {
   if (raw === undefined || raw.trim() === '') return undefined
-  const text = stripLongNote(raw).trim()
+  const text = stripLongNote(stripLiveVoiceHeader(stripLongNote(raw))).trim()
   const handoff = /^\[Browser handoff\]\s*([^\s—]+)(?:\s*—\s*(.+?))?\s+Answer:\s*\S+$/s.exec(text)
   if (handoff !== null) {
     const title = handoffTitleOf(handoff[1])
@@ -77,6 +85,34 @@ export function settledViewReplies(item: Pick<ChatItem, 'views' | 'answers'>) {
       answer,
     }
   })
+}
+
+interface ViewNode { children?: ViewNode[]; fields?: { id?: string; label?: unknown }[] }
+// A model wrote the view, so a node may be anything.
+const nodesOf = (node: ViewNode | null | undefined): ViewNode[] =>
+  node === null || typeof node !== 'object' ? [] : [node, ...(Array.isArray(node.children) ? node.children : []).flatMap(nodesOf)]
+
+// What the user answered, whole, for the message menu to copy: a card shows a shortened line of it.
+export function settledAnswerText(item: Pick<ChatItem, 'views' | 'answers'>): string {
+  const picks = (answer: SettledViewAnswer | undefined) => [...(answer?.selected ?? []), ...(answer?.custom ? [answer.custom] : [])].join(', ')
+  const replies = settledViewReplies(item)
+  if (replies.length === 0) return (item.answers ?? []).map(picks).join('\n')
+  return replies.map(({ view, answer, detail }) => {
+    const nodes = nodesOf(view as ViewNode | undefined)
+    const { fields, selected, inputs } = answer?.values ?? {}
+    const around = inputs === undefined || view === undefined ? '' : viewAnswerText(view, { ...answer, values: { inputs } } as never)
+    const whole = (lines: string[]) => [...lines, around].filter(line => line !== '').join('\n')
+    if (fields !== undefined) {
+      const labels = new Map(nodes.flatMap(node => Array.isArray(node.fields) ? node.fields : []).map(field => [field.id, field.label]))
+      return whole(Object.entries(fields).map(([id, value]) => {
+        const label = labels.get(id)
+        return `${typeof label === 'string' && label !== '' ? label : id}: ${value}`
+      }))
+    }
+    // Already the words picked or typed; another control may use the same word as an option's value.
+    if (selected !== undefined && selected.length > 0) return whole(selected)
+    return detail !== '' ? detail : picks(answer)
+  }).filter(text => text !== '').join('\n\n')
 }
 
 export function handoffTitleOf(reason?: string): string {

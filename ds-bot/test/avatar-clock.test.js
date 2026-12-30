@@ -16,7 +16,7 @@ const { JSDOM } = createRequire(join(process.env.DSH_HARNESS ?? join(PLUGIN, 'de
 
 const bundle = (await build({
   stdin: {
-    contents: "export * from './src/client/avatar/live.js'; export { SHAPES } from './src/client/characters.js'; export { models, rigReady, rigSteps } from './src/client/avatar/rig.js'",
+    contents: "export * from './src/client/avatar/live.js'; export { SHAPES } from './src/shared/characters.js'; export { models, rigReady, rigSteps } from './src/client/avatar/rig.js'",
     resolveDir: PLUGIN,
     loader: 'js',
   },
@@ -562,10 +562,10 @@ test('hidden page cancels pending rAF and blink timers immediately and ignores u
   assert.equal(p.asking, false)
   assert.equal(p.timers, 2, 'restTimer + blink timer scheduled while visible')
 
-  // Hiding cancels the pending blink timer immediately (0 fps, no wake timers firing in background).
+  // Hiding cancels both the pending blink timer and rest timer immediately (0 fps, 0 background timers).
   p.hide(true)
   assert.equal(p.asking, false)
-  assert.equal(p.timers, 1, 'blink wake timer cleared when document becomes hidden')
+  assert.equal(p.timers, 0, 'both blink and rest timers cleared when document becomes hidden')
 
   // State updates and pointer activity while hidden must not schedule rAF.
   mark.update({ state: 'working' })
@@ -594,4 +594,83 @@ test('an idle chip mark does not force extra rAF frames when another mark briefl
   assert.equal(p.asking, false)
   chip.destroy()
   follower.destroy()
+})
+
+test('rest and doze use exact one-shot deadline timers without 5s polling and pause while hidden', () => {
+  const p = page({ motion: 'lively', effects: 'off' })
+  const mark = p.mount('gumdrop', { live: true, state: 'idle' })
+  settle(p)
+  assert.equal(p.timers, 1, 'exactly one deadline timer armed for REST_MS')
+  assert.equal(p.timerRuns, 0)
+
+  // No 5s polling wakeups before REST_MS (30s).
+  p.skip(29_000)
+  assert.equal(p.timerRuns, 0, 'zero timer wakeups before REST_MS deadline')
+  assert.equal(mark.engine.resting, false)
+  assert.equal(p.timers, 1)
+
+  // Crossing REST_MS fires once and arms a single deadline timer for DOZE_MS.
+  p.skip(1_500)
+  assert.equal(p.timerRuns, 1, 'fires exactly once at REST_MS')
+  assert.equal(mark.engine.resting, true)
+  assert.equal(p.timers, 1)
+
+  // No intermediate wakeups between REST_MS and DOZE_MS.
+  p.skip(p.api.DOZE_MS - 31_500)
+  assert.equal(p.timerRuns, 1, 'zero timer wakeups between REST_MS and DOZE_MS')
+
+  // Crossing DOZE_MS fires once and disarms completely (zero forever timers).
+  p.skip(2_000)
+  assert.equal(p.timerRuns, 2, 'fires exactly once at DOZE_MS')
+  assert.equal(p.timers, 0, 'zero timers remain once both resting and dozing')
+
+  // Long idle period incurs zero wakeups.
+  p.skip(600_000)
+  assert.equal(p.timerRuns, 2, 'zero wakeups while fully idle past DOZE_MS')
+  assert.equal(p.timers, 0)
+
+  // Input wakes marks and re-arms the single REST_MS deadline timer.
+  p.win.dispatch('keydown')
+  assert.equal(mark.engine.resting, false)
+  assert.equal(p.timers, 1)
+
+  // Hiding clears the deadline timer; advancing past REST_MS while hidden fires 0 timers.
+  p.hide(true)
+  assert.equal(p.timers, 0, 'hidden document clears rest deadline timer')
+  p.skip(35_000)
+  assert.equal(p.timerRuns, 2, 'zero rest wakeups while document is hidden')
+
+  // Unhiding reconciles rest state immediately and arms remaining DOZE_MS deadline.
+  p.hide(false)
+  assert.equal(mark.engine.resting, true)
+  assert.equal(p.timers, 1)
+  mark.destroy()
+  assert.equal(p.timers, 0)
+})
+
+test('duplicate visible visibilitychange events clear the existing rest timer without leaking', () => {
+  const p = page({ motion: 'lively', effects: 'off' })
+  const mark = p.mount('gumdrop', { live: true, state: 'idle' })
+  settle(p)
+  assert.equal(p.timers, 1, 'single rest deadline timer armed on mount')
+
+  // Firing visibilitychange (visible) twice without an intervening hidden=true transition
+  // must clear the prior restTimer handle instead of orphaning it.
+  p.hide(false)
+  p.hide(false)
+  assert.equal(p.timers, 1, 'duplicate visible events keep exactly one active rest timer')
+
+  // Hiding clears the single active timer cleanly; advancing past REST_MS fires zero leaked callbacks.
+  p.hide(true)
+  assert.equal(p.timers, 0, 'no orphaned rest timer survives hide(true)')
+  p.skip(35_000)
+  assert.equal(p.timerRuns, 0, 'zero leaked rest callbacks fire while hidden')
+  assert.equal(mark.engine.resting, false)
+
+  // Unhiding reconciles rest state and unmounting leaves zero timers.
+  p.hide(false)
+  assert.equal(mark.engine.resting, true)
+  assert.equal(p.timers, 1)
+  mark.destroy()
+  assert.equal(p.timers, 0, 'no leaked rest timer survives destroy()')
 })

@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url'
 import { runInNewContext } from 'node:vm'
 import { build } from 'esbuild'
 import { chromium } from 'playwright-core'
+import { resolveBrowserLaunchCandidates } from '../../src/host/browser/executable.js'
 
 const pluginDir = fileURLToPath(new URL('../..', import.meta.url))
 const bundle = async (contents, format) => (await build({
@@ -19,14 +20,32 @@ runInNewContext(await bundle("export { SHELL_CSS, botOwnCss } from './src/client
 const { SHELL_CSS, botOwnCss } = styles.exports
 const moduleScript = await bundle("import { pageTransition } from './src/client/page-transition.js'; window.pageTransition = pageTransition", 'iife')
 
+const browserExecutablePath = process.env.BROWSER_EXECUTABLE_PATH?.trim() || ''
+const linuxRootLaunchArgs = process.platform === 'linux' && process.getuid?.() === 0
+  ? { args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage'] }
+  : {}
+
 async function launchBrowser() {
-  const options = { headless: true, ...(process.env.BROWSER_EXECUTABLE_PATH ? { executablePath: process.env.BROWSER_EXECUTABLE_PATH } : {}) }
-  try {
-    return await chromium.launch(options)
-  } catch (error) {
-    if (process.env.BROWSER_EXECUTABLE_PATH) throw error
-    return chromium.launch({ channel: 'chrome', headless: true }).catch(() => { throw error })
+  const found = resolveBrowserLaunchCandidates({
+    executablePath: browserExecutablePath || undefined,
+    playwrightExecutablePath: chromium.executablePath(),
+    env: process.env,
+  })
+  if (found.ok) {
+    let firstError = null
+    for (const candidate of found.candidates) {
+      try {
+        return await chromium.launch({ headless: true, executablePath: candidate.executablePath, ...linuxRootLaunchArgs })
+      } catch (err) {
+        firstError ??= err
+      }
+    }
+    throw firstError
   }
+  if (browserExecutablePath) {
+    throw new Error(`BROWSER_EXECUTABLE_PATH does not exist: ${browserExecutablePath}`)
+  }
+  return null
 }
 
 const dialog = `<div class="bt-settings-layer"><div class="bt-settings">
@@ -39,16 +58,23 @@ const dialog = `<div class="bt-settings-layer"><div class="bt-settings">
   </div>
 </div></div>`
 
+const isCi = (() => {
+  const raw = process.env.CI
+  if (typeof raw !== 'string') return Boolean(raw)
+  const trimmed = raw.trim()
+  return trimmed !== '' && !/^(?:0|false)$/iu.test(trimmed)
+})()
+
+const requireBrowser = isCi || process.env.DSB_REQUIRE_BROWSER === '1'
+
 test('a Settings page change keeps the old page up until the new one lands (#2618)', async (t) => {
-  let browser
-  try {
-    browser = await launchBrowser()
-  } catch (error) {
-    if (!process.env.CI && /not found|doesn't exist|not installed/i.test(error.message)) {
-      t.skip('Chromium or Chrome is required for the settings transition check')
-      return
+  const browser = await launchBrowser()
+  if (!browser) {
+    if (requireBrowser) {
+      throw new Error('Chromium or Chrome is required for the settings transition check')
     }
-    throw error
+    t.skip('Chromium or Chrome is required for the settings transition check')
+    return
   }
   try {
     // The classic surface installs the sheet through botOwnCss; the rules must survive it.
@@ -58,7 +84,11 @@ test('a Settings page change keeps the old page up until the new one lands (#261
         await page.setContent(`<style>${css}</style>${dialog}`)
         await page.addScriptTag({ content: moduleScript })
         const supported = await page.evaluate(() => typeof document.startViewTransition === 'function')
-        if (!supported) { t.skip('this Chromium has no view transitions'); return }
+        if (!supported) {
+          assert.ok(!requireBrowser, 'the CI Chromium must support view transitions')
+          t.skip('this Chromium has no view transitions')
+          return
+        }
         const held = await page.evaluate(async () => {
           window.moves = window.pageTransition(document)
           const main = document.querySelector('.bt-settings-main')

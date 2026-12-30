@@ -32,6 +32,13 @@ test('update-bot clears effort on null and workDir on empty', () => {
   assert.equal('workDir' in next.bots[0], false)
 })
 
+test('update-bot keeps what a Bot takes care of when only its switch or its text changes', () => {
+  const on = optimistic(team, 'update-bot', { id: 'b1', duty: { text: 'Check mail', on: true } })
+  const off = optimistic(on, 'update-bot', { id: 'b1', duty: { on: false } })
+  assert.deepEqual(off!.bots[0].duty, { text: 'Check mail', on: false })
+  assert.deepEqual(optimistic(team, 'update-bot', { id: 'b1', duty: { on: true } })!.bots[0].duty, { text: '', on: true })
+})
+
 test('update-bot replaces the whole avatar object', () => {
   const next = optimistic({ ...team, bots: [{ ...team.bots[0], avatar: { shape: 'star', image: 'data:x' } }, team.bots[1]] }, 'update-bot', { id: 'b1', avatar: { shape: 'moon' } })!
   assert.deepEqual(next.bots[0].avatar, { shape: 'moon' })
@@ -95,6 +102,14 @@ test('update-room drops the folder on empty and keeps it otherwise', () => {
   assert.equal(cleared.rooms![0].id, 'r1')
   assert.equal(optimistic(withFolder, 'update-room', { id: 'r1', workDir: '/work/b' })!.rooms![0].workDir, '/work/b')
   assert.equal(optimistic(withFolder, 'update-room', { id: 'r1', name: 'x' })!.rooms![0].workDir, '/work/a')
+})
+
+test('a group whose name is cleared goes by its members at once', () => {
+  const named = { ...team, rooms: (team.rooms ?? []).map(room => room.id === 'r1' ? { ...room, name: 'Daily', named: true } : room) }
+  const cleared = optimistic(named, 'update-room', { id: 'r1', name: '' })!.rooms![0]
+  assert.equal('named' in cleared, false)
+  const names = cleared.members!.map(id => team.bots.find(bot => bot.id === id)!.name)
+  assert.equal(cleared.name, ['You', ...names].join(', '))
 })
 
 test('update-room shallow-merges the patch into that room', () => {

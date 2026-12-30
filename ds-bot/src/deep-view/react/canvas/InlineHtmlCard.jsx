@@ -5,7 +5,9 @@ import { INLINE_HTML_MAX_CHARS } from '../../contracts.js'
 import { fillComposerDraft } from '../../draft.js'
 import { ComposerDraftChoice } from '../draft-fill.jsx'
 import { DvuiRoot, english, useViewUi } from '../ui.jsx'
+import { createShellDocument, HTML_SHELL_PATH } from './card-shell.js'
 import {
+  CANVAS_FRAME_LOAD_EVENT,
   CANVAS_HTML_EVENT,
   CANVAS_HTML_PING_EVENT,
   CANVAS_THEME_EVENT,
@@ -18,10 +20,9 @@ import {
 } from './capture.js'
 import { useDvBridge } from './dv-bridge.jsx'
 import { createStreamingHtmlDocument } from './stream-bootstrap.js'
-import { serializeHostThemeDeclarations } from './theme-bridge.js'
+import { readDocumentColorScheme, serializeHostThemeDeclarations } from './theme-bridge.js'
 
 const DEFAULT_INLINE_HEIGHT = 220
-const HOST_HTML_FRAME_PATH = '/api/bot/deep-view-html-frame.html'
 export const INLINE_HTML_RESTORE_GRACE_MS = 400
 export const INLINE_HTML_MAX_RESTORES = 2
 
@@ -155,6 +156,8 @@ export function InlineHtmlCard(props) {
   const streamResourceRef = useRef(new Set())
   const streamingRef = useRef(streaming)
   streamingRef.current = streaming
+  const onHeightRef = useRef(props.onHeight)
+  onHeightRef.current = props.onHeight
   const [restoreSeq, setRestoreSeq] = useState(0)
   const restoreSeqRef = useRef(0)
   restoreSeqRef.current = restoreSeq
@@ -166,7 +169,7 @@ export function InlineHtmlCard(props) {
     const hostNonce = makeNonce()
     if (canUseHostHtmlFrame()) {
       const hash = new URLSearchParams({ nonce, hostNonce }).toString()
-      const url = `${HOST_HTML_FRAME_PATH}#${hash}`
+      const url = `${HTML_SHELL_PATH}#${hash}`
       setFrame({ url, nonce, hostNonce })
       return undefined
     }
@@ -174,44 +177,13 @@ export function InlineHtmlCard(props) {
     const themeDeclarations = typeof document === 'undefined'
       ? ''
       : serializeHostThemeDeclarations(document, rootRef.current)
-    const url = URL.createObjectURL(new Blob([createStreamingHtmlDocument({ nonce, hostNonce, themeDeclarations })], { type: 'text/html' }))
+    const shell = createShellDocument(createStreamingHtmlDocument({ nonce, hostNonce, themeDeclarations }), {
+      nonce, colorScheme: typeof document === 'undefined' ? undefined : readDocumentColorScheme(document),
+    })
+    const url = URL.createObjectURL(new Blob([shell], { type: 'text/html' }))
     setFrame({ url, nonce, hostNonce })
     return () => { if (url.startsWith('blob:')) URL.revokeObjectURL(url) }
   }, [])
-
-  useEffect(() => {
-    if (frame === undefined || typeof window === 'undefined') return undefined
-    const nonce = frame.nonce
-    const listener = (event) => {
-      const sourceWindow = iframeRef.current?.contentWindow
-      if (!sourceWindow || event.source !== sourceWindow) return
-      if (canvasHtmlReadyReportOf(event.data, nonce, expectedPingRef.current)) {
-        expectedPingRef.current = undefined
-        readyCountRef.current += 1
-        if (restoreTimerRef.current !== undefined) {
-          clearTimeout(restoreTimerRef.current)
-          restoreTimerRef.current = undefined
-        }
-        setReady(true)
-        return
-      }
-      const report = canvasErrorReportOf(event.data, nonce)
-      if (report !== undefined) {
-        if (report.kind === 'resource' && streamingRef.current) streamResourceRef.current.add(report.message)
-        const next = recordCanvasError(errorsRef.current, report)
-        errorsRef.current = next
-        setErrors(next)
-        return
-      }
-      const resized = canvasResizeReportOf(event.data, nonce)
-      if (resized !== undefined) {
-        setInlineHeight(resized.height)
-        setInlineOverflow(resized.overflow === true)
-      }
-    }
-    window.addEventListener('message', listener)
-    return () => window.removeEventListener('message', listener)
-  }, [frame])
 
   const onFrameLoad = useCallback(() => {
     if (frame === undefined) return
@@ -237,6 +209,45 @@ export function InlineHtmlCard(props) {
       setRestoreSeq(value => value + 1)
     }, INLINE_HTML_RESTORE_GRACE_MS)
   }, [frame])
+
+  useEffect(() => {
+    if (frame === undefined || typeof window === 'undefined') return undefined
+    const nonce = frame.nonce
+    const listener = (event) => {
+      const sourceWindow = iframeRef.current?.contentWindow
+      if (!sourceWindow || event.source !== sourceWindow) return
+      if (event.data?.type === CANVAS_FRAME_LOAD_EVENT && event.data.nonce === nonce) {
+        onFrameLoad()
+        return
+      }
+      if (canvasHtmlReadyReportOf(event.data, nonce, expectedPingRef.current)) {
+        expectedPingRef.current = undefined
+        readyCountRef.current += 1
+        if (restoreTimerRef.current !== undefined) {
+          clearTimeout(restoreTimerRef.current)
+          restoreTimerRef.current = undefined
+        }
+        setReady(true)
+        return
+      }
+      const report = canvasErrorReportOf(event.data, nonce)
+      if (report !== undefined) {
+        if (report.kind === 'resource' && streamingRef.current) streamResourceRef.current.add(report.message)
+        const next = recordCanvasError(errorsRef.current, report)
+        errorsRef.current = next
+        setErrors(next)
+        return
+      }
+      const resized = canvasResizeReportOf(event.data, nonce)
+      if (resized !== undefined) {
+        setInlineHeight(resized.height)
+        onHeightRef.current?.(resized.height)
+        setInlineOverflow(resized.overflow === true)
+      }
+    }
+    window.addEventListener('message', listener)
+    return () => window.removeEventListener('message', listener)
+  }, [frame, onFrameLoad])
 
   useEffect(() => () => {
     if (restoreTimerRef.current !== undefined) clearTimeout(restoreTimerRef.current)
@@ -313,7 +324,7 @@ export function InlineHtmlCard(props) {
               src={frame.url}
               sandbox="allow-scripts"
               referrerPolicy="no-referrer"
-              title={t('canvasFrame')}
+              title={props.title || t('canvasFrame')}
               data-deep-view-inline-html-frame=""
               data-card-sizing="content"
             />

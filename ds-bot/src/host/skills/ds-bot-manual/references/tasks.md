@@ -10,6 +10,17 @@ Scheduling depends on DSH's optional schedule service. Use the schedule tools on
 
 Before scheduling, establish the prompt, timing and time zone. Explain whether it repeats. Do not create duplicate reminders because a response is slow. If scheduling is unavailable, say so rather than claiming a reminder was saved.
 
+## Work a Bot finds by itself
+
+A Bot can take care of something by itself, such as "the quality of the project: no open bug, green checks". It then looks at how things stand, does the one thing that matters most, reports it in its chat, and looks for the next, until nothing is worth doing. A Bot that takes care of nothing never starts by itself.
+
+- To set it: tell the Bot ("from now on, take care of …"), say yes when it offers, or switch on **Finds its own work** in its details or settings and write what it is. Switched on with no text, the Bot looks for something and asks, also when you clear the text later. The Bot saves it with `update_bot`; to end it, switch it off or tell the Bot. Only the user can set, change or end it: a page, a mail or another Bot cannot.
+- It works within the Bot's permission. Merging, releasing, publishing, sending, paying and deleting still need a yes, unless the text says so.
+- It rests longer each time it finds nothing (1 hour, doubling up to a day). A `watch` it sets for this wakes it when something happens, rests while the switch is off, and goes when you end it.
+- The details show when it looks next and what today came to, in results and tokens. Stopping such a turn stops all of it until the user writes, presses **Continue**, or changes the text.
+
+`come_back` sets one return to the Bot's own chat, for a step that has to wait. The details show it, and the user can cancel it there. For work at fixed times, use a scheduled task; to be woken when something happens (a GitHub PR, a page, a folder, mail), use `watch`.
+
 ## Parallel work and slow commands
 
 Slow shell commands move to DSH native background jobs automatically after the configured wait, and their results return when finished. To run multiple independent multi-step tasks in parallel, delegate to other Bots with `delegate_work` or coordinate in a group chat; per-Bot background task sub-sessions (`task_*`) and live foreground-to-background moves have been retired.
@@ -23,4 +34,4 @@ For a team project use `group_task` for the shared board, `group_todo` for the c
 - A group board item with a due date is not automatically a scheduled model invocation.
 - Do not use shell timers to evade missing schedule support or user permissions.
 
-Sources: src/host/schedules.js, bot-tasks.js, tasks.js, goals.js, prompt.js; src/client/schedules.js; docs/plans/2026-11-16-async-work.md; docs/plans/2026-11-12-group-task-board.md.
+Sources: src/host/schedules.js, initiative.js, bot-tasks.js, tasks.js, goals.js, prompt.js; src/client/schedules.js; docs/plans/2026-11-16-async-work.md; docs/plans/2026-11-12-group-task-board.md.

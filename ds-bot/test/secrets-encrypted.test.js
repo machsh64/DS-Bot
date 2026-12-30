@@ -305,3 +305,143 @@ test('a reading window can unlock locally and incremental polls include the unlo
     await owner.stop()
   }
 })
+
+test('request_secret rotate: true updates encrypted secrets.json without leaking plaintext, and cancel keeps encrypted value intact', async () => {
+  const oldVal = fresh()
+  const newVal = fresh()
+  const host = start()
+  const runTool = (name, args, agentId) => {
+    let concluded = false
+    const exec = { agent: { id: agentId }, callId: `call-${agentId}-${name}`, concludeTurn: () => { concluded = true } }
+    return host.rt.teamTools.find(d => d.name === name).execute(args, exec).then(text => ({ text, concluded }))
+  }
+  let restarted
+  try {
+    assert.equal((await host.call('secret-set', { name: 'ROTATE_ENC', value: oldVal, scope: ['b2'] })).ok, true)
+    assert.equal((await host.call('secret-encrypt', { passphrase: PASS })).ok, true)
+    assert.equal(isEncryptedSecretsFile(rawSecrets(host.home)), true)
+
+    // Cancel path leaves encrypted file and value untouched.
+    const cancelAsk = await runTool('request_secret', { name: 'ROTATE_ENC', purpose: 'Try rotate', rotate: true }, 'b2')
+    assert.equal(cancelAsk.concluded, true)
+    const cancelReq = (await host.view()).secretRequests.b2[0]
+    assert.equal(cancelReq.kind, 'replace')
+    const diskBeforeCancel = rawText(host.home)
+    assert.equal((await host.call('secret-cancel', { requestId: cancelReq.id })).ok, true)
+    assert.equal(rawText(host.home), diskBeforeCancel)
+    assert.equal(host.rt.secretValue('ROTATE_ENC'), oldVal)
+
+    // Update path writes encrypted ciphertext with new value and preserves scope.
+    const updateAsk = await runTool('request_secret', { name: 'ROTATE_ENC', purpose: 'Rotate expired', rotate: true }, 'b2')
+    assert.equal(updateAsk.concluded, true)
+    const updateReq = (await host.view()).secretRequests.b2.find(r => r.status === 'pending')
+    assert.equal(updateReq.kind, 'replace')
+    const saved = await host.call('secret-set', { requestId: updateReq.id, value: newVal })
+    assert.equal(saved.ok, true, JSON.stringify(saved.error))
+    assert.deepEqual(saved.value.scope, ['b2'])
+    const raw = rawText(host.home)
+    assert.equal(isEncryptedSecretsFile(JSON.parse(raw)), true)
+    assert.equal(raw.includes(oldVal), false)
+    assert.equal(raw.includes(newVal), false)
+    assert.equal(raw.includes('ROTATE_ENC'), false)
+
+    // Restart: locked store refuses rotate: true; unlocking recovers the rotated value.
+    const home = host.home
+    await host.stop({ keep: true })
+    restarted = start({ home })
+    const lockedRes = await restarted.rt.teamTools.find(d => d.name === 'request_secret')
+      .execute({ name: 'ROTATE_ENC', purpose: 'Locked rotate', rotate: true }, { agent: { id: 'b2' }, callId: 'c-locked', concludeTurn: () => {} })
+    assert.match(lockedRes, /locked/i)
+    assert.equal((await restarted.call('secret-unlock', { passphrase: PASS })).ok, true)
+    assert.equal(restarted.rt.secretValue('ROTATE_ENC'), newVal)
+  } finally {
+    if (restarted) await restarted.stop()
+    else await host.stop()
+  }
+})
+
+test('secret-unlock and secret-decrypt reconcile pending replace requests without falsely settling authorized keys', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'ds-bot-secrets-enc-'))
+  t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 5 }))
+  const vRevoke = fresh()
+  const vDelete = fresh()
+  const vKeep = fresh()
+  const secretsFile = join(home, 'secrets.json')
+  const writeEnvelope = (entries) => {
+    writeFileSync(secretsFile, JSON.stringify(encryptSecrets({ version: 1, secrets: entries }, PASS), null, 2), { mode: 0o600 })
+  }
+  const askRotate = async (host, name) => {
+    const tool = host.rt.teamTools.find(d => d.name === 'request_secret')
+    await tool.execute({ name, purpose: `Rotate ${name}`, rotate: true }, { agent: { id: 'b2' }, callId: `c-${name}`, concludeTurn: () => {} })
+  }
+  const pendingByName = (view, name) => view.secretRequests.b2.find(r => r.name === name)
+
+  // (a) secret-decrypt path with stale envelope on disk.
+  const first = start({ home })
+  try {
+    assert.equal((await first.call('secret-set', { name: 'STALE_REVOKE', value: vRevoke, scope: ['m1', 'b2'] })).ok, true)
+    assert.equal((await first.call('secret-set', { name: 'STALE_DELETE', value: vDelete, scope: ['b2'] })).ok, true)
+    assert.equal((await first.call('secret-set', { name: 'STALE_KEEP', value: vKeep, scope: ['m1', 'b2'] })).ok, true)
+    await askRotate(first, 'STALE_REVOKE')
+    await askRotate(first, 'STALE_DELETE')
+    await askRotate(first, 'STALE_KEEP')
+    assert.equal((await first.call('secret-encrypt', { passphrase: PASS })).ok, true)
+
+    writeEnvelope([
+      { name: 'STALE_REVOKE', value: vRevoke, purpose: '', scope: ['m1'], requestedBy: 'm1', createdAt: 1, updatedAt: 2 },
+      { name: 'STALE_KEEP', value: vKeep, purpose: '', scope: ['m1', 'b2'], requestedBy: 'm1', createdAt: 1, updatedAt: 2 },
+    ])
+    // Wrong passphrase must leave pending replace requests untouched.
+    assert.equal((await first.call('secret-decrypt', { passphrase: 'wrong passphrase' })).ok, false)
+    const afterWrong = await first.view()
+    assert.equal(pendingByName(afterWrong, 'STALE_REVOKE').kind, 'replace')
+    assert.equal(pendingByName(afterWrong, 'STALE_DELETE').kind, 'replace')
+
+    assert.equal((await first.call('secret-decrypt', { passphrase: PASS })).ok, true)
+    const afterDecrypt = await first.view()
+    assert.equal(pendingByName(afterDecrypt, 'STALE_REVOKE').kind, 'allow')
+    assert.equal(pendingByName(afterDecrypt, 'STALE_REVOKE').status, 'pending')
+    assert.equal(pendingByName(afterDecrypt, 'STALE_DELETE').kind, 'fill')
+    assert.equal(pendingByName(afterDecrypt, 'STALE_DELETE').status, 'pending')
+    assert.equal(pendingByName(afterDecrypt, 'STALE_KEEP').kind, 'replace')
+    assert.equal(pendingByName(afterDecrypt, 'STALE_KEEP').status, 'pending')
+  } finally {
+    await first.stop({ keep: true })
+  }
+
+  // (b) secret-unlock path after restarting locked with a stale envelope on disk.
+  const second = await withEnv({ [PASSPHRASE_ENV]: undefined, [PASSPHRASE_FILE_ENV]: undefined }, async () => start({ home }))
+  try {
+    assert.equal((await second.call('secret-set', { name: 'UNLOCK_REVOKE', value: vRevoke, scope: ['m1', 'b2'] })).ok, true)
+    assert.equal((await second.call('secret-set', { name: 'UNLOCK_DELETE', value: vDelete, scope: ['b2'] })).ok, true)
+    assert.equal((await second.call('secret-set', { name: 'UNLOCK_KEEP', value: vKeep, scope: ['m1', 'b2'] })).ok, true)
+    await askRotate(second, 'UNLOCK_REVOKE')
+    await askRotate(second, 'UNLOCK_DELETE')
+    await askRotate(second, 'UNLOCK_KEEP')
+    assert.equal((await second.call('secret-encrypt', { passphrase: PASS })).ok, true)
+    writeEnvelope([
+      { name: 'UNLOCK_REVOKE', value: vRevoke, purpose: '', scope: ['m1'], requestedBy: 'm1', createdAt: 1, updatedAt: 2 },
+      { name: 'UNLOCK_KEEP', value: vKeep, purpose: '', scope: ['m1', 'b2'], requestedBy: 'm1', createdAt: 1, updatedAt: 2 },
+    ])
+  } finally {
+    await second.stop({ keep: true })
+  }
+
+  const locked = await withEnv({ [PASSPHRASE_ENV]: undefined, [PASSPHRASE_FILE_ENV]: undefined }, async () => start({ home }))
+  try {
+    assert.equal((await locked.view()).secretStore.locked, true)
+    assert.equal((await locked.call('secret-unlock', { passphrase: PASS })).ok, true)
+    const afterUnlock = await locked.view()
+    assert.equal(pendingByName(afterUnlock, 'UNLOCK_REVOKE').kind, 'allow')
+    assert.equal(pendingByName(afterUnlock, 'UNLOCK_REVOKE').status, 'pending')
+    assert.equal(pendingByName(afterUnlock, 'UNLOCK_DELETE').kind, 'fill')
+    assert.equal(pendingByName(afterUnlock, 'UNLOCK_DELETE').status, 'pending')
+    assert.equal(pendingByName(afterUnlock, 'UNLOCK_KEEP').kind, 'replace')
+    assert.equal(pendingByName(afterUnlock, 'UNLOCK_KEEP').status, 'pending')
+    const persisted = JSON.parse(readFileSync(join(home, 'state.json'), 'utf8')).secretRequests.b2
+    assert.equal(persisted.find(r => r.name === 'UNLOCK_REVOKE').kind, 'allow')
+    assert.equal(persisted.find(r => r.name === 'UNLOCK_DELETE').kind, 'fill')
+  } finally {
+    await locked.stop({ keep: true })
+  }
+})

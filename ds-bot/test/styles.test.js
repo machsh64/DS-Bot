@@ -127,7 +127,7 @@ const bench = (rows) => {
     window.__ModuleLoader__ = { mode: 'queue', pendingQueue: [], load() {} }
     return createClientModuleSystem(window.__ModuleLoader__, { id: 'shell', exports: {} }, {
       boot: boot('r1'),
-      staticModules: {},
+      staticModules: [],
     })
   })
   const materialize = id => inside(() => system.materialize(id))
@@ -259,6 +259,8 @@ test('on touch, the message toolbar sits below the message and is shorter', () =
   assert.doesNotMatch(touch, /\.bt-tool\{width:44px;height:44px\}/)
   // The open pill is 36px plus a 4px gap; reserve it so the next message's text stays clear.
   assert.match(touch, /\.bt-msg:has\(>\.bt-msg-line>\.bt-tools\[data-open\]\)\{margin-bottom:40px\}/)
+  // The empty assistant hover strip is only useful with hover, so touch hides it.
+  assert.match(touch, /\.bt-astack>\.bt-utime:empty\{display:none\}/)
 })
 
 test('an active message toolbar stacks above the next message', () => {
@@ -311,7 +313,6 @@ test('DSH Go drawer reserves the host chrome around Settings, the sidebar and th
   for (const css of [SHELL_CSS, botOwnCss(SHELL_CSS)]) {
     assert.match(css, /:root\[data-dsh-app-layout="drawer"\] \.bt-ui-dialog-mask\[data-variant="console"\]\{top:max\(var\(--bt-chrome-top,0px\),var\(--dsh-app-inset-top,0px\),env\(safe-area-inset-top,0px\)\);bottom:max\(var\(--dsh-app-inset-bottom,0px\),env\(safe-area-inset-bottom,0px\)\)\}/)
     assert.match(css, /:root\[data-dsh-app-layout="drawer"\] \.bt-settings\{width:100%;height:100%\}/)
-    assert.match(css, /:root\[data-dsh-app-layout="drawer"\] \.bt-ov-search\{flex-shrink:0\}/)
   }
   assert.match(DSH_SHELL_CSS, /:root\[data-dsh-app-layout="drawer"\] \.bt-leftcol\{--bt-lc-clear:max\(var\(--dsh-app-inset-top,0px\),env\(safe-area-inset-top,0px\)\)\}/)
   assert.match(DSH_CONVERSATION_CSS, /:root\[data-dsh-app-layout="drawer"\] header\[class\*="_header"\]:has\(\.bt-head\)\{padding-left:max\(0px,calc\(var\(--dsh-app-lead,0px\) - var\(--bt-chat-left,0px\)\)\)!important\}/)
@@ -368,15 +369,15 @@ test('trigger menu descriptions stay beside their row labels', () => {
   assert.match(css, /\[data-trigger-menu\] \[role=option\]>span\{text-align:left\}/)
 })
 
-test('send and voice buttons tint background-color on hover, matching their transition', () => {
+test('send and voice buttons tint background-color on hover, matching their transition; only send wears the accent', () => {
   const css = readFileSync(new URL('../src/client/styles.js', import.meta.url), 'utf8')
   const dshCss = readFileSync(new URL('../src/client/styles-dsh.js', import.meta.url), 'utf8')
   const send = '[data-composer-card] button[class*="_primary"]'
-  for (const [sheet, selector] of [[dshCss, `${send}:hover:not(:disabled)`], [css, '.bt-voice:hover']]) {
+  for (const [sheet, selector, paint] of [[dshCss, `${send}:hover:not(:disabled)`, 'accent\\) 90%'], [css, '.bt-voice:hover', 'ink\\) 13%']]) {
     const start = sheet.indexOf(`${selector}{`)
     assert.ok(start >= 0, `${selector} rule exists`)
     const body = sheet.slice(start + selector.length + 1, sheet.indexOf('}', start))
-    assert.match(body, /(^|;)background-color:color-mix\(in srgb,var\(--bt-accent\) 90%,transparent\)/)
+    assert.match(body, new RegExp(`(^|;)background-color:color-mix\\(in srgb,var\\(--bt-${paint},transparent\\)`))
     assert.doesNotMatch(body, /(^|;)background:/)
     assert.doesNotMatch(body, /opacity/)
   }
@@ -394,7 +395,7 @@ test('hidden Usage pane suppresses ghost scrollbar and Settings separates Level-
   assert.match(offRule, /opacity:0/)
   assert.match(offRule, /overflow:hidden/)
   assert.match(css, /\.bt-part-head\{[^}]*font-size:16px[^}]*font-weight:650[^}]*color:var\(--bt-ink\)/)
-  assert.match(css, /\.bt-set-section>h3,\.bt-la-sec-head>h3\{[^}]*font-size:12\.5px[^}]*font-weight:500[^}]*color:var\(--bt-ink-2\)/)
+  assert.match(css, /\.bt-set-section>h3,\.bt-la-sec-head>h3\{[^}]*font-size:13px[^}]*font-weight:500[^}]*color:var\(--bt-ink-2\)/)
 })
 
 test('sidebar top stays a single clean row with New section moved to CommandPalette', () => {
@@ -473,10 +474,12 @@ test('full-window modal layers keep a top drag strip in frameless windows while 
   assert.match(css, /--bt-modal-drag-h:max\(0px,calc\(var\(--bt-titlebar-h,0px\) - var\(--bt-chrome-top,0px\)\)\)/)
   assert.match(css, /--bt-modal-drag-h:max\(0px,calc\(40px - var\(--bt-chrome-top,0px\)\)\)/)
   assert.match(css, /\.bt-tour-layer\{-webkit-app-region:initial;app-region:initial\}/)
-  assert.match(css, /:is\(\.bt-set-palette,\.bt-tour-card\)\{z-index:2;-webkit-app-region:no-drag;app-region:no-drag\}/)
+  assert.match(css, /\.bt-tour-card\{z-index:2;-webkit-app-region:no-drag;app-region:no-drag\}/)
   assert.match(css, /:is\(html\[data-windows-titlebar\],html\[data-platform=darwin\]\):not\(\[data-fullscreen\]\) \.bt-settings::before\{[^}]*-webkit-app-region:drag/)
   assert.match(css, /:is\(html\[data-windows-titlebar\],html\[data-platform=darwin\]\):not\(\[data-fullscreen\]\) \.bt-ui-dialog-mask\[data-variant="console"\]\[data-leaving\] \.bt-settings::before\{-webkit-app-region:initial;app-region:initial\}/)
-  assert.match(css, /:is\(html\[data-windows-titlebar\],html\[data-platform=darwin\]\):not\(\[data-fullscreen\]\) \.bt-settings-close\{top:calc\(14px \+ var\(--bt-modal-drag-h,0px\)\)\}/)
+  // The Settings input and its close button sit under that strip.
+  const intent = readFileSync(new URL('../src/client/settings-intent.js', import.meta.url), 'utf8')
+  assert.match(intent, /:is\(html\[data-windows-titlebar\],html\[data-platform=darwin\]\):not\(\[data-fullscreen\]\) \.bt-intent\[data-pages\] \.bt-intent-ask\{top:var\(--bt-modal-drag-h,0px\)\}/)
   assert.match(css, /:is\(html\[data-windows-titlebar\],html\[data-platform=darwin\]\):not\(\[data-fullscreen\]\) \.bt-ui-dialog-mask\[data-variant="palette"\]\[data-local\]\{padding-top:calc\(12px \+ var\(--bt-modal-drag-h,0px\)\)\}/)
   assert.match(css, /:is\(html\[data-windows-titlebar\],html\[data-platform=darwin\]\):not\(\[data-fullscreen\]\) \.bt-mem\{padding-top:var\(--bt-modal-drag-h,0px\);box-sizing:border-box\}/)
   assert.match(css, /:is\(html\[data-windows-titlebar\],html\[data-platform=darwin\]\):not\(\[data-fullscreen\]\) \.bt-mem::before\{[^}]*-webkit-app-region:drag/)
@@ -690,4 +693,37 @@ test('lively alert question badge stays inside sidebar tile, row, and rail highl
     const peakClearance = clearance + restTop + hopPx - ringPx
     assert.ok(peakClearance >= 0.5, `compact ${id}: bounced badge stays inside highlight top edge by ${peakClearance.toFixed(1)}px`)
   }
+})
+
+test('pinned Main Bot tile never shrinks and short viewports keep .bt-list usable via .bt-side scroll (#4585)', () => {
+  const css = readFileSync(new URL('../src/client/styles.js', import.meta.url), 'utf8')
+  assert.match(css, /\.bt-tile-wrap\{[^}]*flex:none/)
+  assert.match(css, /\.bt-rail-top\{[^}]*flex:none/)
+  assert.match(css, /\.bt-side\{[^}]*overflow-x:hidden;overflow-y:auto;overscroll-behavior:contain;scrollbar-width:none/)
+  assert.match(css, /\.bt-side::-webkit-scrollbar\{display:none\}/)
+  assert.match(css, /\.bt-list\{[^}]*min-height:96px;flex:1 1 0%/)
+  assert.doesNotMatch(css, /\.bt-list\{[^}]*overscroll-behavior:contain/)
+})
+
+test('DSH_SHELL_CSS bridges env(titlebar-area-height) and --bt-host-chrome-top without double-offset or fullscreen bleed (#4585)', async () => {
+  const sharedCss = readFileSync(new URL('../src/client/styles.js', import.meta.url), 'utf8')
+  const { DSH_SHELL_CSS } = await import('../src/client/styles-dsh.js')
+  assert.match(
+    DSH_SHELL_CSS,
+    /:root\{[^}]*--bt-chrome-top:max\(var\(--dsh-frame-chrome-top,0px\),env\(titlebar-area-height,0px\),var\(--bt-host-chrome-top,0px\)\)/,
+  )
+  assert.match(
+    DSH_SHELL_CSS,
+    /:root\{[^}]*--bt-top-clearance:max\(var\(--dsh-frame-top-clearance,var\(--dsh-windows-titlebar-height,0px\)\),env\(titlebar-area-height,0px\),var\(--bt-host-chrome-top,0px\)\)/,
+  )
+  assert.match(
+    DSH_SHELL_CSS,
+    /:root\{[^}]*--bt-titlebar-h:max\(var\(--dsh-windows-titlebar-height,0px\),env\(titlebar-area-height,0px\),var\(--bt-host-chrome-top,0px\)\)/,
+  )
+  assert.match(DSH_SHELL_CSS, /@property --bt-chrome-top\{syntax:"<length>";inherits:true;initial-value:0px\}/)
+  assert.match(DSH_SHELL_CSS, /html\[data-fullscreen\]\{--bt-chrome-top:0px;--bt-top-clearance:0px;--bt-titlebar-h:0px\}/)
+  assert.match(
+    sharedCss,
+    /html\[data-windows-titlebar\]:not\(\[data-fullscreen\]\) :is\(\.bt-pane,\.bt-panel\)\{--bt-caption-band:max\(0px,calc\(var\(--bt-titlebar-h,0px\) - var\(--bt-chrome-top,0px\)\)\);padding-top:var\(--bt-caption-band\)\}/,
+  )
 })

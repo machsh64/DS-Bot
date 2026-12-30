@@ -20,6 +20,7 @@ const EXECUTING_WORK_STATUSES = new Set(['running', 'stopping'])
 
 const EVENT_BUFFER_MAX = 400
 const IDEMPOTENCY_MAX_LEN = 200
+export const MAX_MEM_RUNS = 500
 const TERMINAL_STATUSES = new Set(['completed', 'stopped', 'failed'])
 const COMPOSER_REQUEST_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
 
@@ -54,7 +55,7 @@ function outcomeOfRunStatus(status) {
   return 'stopped'
 }
 
-export function createRunCoordinator(rt, auth) {
+export function createRunCoordinator(rt, auth, { maxMemRuns = MAX_MEM_RUNS } = {}) {
   const { ctx, state } = rt
 
   // Live in-memory handles for active/tailing SSE runs, request matching, file refs, and UI badges.
@@ -66,8 +67,114 @@ export function createRunCoordinator(rt, auth) {
   const files = new Map() // fileRef -> { kind, sessionId, botId, roomId, seq, index, attachmentId, name, mime, size }
 
   // Fallback in-memory stores used ONLY when `rt.coordDb` is unavailable (e.g. isolated unit tests).
+  // Bounded to `memRunCap` (default `MAX_MEM_RUNS = 500`), evicting oldest terminal runs first.
+  const memRunCap = Number.isInteger(maxMemRuns) && maxMemRuns > 0 ? maxMemRuns : MAX_MEM_RUNS
   const memRuns = new Map()
   const memIdem = new Map()
+  const memIdemByRun = new Map()
+
+  function deleteMemRun(runId) {
+    memRuns.delete(runId)
+    const keys = memIdemByRun.get(runId)
+    if (keys !== undefined) {
+      for (const k of keys) {
+        if (memIdem.get(k)?.runId === runId) memIdem.delete(k)
+      }
+      memIdemByRun.delete(runId)
+    }
+    const tracker = active.get(runId)
+    if (tracker !== undefined && isTerminal(tracker.run.status)
+      && tracker.listeners.size === 0 && tracker.waiters.length === 0
+      && !tracker.withdrawPendingGroupPrompt) {
+      active.delete(runId)
+    }
+  }
+
+  function evictMemRunsIfNeeded() {
+    if (memRuns.size <= memRunCap) return
+    // Pass 1: evict oldest terminal runs not currently retained in `active`.
+    for (const [id, rec] of memRuns) {
+      if (memRuns.size <= memRunCap) return
+      if (isTerminal(rec.status) && !active.has(id)) {
+        deleteMemRun(id)
+      }
+    }
+    // Pass 2: evict oldest terminal runs even during the post-finish tail window.
+    for (const [id, rec] of memRuns) {
+      if (memRuns.size <= memRunCap) return
+      if (isTerminal(rec.status)) {
+        deleteMemRun(id)
+      }
+    }
+    // Pass 3: if still over cap (all remaining entries are non-terminal), evict oldest
+    // non-active entries without dropping live tracked runs.
+    for (const [id] of memRuns) {
+      if (memRuns.size <= memRunCap) return
+      if (!active.has(id)) {
+        deleteMemRun(id)
+      }
+    }
+  }
+
+  function deleteMemIdemKey(key, runId = memIdem.get(key)?.runId) {
+    memIdem.delete(key)
+    if (runId !== undefined) {
+      const set = memIdemByRun.get(runId)
+      if (set !== undefined) {
+        set.delete(key)
+        if (set.size === 0) memIdemByRun.delete(runId)
+      }
+    }
+  }
+
+  function isLiveMemRun(runId) {
+    const tracker = active.get(runId)
+    if (tracker !== undefined && !isTerminal(tracker.run.status)) return true
+    const rec = memRuns.get(runId)
+    return rec !== undefined && !isTerminal(rec.status)
+  }
+
+  function evictMemIdemIfNeeded() {
+    if (memIdem.size <= memRunCap) return
+    // Pass 1: evict orphaned entries or keys for terminal runs not retained in `active`.
+    for (const [k, entry] of memIdem) {
+      if (memIdem.size <= memRunCap) return
+      if (isLiveMemRun(entry.runId)) continue
+      const rec = memRuns.get(entry.runId)
+      if (!active.has(entry.runId) && (rec === undefined || isTerminal(rec.status))) {
+        deleteMemIdemKey(k, entry.runId)
+      }
+    }
+    // Pass 2: evict keys for terminal runs even during the post-finish tail window,
+    // without ever dropping keys belonging to live runs.
+    for (const [k, entry] of memIdem) {
+      if (memIdem.size <= memRunCap) return
+      if (isLiveMemRun(entry.runId)) continue
+      const rec = memRuns.get(entry.runId)
+      if (rec === undefined || isTerminal(rec.status)) {
+        deleteMemIdemKey(k, entry.runId)
+      }
+    }
+  }
+
+  function storeMemRun(record) {
+    if (memRuns.has(record.runId)) memRuns.delete(record.runId)
+    memRuns.set(record.runId, record)
+    evictMemRunsIfNeeded()
+    evictMemIdemIfNeeded()
+  }
+
+  function storeMemIdem(key, entry) {
+    if (memIdem.has(key)) deleteMemIdemKey(key)
+    memIdem.set(key, entry)
+    let keys = memIdemByRun.get(entry.runId)
+    if (keys === undefined) {
+      keys = new Set()
+      memIdemByRun.set(entry.runId, keys)
+    }
+    keys.add(key)
+    evictMemIdemIfNeeded()
+  }
 
   // API-originated user messages, keyed by sessionId -> { [seq]: tokenName }, for chat UI badges.
   const apiVia = new Map()
@@ -143,8 +250,8 @@ export function createRunCoordinator(rt, auth) {
     if (idempotencyFingerprint !== undefined) record.idempotencyFingerprint = idempotencyFingerprint
     const db = writableDb()
     if (!db) {
-      memRuns.set(record.runId, record)
-      if (idempotencyKey) memIdem.set(idempotencyKey, { fingerprint: idempotencyFingerprint, runId: record.runId, createdAt: record.createdAtMs })
+      storeMemRun(record)
+      if (idempotencyKey) storeMemIdem(idempotencyKey, { fingerprint: idempotencyFingerprint, runId: record.runId, createdAt: record.createdAtMs })
       return
     }
     const wid = workIdOf(record.runId)
@@ -189,7 +296,7 @@ export function createRunCoordinator(rt, auth) {
   function syncWorkMeta(record) {
     const db = writableDb()
     if (!db) {
-      memRuns.set(record.runId, record)
+      storeMemRun(record)
       return
     }
     const wid = workIdOf(record.runId)
@@ -203,7 +310,7 @@ export function createRunCoordinator(rt, auth) {
   function settlePersistedWork(record) {
     const db = writableDb()
     if (!db) {
-      memRuns.set(record.runId, record)
+      storeMemRun(record)
       return
     }
     const wid = workIdOf(record.runId)
@@ -252,7 +359,12 @@ export function createRunCoordinator(rt, auth) {
         if (work !== undefined) return recordFromWork(work)
       } catch { /* fall through */ }
     }
-    return memRuns.get(id)
+    const mem = memRuns.get(id)
+    if (mem !== undefined) {
+      memRuns.delete(id)
+      memRuns.set(id, mem)
+    }
+    return mem
   }
 
   function listAllRunRecords() {
@@ -261,7 +373,9 @@ export function createRunCoordinator(rt, auth) {
     const db = readableDb()
     if (db) {
       try {
-        const works = db.listWorks({ limit: 1_000 })
+        const works = typeof db.listApiRunWorks === 'function'
+          ? db.listApiRunWorks({ limit: 1_000 })
+          : db.listWorks({ limit: 1_000 })
         for (const work of works) {
           if (work.apiRunId === null) continue
           const rec = recordFromWork(work)
@@ -340,6 +454,9 @@ export function createRunCoordinator(rt, auth) {
 
   function findLinkedTaskWork(db, rec) {
     if (rec.mode !== 'task') return undefined
+    if (typeof db.findWorkByTaskId === 'function') {
+      return db.findWorkByTaskId(rec.taskId, { linkedApiRunId: rec.runId })
+    }
     const works = db.listWorks({ limit: 1_000 })
     return works.find(w => w.apiRunId === null && (
       w.meta?.apiRunId === rec.runId
@@ -426,7 +543,10 @@ export function createRunCoordinator(rt, auth) {
     reconciled = true
     migrateLegacyApiRuns()
     try {
-      const stale = db.listWorks({ activeOnly: true, limit: 1_000 }).filter(w => w.apiRunId !== null && !active.has(w.apiRunId))
+      const apiWorks = typeof db.listApiRunWorks === 'function'
+        ? db.listApiRunWorks({ activeOnly: true, limit: 1_000 })
+        : db.listWorks({ activeOnly: true, limit: 1_000 }).filter(w => w.apiRunId !== null)
+      const stale = apiWorks.filter(w => !active.has(w.apiRunId))
       if (stale.length === 0) return
       const now = Date.now()
       const err = { code: 'api/host-restarted', message: 'Host restarted before the run completed' }
@@ -470,7 +590,10 @@ export function createRunCoordinator(rt, auth) {
     if (!db) return
     if (!reconciled) reconcileInterruptedApiRuns()
     asyncReconciled = true
-    const stale = db.listWorks({ activeOnly: true, limit: 1_000 }).filter(w => w.apiRunId !== null && !active.has(w.apiRunId))
+    const apiWorks = typeof db.listApiRunWorks === 'function'
+      ? db.listApiRunWorks({ activeOnly: true, limit: 1_000 })
+      : db.listWorks({ activeOnly: true, limit: 1_000 }).filter(w => w.apiRunId !== null)
+    const stale = apiWorks.filter(w => !active.has(w.apiRunId))
     const now = Date.now()
     const restartErr = { code: 'api/host-restarted', message: 'Host restarted before the run completed' }
     for (const work of stale) {
@@ -1444,6 +1567,7 @@ export function createRunCoordinator(rt, auth) {
   // idle/disabled gateway adds zero per-event overhead to normal chats.
   let offSessionEvent = null
   let offStreamEvent = null
+  let offPtcDispatch = null
   let sessionTurns = new WeakMap()
   let liveSessionTurns = new Map()
 
@@ -1538,6 +1662,7 @@ export function createRunCoordinator(rt, auth) {
         if (tracker !== undefined && !isTerminal(tracker.run.status)) {
           if (Number.isInteger(event.seq)) {
             apiVia.set(sid, { ...apiVia.get(sid), [event.seq]: tracker.run.tokenName || 'API' })
+            rt.bumpLive?.('apiVia')
           }
           if (tracker.run.target.kind === 'group') {
             tracker.run.sessionId = sid
@@ -1713,6 +1838,8 @@ export function createRunCoordinator(rt, auth) {
       }
     }
 
+    const isReplacementResult = event.surfaceOp === 'replace' || event.surfaceOp?.op === 'replace'
+
     // Track member group sessions for usage and tool events during a group run.
     const groupOwner = rt.groupOwners.get(sid)
     if (groupOwner !== undefined) {
@@ -1725,9 +1852,26 @@ export function createRunCoordinator(rt, auth) {
         } else if (event.type === 'tool/call') {
           tracker.roomHeardActivity = true
           emitRunEvent(tracker, 'tool.call', { botId: groupOwner.botId, callId: event.data?.callId, name: event.data?.name })
+        } else if (event.type === 'tool/ptc-dispatch-start') {
+          tracker.roomHeardActivity = true
+          emitRunEvent(tracker, 'tool.call', {
+            botId: groupOwner.botId,
+            callId: event.data?.subCallId ?? event.data?.callId ?? null,
+            name: event.data?.name ?? '',
+            ...(event.data?.parentCallId !== undefined ? { parentCallId: event.data.parentCallId } : {}),
+          })
         } else if (event.type === 'tool/result') {
+          if (isReplacementResult) continue
           tracker.roomHeardActivity = true
           emitRunEvent(tracker, 'tool.result', { botId: groupOwner.botId, callId: event.data?.message?.toolCallId })
+          scheduleGroupSettleCheck(tracker)
+        } else if (event.type === 'tool/ptc-dispatch') {
+          tracker.roomHeardActivity = true
+          emitRunEvent(tracker, 'tool.result', {
+            botId: groupOwner.botId,
+            callId: event.data?.subCallId ?? event.data?.callId ?? null,
+            ...(event.data?.parentCallId !== undefined ? { parentCallId: event.data.parentCallId } : {}),
+          })
           scheduleGroupSettleCheck(tracker)
         } else if (event.type === 'turn/end') {
           tracker.roomHeardActivity = true
@@ -1762,10 +1906,24 @@ export function createRunCoordinator(rt, auth) {
           callId: event.data?.callId ?? null,
           name: event.data?.name ?? '',
         })
+      } else if (event.type === 'tool/ptc-dispatch-start') {
+        emitRunEvent(tracker, 'tool.call', {
+          sessionId: sid,
+          callId: event.data?.subCallId ?? event.data?.callId ?? null,
+          name: event.data?.name ?? '',
+          ...(event.data?.parentCallId !== undefined ? { parentCallId: event.data.parentCallId } : {}),
+        })
       } else if (event.type === 'tool/result') {
+        if (isReplacementResult) continue
         emitRunEvent(tracker, 'tool.result', {
           sessionId: sid,
           callId: event.data?.message?.toolCallId ?? null,
+        })
+      } else if (event.type === 'tool/ptc-dispatch') {
+        emitRunEvent(tracker, 'tool.result', {
+          sessionId: sid,
+          callId: event.data?.subCallId ?? event.data?.callId ?? null,
+          ...(event.data?.parentCallId !== undefined ? { parentCallId: event.data.parentCallId } : {}),
         })
       } else if (event.type === 'deliverables/presented') {
         const presented = Array.isArray(event.data?.files) ? event.data.files : []
@@ -1875,10 +2033,25 @@ export function createRunCoordinator(rt, auth) {
     }
   }
 
+  function handleInProcessPtcDispatch(payload) {
+    const sid = payload?.sessionId
+    if (typeof sid !== 'string' || sid === '') return
+    if (payload.type !== 'tool/ptc-dispatch-start' && payload.type !== 'tool/ptc-dispatch') return
+    if (!payload.data || typeof payload.data !== 'object') return
+    const session = ctx.get?.('agents')?.get?.(sid)?.session
+      ?? ctx.get?.('sessions')?.get?.(sid)
+      ?? { id: sid }
+    const data = payload.originTurn === undefined
+      ? payload.data
+      : { ...payload.data, turn: payload.originTurn }
+    handleSessionEvent(session, { type: payload.type, time: payload.time, data })
+  }
+
   function attachListeners() {
     if (!reconciled) reconcileInterruptedApiRuns()
     if (offSessionEvent === null) offSessionEvent = ctx.on('session/event', handleSessionEvent)
     if (offStreamEvent === null) offStreamEvent = ctx.on('agent/assistant-stream', handleAssistantStream)
+    if (offPtcDispatch === null) offPtcDispatch = ctx.on('ds-bot/ptc-dispatch', handleInProcessPtcDispatch)
   }
 
   function detachListeners() {
@@ -1886,6 +2059,8 @@ export function createRunCoordinator(rt, auth) {
     offSessionEvent = null
     offStreamEvent?.()
     offStreamEvent = null
+    offPtcDispatch?.()
+    offPtcDispatch = null
     sessionTurns = new WeakMap()
     liveSessionTurns = new Map()
   }
@@ -1937,7 +2112,9 @@ export function createRunCoordinator(rt, auth) {
     const db = writableDb()
     if (!db) return
     try {
-      const linked = db.listWorks({ limit: 1_000 }).find(w => w.apiRunId === null && (w.meta?.taskId === payload.taskId || w.workId === `task:${payload.taskId}`))
+      const linked = typeof db.findWorkByTaskId === 'function'
+        ? db.findWorkByTaskId(payload.taskId)
+        : db.listWorks({ limit: 1_000 }).find(w => w.apiRunId === null && (w.meta?.taskId === payload.taskId || w.workId === `task:${payload.taskId}`))
       const linkedApiRunId = linked?.meta?.apiRunId
       if (typeof linkedApiRunId !== 'string' || linkedApiRunId === '' || active.has(linkedApiRunId)) return
       const apiWork = db.getWork(workIdOf(linkedApiRunId))
@@ -2089,8 +2266,18 @@ export function createRunCoordinator(rt, auth) {
     const db = writableDb()
     if (db) {
       try { db.clearApiIdempotencyKey?.(workIdOf(record.runId)) } catch { /* best-effort */ }
-    } else if (memIdem.get(idemKey)?.runId === record.runId) {
-      memIdem.delete(idemKey)
+    }
+    // Unconditionally purge any fallback in-memory idempotency mapping for this run too,
+    // even if `coordDb` recovered between `persistCreateWork` and `api/client-closed`.
+    if (memIdem.get(idemKey)?.runId === record.runId) {
+      deleteMemIdemKey(idemKey, record.runId)
+    }
+    const keys = memIdemByRun.get(record.runId)
+    if (keys !== undefined) {
+      for (const k of keys) {
+        if (memIdem.get(k)?.runId === record.runId) memIdem.delete(k)
+      }
+      memIdemByRun.delete(record.runId)
     }
   }
 
@@ -2428,7 +2615,7 @@ export function createRunCoordinator(rt, auth) {
         if (existing.fingerprint !== fingerprint) {
           throw Object.assign(new Error('Idempotency-Key was already used with a different request payload'), { status: 409, code: 'api/idempotency-conflict' })
         }
-        const prev = memRuns.get(existing.runId)
+        const prev = active.get(existing.runId)?.run ?? memRuns.get(existing.runId)
         if (prev !== undefined) return { replay: toPublicView(prev) }
       }
     }
@@ -2467,11 +2654,12 @@ export function createRunCoordinator(rt, auth) {
 
   function assertRunAuthorized(record, principal) {
     if (!principal) return
-    const tokenErr = principal.currentError?.()
-    if (tokenErr) {
-      throw Object.assign(new Error(tokenErr.message), { status: tokenErr.status, code: tokenErr.code })
-    }
-    if (principal.isCurrent?.() === false) {
+    if (typeof principal.currentError === 'function') {
+      const tokenErr = principal.currentError({ force: true })
+      if (tokenErr) {
+        throw Object.assign(new Error(tokenErr.message), { status: tokenErr.status, code: tokenErr.code })
+      }
+    } else if (principal.isCurrent?.({ force: true }) === false) {
       throw Object.assign(new Error('Token authorization changed'), { status: 403, code: 'api/token-changed' })
     }
     if (record.target.kind === 'bot') {
@@ -2797,8 +2985,8 @@ export function createRunCoordinator(rt, auth) {
                 if (work && (work.status === 'waiting' || work.status === 'idle')) {
                   const unreadWaking = db.listInbox(wait.workId, { unreadOnly: true, includeNotes: false, limit: 1 })
                   if (unreadWaking.length > 0) {
-                    db.requeueInterruptedWork(wait.workId, { reason: 'pending_inbox_after_user_question' })
-                    wakeWorkId = wait.workId
+                    const requeued = db.requeueInterruptedWork(wait.workId, { reason: 'pending_inbox_after_user_question' })
+                    if (requeued?.requeued === true) wakeWorkId = wait.workId
                   }
                 }
               }
@@ -2825,7 +3013,6 @@ export function createRunCoordinator(rt, auth) {
   function dispose() {
     disposed = true
     if (rt.reconcileApiRuns === reconcileInterruptedApiRunsAsync) rt.reconcileApiRuns = undefined
-    if (rt.onApiCardClosed === onApiCardClosed) rt.onApiCardClosed = undefined
     if (rt.prepareApiGroupPrompt === prepareApiGroupPrompt) rt.prepareApiGroupPrompt = undefined
     if (rt.stopBlockedPartRuns === stopBlockedPartRuns) rt.stopBlockedPartRuns = undefined
     detachListeners()
@@ -2835,6 +3022,7 @@ export function createRunCoordinator(rt, auth) {
     offGroupPromptInsertion?.()
     offFeed?.()
     offSaved?.()
+    offCardClosed?.()
     pendingGroupLaunches.clear()
     if (pendingLaunchTimer !== null) {
       clearTimeout(pendingLaunchTimer)
@@ -2848,8 +3036,10 @@ export function createRunCoordinator(rt, auth) {
     }
   }
 
+  const offCardClosed = rt.onCardClosed?.(({ sessionId, card, input }) => {
+    onApiCardClosed(sessionId, card, input)
+  })
   rt.reconcileApiRuns = reconcileInterruptedApiRunsAsync
-  rt.onApiCardClosed = onApiCardClosed
   rt.prepareApiGroupPrompt = prepareApiGroupPrompt
   rt.stopBlockedPartRuns = stopBlockedPartRuns
   reconcileInterruptedApiRuns()

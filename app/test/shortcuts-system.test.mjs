@@ -588,8 +588,14 @@ test('resolveActiveModal ranks releaseNotes above settings so shortcuts do not l
   const { resolveActiveModal, matchGlobalShortcut } = exports
   const uiSnap = { settings: { page: 'about' }, releaseNotes: { mode: 'manual', current: '0.3.10' } }
   assert.equal(resolveActiveModal(uiSnap, null), 'dialog')
-  assert.equal(resolveActiveModal({ settings: { page: 'about' }, releaseNotes: null }, null), 'settings')
+  assert.equal(resolveActiveModal({ settings: { page: 'about' }, announcements: { mode: 'manual', token: 1 } }, null), 'dialog')
+  assert.equal(resolveActiveModal({ settings: { page: 'about' }, releaseNotes: null, announcements: null }, null), 'settings')
   assert.equal(resolveActiveModal({ groupActivity: { roomId: 'room', botId: 'bot' } }, null), 'dialog')
+  // Auto AnnouncementDialog mounts via aria-modal="true" DOM modal without setting ui.announcements.
+  const domWithAutoModal = {
+    querySelectorAll: () => [{ classList: { contains: () => false }, closest: () => null }],
+  }
+  assert.equal(resolveActiveModal({ settings: null, announcements: null }, domWithAutoModal), 'dialog')
 
   // Cmd+, (settings toggle) must be blocked when releaseNotes is open over Settings.
   const hit = matchGlobalShortcut(
@@ -680,6 +686,23 @@ test('closeActiveSurface closes lightbox, terminal sub-tabs, workspace tabs, bro
   }), true)
   assert.deepEqual(calls, [['closeLastTerm'], ['closeWorkspaceTab', 'terminal']])
 
+  // 4b. A mounted strip closes its own tab; a terminal still closes its sub-tab first.
+  for (const [tab, terminal, expected] of [
+    ['files', 'closed-subtab', ['strip']],
+    ['terminal', 'closed-subtab', ['terminal']],
+    ['terminal', 'closed-last', ['terminal', 'strip']],
+  ]) {
+    calls.length = 0
+    assert.equal(closeActiveSurface({
+      uiSnap: { details: 'bot-1', view: 'workspace', rightPanel: { tab } },
+      actions,
+      closeTopOverlay: () => false,
+      closeActiveTerminal: () => { calls.push('terminal'); return terminal },
+      closeActivePanelTab: () => { calls.push('strip'); return true },
+    }), true)
+    assert.deepEqual(calls, expected)
+  }
+
   // 5. Plugin / file preview workspace tab closes that tab.
   calls.length = 0
   assert.equal(closeActiveSurface({
@@ -724,7 +747,14 @@ test('closeActiveSurface closes lightbox, terminal sub-tabs, workspace tabs, bro
   }), true)
   assert.deepEqual(calls, [['closeSideChat', 'side-1'], ['closePanel']])
 
-  // 8. Lazy uiSnap modal fallback closes settings even if its overlay hook has not mounted yet.
+  // 8. Lazy uiSnap modal fallback closes settings and announcements even if their overlay hooks have not mounted yet.
+  calls.length = 0
+  assert.equal(closeActiveSurface({
+    uiSnap: { settings: { page: 'about' }, announcements: { mode: 'manual', token: 1 } },
+    actions: { ...actions, closeAnnouncements: () => calls.push(['closeAnnouncements']) },
+    closeTopOverlay: () => false,
+  }), true)
+  assert.deepEqual(calls, [['closeAnnouncements']])
   calls.length = 0
   assert.equal(closeActiveSurface({
     uiSnap: { settings: { page: 'general' } },

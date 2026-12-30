@@ -2,8 +2,6 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ActivityIndicator,
   Image,
-  KeyboardAvoidingView,
-  Modal,
   Platform,
   Pressable,
   ScrollView,
@@ -13,7 +11,6 @@ import {
   View,
   type GestureResponderEvent,
 } from 'react-native'
-import { useSafeAreaInsets } from 'react-native-safe-area-context'
 import Svg, { Path } from 'react-native-svg'
 import { canCallEndpoint } from '../../../ds-bot/src/shared/browser-endpoints.js'
 import { INKS } from '../../../ds-bot/src/shared/inks.js'
@@ -47,9 +44,13 @@ import {
   type ModelItem,
   type Reasoning,
 } from '../team/model-picker.ts'
+import { BottomSheet } from '../ui/bottom-sheet.tsx'
+import { Segmented } from '../ui/form.tsx'
 import { t } from '../ui/i18n.ts'
 import { CheckIcon, ChevronRightIcon, CloseIcon, SearchIcon } from '../ui/icons.tsx'
-import { radius, shadow, type as typeScale, useTheme } from '../ui/tokens.ts'
+import { Press } from '../ui/press.tsx'
+import { afterSheets } from '../ui/sheet-exit.ts'
+import { radius, type as typeScale, useTheme } from '../ui/tokens.ts'
 
 // The desktop's unified model menu (ds-bot/src/client/model-menu.js + agent-cards.js)
 // as a mobile bottom sheet: Models / Local agents tabs, search, collapsible groups,
@@ -85,14 +86,6 @@ export function useReasoning(ref: string | undefined, models: ModelItem[]): Reas
     return () => { live = false }
   }, [ref, served !== undefined, call])
   return served ?? fetched
-}
-
-function ChevronDownIcon({ size = 14, color }: { size?: number; color: string }) {
-  return (
-    <Svg width={size} height={size} viewBox="0 0 20 20" fill="none" stroke={color} strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round">
-      <Path d="M5.5 8l4.5 4.5L14.5 8" />
-    </Svg>
-  )
 }
 
 export function AgentMark({ route, name = '', size = 20 }: { route: string; name?: string; size?: number }) {
@@ -288,10 +281,9 @@ export interface ModelSheetContentProps {
 // The sheet body inside a <Modal>: segmented Models / Local agents tabs, search,
 // collapsible provider & CLI groups, inline cross-engine confirmation, visible error
 // alerts, and Thinking level footer.
-export function ModelSheetContent({ bot, current, fallback, onPick, onManage, onClose, onSaved, onBusyChange }: ModelSheetContentProps) {
+function ModelSheetContent({ bot, current, fallback, onPick, onManage, onClose, onSaved, onBusyChange }: ModelSheetContentProps) {
   const { p } = useTheme()
   const { team, call, refresh: refreshTeam } = useTeam()
-  const insets = useSafeAreaInsets()
   const allModels = (team?.models ?? []) as ModelItem[]
   const effectiveCurrent = current ?? (bot ? (bot.model ?? bot.appliedModel) : undefined)
   const currentEngine = bot ? botEngineOf(bot) : (isLocalRoute(effectiveCurrent) ? routeOf(effectiveCurrent) : undefined)
@@ -465,20 +457,13 @@ export function ModelSheetContent({ bot, current, fallback, onPick, onManage, on
   const openManage = () => {
     if (onManage === undefined || savingLockRef.current) return
     onClose()
-    setTimeout(onManage, 0)
+    afterSheets(onManage)
   }
 
   const showSearch = tab === 'local' ? mergedLocal.length > 0 : builtInModels.length > 0
 
   return (
-    <KeyboardAvoidingView
-      behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
-      style={styles.modalWrap}
-    >
-      <Pressable style={styles.scrim} onPress={savingKey === null ? onClose : undefined} accessibilityLabel={t('Close')} />
-      <View style={[styles.sheet, { backgroundColor: p.card, paddingBottom: Math.max(insets.bottom, 8) + 6 }]}>
-        <View style={[styles.grab, { backgroundColor: p.line2 }]} />
-
+    <View style={styles.body}>
         {pending !== null && bot !== undefined ? (
           <ScrollView contentContainerStyle={styles.confirmWrap} keyboardShouldPersistTaps="handled">
             <View style={styles.confirmHead}>
@@ -543,28 +528,7 @@ export function ModelSheetContent({ bot, current, fallback, onPick, onManage, on
         ) : (
           <>
             <View style={styles.headerControls}>
-              <View style={[styles.segmented, { backgroundColor: p.hover }]}>
-                <Pressable
-                  accessibilityRole="tab"
-                  accessibilityState={{ selected: tab === 'model' }}
-                  onPress={() => switchTab('model')}
-                  style={[styles.segBtn, tab === 'model' ? [{ backgroundColor: p.card }, shadow(1)] : null]}
-                >
-                  <Text style={[typeScale.small, { color: tab === 'model' ? p.ink : p.ink2, fontWeight: tab === 'model' ? '600' : '500' }]}>
-                    {t('Models')}
-                  </Text>
-                </Pressable>
-                <Pressable
-                  accessibilityRole="tab"
-                  accessibilityState={{ selected: tab === 'local' }}
-                  onPress={() => switchTab('local')}
-                  style={[styles.segBtn, tab === 'local' ? [{ backgroundColor: p.card }, shadow(1)] : null]}
-                >
-                  <Text style={[typeScale.small, { color: tab === 'local' ? p.ink : p.ink2, fontWeight: tab === 'local' ? '600' : '500' }]}>
-                    {t('Local agents')}
-                  </Text>
-                </Pressable>
-              </View>
+              <Segmented value={tab} onPick={switchTab} options={[{ id: 'model', label: t('Models') }, { id: 'local', label: t('Local agents') }]} />
 
               {showSearch ? (
                 <View style={[styles.searchBox, { backgroundColor: p.hover }]}>
@@ -742,8 +706,9 @@ export function ModelSheetContent({ bot, current, fallback, onPick, onManage, on
               )}
             </ScrollView>
 
-            {hasEfforts ? (
-              <View style={{ borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: p.line, marginTop: 4 }}>
+            {/* A search leaves the room to its results. */}
+            {hasEfforts && !filtering ? (
+              <View style={{ borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: p.line, marginTop: 4, paddingHorizontal: 4 }}>
                 <EffortBar
                   reasoning={reasoning}
                   current={reasoning?.efforts?.some(e => e.id === bot?.effort) ? bot?.effort : undefined}
@@ -754,7 +719,7 @@ export function ModelSheetContent({ bot, current, fallback, onPick, onManage, on
               </View>
             ) : null}
 
-            {tab === 'model' && onManage !== undefined ? (
+            {tab === 'model' && onManage !== undefined && !filtering ? (
               <Pressable
                 accessibilityRole="button"
                 disabled={savingKey !== null}
@@ -766,7 +731,7 @@ export function ModelSheetContent({ bot, current, fallback, onPick, onManage, on
               </Pressable>
             ) : null}
 
-            {tab === 'local' && localAgents.canQuery && mergedLocal.length > 0 ? (
+            {tab === 'local' && localAgents.canQuery && mergedLocal.length > 0 && !filtering ? (
               <Pressable
                 accessibilityRole="button"
                 disabled={localAgents.scanning}
@@ -779,8 +744,17 @@ export function ModelSheetContent({ bot, current, fallback, onPick, onManage, on
             ) : null}
           </>
         )}
-      </View>
-    </KeyboardAvoidingView>
+    </View>
+  )
+}
+
+// The sheet itself: held open while a switch is being written.
+export function ModelSheet({ visible, onClose, ...content }: Omit<React.ComponentProps<typeof ModelSheetContent>, 'onBusyChange'> & { visible: boolean }) {
+  const [busy, setBusy] = useState(false)
+  return (
+    <BottomSheet visible={visible} locked={busy} onClose={onClose}>
+      <ModelSheetContent {...content} onBusyChange={setBusy} onClose={onClose} />
+    </BottomSheet>
   )
 }
 
@@ -794,38 +768,28 @@ export function ModelPicker({ current, onPick }: { current?: string; onPick: (re
   const chosen = current ? modelOf({ id: '', name: '', model: current }, models) : undefined
   return (
     <>
-      <Pressable accessibilityRole="button" accessibilityLabel={t('Model')} onPress={() => setOpen(true)}
-        style={[styles.trigger, { backgroundColor: p.card, borderColor: p.line }]}>
+      <Press accessibilityLabel={[t('Model'), chosen?.name ?? t('Choose a model'), chosen?.provider].filter(Boolean).join(', ')} onPress={() => setOpen(true)} style={styles.trigger}>
         {chosen?.local ? <AgentMark route={routeOf(chosen.ref)} name={chosen.provider} size={22} /> : null}
         <View style={{ flex: 1, minWidth: 0 }}>
           <Text style={[typeScale.settingsRow, { color: p.ink, fontWeight: '500' }]} numberOfLines={1}>{chosen?.name ?? t('Choose a model')}</Text>
           {chosen ? <Text style={[typeScale.caption, { color: p.ink3 }]} numberOfLines={1}>{chosen.provider}</Text> : null}
         </View>
-        <ChevronDownIcon color={p.ink3} />
-      </Pressable>
-      <Modal visible={open} transparent animationType="slide" onRequestClose={() => setOpen(false)}>
-        {open ? (
-          <ModelSheetContent
-            current={current}
-            fallback={team?.defaultModel}
-            onPick={onPick}
-            onClose={() => setOpen(false)}
-          />
-        ) : null}
-      </Modal>
+        <ChevronRightIcon size={16} color={p.ink3} />
+      </Press>
+      <ModelSheet visible={open} current={current} fallback={team?.defaultModel} onPick={onPick} onClose={() => setOpen(false)} />
     </>
   )
 }
 
-// The trigger shows the model name over its provider and thinking level, as on the desktop.
+// A row of a form card: the model name over its provider and thinking level, as on the desktop.
 // `inlineEffort` keeps the Thinking slider right under the trigger (for BotDetails).
 export function ModelMenu({ bot, onManage, inlineEffort = false }: { bot: Bot; onManage: () => void; inlineEffort?: boolean }) {
   const { p } = useTheme()
   const { team, call, refresh } = useTeam()
   const [open, setOpen] = useState(false)
-  const [sheetBusy, setSheetBusy] = useState(false)
   const [effortReset, setEffortReset] = useState(0)
   const [error, setError] = useState<string | null>(null)
+  const readOnly = Boolean(team?.readOnly)
   const mounted = useRef(true)
   const effortGen = useRef(0)
   useEffect(() => () => { mounted.current = false }, [])
@@ -854,78 +818,65 @@ export function ModelMenu({ bot, onManage, inlineEffort = false }: { bot: Bot; o
     )
   }
 
+  const under = model === undefined ? undefined
+    : missing ? t('{provider} · not available', { provider: model.provider }) : [model.provider, level].filter(Boolean).join(' · ')
   return (
     <>
-      <Pressable accessibilityRole="button" accessibilityLabel={t('Model')} onPress={() => { setError(null); setOpen(true) }}
-        style={[styles.trigger, { backgroundColor: p.card, borderColor: missing ? p.danger : p.line }]}>
+      <Press accessibilityLabel={[t('Model'), model?.name ?? t('Choose a model'), under].filter(Boolean).join(', ')} disabled={readOnly} onPress={() => { setError(null); setOpen(true) }} style={[styles.trigger, readOnly ? { opacity: 0.45 } : null]}>
         {model?.local ? <AgentMark route={routeOf(model.ref)} name={model.provider} size={22} /> : null}
         <View style={{ flex: 1, minWidth: 0 }}>
           <Text style={[typeScale.settingsRow, { color: p.ink, fontWeight: '500' }]} numberOfLines={1}>{model?.name ?? t('Choose a model')}</Text>
           {model ? (
             <Text style={[typeScale.caption, { color: missing ? p.danger : p.ink3 }]} numberOfLines={1}>
-              {missing ? t('{provider} · not available', { provider: model.provider }) : [model.provider, level].filter(Boolean).join(' · ')}
+              {under}
             </Text>
           ) : null}
         </View>
-        <ChevronDownIcon color={p.ink3} />
-      </Pressable>
-      {model ? null : <Text style={[typeScale.small, { color: p.ink3, marginTop: 6 }]}>{t('Pick a model and {name} can start.', { name: bot.name })}</Text>}
+        <ChevronRightIcon size={16} color={p.ink3} />
+      </Press>
+      {model ? null : <Text style={[typeScale.small, styles.triggerNote, { color: p.ink3 }]}>{t('Pick a model and {name} can start.', { name: bot.name })}</Text>}
       {hasInlineEffort ? (
-        <View style={[styles.inlineEffort, { backgroundColor: p.card, borderColor: p.line }]}>
+        <View style={styles.inlineEffort}>
           <EffortBar
             reasoning={reasoning}
             current={reasoning?.efforts?.some(e => e.id === bot.effort) ? bot.effort : undefined}
             resetToken={effortReset}
+            disabled={readOnly}
             onPick={saveEffort}
           />
         </View>
       ) : null}
-      {error ? <Text accessibilityRole="alert" style={[typeScale.small, { color: p.danger, marginTop: 6 }]}>{error}</Text> : null}
-      <Modal visible={open} transparent animationType="slide" onRequestClose={() => { if (!sheetBusy) setOpen(false) }}>
-        {open ? (
-          <ModelSheetContent
-            bot={bot}
-            current={model?.ref}
-            fallback={team?.defaultModel}
-            onManage={onManage}
-            onBusyChange={setSheetBusy}
-            onClose={() => setOpen(false)}
-          />
-        ) : null}
-      </Modal>
+      {error ? <Text accessibilityRole="alert" style={[typeScale.small, styles.triggerNote, { color: p.danger }]}>{error}</Text> : null}
+      <ModelSheet visible={open} bot={bot} current={model?.ref} fallback={team?.defaultModel} onManage={onManage} onClose={() => setOpen(false)} />
     </>
   )
 }
 
 const styles = StyleSheet.create({
-  modalWrap: { flex: 1, justifyContent: 'flex-end' },
-  trigger: { flexDirection: 'row', alignItems: 'center', gap: 10, minHeight: 52, borderRadius: radius.card, borderWidth: StyleSheet.hairlineWidth, paddingHorizontal: 14, paddingVertical: 8 },
-  inlineEffort: { marginTop: 8, borderRadius: radius.card, borderWidth: StyleSheet.hairlineWidth },
-  scrim: { flex: 1, backgroundColor: 'rgba(0,0,0,0.32)' },
-  sheet: { borderTopLeftRadius: 18, borderTopRightRadius: 18, paddingTop: 8, maxHeight: '84%' },
-  grab: { alignSelf: 'center', width: 36, height: 4, borderRadius: 2, marginBottom: 8 },
-  headerControls: { paddingHorizontal: 14, paddingBottom: 8, gap: 8 },
-  segmented: { flexDirection: 'row', borderRadius: 10, padding: 3, gap: 3 },
-  segBtn: { flex: 1, minHeight: 36, borderRadius: 8, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 10 },
+  body: { flexShrink: 1 },
+  trigger: { flexDirection: 'row', alignItems: 'center', gap: 12, minHeight: 60, paddingHorizontal: 16, paddingVertical: 10 },
+  inlineEffort: { paddingBottom: 4 },
+  triggerNote: { paddingHorizontal: 16, paddingBottom: 12 },
+  headerControls: { paddingHorizontal: 20, paddingTop: 4, paddingBottom: 8, gap: 10 },
   searchBox: { flexDirection: 'row', alignItems: 'center', gap: 8, minHeight: 40, borderRadius: radius.row, paddingHorizontal: 12 },
   searchInput: { flex: 1, fontSize: 15, paddingVertical: 6 },
   clearBtn: { width: 24, height: 24, alignItems: 'center', justifyContent: 'center' },
   errorBanner: { marginHorizontal: 14, marginBottom: 8, paddingHorizontal: 12, paddingVertical: 8, borderRadius: radius.row, borderWidth: StyleSheet.hairlineWidth },
-  scroll: { maxHeight: 390 },
-  groupHeading: { flexDirection: 'row', alignItems: 'center', gap: 8, minHeight: 44, paddingHorizontal: 16 },
-  groupHeadingStatic: { paddingHorizontal: 16, paddingTop: 12, paddingBottom: 4 },
-  row: { flexDirection: 'row', alignItems: 'center', gap: 10, minHeight: 46, paddingHorizontal: 16 },
-  modelRow: { paddingLeft: 32 },
-  cliModelRow: { paddingLeft: 38 },
+  scroll: { maxHeight: 390, flexShrink: 1 },
+  groupHeading: { flexDirection: 'row', alignItems: 'center', gap: 8, minHeight: 44, paddingHorizontal: 20 },
+  groupHeadingStatic: { paddingHorizontal: 20, paddingTop: 12, paddingBottom: 4 },
+  row: { flexDirection: 'row', alignItems: 'center', gap: 10, minHeight: 48, paddingHorizontal: 20 },
+  modelRow: { paddingLeft: 42 },
+  cliModelRow: { paddingLeft: 42 },
   statusDot: { width: 7, height: 7, borderRadius: 4 },
   emptyText: { textAlign: 'center', paddingVertical: 28, paddingHorizontal: 20 },
   emptyWrap: { alignItems: 'center', paddingVertical: 28, paddingHorizontal: 20, gap: 10 },
   refreshPill: { minHeight: 40, paddingHorizontal: 16, borderRadius: radius.pill, alignItems: 'center', justifyContent: 'center' },
-  confirmWrap: { paddingHorizontal: 18, paddingTop: 8, paddingBottom: 12 },
+  confirmWrap: { paddingHorizontal: 20, paddingTop: 8, paddingBottom: 12 },
   confirmHead: { flexDirection: 'row', alignItems: 'center', gap: 10 },
   notesList: { marginTop: 14, gap: 6 },
   noteRow: { flexDirection: 'row', alignItems: 'flex-start', gap: 8 },
   confirmActions: { marginTop: 18, gap: 8 },
-  confirmPrimary: { minHeight: 46, borderRadius: radius.card, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8, paddingHorizontal: 16 },
-  confirmSecondary: { minHeight: 44, borderRadius: radius.card, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 16 },
+  confirmPrimary: { minHeight: 50, borderRadius: radius.pill, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8, paddingHorizontal: 16 },
+  confirmSecondary: { minHeight: 50, borderRadius: radius.pill, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 16 },
 })

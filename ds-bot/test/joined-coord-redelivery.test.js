@@ -7,7 +7,7 @@ import { setTimeout as realDelay } from 'node:timers/promises'
 import { Context } from '@deepseek-ai/cordis'
 import { createUserMessage, LlmAdapter } from '@deepseek-ai/dsh-llm'
 import { SessionId } from '@deepseek-ai/dsh-session'
-import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { createTestAgent, mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { createRuntime } from '../index.js'
 import { SOURCE_KIND } from '../src/host/constants.js'
 import { fakeContext } from './fake-ctx.js'
@@ -193,7 +193,7 @@ async function createRealAgentRig(t, { streamHandler, extraTool } = {}) {
 
   const agents = new Map()
   for (const bot of Object.values(team.bots)) {
-    const agent = await root.agentLoop.create(SessionId(bot.sessionId), {
+    const agent = await createTestAgent(root, SessionId(bot.sessionId), {
       provider: 'test',
       model: 'mock',
       cwd: workDir,
@@ -261,7 +261,7 @@ test('S13-4 (a): coordWorkId delegation joining an aborted user turn redelivers 
   emit('dm-b', 'user/message', { content: textBlock('help me draft release notes'), source: { kind: 'user' } })
 
   // Chief delegates a coordDb-managed task to Writer while Turn 1 is active.
-  await tool('delegate_work', { to: 'Writer', goal: 'audit schema migrations', when: 'now' }, 'dm-a')
+  await tool('delegate_work', { to: 'Writer', goal: 'audit schema migrations', when: 'now', deliver_to: 'me' }, 'dm-a')
   await settle(() => agents.get('dm-b').calls.length >= 1, 2000, 'delegation must dispatch to dm-b')
 
   const dispatched = agents.get('dm-b').calls[0][1]
@@ -429,7 +429,7 @@ test('S13-4 (a-nonblocking): coordWorkId delegation joining a user turn with non
   emit('dm-b', 'turn/start', { turn: 1 })
   emit('dm-b', 'user/message', { content: textBlock('summarize user link'), source: { kind: 'user' } })
 
-  await tool('delegate_work', { to: 'Writer', goal: 'check api contract', when: 'now' }, 'dm-a')
+  await tool('delegate_work', { to: 'Writer', goal: 'check api contract', when: 'now', deliver_to: 'me' }, 'dm-a')
   await settle(() => agents.get('dm-b').calls.length >= 1, 2000)
   const dispatched = agents.get('dm-b').calls[0][1]
   const workId = dispatched.source.coordWorkId
@@ -463,7 +463,7 @@ test('S13-4 (b): completed user turn preserves full coord generation fields on b
   emit('dm-b', 'turn/start', { turn: 1 })
   emit('dm-b', 'user/message', { content: textBlock('normal user turn'), source: { kind: 'user' } })
 
-  await tool('delegate_work', { to: 'Writer', goal: 'inspect config', when: 'now' }, 'dm-a')
+  await tool('delegate_work', { to: 'Writer', goal: 'inspect config', when: 'now', deliver_to: 'me' }, 'dm-a')
   await settle(() => agents.get('dm-b').calls.length >= 1, 2000)
   const dispatched = agents.get('dm-b').calls[0][1]
   const joinedWorkId = dispatched.source.coordWorkId
@@ -657,7 +657,7 @@ test('S13-4 (d1): disposed turn does not redeliver joined/later coord works and 
   emit('dm-b', 'turn/start', { turn: 1 })
   emit('dm-b', 'user/message', { content: textBlock('user turn before dispose'), source: { kind: 'user' } })
 
-  await tool('delegate_work', { to: 'Writer', goal: 'work during dispose', when: 'now' }, 'dm-a')
+  await tool('delegate_work', { to: 'Writer', goal: 'work during dispose', when: 'now', deliver_to: 'me' }, 'dm-a')
   await settle(() => agents.get('dm-b').calls.length >= 1, 2000)
   const dispatched = agents.get('dm-b').calls[0][1]
   const workId = dispatched.source.coordWorkId
@@ -705,7 +705,7 @@ test('S13-4 (d2): blocking (AUTH) and paused (TURN_PAUSED_LOOP) user turn failur
   // Case 1: BLOCKING_CODES (AUTH)
   emit('dm-b', 'turn/start', { turn: 1 })
   emit('dm-b', 'user/message', { content: textBlock('user prompt hits auth'), source: { kind: 'user' } })
-  await tool('delegate_work', { to: 'Writer', goal: 'blocked auth task', when: 'now' }, 'dm-a')
+  await tool('delegate_work', { to: 'Writer', goal: 'blocked auth task', when: 'now', deliver_to: 'me' }, 'dm-a')
   await settle(() => agents.get('dm-b').calls.length >= 1, 2000)
   const authMsg = agents.get('dm-b').calls[0][1]
   const authWorkId = authMsg.source.coordWorkId
@@ -732,7 +732,7 @@ test('S13-4 (d2): blocking (AUTH) and paused (TURN_PAUSED_LOOP) user turn failur
   const dmBCallsBeforePause = agents.get('dm-b').calls.length
   emit('dm-b', 'turn/start', { turn: 2 })
   emit('dm-b', 'user/message', { content: textBlock('user prompt hits loop pause'), source: { kind: 'user' } })
-  await tool('delegate_work', { to: 'Writer', goal: 'loop pause task', when: 'now' }, 'dm-a')
+  await tool('delegate_work', { to: 'Writer', goal: 'loop pause task', when: 'now', deliver_to: 'me' }, 'dm-a')
   await settle(() => agents.get('dm-b').calls.length > dmBCallsBeforePause, 2000)
   const pauseMsg = agents.get('dm-b').calls.at(-1)[1]
   const pauseWorkId = pauseMsg.source.coordWorkId
@@ -780,7 +780,7 @@ test('S13-4 (d3): cancelled/paused joined coord work is never redelivered, and p
   // 1) Cancelled work during user turn -> skipped on abort/complete (never redelivered).
   emit('dm-b', 'turn/start', { turn: 1 })
   emit('dm-b', 'user/message', { content: textBlock('user turn 1'), source: { kind: 'user' } })
-  await tool('delegate_work', { to: 'Writer', goal: 'will be cancelled', when: 'now' }, 'dm-a')
+  await tool('delegate_work', { to: 'Writer', goal: 'will be cancelled', when: 'now', deliver_to: 'me' }, 'dm-a')
   await settle(() => agents.get('dm-b').calls.length >= 1, 2000)
   const cancelledMsg = agents.get('dm-b').calls[0][1]
   const cancelledWorkId = cancelledMsg.source.coordWorkId
@@ -795,7 +795,7 @@ test('S13-4 (d3): cancelled/paused joined coord work is never redelivered, and p
   const callsBeforePaused = agents.get('dm-b').calls.length
   emit('dm-b', 'turn/start', { turn: 2 })
   emit('dm-b', 'user/message', { content: textBlock('user turn 2'), source: { kind: 'user' } })
-  await tool('delegate_work', { to: 'Writer', goal: 'will be paused', when: 'now' }, 'dm-a')
+  await tool('delegate_work', { to: 'Writer', goal: 'will be paused', when: 'now', deliver_to: 'me' }, 'dm-a')
   await settle(() => agents.get('dm-b').calls.length > callsBeforePaused, 2000)
   const pausedMsg = agents.get('dm-b').calls.at(-1)[1]
   const pausedWorkId = pausedMsg.source.coordWorkId
@@ -810,7 +810,7 @@ test('S13-4 (d3): cancelled/paused joined coord work is never redelivered, and p
   const callsBeforeErr = agents.get('dm-b').calls.length
   emit('dm-b', 'turn/start', { turn: 3 })
   emit('dm-b', 'user/message', { content: textBlock('user turn 3'), source: { kind: 'user' } })
-  await tool('delegate_work', { to: 'Writer', goal: 'redelivery throws', when: 'now' }, 'dm-a')
+  await tool('delegate_work', { to: 'Writer', goal: 'redelivery throws', when: 'now', deliver_to: 'me' }, 'dm-a')
   await settle(() => agents.get('dm-b').calls.length > callsBeforeErr, 2000)
   const errMsg = agents.get('dm-b').calls.at(-1)[1]
   const errWorkId = errMsg.source.coordWorkId
@@ -837,7 +837,7 @@ test('S13-4 (d4): preserved coordDeliveryKey/idempotencyKey grants abortWorkExec
 
   emit('dm-b', 'turn/start', { turn: 1 })
   emit('dm-b', 'user/message', { content: textBlock('user turn before cancel'), source: { kind: 'user' } })
-  await tool('delegate_work', { to: 'Writer', goal: 'cancellable deferred work', when: 'now' }, 'dm-a')
+  await tool('delegate_work', { to: 'Writer', goal: 'cancellable deferred work', when: 'now', deliver_to: 'me' }, 'dm-a')
   await settle(() => agents.get('dm-b').calls.length >= 1, 2000)
   const dispatched = agents.get('dm-b').calls[0][1]
   const workId = dispatched.source.coordWorkId

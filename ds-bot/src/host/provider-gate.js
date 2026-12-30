@@ -56,24 +56,40 @@ function congestionKind(failure) {
 const isResumeSource = source => source?.kind === SOURCE_KIND
   && (source.resumed === true || source.role === 'resume')
 
+const isBackgroundDmSource = (source) => {
+  if (source === undefined || source === null) return false
+  if (source.kind === 'event' || source.kind === 'schedule' || source.kind === 'code-mode') return true
+  if (source.kind === SOURCE_KIND && (source.role === 'event' || source.form === 'event')) return true
+  return false
+}
+
 function currentTurnUserSources(rt, sessionId) {
   if (typeof sessionId !== 'string' || sessionId === '') return undefined
   const session = serviceOf(rt.ctx, 'sessions')?.get?.(sessionId)
   if (session === undefined || typeof session.eventAt !== 'function' || !Number.isInteger(session.seq)) return undefined
-  const sources = []
+  const waking = []
+  const raw = []
   for (let seq = session.seq - 1; seq >= 0; seq -= 1) {
     const ev = session.eventAt(seq)
-    if (ev?.type === 'turn/start') return sources
+    if (ev?.type === 'turn/start') return { waking, raw }
     if (ev?.type === 'turn/end') return undefined
     if (ev?.type === 'user/message') {
       const source = ev.data?.source ?? ev.data?.message?.source
-      if (!isContextOnlySource(source)) sources.push(source)
+      raw.push(source)
+      if (!isContextOnlySource(source)) waking.push(source)
     }
   }
   return undefined
 }
 
-function isResumeOpeningRequest(rt, options, logicalSessionId) {
+function fallbackTurnUserMessages(messages) {
+  const lastAnswer = messages.findLastIndex((msg, idx) => msg?.role === 'assistant'
+    && messages[idx + 1]?.role !== 'tool'
+    && !(Array.isArray(msg.content) && msg.content.some(b => b?.type === 'tool-call' || b?.type === 'tool_use')))
+  return messages.slice(lastAnswer + 1).filter(msg => msg?.role === 'user')
+}
+
+function isResumeOpeningRequest(rt, options, logicalSessionId, currentSources) {
   const messages = Array.isArray(options?.messages) ? options.messages : []
   const since = messages.findLastIndex(msg => msg?.role === 'assistant' || msg?.role === 'tool') + 1
   const turnUsers = messages.slice(since).filter(msg => msg?.role === 'user' && !isContextOnlySource(msg.source))
@@ -81,24 +97,42 @@ function isResumeOpeningRequest(rt, options, logicalSessionId) {
   // Prefer the current open turn's consumed inputs from the live session so an unanswered
   // user prompt from a silently-interrupted earlier turn never masks a restart continuation,
   // while fresh user input arriving in the recovery turn still bypasses resume pacing.
-  const currentSources = currentTurnUserSources(rt, logicalSessionId)
-  if (currentSources !== undefined && currentSources.length > 0) {
-    return currentSources.every(isResumeSource)
+  if (currentSources !== undefined && currentSources.waking.length > 0) {
+    return currentSources.waking.every(isResumeSource)
   }
   // Fallback when no live session event log is attached: the latest waking user message must
   // be a restart continuation (a fresh user message after it disqualifies resume pacing).
   return isResumeSource(turnUsers.at(-1)?.source)
 }
 
+function isBackgroundDmTurn(options, currentSources) {
+  if (currentSources !== undefined) {
+    if (currentSources.waking.length > 0) {
+      return currentSources.waking.every(isBackgroundDmSource)
+    }
+    return currentSources.raw.some(source => source?.kind === 'code-mode')
+  }
+  const messages = Array.isArray(options?.messages) ? options.messages : []
+  if (messages.length === 0) return false
+  const turnUsers = fallbackTurnUserMessages(messages)
+  const waking = turnUsers.filter(msg => !isContextOnlySource(msg.source))
+  if (waking.length > 0) {
+    return waking.every(msg => isBackgroundDmSource(msg.source))
+  }
+  return turnUsers.some(msg => msg.source?.kind === 'code-mode')
+}
+
 function classifyRequest(rt, options) {
   const logicalSessionId = rt.originalSessionId?.(options) ?? options?.sessionId
   const isAux = options?.purpose !== undefined || rt.ownRequest?.(options) === true
-  const isResume = !isAux && isResumeOpeningRequest(rt, options, logicalSessionId)
+  const currentSources = isAux ? undefined : currentTurnUserSources(rt, logicalSessionId)
+  const isResume = !isAux && isResumeOpeningRequest(rt, options, logicalSessionId, currentSources)
   if (isAux || isResume) return { priority: 2, isResume, logicalSessionId }
   const isInteractiveDm = typeof logicalSessionId === 'string' && logicalSessionId !== ''
     && rt.chatOwners?.has(logicalSessionId) === true
     && rt.taskOwners?.has(logicalSessionId) !== true
     && rt.groupOwners?.has(logicalSessionId) !== true
+    && !isBackgroundDmTurn(options, currentSources)
   return { priority: isInteractiveDm ? 0 : 1, isResume: false, logicalSessionId }
 }
 

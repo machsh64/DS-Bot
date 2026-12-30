@@ -1,8 +1,14 @@
 import assert from 'node:assert/strict'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
 import { test } from 'node:test'
-import { resolve } from 'node:path'
+import { Context } from '@deepseek-ai/cordis'
+import LocalFileSystem from '@deepseek-ai/dsh-fs-local'
+import { install as installApprovals } from '../src/host/approvals.js'
 import { reviewApproval, reviewContext } from '../src/host/approval-review.js'
-import { review, setupV2, tick, ticks, user } from './approval-v2-helpers.js'
+import { install as installStore } from '../src/host/store.js'
+import { payloadOf, review, setupV2, tick, ticks, user, writeProject } from './approval-v2-helpers.js'
 
 // V2 lifecycle regression: manual arbitration, in-flight invalidation, lineage
 // ownership and settlement ordering. Risk decisions and payload contracts live
@@ -636,6 +642,234 @@ test('dropping a group owner cancels its child approvals', async t => {
   assert.equal(await own, 'rejected')
 })
 
+test('store dropGroupSession and retireGroupSession cancel room approvals and abort active auto-reviews when botId differs from hidden group sessionId', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'dsbot-store-approvals-'))
+  const home = join(root, 'bot')
+  const project = writeProject(join(root, 'project'))
+  const statePath = join(home, 'state.json')
+  const disposers = []
+  const listeners = new Map()
+  const archived = []
+  const sourceCancelled = []
+  const reviewSignalsByCommand = new Map()
+  const releaseStreams = []
+  const settledEvents = []
+
+  const cordis = new Context()
+  const realfs = new LocalFileSystem(cordis, { cwd: project, diffBasisMaxBytes: 1024 * 1024 })
+  t.after(async () => {
+    for (const release of releaseStreams.splice(0)) release()
+    await Promise.allSettled(disposers.splice(0).map(fn => fn?.()))
+    await cordis.dispose?.().catch(() => {})
+    rmSync(root, { recursive: true, force: true, maxRetries: 5 })
+  })
+
+  const agents = {
+    'bot-alpha': { id: 'bot-alpha', session: { id: 'bot-alpha', header: {} } },
+    'room-1': { id: 'room-1', session: { id: 'room-1', header: {} } },
+    'room-2': { id: 'room-2', session: { id: 'room-2', header: {} } },
+    'group-sess-1': { id: 'group-sess-1', session: { id: 'group-sess-1', header: {} } },
+    'group-sess-2': { id: 'group-sess-2', session: { id: 'group-sess-2', header: {} } },
+    'group-sub-1': { id: 'group-sub-1', session: { id: 'group-sub-1', header: { parentSession: 'group-sess-1', origin: 'subagent' } } },
+    'group-seg-1': { id: 'group-seg-1', session: { id: 'group-seg-1', header: {} } },
+    'group-seg-only': { id: 'group-seg-only', session: { id: 'group-seg-only', header: {} } },
+    'group-sess-other': { id: 'group-sess-other', session: { id: 'group-sess-other', header: {} } },
+  }
+  const workingDirectory = { get: () => project, ensure: async () => project }
+  const shell = { resolve: request => ({ ...request, workdir: request.workdir }) }
+  const ctx = {
+    logger: { warn() {} },
+    provide() {},
+    on(name, fn) { listeners.set(name, fn) },
+    effect(execute) {
+      const dispose = execute()
+      if (typeof dispose === 'function') disposers.push(dispose)
+    },
+    workspaceRegistry: {
+      archiveSession: async (sid) => { archived.push(sid) },
+    },
+    get: name => (name === 'workingDirectory'
+      ? workingDirectory
+      : name === 'shell'
+        ? shell
+        : name === 'fs'
+          ? realfs
+          : { request: request => listeners.get('approval/request')(request, () => new Promise(() => {})) }),
+    llm: {
+      resolveModelInfo: async () => ({}),
+      listConfigurableProviders: () => [{ provider: 'mock', defaultBaseURL: 'http://127.0.0.1:8899/v1' }],
+      async *stream(args) {
+        const command = payloadOf(args)?.action?.command
+        if (typeof command === 'string') reviewSignalsByCommand.set(command, args.signal)
+        await new Promise(resolveStream => {
+          if (args.signal?.aborted) { resolveStream(); return }
+          const done = () => resolveStream()
+          args.signal?.addEventListener('abort', done, { once: true })
+          releaseStreams.push(done)
+        })
+        if (args.signal?.aborted) return
+        yield { type: 'text-delta', index: 0, text: review() }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      },
+    },
+  }
+
+  mkdirSync(home, { recursive: true })
+  // Seed persisted state with explicitly distinct botId, roomId, hidden group sessionId, and segments.
+  writeFileSync(statePath, JSON.stringify({
+    version: 1,
+    whaleStored: true,
+    localRoutesMoved: true,
+    bots: {
+      'bot-alpha': { id: 'bot-alpha', name: 'Alpha', permission: 'review' },
+    },
+    rooms: {
+      'room-1': {
+        id: 'room-1',
+        name: 'Room 1',
+        members: ['bot-alpha'],
+        permission: 'review',
+        sessions: { 'bot-alpha': 'group-sess-1' },
+        segments: { 'bot-alpha': [{ sessionId: 'group-seg-1' }] },
+      },
+      'room-2': {
+        id: 'room-2',
+        name: 'Room 2',
+        members: ['bot-alpha'],
+        permission: 'review',
+        sessions: { 'bot-alpha': 'group-sess-other' },
+      },
+    },
+  }))
+  const rt = {
+    ctx,
+    home,
+    statePath,
+    warn() {},
+    resolveAgent: async id => agents[id],
+    defaultBotModel: async () => 'mock/default',
+    async *eventsBackwards() { yield* [] },
+    groupLinesAfter: async () => [],
+  }
+  installStore(rt)
+  installApprovals(rt)
+  await rt.load()
+
+  assert.deepEqual(rt.groupOwners.get('group-sess-1'), { botId: 'bot-alpha', roomId: 'room-1' })
+  assert.deepEqual(rt.pastOwners.get('group-seg-1'), { botId: 'bot-alpha', roomId: 'room-1' })
+  assert.equal(rt.chatOwners.get('bot-alpha'), 'bot-alpha')
+
+  const offSource = rt.registerApprovalSource({
+    cancelApprovals(sid) {
+      sourceCancelled.push(sid)
+      return false
+    },
+  })
+  const offApproval = rt.onApproval((kind, data) => {
+    if (kind === 'settled') settledEvents.push(data)
+  })
+  t.after(() => {
+    offSource()
+    offApproval()
+  })
+
+  const ask = async (sessionId, command) => {
+    const agent = agents[sessionId]
+    const callId = `call-${command}`
+    await listeners.get('tools/pre-execute')({ agent, callId, name: 'bash', arguments: { command } }, async () => ({ kind: 'allow' }))
+    return listeners.get('approval/request')({ agent, callId, toolName: 'bash', reason: `Run ${command}` }, () => new Promise(() => {}))
+  }
+  const waitUntil = async (predicate, label) => {
+    const deadline = Date.now() + 15000
+    while (Date.now() < deadline) {
+      if (predicate()) return
+      await new Promise(r => setTimeout(r, 5))
+    }
+    assert.fail(`timed out waiting for ${label}`)
+  }
+
+  // Phase 1: retireGroupSession cancels the retired hidden group session (and its subagent)
+  // and aborts their in-flight auto-reviews, while preserving kept earlier segments, DM, and other rooms.
+  const pGroup1 = ask('group-sess-1', 'npm test -- group-1')
+  const pSub1 = ask('group-sub-1', 'npm test -- sub-1')
+  const pSeg1 = ask('group-seg-1', 'npm test -- seg-1')
+  const pOther = ask('group-sess-other', 'npm test -- other-room')
+  const pDm = ask('bot-alpha', 'npm test -- dm')
+
+  await waitUntil(
+    () => reviewSignalsByCommand.size === 4 && rt.approvalsView().length === 5,
+    'initial room, subagent, segment, other-room, and DM approvals',
+  )
+  const group1Entry = rt.approvalsView().find(item => item.sessionId === 'group-sess-1')
+  assert.equal(group1Entry?.botId, 'bot-alpha')
+  assert.equal(group1Entry?.roomId, 'room-1')
+  assert.equal(reviewSignalsByCommand.get('npm test -- group-1')?.aborted, false)
+  assert.equal(reviewSignalsByCommand.get('npm test -- sub-1')?.aborted, false)
+
+  rt.retireGroupSession(rt.state.rooms['room-1'], 'bot-alpha')
+
+  assert.equal(await pGroup1, 'cancelled')
+  assert.equal(await pSub1, 'cancelled')
+  assert.equal(reviewSignalsByCommand.get('npm test -- group-1')?.aborted, true, 'retireGroupSession must abort active room auto-review')
+  assert.equal(reviewSignalsByCommand.get('npm test -- sub-1')?.aborted, true, 'retireGroupSession must abort subagent room auto-review')
+  assert.equal(reviewSignalsByCommand.get('npm test -- dm')?.aborted, false, 'retireGroupSession must not touch DM auto-review')
+  assert.equal(reviewSignalsByCommand.get('npm test -- other-room')?.aborted, false, 'retireGroupSession must not touch other-room auto-review')
+  assert.deepEqual(rt.approvalsView().map(item => item.sessionId).sort(), ['bot-alpha', 'group-seg-1', 'group-sess-other'])
+  assert.deepEqual(sourceCancelled, ['group-sess-1'])
+  assert.equal(settledEvents.some(e => e.id === group1Entry.id && e.outcome === 'cancelled' && e.roomId === 'room-1'), true)
+  await ticks()
+  assert.equal(
+    rt.approvalReviewsView().find(item => item.id === group1Entry.id)?.outcome,
+    'cancelled',
+    'retired room approval must audit terminal cancelled outcome',
+  )
+
+  // Phase 2: dropGroupSession cancels both the active hidden group session (aborting its auto-review)
+  // AND any dropped earlier segments of that member, while keeping DM and other-room approvals open.
+  sourceCancelled.length = 0
+  rt.state.rooms['room-1'].sessions['bot-alpha'] = 'group-sess-2'
+  await rt.save()
+  const pGroup2 = ask('group-sess-2', 'npm test -- group-2')
+  await waitUntil(
+    () => reviewSignalsByCommand.has('npm test -- group-2') && rt.approvalsView().length === 4,
+    'second room approval in review',
+  )
+  assert.equal(reviewSignalsByCommand.get('npm test -- group-2')?.aborted, false)
+
+  await rt.dropGroupSession(rt.state.rooms['room-1'], 'bot-alpha')
+
+  assert.equal(await pGroup2, 'cancelled')
+  assert.equal(await pSeg1, 'cancelled', 'dropGroupSession must also cancel pending approvals on dropped room segments')
+  assert.equal(reviewSignalsByCommand.get('npm test -- group-2')?.aborted, true, 'dropGroupSession must abort active room auto-review')
+  assert.equal(reviewSignalsByCommand.get('npm test -- dm')?.aborted, false, 'dropGroupSession must not touch DM auto-review')
+  assert.equal(reviewSignalsByCommand.get('npm test -- other-room')?.aborted, false, 'dropGroupSession must not touch other-room auto-review')
+  assert.deepEqual(rt.approvalsView().map(item => item.sessionId).sort(), ['bot-alpha', 'group-sess-other'])
+  assert.deepEqual(sourceCancelled.sort(), ['group-seg-1', 'group-sess-2'])
+
+  // Phase 3: dropGroupSession with no active session (sessionId === undefined) still cancels
+  // pending approvals on dropped segments.
+  sourceCancelled.length = 0
+  rt.state.rooms['room-1'].segments = { 'bot-alpha': [{ sessionId: 'group-seg-only' }] }
+  await rt.save()
+  const pSegOnly = ask('group-seg-only', 'npm test -- seg-only')
+  await waitUntil(() => rt.approvalsView().some(item => item.sessionId === 'group-seg-only'), 'segment-only approval')
+
+  await rt.dropGroupSession(rt.state.rooms['room-1'], 'bot-alpha')
+
+  assert.equal(await pSegOnly, 'cancelled')
+  assert.deepEqual(sourceCancelled, ['group-seg-only'])
+  assert.deepEqual(rt.approvalsView().map(item => item.sessionId).sort(), ['bot-alpha', 'group-sess-other'])
+
+  // Cleanly settle the untouched DM and other-room approvals.
+  for (const entry of rt.approvalsView()) rt.answerApproval(entry.id, 'reject')
+  assert.equal(await pDm, 'rejected')
+  assert.equal(await pOther, 'rejected')
+  assert.equal(archived.includes('group-sess-1'), true)
+  assert.equal(archived.includes('group-sess-2'), true)
+  assert.equal(archived.includes('group-seg-1'), true)
+  assert.equal(archived.includes('group-seg-only'), true)
+})
+
 test('a manual answer settles immediately without waiting on any audit write', async t => {
   const { rt, ask, waitManual } = setupV2(t, { reply: manualVerdict })
   rt.save = async () => { throw new Error('disk full') }
@@ -722,7 +956,7 @@ test('native cwd: a committed directory-change event invalidates the review', as
   const { ask, listeners, agents, rt, waitManual, waitForCalls } = setupV2(t, { hold })
   const result = ask()
   await waitForCalls()
-  listeners.get('session/event')(agents.b.session, { type: 'working-directory/change', data: { cwd: resolve('different') } })
+  listeners.get('session/event')(agents.b.session, { type: 'workspace-root/change', data: { cwd: resolve('different') } })
   release()
   const entry = await waitManual()
   rt.answerApproval(entry.id, 'reject')
@@ -830,7 +1064,7 @@ for (const root of ['b', 'g']) for (const kind of ['reply', 'native-question', '
       s.agents[ancestor].inbox = { nextStep: [], nextTurn: [] }
     } else if (kind === 'native-question') {
       s.listeners.get('tools/result')({ agent: s.agents[ancestor], name: 'ask_user_question', callId: 'q' })
-    } else s.listeners.get('session/event')(s.agents[ancestor].session, { type: 'working-directory/change', data: { cwd: resolve('elsewhere') } })
+    } else s.listeners.get('session/event')(s.agents[ancestor].session, { type: 'workspace-root/change', data: { cwd: resolve('elsewhere') } })
     release()
     const entry = await s.waitManual()
     s.rt.answerApproval(entry.id, 'reject')

@@ -32,7 +32,7 @@ const https = (url, what) => {
 }
 
 // Probes the MCP server and resolves the authorization server and its metadata.
-export async function discover(serverUrl, { fetch: request = fetch, originFallback = true } = {}) {
+export async function discover(serverUrl, { fetch: request = fetch, originFallback = true, probe: probed } = {}) {
   const {
     discoverOAuthProtectedResourceMetadata,
     extractWWWAuthenticateParams,
@@ -41,8 +41,8 @@ export async function discover(serverUrl, { fetch: request = fetch, originFallba
   https(serverUrl, 'Connector')
   let challenge = {}
   try {
-    const probe = await send(serverUrl, { method: 'POST', headers: { Accept: 'application/json, text/event-stream', 'Content-Type': 'application/json' }, body: '{}' })
-    if (probe.status === 401 || probe.status === 403) challenge = extractWWWAuthenticateParams(probe)
+    const probe = probed ?? await send(serverUrl, { method: 'POST', headers: { Accept: 'application/json, text/event-stream', 'Content-Type': 'application/json' }, body: '{}' })
+    if (probe.status >= 400) challenge = extractWWWAuthenticateParams(probe)
   } catch { /* discovery below still tries the well-known paths */ }
   let resourceMetadata
   try {
@@ -59,6 +59,37 @@ export async function discover(serverUrl, { fetch: request = fetch, originFallba
     scope,
     // RFC 8707: the resource parameter always goes out; the PRM's own id wins.
     resource: resourceMetadata?.resource ?? String(serverUrl),
+  }
+}
+
+// Whether an address the user typed asks for a browser sign-in: it refuses an
+// anonymous request as unauthorized and says where to sign in. The request is a real
+// first message, because an empty one is a bad request to any server. A server that is
+// away or in trouble says neither.
+const FIRST_MESSAGE = JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'DS Bot', version: '1' } } })
+const samePlace = (a, b) => {
+  try { return new URL(a).href.replace(/\/$/, '') === new URL(b).href.replace(/\/$/, '') } catch { return false }
+}
+export async function wantsSignIn(serverUrl, { fetch: request = fetch } = {}) {
+  if (!/^https:\/\//i.test(String(serverUrl))) return false
+  try {
+    const send = timed(request)
+    const probe = await send(serverUrl, { method: 'POST', headers: { Accept: 'application/json, text/event-stream', 'Content-Type': 'application/json' }, body: FIRST_MESSAGE })
+    await probe.body?.cancel()
+    // The connection opens a session of its own: this one is not left behind.
+    const session = probe.headers.get('mcp-session-id')
+    if (probe.ok && session) void send(serverUrl, { method: 'DELETE', headers: { 'Mcp-Session-Id': session } }).then(answer => answer.body?.cancel()).catch(() => {})
+    if (probe.status !== 401 && probe.status !== 403) return false
+    // A server that asks for a password (Basic) or a signature is not asking for a browser.
+    const challenge = probe.headers.get('www-authenticate')
+    // What stands in quotes is a parameter's text, not a scheme.
+    if (challenge !== null && !/(?:^|,)\s*Bearer\b/i.test(challenge.replace(/"(?:\\.|[^"\\])*"/g, '""'))) return false
+    const found = await discover(serverUrl, { fetch: request, probe })
+    if (found.metadata === undefined) return false
+    // A bare 403 counts only when this very address points to a sign-in: its origin may publish one for something else.
+    return challenge !== null || probe.status === 401 || (found.resourceMetadata !== undefined && samePlace(found.resourceMetadata.resource, serverUrl))
+  } catch {
+    return false
   }
 }
 

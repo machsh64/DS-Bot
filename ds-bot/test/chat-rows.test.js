@@ -73,6 +73,27 @@ test('a Bot\'s messages in a row are one block', () => {
   assert.deepEqual(shape(ChatRows({ items, sessionId: 'b', roster, actions: {} })), ['EarlierUser', 'bot:one+two', 'EarlierUser', 'bot:three'])
 })
 
+test('Bubbles sets each bubble title from per-text times or tooltipTime, never from mentionTime alone', () => {
+  const plain = Bubbles({ texts: ['hi'], roster, selfId: 'b', actions: {}, mentionTime: 123, tooltipTime: undefined })
+  assert.equal(plain.children.find(child => child?.type?.name === 'Bubble').props.time, undefined)
+  const stacked = Bubbles({
+    texts: ['first', 'second'], roster, selfId: 'b', actions: {}, time: 30, tooltipTime: 30, mentionTime: 30,
+    mentionTimesByText: [10, 20],
+  })
+  assert.deepEqual(stacked.children.filter(child => child?.type?.name === 'Bubble').map(child => child.props.time), [10, 20])
+})
+
+test('earlier Bot rows keep the hover corridor strip in bubble layout and skip it under the flat speaker head', () => {
+  const items = [{ kind: 'bot', text: 'hi', time: 2 * MINUTE }]
+  const [bubbleRow] = ChatRows({ items, sessionId: 'b', roster, actions: {} })
+  assert.equal(bubbleRow.type.name, 'Bubbles')
+  assert.equal(bubbleRow.props.time, 2 * MINUTE)
+  const [flatRow] = ChatRows({ items, sessionId: 'b', roster: { ...roster, prefs: { layout: 'flat' } }, actions: {} })
+  assert.equal(flatRow.type, 'fragment')
+  const flatBubbles = flatRow.children.find(child => child?.type?.name === 'Bubbles')
+  assert.equal(flatBubbles.props.time, undefined)
+})
+
 test('a view row renders as a view card from its blueprint', () => {
   const items = [
     { kind: 'user', text: 'show me', time: MINUTE },
@@ -114,6 +135,36 @@ test('with the clock, a time separator sits above the first entry and after each
   assert.deepEqual(shape(ChatRows({ items, sessionId: 'b', roster, actions: {}, clock: true })), ['PartLine', 'clock', 'EarlierUser', 'bot:one+two', 'clock', 'EarlierUser'])
 })
 
+// Time separators divide the flow; the messages between them show no visible clock.
+test('time separators render their clock while messages around them render none', () => {
+  const items = [
+    { kind: 'divider', time: 0 },
+    { kind: 'user', text: 'hi', time: MINUTE },
+    { kind: 'bot', text: 'one', time: 2 * MINUTE },
+    { kind: 'user', text: 'back', time: 75 * MINUTE },
+  ]
+  const rows = ChatRows({ items, sessionId: 'b', roster, actions: {}, clock: true })
+  const every = []
+  const walk = node => {
+    if (Array.isArray(node)) return node.forEach(walk)
+    if (node === null || typeof node !== 'object') return
+    every.push(node)
+    walk(node.children ?? node.props?.children)
+  }
+  walk(rows)
+  const separators = every.filter(node => node.props?.className === 'bt-time-sep')
+  assert.ok(separators.length >= 2, 'separators still render')
+  for (const sep of separators) {
+    assert.equal(typeof sep.children[0], 'string', 'separator keeps its clock text')
+    assert.match(sep.children[0], /\d{1,2}:\d{2}/)
+  }
+  assert.equal(every.filter(node => node.props?.className === 'bt-group-time').length, 0, 'no inline speaker clock')
+  for (const strip of every.filter(node => node.props?.className === 'bt-utime')) {
+    const visible = [strip.children ?? []].flat(Infinity).filter(child => typeof child === 'string' && child.trim() !== '')
+    assert.deepEqual(visible, [], 'time strip shows no clock text')
+  }
+})
+
 test('a reasoning row the reader opened stays open when the turn moves it to a later step', () => {
   const first = ThinkingRow({ text: 'one', live: true, viewKey: 's:7' })
   first.props.onToggle({ currentTarget: { open: true } })
@@ -121,7 +172,7 @@ test('a reasoning row the reader opened stays open when the turn moves it to a l
   assert.equal(ThinkingRow({ text: 'other', viewKey: 's:8' }).props.open, false)
 })
 
-test('the reasoning row is a closed details with latest paragraph preview and renders Markdown when opened', () => {
+test('the reasoning row is a closed details without inline preview and renders Markdown when opened', () => {
   const row = ThinkingRow({ text: 'first paragraph\n\n**Latest** reasoning\nsecond line' })
   assert.equal(row.type, 'details')
   assert.equal(row.props.className, 'bt-think')
@@ -130,12 +181,11 @@ test('the reasoning row is a closed details with latest paragraph preview and re
   const [title, box] = row.children
   assert.equal(title.type, 'summary')
   assert.equal(title.children[0], 'Thought it through')
-  const preview = title.children.find(child => child?.props?.className === 'bt-think-preview')
-  assert.equal(preview?.children.join(''), 'Latest reasoning')
+  assert.equal(title.children.find(child => child?.props?.className === 'bt-think-preview'), undefined)
   assert.equal(box.props.className, 'bt-think-text')
   assert.equal(box.children.filter(Boolean).length, 0, 'collapsed reasoning defers Markdown rendering until expanded')
 
-  // Opening hides the collapsed preview and renders MarkdownText inside .bt-think-text.
+  // Opening renders MarkdownText inside .bt-think-text.
   const opened = ThinkingRow({ text: 'first paragraph\n\n**Latest** reasoning\nsecond line', viewKey: 's:open-md' })
   opened.props.onToggle({ currentTarget: { open: true } })
   const expanded = ThinkingRow({ text: 'first paragraph\n\n**Latest** reasoning\nsecond line', viewKey: 's:open-md' })
@@ -295,6 +345,8 @@ test('earlierClosedKey stays stable when newer parts without closed cards append
   // A closed card added to an earlier part still invalidates the key.
   const k4 = earlierClosedKey(['p1', 'p2', 'p3'], 'p3', { ...closed, p2: { c2: true } })
   assert.notEqual(k3, k4)
+  // So does a second card closed the same way under the same call id.
+  assert.notEqual(earlierClosedKey(['p1', 'p2'], 'p2', closed, { p1: { 'c1@5': true } }), earlierClosedKey(['p1', 'p2'], 'p2', closed, { p1: { 'c1@5': true, 'c1@20': true } }))
 })
 
 test('thinkingPreviewLine extracts cleaned first line of the latest reasoning paragraph', () => {
@@ -401,4 +453,29 @@ test('earlierJumpStep steers paging until the target mounts or history ends', ()
   assert.equal(earlierJumpStep({ ...base, failed: true }, { messageId: 'line:42', pages: 1, retried: false }), 'retry')
   assert.equal(earlierJumpStep({ ...base, failed: true }, { messageId: 'line:42', pages: 1, retried: true }), 'error')
   assert.equal(earlierJumpStep(base, { messageId: 'line:42', pages: 20, retried: false }), 'capped')
+})
+
+test('P1-23: EarlierUser defensively strips Live voice headers and drops shifted mentionRefs', () => {
+  const header = '[Live voice · Live voice mode: reply short. Visible workspace: file=/secret/a.js:9]\n'
+  const seen = []
+  const items = [{
+    kind: 'user',
+    text: `${header}Ask @Alpha to review`,
+    mentionRefs: [{ start: header.length + 4, end: header.length + 10, botId: 'a' }],
+    time: MINUTE,
+  }]
+  const rows = [...ChatRows({
+    items,
+    sessionId: 'b',
+    roster: { ...roster, bots: [{ id: 'a', name: 'Alpha' }], byId: { a: { id: 'a', name: 'Alpha' } } },
+    actions: {},
+    renderUserText: (args) => { seen.push(args); return args.text },
+  })]
+  const earlierUser = rows[0]
+  assert.equal(earlierUser.type.name, 'EarlierUser')
+  earlierUser.type(earlierUser.props)
+  assert.equal(seen.length, 1)
+  assert.equal(seen[0].text, 'Ask @Alpha to review')
+  assert.equal(seen[0].fullText, 'Ask @Alpha to review')
+  assert.equal(seen[0].mentionRefs, undefined, 'shifted mentionRefs must be dropped when Live voice header is stripped')
 })

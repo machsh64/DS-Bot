@@ -237,7 +237,7 @@ export function assertGrokSocketIsolation(version) {
   if (grokSocketIsolationAvailable(version)) return
   const found = typeof version === 'string' && version.trim() !== '' ? ` ${version.trim()}` : ''
   throw new Error(
-    `The X connector needs Grok CLI ${MIN_GROK_SOCKET_VERSION} or newer${found ? ` (found${found})` : ''} to keep its sign-in session isolated from the shared leader socket. Update or reinstall Grok CLI, then connect again.`,
+    `The X connector needs Grok Build ${MIN_GROK_SOCKET_VERSION} or newer${found ? ` (found${found})` : ''} to keep its sign-in session isolated from the shared leader socket. Update or reinstall Grok Build, then connect again.`,
   )
 }
 
@@ -312,18 +312,18 @@ export function validateCommandPath(raw) {
   const c = String(raw).trim()
   if (c === '') return undefined
   if (c.length > MAX_COMMAND_LENGTH || hasControlChar(c)) {
-    throw new Error('Invalid Grok CLI path.')
+    throw new Error('Invalid Grok Build path.')
   }
   if (BARE_COMMAND_RE.test(c)) return c
   const isAbsPosix = c.startsWith('/')
   const isAbsWin = /^[A-Za-z]:[\\/]/.test(c)
   const isHomeRel = c.startsWith('~/') || c.startsWith('~\\')
   if (!isAbsPosix && !isAbsWin && !isHomeRel) {
-    throw new Error('Invalid Grok CLI path.')
+    throw new Error('Invalid Grok Build path.')
   }
   const segments = c.split(/[/\\]/)
   if (segments.some(seg => seg === '..')) {
-    throw new Error('Invalid Grok CLI path.')
+    throw new Error('Invalid Grok Build path.')
   }
   return c
 }
@@ -548,7 +548,7 @@ function extractEnvelopeError(envelope) {
 
 export function parseGrokJsonOutput(stdout) {
   const raw = String(stdout ?? '').trim()
-  if (raw === '') throw new Error('Grok CLI returned empty output.')
+  if (raw === '') throw new Error('Grok Build returned empty output.')
 
   // grok-build `--output-format json` writes a single JSON object (or an error
   // line `{"type":"error","message":"..."}`). If extra diagnostic lines precede
@@ -574,7 +574,7 @@ export function parseGrokJsonOutput(stdout) {
     }
   }
   if (envelope.type === 'error' || envelope.is_error === true) {
-    const message = extractEnvelopeError(envelope) || 'Grok CLI returned an error.'
+    const message = extractEnvelopeError(envelope) || 'Grok Build returned an error.'
     throw classifyGrokError({
       ok: false,
       aborted: false,
@@ -705,7 +705,7 @@ const QUOTA_ERROR_RE = /(?:\b(?:http(?:\/\d(?:\.\d)?)?|status|code|error)[\s:=]+
 
 export function classifyGrokError(result) {
   if (result?.aborted) return Object.assign(new Error('X query was canceled.'), { code: 'x/aborted' })
-  if (result?.timedOut) return Object.assign(new Error('X query timed out while waiting for Grok CLI.'), { code: 'x/timeout' })
+  if (result?.timedOut) return Object.assign(new Error('X query timed out while waiting for Grok Build.'), { code: 'x/timeout' })
   if (result?.overflowed) return Object.assign(new Error('X query output exceeded the maximum size limit.'), { code: 'x/overflow' })
 
   const stderrText = String(result?.stderr ?? '').trim()
@@ -720,19 +720,25 @@ export function classifyGrokError(result) {
     }
   }
   if (diagnostic !== '' && AUTH_ERROR_RE.test(diagnostic)) {
-    return Object.assign(new Error('Grok CLI session expired or is not signed in. Sign in again to reconnect X.'), { code: 'x/needs-sign-in' })
+    return Object.assign(new Error('Grok Build session expired or is not signed in. Sign in again to reconnect X.'), { code: 'x/needs-sign-in' })
   }
   if (diagnostic !== '' && QUOTA_ERROR_RE.test(diagnostic)) {
-    return Object.assign(new Error(`Grok CLI refused the request: ${diagnostic.slice(0, 240)}`), { code: 'x/quota' })
+    return Object.assign(new Error(`Grok Build refused the request: ${diagnostic.slice(0, 240)}`), { code: 'x/quota' })
   }
   const detail = diagnostic || stdoutText || result?.error?.message || `exit code ${result?.code ?? 'unknown'}`
-  return Object.assign(new Error(`Grok CLI failed: ${detail.slice(0, 300)}`), { code: 'x/failed' })
+  return Object.assign(new Error(`Grok Build failed: ${detail.slice(0, 300)}`), { code: 'x/failed' })
+}
+
+export function managedGrokExecutable(managedBinDir, platform = process.platform) {
+  if (typeof managedBinDir !== 'string' || managedBinDir.trim() === '') return null
+  return join(managedBinDir, platform === 'win32' ? 'grok.exe' : 'grok')
 }
 
 export async function probeGrokCli({
   command,
   env = process.env,
   grokHome,
+  managedBinDir,
   platform = process.platform,
   signal,
   find = findExecutable,
@@ -742,7 +748,75 @@ export async function probeGrokCli({
   if (signal?.aborted) {
     throw Object.assign(new Error('X probe was canceled.'), { code: 'x/aborted' })
   }
-  const target = typeof command === 'string' && command.trim() !== '' ? command.trim() : 'grok'
+  const explicitCommand = typeof command === 'string' && command.trim() !== '' ? command.trim() : null
+  const target = explicitCommand ?? 'grok'
+  const childEnv = sanitizeEnvForChild(env)
+  const connectorHome = typeof grokHome === 'string' && grokHome.trim() !== '' ? grokHome : null
+
+  const inspectExecutable = async (executable, label, managed) => {
+    const [versionRes, signedIn] = await Promise.all([
+      versionProbe(executable, ['--version'], childEnv, { signal }).catch(() => ({ ok: false, version: undefined })),
+      // Without a connector-owned GROK_HOME there is no connector credential
+      // store at all — skip the probe entirely and report signed out instead
+      // of falling back to the personal ~/.grok/auth.json.
+      connectorHome === null
+        ? null
+        : signInProbe(executable, { grokAuth: true }, {
+          platform,
+          env,
+          extraEnv: { GROK_HOME: connectorHome, GROK_AUTH_PATH: connectorAuthPath(connectorHome) },
+          signal,
+        }).catch(() => null),
+    ])
+    if (signal?.aborted) {
+      throw Object.assign(new Error('X probe was canceled.'), { code: 'x/aborted' })
+    }
+    if (isPlainObject(versionRes) && versionRes.ok === false) {
+      return {
+        installed: false,
+        executable,
+        version: null,
+        signedIn: false,
+        socketIsolated: false,
+        ...(managed ? { managed: true } : {}),
+        error: `Grok Build (${label}) could not be executed.`,
+      }
+    }
+    const version = typeof versionRes === 'string'
+      ? (versionRes.trim() || null)
+      : (isPlainObject(versionRes) && typeof versionRes.version === 'string' && versionRes.version.trim() !== ''
+          ? versionRes.version.trim()
+          : null)
+    const authMtimeMs = readAuthMtimeMs(connectorHome)
+    return {
+      installed: true,
+      executable,
+      version,
+      signedIn: signedIn === true,
+      socketIsolated: grokSocketIsolationAvailable(version),
+      ...(managed ? { managed: true } : {}),
+      ...(authMtimeMs !== null ? { authMtimeMs } : {}),
+      error: signedIn === true ? undefined : 'Grok Build is not signed in.',
+    }
+  }
+
+  // Prefer the connector's own managed binary when no explicit path is set so
+  // X connector installs stay isolated from `~/.grok/bin` (which local-agents
+  // scans). If the managed binary is stale or broken, fall back to PATH so a
+  // newer user-installed `grok` is never shadowed by an outdated managed copy.
+  let staleManagedResult = null
+  if (explicitCommand === null) {
+    const managedPath = managedGrokExecutable(managedBinDir, platform)
+    if (managedPath !== null) {
+      const managedExe = find(managedPath, { platform, env })
+      if (managedExe) {
+        const managedResult = await inspectExecutable(managedExe, managedPath, true)
+        if (managedResult.installed && managedResult.socketIsolated) return managedResult
+        staleManagedResult = managedResult
+      }
+    }
+  }
+
   let executable = find(target, { platform, env })
   if (!executable && find === findExecutable && !signal?.aborted) {
     await refreshSearchDirs({ platform }).catch(() => {})
@@ -752,59 +826,21 @@ export async function probeGrokCli({
     executable = find(target, { platform, env })
   }
   if (!executable) {
+    if (staleManagedResult !== null) return staleManagedResult
     return {
       installed: false,
       executable: null,
       version: null,
       signedIn: false,
       socketIsolated: false,
-      error: `Grok CLI (${target}) was not found on PATH.`,
+      error: `Grok Build (${target}) was not found on PATH.`,
     }
   }
-  const childEnv = sanitizeEnvForChild(env)
-  const connectorHome = typeof grokHome === 'string' && grokHome.trim() !== '' ? grokHome : null
-  const [versionRes, signedIn] = await Promise.all([
-    versionProbe(executable, ['--version'], childEnv, { signal }).catch(() => ({ ok: false, version: undefined })),
-    // Without a connector-owned GROK_HOME there is no connector credential
-    // store at all — skip the probe entirely and report signed out instead
-    // of falling back to the personal ~/.grok/auth.json.
-    connectorHome === null
-      ? null
-      : signInProbe(executable, { grokAuth: true }, {
-        platform,
-        env,
-        extraEnv: { GROK_HOME: connectorHome, GROK_AUTH_PATH: connectorAuthPath(connectorHome) },
-        signal,
-      }).catch(() => null),
-  ])
-  if (signal?.aborted) {
-    throw Object.assign(new Error('X probe was canceled.'), { code: 'x/aborted' })
+  const pathResult = await inspectExecutable(executable, target, false)
+  if (staleManagedResult !== null && (!pathResult.installed || !pathResult.socketIsolated)) {
+    return staleManagedResult
   }
-  if (isPlainObject(versionRes) && versionRes.ok === false) {
-    return {
-      installed: false,
-      executable,
-      version: null,
-      signedIn: false,
-      socketIsolated: false,
-      error: `Grok CLI (${target}) could not be executed.`,
-    }
-  }
-  const version = typeof versionRes === 'string'
-    ? (versionRes.trim() || null)
-    : (isPlainObject(versionRes) && typeof versionRes.version === 'string' && versionRes.version.trim() !== ''
-        ? versionRes.version.trim()
-        : null)
-  const authMtimeMs = readAuthMtimeMs(connectorHome)
-  return {
-    installed: true,
-    executable,
-    version,
-    signedIn: signedIn === true,
-    socketIsolated: grokSocketIsolationAvailable(version),
-    ...(authMtimeMs !== null ? { authMtimeMs } : {}),
-    error: signedIn === true ? undefined : 'Grok CLI is not signed in.',
-  }
+  return pathResult
 }
 
 export async function runGrokHeadless({
@@ -823,7 +859,7 @@ export async function runGrokHeadless({
   secureSocketDir = ensureSecureSocketDir,
 } = {}) {
   if (!executable) {
-    throw Object.assign(new Error('Grok CLI is not installed.'), { code: 'x/not-installed' })
+    throw Object.assign(new Error('Grok Build is not installed.'), { code: 'x/not-installed' })
   }
   if (typeof grokHome !== 'string' || grokHome.trim() === '') {
     throw new Error('The X connector requires its own dedicated GROK_HOME.')

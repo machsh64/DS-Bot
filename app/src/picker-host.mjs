@@ -67,9 +67,11 @@ export class Pickers {
    * @returns {Promise<string | null | undefined>}
    */
   async ask(contents, request) {
-    if (contents === undefined || contents === null || contents.isDestroyed() || contents.isLoading()) return undefined
+    const canShow = () => contents != null && !contents.isDestroyed() && !contents.isCrashed?.() && !contents.isLoading()
+    if (!canShow()) return undefined
     const id = (this.#count += 1)
     const start = await startIn(request.start, this.#home())
+    if (!canShow()) return undefined
     return await new Promise((resolve) => {
       let seen = false
       const away = () => { settle(undefined) }
@@ -79,12 +81,14 @@ export class Pickers {
         clearTimeout(timer)
         contents.off?.('did-start-loading', away)
         contents.off?.('destroyed', away)
+        contents.off?.('render-process-gone', away)
         resolve(value)
       }
       const timer = setTimeout(() => { if (!seen) away() }, this.#shownMs)
       this.#open.set(id, { contents, mode: request.mode, extensions: request.extensions, start, settle, shown: () => { seen = true } })
       contents.once('did-start-loading', away)
       contents.once('destroyed', away)
+      contents.once('render-process-gone', away)
       contents.send(PICKER_IPC.open, { id, mode: request.mode, title: request.title, start, name: request.name, labels: request.labels })
     })
   }

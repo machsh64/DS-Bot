@@ -54,6 +54,11 @@ export function demoUpdateBot<T extends object>(bot: T, body: Record<string, unk
       if (typeof value === 'string' && value.trim() !== '') target.name = value.trim()
       continue
     }
+    if (key === 'duty') {
+      // A switch or a new text alone keeps the other half.
+      target.duty = { text: '', on: false, ...(target.duty as object | undefined), ...(value as object) }
+      continue
+    }
     if (value === null || (value === '' && BOT_CLEARS_ON_EMPTY.has(key))) delete target[key]
     else target[key] = value
   }

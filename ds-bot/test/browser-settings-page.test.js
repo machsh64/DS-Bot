@@ -144,7 +144,7 @@ test('the Browser page shows the active Browser plugin row with Switch and omits
   assert.match(text, /Browser plugin/)
   assert.match(text, /Bot Browser/)
   assert.match(text, /Allowed actions/)
-  assert.match(text, /Nothing allowed yet\./)
+  assert.doesNotMatch(text, /Nothing allowed yet\./)
   assert.doesNotMatch(text, /browserPlugin/)
   assert.doesNotMatch(text, /DSH profile/)
   assert.doesNotMatch(text, /A Bot can read the page you have open/)

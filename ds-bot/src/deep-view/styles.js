@@ -43,18 +43,7 @@ const TOKEN_BRIDGE_CSS = `
   --dsw-menu-surface-fill: var(--bt-main, var(--dv-main, #ffffff));
   --dsw-menu-backdrop-filter: none;
 }
-body[data-ds-dark-theme] .dvui-root {
-  color-scheme: dark;
-  --dvui-accent-fg:#60a5fa; --dvui-accent-bg:rgba(30,58,138,.6); --dvui-accent-border:#1d4ed8; --dvui-accent-glow:rgba(59,130,246,.7);
-  --dvui-good-fg:#34d399; --dvui-good-bg:rgba(6,78,59,.6); --dvui-good-border:#047857; --dvui-good-glow:rgba(16,185,129,.7);
-  --dvui-warn-fg:#fbbf24; --dvui-warn-bg:rgba(120,53,15,.6); --dvui-warn-border:#b45309; --dvui-warn-glow:rgba(245,158,11,.7);
-  --dvui-bad-fg:#fb7185; --dvui-bad-bg:rgba(136,19,55,.6); --dvui-bad-border:#be123c; --dvui-bad-glow:rgba(244,63,94,.7);
-  --dvui-info-fg:#38bdf8; --dvui-info-bg:rgba(12,74,110,.6); --dvui-info-border:#0369a1; --dvui-info-glow:rgba(14,165,233,.7);
-  --dvui-neutral-fg:#94a3b8; --dvui-neutral-bg:rgba(15,23,42,.6); --dvui-neutral-border:#334155; --dvui-neutral-glow:rgba(100,116,139,.7);
-  --dvui-chart-1:#60a5fa; --dvui-chart-2:#34d399; --dvui-chart-3:#a78bfa; --dvui-chart-4:#fbbf24;
-  --dvui-chart-5:#22d3ee; --dvui-chart-6:#f472b6; --dvui-chart-7:#a3e635; --dvui-chart-8:#e879f9;
-  --dvui-shadow-soft:rgba(0,0,0,.32); --dvui-shadow-lift:rgba(0,0,0,.36); --dvui-shadow-line:rgba(255,255,255,.04); --dvui-shadow-inner:rgba(255,255,255,.06);
-}
+body[data-ds-dark-theme] .dvui-root { color-scheme: dark; }
 `
 
 // Preserved DS Bot carrier styles for show_view form/confirm/html/menu integration.
@@ -64,7 +53,7 @@ const COMPAT_CSS = `
 .dv-q-field:focus-within{border-color:color-mix(in srgb,var(--dv-ink) 30%,transparent)}
 .dv-q-input{flex:1;width:100%;min-width:0;max-height:120px;margin:0;padding:0;border:0;outline:none;background:transparent;color:var(--dv-ink);font:inherit;font-size:14px;line-height:20px;resize:none;overflow-y:hidden;white-space:pre-wrap;overflow-wrap:anywhere}
 .dv-q-input::placeholder{color:var(--dv-ink-3)}
-.dv-q-submit,.dv-q-btn{flex:none;height:34px;padding:0 14px;border:0;border-radius:999px;font:inherit;font-size:13px;font-weight:500;cursor:pointer;transition:opacity .12s ease,background-color .12s ease}
+.dv-q-submit,.dv-q-btn{flex:none;height:36px;padding:0 14px;border:0;border-radius:999px;font:inherit;font-size:14px;font-weight:500;cursor:pointer;transition:opacity .12s ease,background-color .12s ease}
 .dv-q-submit{background:var(--dv-accent);color:var(--dv-accent-ink,#fff)}
 .dv-q-submit:hover:not(:disabled){opacity:.86}
 .dv-q-submit:disabled{opacity:.4;cursor:default}
@@ -77,7 +66,8 @@ const COMPAT_CSS = `
 .dv-widget-field{display:flex;flex-direction:column;gap:4px;min-width:0}
 .dv-widget-field-label{font-size:12px;line-height:16px;color:var(--dv-ink-2)}
 .dv-widget-field .dv-q-field:has(.dv-q-input:disabled){cursor:default;opacity:.75}
-.dv-widget-field[data-inline]{flex-direction:row;align-items:center;gap:12px;padding:7px 0;border-bottom:.5px solid var(--dv-line)}
+.dv-widget-field[data-inline]{flex-direction:row;align-items:center;gap:12px;padding:7px 0;border-bottom:.5px solid var(--dv-line);transition:border-color .12s ease}
+.dv-widget-field[data-inline]:not([data-readonly]):focus-within{border-color:color-mix(in srgb,var(--dv-ink) 45%,transparent)}
 .dv-widget-field[data-inline] .dv-widget-field-label{flex:none;min-width:44px;font-size:13px;line-height:20px}
 .dv-widget-field[data-inline] .dv-q-field{border:0;border-radius:0;padding:0;min-height:20px;background:none}
 .dv-widget-field[data-inline][data-readonly] .dv-q-input{color:var(--dv-ink-2);cursor:default}
@@ -89,6 +79,7 @@ const COMPAT_CSS = `
 .dv-menu.dv-view-menu{position:absolute;top:32px;right:0;z-index:20;min-width:180px}
 .dv-menu button{display:flex;align-items:center;gap:8px;width:100%;min-height:30px;text-align:left;border:0;background:none;border-radius:6px;padding:6px 8px;font:inherit;font-size:13px;line-height:18px;color:var(--dv-ink);cursor:pointer;box-sizing:border-box}
 .dv-menu button:hover{background:var(--dv-hover)}
+.dv-menu button:focus-visible{outline:2px solid var(--dv-accent);outline-offset:-2px}
 .dv-menu button svg{flex:none;width:16px;height:16px;margin:0 1px}
 .dv-menu-sep{height:.5px;flex:none;background:var(--dv-line-2);margin:4px 8px}
 .dv-view-menu-label{padding:2px 8px;font-size:11px;line-height:14px;color:var(--dv-ink-3);white-space:nowrap}

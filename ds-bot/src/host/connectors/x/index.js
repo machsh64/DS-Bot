@@ -93,7 +93,7 @@ function stringOrEmpty(value) {
 // Settings row and errors always name the same actionable update path.
 function socketIsolationErrorMessage(version) {
   const found = typeof version === 'string' && version.trim() !== '' ? ` (found ${version.trim()})` : ''
-  return `The X connector needs Grok CLI ${MIN_GROK_SOCKET_VERSION} or newer${found} to keep its sign-in session isolated from the shared leader socket. Update or reinstall Grok CLI, then connect again.`
+  return `The X connector needs Grok Build ${MIN_GROK_SOCKET_VERSION} or newer${found} to keep its sign-in session isolated from the shared leader socket. Update or reinstall Grok Build, then connect again.`
 }
 
 function timingSafeTextEqual(a, b) {
@@ -236,14 +236,20 @@ function resolveCallbackPort(config) {
 export function install(rt, host) {
   const { state } = rt
   const config = rt.config?.xConnector ?? {}
-  // The connector's own dedicated Grok CLI namespace: persistent, owned
+  // The connector's own dedicated Grok Build namespace: persistent, owned
   // exclusively by this connector, and isolated from the user's personal
   // ~/.grok. auth.json inside it is written only by the connector's device
   // sign-in flow; personal CLI credentials are never probed, read, copied,
-  // or executed with.
+  // or executed with. The managed binary also installs under connectors/x/cli
+  // (never ~/.grok/bin) so enabling the X connector does not make Grok Build
+  // appear as a user-installed local agent CLI.
   const grokHome = typeof rt.home === 'string' && rt.home !== ''
     ? join(rt.home, 'connectors', 'x', 'grok')
     : undefined
+  const managedCliDir = typeof rt.home === 'string' && rt.home !== ''
+    ? join(rt.home, 'connectors', 'x', 'cli')
+    : undefined
+  const managedBinDir = managedCliDir !== undefined ? join(managedCliDir, 'bin') : undefined
   const probeFn = config.probe ?? probeGrokCli
   const runFn = config.run ?? runGrokHeadless
   const installFn = config.install ?? installGrokCli
@@ -436,7 +442,7 @@ export function install(rt, host) {
       return {
         ...probe,
         signedIn: false,
-        error: 'Grok CLI session expired or is not signed in. Sign in again to reconnect X.',
+        error: 'Grok Build session expired or is not signed in. Sign in again to reconnect X.',
       }
     }
     if (probe.signedIn && (revokedAuthMtime === null || probe.authMtimeMs !== revokedAuthMtime)) {
@@ -455,7 +461,7 @@ export function install(rt, host) {
     const task = (async () => {
       let next
       try {
-        next = await track(probeFn({ command: myCommand, grokHome, signal }))
+        next = await track(probeFn({ command: myCommand, grokHome, managedBinDir, signal }))
       } catch (error) {
         if (error?.code === 'x/aborted' || signal.aborted || disposed) return lastProbe
         throw error
@@ -463,7 +469,7 @@ export function install(rt, host) {
       if (!disposed && !signal.aborted && myLifecycle === lifecycleEpoch && myProbe === probeEpoch) {
         lastProbe = { ...applyRevokedAuthGuard(next), command: myCommand, checkedAt: Date.now() }
         syncTools()
-        rt.notifyLive?.()
+        rt.notifyLive?.('connectors')
       }
       return lastProbe
     })().finally(() => {
@@ -522,7 +528,7 @@ export function install(rt, host) {
     if (!lastProbe.installed) {
       return {
         state: 'error',
-        error: lastProbe.error || 'Grok CLI is not installed.',
+        error: lastProbe.error || 'Grok Build is not installed.',
       }
     }
     // Fail closed on downgrade or connector-set pointing at an old/unknown
@@ -538,7 +544,7 @@ export function install(rt, host) {
     if (!lastProbe.signedIn) {
       return {
         state: 'needs-sign-in',
-        error: lastProbe.error || 'Grok CLI is not signed in.',
+        error: lastProbe.error || 'Grok Build is not signed in.',
       }
     }
     return { state: 'ready' }
@@ -579,7 +585,7 @@ export function install(rt, host) {
         oauthTokenFailed = true
         oauthAuthError = 'X sign-in session expired. Sign in again.'
         syncTools()
-        rt.notifyLive?.()
+        rt.notifyLive?.('connectors')
       }
       throw Object.assign(new Error('X sign-in session expired. Sign in again.'), { code: 'x/needs-sign-in' })
     }
@@ -624,14 +630,14 @@ export function install(rt, host) {
         oauthTokenFailed = false
         oauthAuthError = null
         syncTools()
-        rt.notifyLive?.()
+        rt.notifyLive?.('connectors')
         return refreshed.accessToken
       } catch (error) {
         if (error?.code === 'x/needs-sign-in' && !disposed && myLifecycle === lifecycleEpoch && isEnabled() && modeOf() === 'oauth') {
           oauthTokenFailed = true
           oauthAuthError = error.message
           syncTools()
-          rt.notifyLive?.()
+          rt.notifyLive?.('connectors')
         }
         throw error
       }
@@ -677,7 +683,7 @@ export function install(rt, host) {
         oauthTokenFailed = true
         oauthAuthError = error.message
         syncTools()
-        rt.notifyLive?.()
+        rt.notifyLive?.('connectors')
       }
       throw error
     }
@@ -725,7 +731,7 @@ export function install(rt, host) {
       const token = readApiToken()
       if (!token) {
         syncTools()
-        rt.notifyLive?.()
+        rt.notifyLive?.('connectors')
         return 'X Platform API Bearer Token is missing. Ask the user to reconnect X in Settings → Connectors.'
       }
       await acquireSlot(combined)
@@ -743,7 +749,7 @@ export function install(rt, host) {
           apiAuthError = error.message
           failedApiTokenValue = token
           syncTools()
-          rt.notifyLive?.()
+          rt.notifyLive?.('connectors')
         }
         throw new Error(host.reason(error))
       } finally {
@@ -763,9 +769,9 @@ export function install(rt, host) {
     }
     if (!isEnabled()) return 'The X connector is not connected. Ask the user to connect X in Settings → Connectors.'
     if (host.offFor('x').includes(bot.id)) return 'X is turned off for you. The user can turn it on in your Bot details.'
-    if (!probe?.installed) return 'Grok CLI is not installed on this computer. Ask the user to connect X in Settings → Connectors to install it automatically.'
-    if (probe.socketIsolated === false) return `The X connector needs Grok CLI ${MIN_GROK_SOCKET_VERSION} or newer to keep its sign-in session isolated. Ask the user to update Grok CLI in Settings → Connectors.`
-    if (!probe.signedIn) return 'Grok CLI is not signed in. Ask the user to sign in to X in Settings → Connectors.'
+    if (!probe?.installed) return 'Grok Build is not installed on this computer. Ask the user to connect X in Settings → Connectors to install it automatically.'
+    if (probe.socketIsolated === false) return `The X connector needs Grok Build ${MIN_GROK_SOCKET_VERSION} or newer to keep its sign-in session isolated. Ask the user to update Grok Build in Settings → Connectors.`
+    if (!probe.signedIn) return 'Grok Build is not signed in. Ask the user to sign in to X in Settings → Connectors.'
 
     const built = buildCliQuery()
     await acquireSlot(combined)
@@ -791,11 +797,11 @@ export function install(rt, host) {
         if (probe.authMtimeMs !== undefined) revokedAuthMtime = probe.authMtimeMs
         lastProbe = { ...probe, signedIn: false, error: error.message, checkedAt: Date.now() }
         syncTools()
-        rt.notifyLive?.()
+        rt.notifyLive?.('connectors')
       } else if (/ENOENT/i.test(String(error?.message ?? '')) && !disposed && isEnabled() && lastProbe === probe) {
         lastProbe = null
         syncTools()
-        rt.notifyLive?.()
+        rt.notifyLive?.('connectors')
       }
       throw new Error(host.reason(error))
     } finally {
@@ -1276,15 +1282,15 @@ export function install(rt, host) {
     const { state: s, error } = currentState()
     const mode = modeOf()
     const cli = lastProbe === null
-      ? { installed: null, version: null, signedIn: null }
-      : { installed: lastProbe.installed, version: lastProbe.version, signedIn: lastProbe.signedIn }
+      ? { installed: null, version: null, signedIn: null, socketIsolated: null }
+      : { installed: lastProbe.installed, version: lastProbe.version, signedIn: lastProbe.signedIn, socketIsolated: lastProbe.socketIsolated ?? null }
     const account = s !== 'ready'
       ? null
       : mode === 'oauth'
         ? (saved()?.account || 'X Account')
         : mode === 'api'
           ? (saved()?.account || 'X Platform API')
-          : (cli.version ? `Grok CLI ${cli.version.replace(/^grok\s+/i, '')}` : 'Grok CLI')
+          : (cli.version ? `Grok Build ${cli.version.replace(/^grok\s+/i, '')}` : 'Grok Build')
     const liveTools = s === 'ready' ? activeToolNames().length : 0
     return {
       id: entry.id,
@@ -1335,7 +1341,16 @@ export function install(rt, host) {
     if (body.readOnly !== undefined) {
       patch.readOnly = body.readOnly === true
     }
-    if (Array.isArray(body.offFor)) {
+    if (typeof body.botId === 'string' && typeof body.enabled === 'boolean') {
+      const current = Array.isArray(saved()?.offFor) ? saved().offFor : []
+      const valid = current.filter(id => rt.botOf(id) !== undefined)
+      const knownBot = rt.botOf(body.botId) !== undefined
+      patch.offFor = !knownBot
+        ? [...new Set(valid)]
+        : body.enabled
+          ? [...new Set(valid.filter(id => id !== body.botId))]
+          : [...new Set([...valid, body.botId])]
+    } else if (Array.isArray(body.offFor)) {
       patch.offFor = [...new Set(body.offFor.filter(id => rt.botOf(id) !== undefined))]
     }
     return patch
@@ -1363,7 +1378,7 @@ export function install(rt, host) {
     if (disposed || myLifecycle !== lifecycleEpoch) return
     lastProbe = { ...probe, command: nextCommand, checkedAt: Date.now() }
     syncTools()
-    rt.notifyLive?.()
+    rt.notifyLive?.('connectors')
     if (!disposed && isReady() && rt.readOnly?.() === undefined) {
       await host.settleRequests?.('x')
     }
@@ -1445,7 +1460,7 @@ export function install(rt, host) {
       })
       if (disposed || myLifecycle !== lifecycleEpoch) return
       syncTools()
-      rt.notifyLive?.()
+      rt.notifyLive?.('connectors')
       if (!disposed && isReady() && rt.readOnly?.() === undefined) {
         await host.settleRequests?.('x')
       }
@@ -1457,11 +1472,12 @@ export function install(rt, host) {
 
   async function startOAuthBrowserFlow({ clientId, clientSecret, clearClientSecret = false, includeDms = false, settings, myLifecycle }) {
     abortSetup({ force: true })
+    const setupId = ++setupEpoch
     await drainClosingServers({ force: true })
+    if (setupEpoch !== setupId) throw Object.assign(new Error('X connector connect was canceled.'), { code: 'x/aborted' })
     setupError = null
     probeEpoch += 1
     probeInFlight = null
-    const setupId = ++setupEpoch
     const stateParam = randomBytes(24).toString('base64url')
     const { verifier, challenge } = createPkcePair()
 
@@ -1503,7 +1519,7 @@ export function install(rt, host) {
         const desc = parsed.searchParams.get('error_description') || returnedError
         abortSetup({ force: false })
         setupError = `X sign-in failed: ${desc}`
-        rt.notifyLive?.()
+        rt.notifyLive?.('connectors')
         reply(400, zh ? '已取消 X 登录' : 'X sign-in canceled', desc, false)
         return
       }
@@ -1531,7 +1547,7 @@ export function install(rt, host) {
           if (activeSetup?.id === setupId) {
             abortSetup({ force: false })
             setupError = error?.message || 'Could not finish X OAuth sign-in.'
-            rt.notifyLive?.()
+            rt.notifyLive?.('connectors')
           }
           reply(500, zh ? 'X 登录失败' : 'X sign-in failed', error?.message || (zh ? '无法完成登录，请返回 DS Bot 重试。' : 'Could not complete sign-in. Return to DS Bot and try again.'), false)
         },
@@ -1554,7 +1570,7 @@ export function install(rt, host) {
       server.listen(callbackPortConfig, '127.0.0.1')
     })
 
-    if (disposed || myLifecycle !== lifecycleEpoch) {
+    if (disposed || myLifecycle !== lifecycleEpoch || setupEpoch !== setupId) {
       await closeServerSafe(server, { force: true })
       throw Object.assign(new Error('X connector connect was canceled.'), { code: 'x/aborted' })
     }
@@ -1573,7 +1589,7 @@ export function install(rt, host) {
       if (activeSetup?.id === setupId) {
         abortSetup({ force: true })
         setupError = 'X sign-in timed out. Try again.'
-        rt.notifyLive?.()
+        rt.notifyLive?.('connectors')
       }
     }, OAUTH_PENDING_TIMEOUT_MS)
     timer.unref?.()
@@ -1595,7 +1611,7 @@ export function install(rt, host) {
       exchanging: false,
       pending: { kind: 'browser', url },
     }
-    rt.notifyLive?.()
+    rt.notifyLive?.('connectors')
   }
 
   async function completeOAuthCode(rawInput) {
@@ -1615,7 +1631,7 @@ export function install(rt, host) {
         const desc = parsed.searchParams.get('error_description') || returnedError
         abortSetup({ force: true })
         setupError = `X sign-in failed: ${desc}`
-        rt.notifyLive?.()
+        rt.notifyLive?.('connectors')
         throw new Error(setupError)
       }
       const stateParam = parsed.searchParams.get('state') ?? ''
@@ -1642,14 +1658,14 @@ export function install(rt, host) {
       cancelLogin: null,
       pending: null,
     }
-    rt.notifyLive?.()
+    rt.notifyLive?.('connectors')
 
     let login
     try {
       login = await track(loginFn({ executable, version, grokHome, signal: combined }))
     } catch (error) {
       if (activeSetup?.id === setupId) activeSetup = null
-      rt.notifyLive?.()
+      rt.notifyLive?.('connectors')
       throw error
     }
 
@@ -1659,7 +1675,7 @@ export function install(rt, host) {
     }
 
     if (login.alreadySignedIn === true) {
-      const fresh = applyRevokedAuthGuard(await track(probeFn({ command: nextCommand, grokHome, signal: combined })))
+      const fresh = applyRevokedAuthGuard(await track(probeFn({ command: nextCommand, grokHome, managedBinDir, signal: combined })))
       if (disposed || combined.aborted || myLifecycle !== lifecycleEpoch || activeSetup?.id !== setupId) return
       activeSetup = null
       if (fresh.installed && fresh.signedIn && fresh.socketIsolated !== false) {
@@ -1670,9 +1686,9 @@ export function install(rt, host) {
         // the credentials exist but the shared leader socket can never be used.
         setupError = fresh.socketIsolated === false
           ? socketIsolationErrorMessage(fresh.version)
-          : (fresh.error || 'Grok CLI sign-in did not complete. Try again.')
+          : (fresh.error || 'Grok Build sign-in did not complete. Try again.')
         syncTools()
-        rt.notifyLive?.()
+        rt.notifyLive?.('connectors')
       }
       return
     }
@@ -1694,32 +1710,32 @@ export function install(rt, host) {
         verificationUriComplete: login.verificationUriComplete,
       },
     }
-    rt.notifyLive?.()
+    rt.notifyLive?.('connectors')
 
     void track((async () => {
       const outcome = await login.done
       if (disposed || myLifecycle !== lifecycleEpoch || activeSetup?.id !== setupId) return
       if (outcome?.canceled) {
         activeSetup = null
-        rt.notifyLive?.()
+        rt.notifyLive?.('connectors')
         return
       }
       if (!outcome?.ok) {
         activeSetup = null
         const detail = String(outcome?.stderr ?? '').trim().split('\n').filter(Boolean).pop()
-        setupError = detail || 'Grok CLI sign-in failed. Try again.'
-        rt.notifyLive?.()
+        setupError = detail || 'Grok Build sign-in failed. Try again.'
+        rt.notifyLive?.('connectors')
         return
       }
       revokedAuthMtime = null
       let postProbe
       try {
-        postProbe = applyRevokedAuthGuard(await probeFn({ command: nextCommand, grokHome, signal: disposeController.signal }))
+        postProbe = applyRevokedAuthGuard(await probeFn({ command: nextCommand, grokHome, managedBinDir, signal: disposeController.signal }))
       } catch (error) {
         if (activeSetup?.id === setupId) activeSetup = null
         if (!disposed && myLifecycle === lifecycleEpoch) {
-          setupError = error?.message || 'Grok CLI sign-in verification failed.'
-          rt.notifyLive?.()
+          setupError = error?.message || 'Grok Build sign-in verification failed.'
+          rt.notifyLive?.('connectors')
         }
         return
       }
@@ -1733,15 +1749,15 @@ export function install(rt, host) {
         // the credentials exist but the shared leader socket can never be used.
         setupError = postProbe.socketIsolated === false
           ? socketIsolationErrorMessage(postProbe.version)
-          : (postProbe.error || 'Grok CLI sign-in did not complete. Try again.')
+          : (postProbe.error || 'Grok Build sign-in did not complete. Try again.')
         syncTools()
-        rt.notifyLive?.()
+        rt.notifyLive?.('connectors')
       }
     })().catch((error) => {
       if (activeSetup?.id === setupId) activeSetup = null
       if (!disposed && myLifecycle === lifecycleEpoch) {
-        setupError = error?.message || 'Grok CLI sign-in failed.'
-        rt.notifyLive?.()
+        setupError = error?.message || 'Grok Build sign-in failed.'
+        rt.notifyLive?.('connectors')
       }
     }))
   }
@@ -1755,8 +1771,12 @@ export function install(rt, host) {
         : 'cli'
     const settings = validateSettings(body)
 
+    // A cancel counts from now on, also while nothing is set up yet.
+    let begun = setupEpoch
+    const canceled = () => setupEpoch !== begun
     if (requestedMode === 'oauth') {
       await host.secrets?.load?.()
+      if (canceled()) throw Object.assign(new Error('X connector connect was canceled.'), { code: 'x/aborted' })
       const clientId = validateClientId(body.clientId ?? clientIdOf())
       const hasSecretInput = body.clientSecret !== undefined
       const providedSecret = validateClientSecret(body.clientSecret)
@@ -1818,7 +1838,7 @@ export function install(rt, host) {
       })
       if (disposed || myLifecycle !== lifecycleEpoch) return
       syncTools()
-      rt.notifyLive?.()
+      rt.notifyLive?.('connectors')
       if (!disposed && isReady() && rt.readOnly?.() === undefined) {
         await host.settleRequests?.('x')
       }
@@ -1829,6 +1849,7 @@ export function install(rt, host) {
     if (wantsManagedInstall) settings.command = undefined
     if (activeSetup !== null && activeSetup.kind !== 'oauth') return
     if (activeSetup?.kind === 'oauth') abortSetup({ force: true })
+    begun = setupEpoch
     setupError = null
     probeEpoch += 1
     probeInFlight = null
@@ -1837,32 +1858,35 @@ export function install(rt, host) {
     const nextCommand = Object.hasOwn(settings, 'command') ? settings.command : prevCommand
     const myLifecycle = lifecycleEpoch
     const signal = disposeController.signal
-    const rawProbe = await track(probeFn({ command: nextCommand, grokHome, signal }))
-    if (disposed || signal.aborted || myLifecycle !== lifecycleEpoch) {
+    const rawProbe = await track(probeFn({ command: nextCommand, grokHome, managedBinDir, signal }))
+    if (disposed || signal.aborted || myLifecycle !== lifecycleEpoch || canceled()) {
       throw Object.assign(new Error('X connector connect was canceled.'), { code: 'x/aborted' })
     }
     const probe = applyRevokedAuthGuard(rawProbe)
     const shouldWriteProbeOnFailure = !wasEnabled || nextCommand === prevCommand
 
-    // A Grok CLI that cannot isolate its leader socket is never signed in for
-    // the connector, whatever its credential file says: connecting through the
+    // A Grok Build binary that cannot isolate its leader socket is never signed in
+    // for the connector, whatever its credential file says: connecting through the
     // shared ~/.grok/leader.sock would interleave with the personal CLI. Fail
-    // closed with an actionable error instead of installing or signing in.
-    if (probe.installed && probe.socketIsolated === false) {
+    // closed for external/custom CLIs unless the user explicitly requests a
+    // managed install, or the stale binary is our own managed copy (in which case
+    // falling through below downloads a fresh managed copy to overwrite it).
+    const canReplaceStaleManaged = wantsManagedInstall || probe.managed === true
+    if (probe.installed && probe.socketIsolated === false && !canReplaceStaleManaged) {
       if (shouldWriteProbeOnFailure) {
         lastProbe = { ...probe, command: nextCommand, checkedAt: Date.now() }
         syncTools()
-        rt.notifyLive?.()
+        rt.notifyLive?.('connectors')
       }
       throw new Error(socketIsolationErrorMessage(probe.version))
     }
 
-    if (probe.installed && probe.signedIn) {
+    if (probe.installed && probe.socketIsolated !== false && probe.signedIn) {
       await finishConnected({ probe, settings, nextCommand, myLifecycle })
       return
     }
 
-    if (probe.installed && !probe.signedIn) {
+    if (probe.installed && probe.socketIsolated !== false && !probe.signedIn) {
       if (shouldWriteProbeOnFailure) {
         lastProbe = { ...probe, command: nextCommand, checkedAt: Date.now() }
         syncTools()
@@ -1885,15 +1909,17 @@ export function install(rt, host) {
       if (shouldWriteProbeOnFailure) {
         lastProbe = { ...probe, command: nextCommand, checkedAt: Date.now() }
         syncTools()
-        rt.notifyLive?.()
+        rt.notifyLive?.('connectors')
       }
-      throw new Error(probe.error || `Grok CLI (${nextCommand}) was not found.`)
+      throw new Error(probe.error || `Grok Build (${nextCommand}) was not found.`)
     }
 
     if (wantsManagedInstall && prevCommand !== undefined) {
       await savePatch({ command: undefined })
+      // Canceled before the installer started: the user's own path is still theirs.
+      if (canceled() && !disposed && myLifecycle === lifecycleEpoch && commandOf() === undefined) await savePatch({ command: prevCommand })
     }
-    if (disposed || signal.aborted || myLifecycle !== lifecycleEpoch) {
+    if (disposed || signal.aborted || myLifecycle !== lifecycleEpoch || canceled()) {
       throw Object.assign(new Error('X connector connect was canceled.'), { code: 'x/aborted' })
     }
 
@@ -1912,11 +1938,12 @@ export function install(rt, host) {
       cancelLogin: null,
       pending: null,
     }
-    rt.notifyLive?.()
+    rt.notifyLive?.('connectors')
 
     void track((async () => {
       try {
         const installed = await installFn({
+          ...(managedCliDir !== undefined ? { installDir: managedCliDir } : {}),
           signal: combined,
           onProgress: (info) => {
             if (disposed || myLifecycle !== lifecycleEpoch || activeSetup?.id !== setupId) return
@@ -1928,25 +1955,25 @@ export function install(rt, host) {
               downloadedBytes: info?.downloadedBytes ?? activeSetup.downloadedBytes,
               totalBytes: info?.totalBytes ?? activeSetup.totalBytes,
             }
-            rt.notifyLive?.()
+            rt.notifyLive?.('connectors')
           },
         })
         if (disposed || combined.aborted || myLifecycle !== lifecycleEpoch || activeSetup?.id !== setupId) return
         if (probeFn === probeGrokCli) {
           await refreshSearchDirs({ force: true }).catch(() => {})
         }
-        let postRaw = await probeFn({ command: undefined, grokHome, signal: combined })
+        let postRaw = await probeFn({ command: undefined, grokHome, managedBinDir, signal: combined })
         if (!postRaw?.installed && installed?.executable) {
-          postRaw = await probeFn({ command: installed.executable, grokHome, signal: combined })
+          postRaw = await probeFn({ command: installed.executable, grokHome, managedBinDir, signal: combined })
         }
         if (disposed || combined.aborted || myLifecycle !== lifecycleEpoch || activeSetup?.id !== setupId) return
         const postProbe = applyRevokedAuthGuard(postRaw)
         lastProbe = { ...postProbe, command: undefined, checkedAt: Date.now() }
         if (!postProbe.installed) {
           activeSetup = null
-          setupError = postProbe.error || 'Grok CLI installed, but could not be verified.'
+          setupError = postProbe.error || 'Grok Build installed, but could not be verified.'
           syncTools()
-          rt.notifyLive?.()
+          rt.notifyLive?.('connectors')
           return
         }
         // Fail closed when the freshly installed or discovered CLI cannot
@@ -1956,7 +1983,7 @@ export function install(rt, host) {
           activeSetup = null
           setupError = socketIsolationErrorMessage(postProbe.version ?? installed?.version)
           syncTools()
-          rt.notifyLive?.()
+          rt.notifyLive?.('connectors')
           return
         }
         if (postProbe.signedIn) {
@@ -1976,8 +2003,8 @@ export function install(rt, host) {
       } catch (error) {
         if (activeSetup?.id === setupId) activeSetup = null
         if (!disposed && !combined.aborted && error?.code !== 'x/aborted' && myLifecycle === lifecycleEpoch) {
-          setupError = error?.message || 'Could not install Grok CLI.'
-          rt.notifyLive?.()
+          setupError = error?.message || 'Could not install Grok Build.'
+          rt.notifyLive?.('connectors')
         }
       }
     })())
@@ -1986,7 +2013,7 @@ export function install(rt, host) {
   async function cancel() {
     abortSetup({ force: true })
     setupError = null
-    rt.notifyLive?.()
+    rt.notifyLive?.('connectors')
   }
 
   async function disconnect() {
@@ -2038,7 +2065,7 @@ export function install(rt, host) {
       await rt.save()
     }
     syncTools()
-    rt.notifyLive?.()
+    rt.notifyLive?.('connectors')
 
     if (priorClientId && (priorRefresh || priorAccess)) {
       void Promise.allSettled([
@@ -2065,7 +2092,7 @@ export function install(rt, host) {
           await savePatch({ account: verified.account, ...(verified.userId ? { userId: verified.userId } : {}) })
         }
         syncTools()
-        rt.notifyLive?.()
+        rt.notifyLive?.('connectors')
         if (!disposed && isReady() && rt.readOnly?.() === undefined) {
           await host.settleRequests?.('x')
         }
@@ -2076,7 +2103,7 @@ export function install(rt, host) {
           oauthAuthError = error.message
         }
         syncTools()
-        rt.notifyLive?.()
+        rt.notifyLive?.('connectors')
       }
       return
     }
@@ -2085,7 +2112,7 @@ export function install(rt, host) {
       const token = readApiToken()
       if (!token) {
         syncTools()
-        rt.notifyLive?.()
+        rt.notifyLive?.('connectors')
         return
       }
       const myLifecycle = lifecycleEpoch
@@ -2100,7 +2127,7 @@ export function install(rt, host) {
         }
         if (disposed || myLifecycle !== lifecycleEpoch) return
         syncTools()
-        rt.notifyLive?.()
+        rt.notifyLive?.('connectors')
         if (!disposed && isReady() && rt.readOnly?.() === undefined) {
           await host.settleRequests?.('x')
         }
@@ -2112,7 +2139,7 @@ export function install(rt, host) {
           failedApiTokenValue = token
         }
         syncTools()
-        rt.notifyLive?.()
+        rt.notifyLive?.('connectors')
       }
       return
     }
@@ -2139,7 +2166,7 @@ export function install(rt, host) {
     await savePatch(patch)
     if (Object.hasOwn(patch, 'readOnly')) {
       syncTools()
-      rt.notifyLive?.()
+      rt.notifyLive?.('connectors')
     }
     if (commandChanged && isEnabled() && modeOf() === 'cli' && !disposed) {
       await refreshProbe({ force: true })
@@ -2161,7 +2188,7 @@ export function install(rt, host) {
       await host.secrets?.load?.()
       const prevCount = mountedTools.size
       syncTools()
-      if (prevCount !== mountedTools.size) rt.notifyLive?.()
+      if (prevCount !== mountedTools.size) rt.notifyLive?.('connectors')
       if (!disposed && isReady() && rt.readOnly?.() === undefined) {
         await host.settleRequests?.('x')
       }

@@ -21,9 +21,13 @@ function parseSkill(raw, path) {
   return { description: metadata.description, content: raw.slice(frontmatter[0].length).trim() }
 }
 
+export function goalSkillPath(name, root = ROOT) {
+  return unpackedPath(join(root, name, 'SKILL.md'))
+}
+
 function candidate(name, root = ROOT) {
-  const directory = unpackedPath(join(root, name))
-  const locator = join(directory, 'SKILL.md')
+  const locator = goalSkillPath(name, root)
+  const directory = dirname(locator)
   const { description } = parseSkill(readFileSync(locator, 'utf8'), locator)
   return {
     name, description,

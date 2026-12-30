@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 import { pathToFileURL } from 'node:url'
 import { install } from '../src/host/time-context.js'
+import { FEATURE_PACKS_UPDATE_SOURCE_KIND, isContextOnlyMessage, isContextOnlySource, isSnapshotContextSource } from '../src/host/context-messages.js'
 import { historyEntry } from '../src/host/parts.js'
 import { fakeContext } from './fake-ctx.js'
 
@@ -149,4 +150,57 @@ test('invalid intervals and zones fail at plugin installation', () => {
     assert.throws(() => install({ ctx: fakeContext(), config: { timeRefreshIntervalMs: interval } }), /timeRefreshIntervalMs/)
   }
   assert.throws(() => install({ ctx: fakeContext(), config: { timeZone: 'invalid-zone' } }), RangeError)
+})
+
+test('trailing feature-pack delta is appended once after existing messages and preserved when pre-step aborts', async () => {
+  const ctx = fakeContext()
+  let delta = { text: '[Feature packs updated]\n- Added: beta', entries: { beta: 'Echo service' } }
+  let seenSession
+  let consumeCalls = 0
+  let abortDuringHistory = false
+  let activeAbort
+  install({
+    ctx,
+    config: { timeRefreshIntervalMs: 600_000 },
+    load: async () => {},
+    isBotSession: id => id === 'bot-1',
+    eventsBackwards: async function* () {
+      if (abortDuringHistory) activeAbort?.abort()
+    },
+    consumeFeaturePackDelta: (id, session) => {
+      consumeCalls += 1
+      seenSession = session
+      if (id !== 'bot-1' || !delta) return undefined
+      const out = delta
+      delta = undefined
+      return out
+    },
+  })
+  const preStep = ctx.listeners.get('agent/pre-step')[0]
+  const session = { id: 'bot-1' }
+  const existing = { role: 'user', content: [{ type: 'text', text: 'hi' }], source: { kind: 'user' } }
+
+  // If the step aborts during history scan, consumeFeaturePackDelta must NOT run and drop the delta.
+  abortDuringHistory = true
+  activeAbort = new AbortController()
+  const aborted = await preStep({ agent: { id: 'bot-1', session }, signal: activeAbort.signal }, async () => ({ kind: 'enter', messages: [existing] }))
+  assert.equal(consumeCalls, 0, 'aborted pre-step must not consume undelivered feature-pack delta')
+  assert.equal(aborted.messages.some(m => m.source?.kind === FEATURE_PACKS_UPDATE_SOURCE_KIND), false)
+
+  // Next non-aborted step receives the preserved delta with source.entries intact.
+  abortDuringHistory = false
+  const signal = new AbortController().signal
+  const first = await preStep({ agent: { id: 'bot-1', session }, signal }, async () => ({ kind: 'enter', messages: [existing] }))
+  assert.equal(seenSession, session)
+  assert.equal(first.messages[0], existing)
+  const deltaMsg = first.messages.find(m => m.source?.kind === FEATURE_PACKS_UPDATE_SOURCE_KIND)
+  assert.ok(deltaMsg)
+  assert.equal(isContextOnlySource(deltaMsg.source), true, 'catalog delta must be context-only so local-agent adapters never treat it as user input')
+  assert.equal(isContextOnlyMessage(deltaMsg), true)
+  assert.equal(isSnapshotContextSource(deltaMsg.source), false, 'catalog deltas must be preserved incrementally rather than overwriting earlier notices')
+  assert.deepEqual(deltaMsg.source.entries, { beta: 'Echo service' })
+  assert.match(deltaMsg.content[0].text, /Added: beta/)
+
+  const second = await preStep({ agent: { id: 'bot-1', session }, signal }, async () => ({ kind: 'enter', messages: [existing] }))
+  assert.equal(second.messages.some(m => m.source?.kind === FEATURE_PACKS_UPDATE_SOURCE_KIND), false)
 })

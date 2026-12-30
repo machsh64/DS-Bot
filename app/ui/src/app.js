@@ -1,14 +1,14 @@
 import { Component, createElement as h, Fragment, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { maskOf } from '../../../ds-bot/src/client/characters.js'
+import { maskOf } from '../../../ds-bot/src/shared/characters.js'
 import { sendsOnEnter } from '../../../ds-bot/src/client/enter-key.js'
 import { ErrorToast } from '../../../ds-bot/src/client/feedback.js'
 import { ConnectionIslandPod, HeaderPill } from '../../../ds-bot/src/client/header.js'
 import { hasActiveTodos, TodoIslandPod } from '../../../ds-bot/src/client/todo-island.js'
 import { DynamicIsland } from '../../../ds-bot/src/client/ui/island.js'
 import { t } from '../../../ds-bot/src/client/i18n.js'
-import { SidebarIcon } from '../../../ds-bot/src/client/icons.js'
-import { inkText, paintCss } from '../../../ds-bot/src/client/inks.js'
+import { RightPanelIcon, SidebarIcon } from '../../../ds-bot/src/client/icons.js'
+import { inkText, paintCss } from '../../../ds-bot/src/shared/inks.js'
 import { PendingLearning } from '../../../ds-bot/src/client/learning-card.js'
 import { lookOf } from '../../../ds-bot/src/client/mark.js'
 import { DeepSeekSignIn } from '../../../ds-bot/src/client/model-menu.js'
@@ -28,10 +28,10 @@ import { Chat } from './chat.js'
 import { ClassicGoalIslandPod } from './classic-goal-island.js'
 import { AgentEmptyHero, ClassicHeader, ClassicSidebar } from './classic-sidebar.js'
 import { ChatErrorBoundary } from './error-boundary.js'
+import { useOverlaysChunkFailed } from './overlays-shell.js'
 import { attachLazyMouseNavigation } from './lazy-client/mouse-navigation-lazy.js'
 import { getAppLocale } from './locale.js'
 import { pluginRuntime, usePluginPage } from './plugin-runtime.js'
-import { buildWorkspacePluginMenuItems, buildWorkspaceTabs } from './right-panel-tabs.js'
 import { createChunkLoader, createRetryableLazy } from './retryable-lazy.js'
 import { isMacPlatform, matchGlobalShortcut, resolveActiveModal, setLiveShortcutContext } from './shortcuts.js'
 import { closeActiveSurface, isSurfaceCloseKeyEvent, isSurfaceReloadKeyEvent, reloadActiveSurface } from './surface-shortcuts.js'
@@ -46,6 +46,31 @@ const LazyWorkspacePaneBody = createRetryableLazy(
   createChunkLoader(() => import('./right-panel.js'), /\/right-panel(?:-[^/?#]+)?\.js(?:$|[?#])/i),
   mod => mod.WorkspacePaneBody,
 )
+const loadRightPanelTabs = createChunkLoader(
+  () => import('./right-panel-tabs.js'),
+  /\/right-panel-tabs(?:-[^/?#]+)?\.js(?:$|[?#])/i,
+)
+const EMPTY_LIST = Object.freeze([])
+
+// Minimal workspace tabs while the right-panel-tabs chunk loads (or failed): an open
+// workspace tab must never read as an empty panel (which flips to Details / closes).
+const PENDING_TAB_LABELS = { files: 'Files', terminal: 'Terminal', changes: 'Changes' }
+function pendingWorkspaceTabs(panel, entries, t) {
+  const ids = (Array.isArray(panel?.tabs) ? panel.tabs : (panel?.tab ? [panel.tab] : []))
+    .filter(id => typeof id === 'string' && id !== '')
+  const collapses = id => panel?.peek === id || (ids.length === 1 && panel?.collapsedPreviewTabs?.includes(id) === true)
+  return ids.map((id) => {
+    const key = PENDING_TAB_LABELS[id]
+    let label
+    if (key) label = t(key)
+    else if (id?.startsWith?.('preview')) label = String(panel?.previews?.[id]?.path ?? panel?.file ?? '').split(/[\\/]/).pop() || t('Preview')
+    else {
+      const raw = entries.find(entry => entry && `plugin:${entry.id}` === id)?.meta?.label
+      label = (typeof raw === 'function' ? raw() : raw) ?? id
+    }
+    return collapses(id) ? { id, label, collapses: true } : { id, label }
+  })
+}
 const preloadWorkspacePaneBody = () => LazyWorkspacePaneBody.preload?.()
 const LazyShortcutsDialog = createRetryableLazy(
   createChunkLoader(() => import('./shortcuts-dialog.js'), /\/shortcuts-dialog(?:-[^/?#]+)?\.js(?:$|[?#])/i),
@@ -117,6 +142,7 @@ function useTheme(prefs, chat, actions, registryVersion) {
   const pinnedPicture = pinnedBackground?.kind === 'image' ? pinnedBackground.image : undefined
   const styleRef = useRef(null)
   const lastCssRef = useRef(null)
+  const lastUserCssRef = useRef(null)
   const lastBodyRef = useRef(null)
   useEffect(() => onSafeAppearance((on) => {
     setSafe(on)
@@ -149,6 +175,7 @@ function useTheme(prefs, chat, actions, registryVersion) {
       style.remove()
       if (styleRef.current === style) styleRef.current = null
       lastCssRef.current = null
+      lastUserCssRef.current = null
       lastBodyRef.current = null
     }
   }, [])
@@ -162,10 +189,16 @@ function useTheme(prefs, chat, actions, registryVersion) {
       appearance: prefs?.appearance, theme, background: chat?.background, fonts: true, safe,
       pictureUrl: resolvePicture,
     })
-    if (css !== lastCssRef.current) {
+    const cssChanged = css !== lastCssRef.current
+    if (cssChanged) {
       style.textContent = css
       lastCssRef.current = css
     }
+    const nextUserCss = safe ? '' : (appearance.css ?? '')
+    if (lastUserCssRef.current !== null && nextUserCss !== lastUserCssRef.current && !cssChanged && typeof document.dispatchEvent === 'function' && typeof Event === 'function') {
+      document.dispatchEvent(new Event('ds-bot:user-stylesheet'))
+    }
+    lastUserCssRef.current = nextUserCss
     const through = backgroundShown({ appearance: prefs?.appearance, background: chat?.background, pictureUrl: resolvePicture, safe })
     const nextMaterial = (appearance.material === false || through) ? 'off' : 'on'
     const nextMotion = prefs?.motion === 'quiet' || prefs?.motion === 'lively' ? prefs.motion : 'normal'
@@ -379,7 +412,8 @@ export function App({ initialTeam } = {}) {
   const settingsOpen = hooks.useUi(state => Boolean(state.settings))
   const paletteOpen = hooks.useUi(state => Boolean(state.palette))
   const panelOpen = hooks.useUi(state => Boolean(state.details))
-  const conversationCovered = hooks.useUi(coversConversation)
+  const overlaysChunkFailed = useOverlaysChunkFailed()
+  const conversationCovered = hooks.useUi(coversConversation) && !overlaysChunkFailed
   const mainRef = useRef(null)
   useInert(mainRef, conversationCovered)
   const rightPanel = hooks.useUi(state => state.rightPanel)
@@ -447,7 +481,7 @@ export function App({ initialTeam } = {}) {
   }, [sidebarPanel?.key])
   useEffect(() => {
     const builtInSettingsPages = new Set([
-      'overview', 'general', 'appearance', 'shortcuts', 'models', 'local-agents',
+      'overview', 'general', 'voice', 'appearance', 'shortcuts', 'models', 'local-agents',
       'bot-models', 'deepseek-services', 'bots', 'groups', 'schedules', 'connectors',
       'im', 'phone', 'api', 'computer', 'browser', 'web-search', 'capabilities',
       'secrets', 'plugins', 'usage', 'privacy', 'feedback', 'about', 'account',
@@ -531,6 +565,7 @@ export function App({ initialTeam } = {}) {
   useCloseLayer(() => closeDrawer({ restoreFocus: true }), drawerOpen, { priority: ESCAPE_PRIORITY.DRAWER })
   useCloseLayer(closeSidebarPanel, sidebarPanelOpen, { priority: ESCAPE_PRIORITY.DRAWER })
   const closeActiveTerminalRef = useRef(null)
+  const closeActivePanelTabRef = useRef(null)
   const teamSidebarActions = useMemo(() => ({
     ...actions,
     toggleSidebar: undefined,
@@ -686,8 +721,7 @@ export function App({ initialTeam } = {}) {
       return
     }
     if (hit === 'right-panel') {
-      if (uiSnap.details) actions.closePanel()
-      else actions.toggleRightPanel?.()
+      actions.toggleRightPanel?.({ anyPage: true })
       return
     }
     if (hit === 'terminal') {
@@ -812,6 +846,7 @@ export function App({ initialTeam } = {}) {
       actions,
       closeTopOverlay: closeTopCloseLayer,
       closeActiveTerminal: () => closeActiveTerminalRef.current?.(),
+      closeActivePanelTab: expectedKey => closeActivePanelTabRef.current?.(expectedKey),
       isRecording: isShortcutRecording,
     })
   }, [team, actions])
@@ -985,13 +1020,106 @@ export function App({ initialTeam } = {}) {
     }).catch(() => {})
     return () => { active = false; dispose?.() }
   }, [rightPluginEntries])
+  const needsRightPanelTabs = Boolean(rightPanel?.tab || (Array.isArray(rightPanel?.tabs) && rightPanel.tabs.length > 0) || rightPluginEntries.length > 0)
+  const [rightPanelTabsMod, setRightPanelTabsMod] = useState(null)
+  const [rightPanelTabsWave, setRightPanelTabsWave] = useState({ attempt: 0, limit: 2, exhausted: false, retryQueued: false })
+  const startedRightPanelAttemptRef = useRef(-1)
+  const rightPanelTab = rightPanel?.tab ?? null
+  const rightPanelTabsCount = Array.isArray(rightPanel?.tabs) ? rightPanel.tabs.length : 0
+  const rightPanelTabsTriggerRef = useRef({
+    needs: needsRightPanelTabs,
+    panelOpen,
+    tab: rightPanelTab,
+    tabsCount: rightPanelTabsCount,
+    refreshNonce: rightPanelRefreshNonce,
+    pluginCount: rightPluginEntries.length,
+  })
+  useEffect(() => {
+    const prev = rightPanelTabsTriggerRef.current
+    const next = {
+      needs: needsRightPanelTabs,
+      panelOpen,
+      tab: rightPanelTab,
+      tabsCount: rightPanelTabsCount,
+      refreshNonce: rightPanelRefreshNonce,
+      pluginCount: rightPluginEntries.length,
+    }
+    rightPanelTabsTriggerRef.current = next
+    if (rightPanelTabsMod !== null) return
+    if (!needsRightPanelTabs) {
+      setRightPanelTabsWave((wave) => {
+        // If the panel/tabs stopped needing the chunk while an attempt was already started
+        // (e.g. closing mid-final-attempt `attempt === limit`), advance past the detached
+        // `?retry=N` attempt now so reopening immediately starts a fresh wave instead of
+        // reusing a cached/in-flight failed module URL.
+        if (prev.needs && !wave.exhausted && startedRightPanelAttemptRef.current >= wave.attempt) {
+          return { attempt: wave.attempt + 1, limit: wave.attempt + 3, exhausted: false, retryQueued: false }
+        }
+        return wave.retryQueued ? { ...wave, retryQueued: false } : wave
+      })
+      return
+    }
+    const openedPanel = next.panelOpen && !prev.panelOpen
+    const closedPanel = !next.panelOpen && prev.panelOpen
+    const becameNeeded = next.needs && !prev.needs
+    const tabChanged = next.panelOpen && next.tab !== prev.tab && next.tab !== null
+    const tabsChanged = next.panelOpen && next.tabsCount > prev.tabsCount
+    const refreshed = next.panelOpen && next.refreshNonce !== prev.refreshNonce
+    const pluginsChanged = next.pluginCount > prev.pluginCount
+    const userTrigger = openedPanel || tabChanged || tabsChanged || refreshed
+    if (closedPanel) {
+      setRightPanelTabsWave(wave => (wave.retryQueued ? { ...wave, retryQueued: false } : wave))
+    } else if (userTrigger || pluginsChanged || becameNeeded) {
+      setRightPanelTabsWave(wave => {
+        if (wave.exhausted) {
+          return { attempt: wave.attempt + 1, limit: wave.attempt + 3, exhausted: false, retryQueued: false }
+        }
+        if (becameNeeded && startedRightPanelAttemptRef.current >= wave.attempt) {
+          return { attempt: wave.attempt + 1, limit: wave.attempt + 3, exhausted: false, retryQueued: false }
+        }
+        // If an earlier wave was already running in flight (e.g. background plugin registration)
+        // when the user opened the panel or switched tabs, queue one bounded follow-up wave so
+        // the trigger is never silently lost if the in-flight wave fails. Background plugin
+        // registration alone only starts a fresh wave when the previous wave already exhausted.
+        if (prev.needs && userTrigger && next.panelOpen && !wave.retryQueued) {
+          return { ...wave, retryQueued: true }
+        }
+        return wave
+      })
+    }
+  }, [needsRightPanelTabs, rightPanelTabsMod, panelOpen, rightPanelTab, rightPanelTabsCount, rightPanelRefreshNonce, rightPluginEntries.length])
+  useEffect(() => {
+    if (!needsRightPanelTabs || rightPanelTabsMod !== null || rightPanelTabsWave.exhausted) return undefined
+    let active = true
+    const attempt = rightPanelTabsWave.attempt
+    const limit = rightPanelTabsWave.limit
+    startedRightPanelAttemptRef.current = Math.max(startedRightPanelAttemptRef.current, attempt)
+    void loadRightPanelTabs(attempt).then((mod) => {
+      if (active) setRightPanelTabsMod(mod)
+    }).catch(() => {
+      // A failed chunk must not read as an empty tab strip: retry a bounded number of times per wave,
+      // and consume at most one queued user trigger wave if the panel was interacted with mid-flight.
+      if (!active) return
+      setRightPanelTabsWave(wave => {
+        if (wave.attempt !== attempt) return wave
+        if (attempt < limit) return { ...wave, attempt: attempt + 1 }
+        if (wave.retryQueued) {
+          return { attempt: wave.attempt + 1, limit: wave.attempt + 3, exhausted: false, retryQueued: false }
+        }
+        return { ...wave, exhausted: true }
+      })
+    })
+    return () => { active = false }
+  }, [needsRightPanelTabs, rightPanelTabsMod, rightPanelTabsWave.attempt, rightPanelTabsWave.limit, rightPanelTabsWave.exhausted])
   const workspaceTabs = useMemo(
-    () => buildWorkspaceTabs(rightPanel, rightPluginEntries, { hasSubjectDetails: Boolean(chat) }),
-    [rightPanel, rightPluginEntries, localeVersion, chat],
+    () => (rightPanelTabsMod
+      ? rightPanelTabsMod.buildWorkspaceTabs(rightPanel, rightPluginEntries, { hasSubjectDetails: Boolean(chat) })
+      : (needsRightPanelTabs ? pendingWorkspaceTabs(rightPanel, rightPluginEntries, t) : EMPTY_LIST)),
+    [rightPanelTabsMod, needsRightPanelTabs, rightPanel, rightPluginEntries, localeVersion, chat],
   )
   const workspacePluginMenuItems = useMemo(
-    () => buildWorkspacePluginMenuItems(rightPluginEntries, tabId => actions.setRightPanelTab(tabId), { hasSubjectDetails: Boolean(chat) }),
-    [rightPluginEntries, actions, localeVersion, chat],
+    () => (rightPanelTabsMod ? rightPanelTabsMod.buildWorkspacePluginMenuItems(rightPluginEntries, tabId => actions.setRightPanelTab(tabId), { hasSubjectDetails: Boolean(chat) }) : EMPTY_LIST),
+    [rightPanelTabsMod, rightPluginEntries, actions, localeVersion, chat],
   )
   useEffect(() => {
     if (terminalFocusNonce > 0 && rightPanel?.tab !== 'terminal') {
@@ -1013,8 +1141,7 @@ export function App({ initialTeam } = {}) {
     preload: preloadWorkspacePaneBody,
     onSelect: tabId => actions.setRightPanelTab(tabId),
     onCloseTab: tabId => actions.closeWorkspaceTab(tabId),
-    onCloseOtherTabs: tabId => actions.closeOtherWorkspaceTabs(tabId),
-    onCloseTabsToRight: tabId => actions.closeWorkspaceTabsToRight(tabId),
+    closeActiveRef: closeActivePanelTabRef,
     render: (_activeTabId, visible) => h(Contain, { onError: closeWorkspace },
       h(Suspense, { fallback: null },
         h(LazyWorkspacePaneBody, {
@@ -1166,6 +1293,10 @@ export function App({ initialTeam } = {}) {
       onControlsUpdated: updateSessionControls,
       classic: Boolean(shownAgent) && !sidebarPanelOpen,
     }) : null,
+    chat && !sidebarPanelOpen ? h('button', {
+      type: 'button', className: 'bt-icon-btn dsb-panel-open', 'aria-label': t('Toggle right panel'), title: t('Toggle right panel'),
+      onClick: () => actions.toggleRightPanel(),
+    }, h(RightPanelIcon)) : null,
     isNarrow && !drawerOpen ? h('button', {
       ref: mobileMenuRef,
       type: 'button', className: 'dsb-mobile-menu', 'aria-label': t('Expand sidebar'), 'aria-expanded': false,

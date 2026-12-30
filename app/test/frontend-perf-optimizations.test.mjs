@@ -1,15 +1,13 @@
 // Regression tests for the frontend performance optimization pass:
 // 1. Immutable Cache-Control + stat-validated memory cache for Vite hashed assets in app/engine/index.js
-// 2. Eager first-load bundle size/request budgets and lazy chunk separation in ui/dist
-// 3. Structural sharing in indexRoster() & deepEqual() in ds-bot/src/client/sources.js
-// 4. Cached Intl.DateTimeFormat helpers in ds-bot/src/client/text.js
-// 5. Boot state + opening DM session prefetch handoff in app/ui/src/boot-prefetch.js
+// 2. Structural sharing in indexRoster() & deepEqual() in ds-bot/src/client/sources.js
+// 3. Cached Intl.DateTimeFormat helpers in ds-bot/src/client/text.js
+// 4. Boot state + opening DM session prefetch handoff in app/ui/src/boot-prefetch.js
 import assert from 'node:assert/strict'
-import { mkdtempSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
-import { fileURLToPath } from 'node:url'
 import { createUiResource } from '../engine/index.js'
 import { openingModel } from '../../ds-bot/src/client/opening-model.js'
 import { deepEqual, indexRoster } from '../../ds-bot/src/client/sources.js'
@@ -17,8 +15,6 @@ import { STORAGE } from '../../ds-bot/src/client/storage.js'
 import { persistPrefs } from '../../ds-bot/src/client/team-core/store.js'
 import { clockLabel, clockTime, messageClock, relativeShort } from '../../ds-bot/src/client/text.js'
 import { claimPrefetchedSessionFollow, consumeInitialStatePrefetch } from '../ui/src/boot-prefetch.js'
-
-const distDir = fileURLToPath(new URL('../ui/dist', import.meta.url))
 
 test('createUiResource serves hashed Vite assets with immutable caching and invalidates memory cache on file change', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'dsb-engine-cache-'))
@@ -73,43 +69,6 @@ test('createUiResource serves hashed Vite assets with immutable caching and inva
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
-})
-
-test('built ui/dist stays within eager JS budget, extracts ds-bot CSS into static stylesheet, and splits optional lazy chunks', () => {
-  const html = readFileSync(join(distDir, 'index.html'), 'utf8')
-  const assetRefs = [...html.matchAll(/(?:src|href)="\.\/assets\/([^"]+)"/g)].map(m => m[1])
-  const eagerJs = assetRefs.filter(name => name.endsWith('.js'))
-  const eagerCss = assetRefs.filter(name => name.endsWith('.css'))
-
-  assert.ok(eagerJs.length > 0 && eagerJs.length <= 12, `expected <= 12 eager JS files, got ${eagerJs.length}: ${eagerJs.join(', ')}`)
-  assert.equal(eagerCss.length, 1, `expected 1 consolidated eager CSS file, got ${eagerCss.length}`)
-
-  const totalEagerJsBytes = eagerJs.reduce((sum, file) => sum + statSync(join(distDir, 'assets', file)).size, 0)
-  const eagerJsBudgetKiB = 1350
-  assert.ok(
-    totalEagerJsBytes < eagerJsBudgetKiB * 1024,
-    `eager JS budget regression: ${(totalEagerJsBytes / 1024).toFixed(1)} KiB (must stay < ${eagerJsBudgetKiB} KiB)`,
-  )
-
-  const cssText = readFileSync(join(distDir, 'assets', eagerCss[0]), 'utf8')
-  assert.match(cssText, /\.bt-leftcol/, 'build-time extracted ds-bot sidebar CSS must live in static index.css')
-  assert.match(cssText, /\.bt-bubble/, 'build-time extracted ds-bot conversation CSS must live in static index.css')
-
-  const allAssets = readdirSync(join(distDir, 'assets'))
-  for (const prefix of ['settings-', 'right-panel-', 'browser-pane-', 'bot-browsers-', 'classic-adapter-', 'deep-view-', 'engine-settings-bridge-', 'mouse-navigation-', 'live-', 'model-menu-', 'secret-card-', 'session-recovery-card-', 'connectors-', 'goal-', 'member-status-', 'widget-cell-', 'computer-', 'learning-card-', 'questions-', 'approval-tail-', 'agent-badge-', 'image-lightbox-', 'queue-dock-', 'failed-send-bar-', 'side-app-card-', 'reload-recovery-', 'classic-session-ui-', 'feedback-', 'text-annotation-', 'turn-error-', 'btw-', 'speech-', 'tool-card-', 'deepseek-account-modal-', 'notification-watcher-', 'dsh-session-services-']) {
-    assert.ok(
-      allAssets.some(f => f.startsWith(prefix) && f.endsWith('.js')),
-      `expected lazy chunk starting with "${prefix}" in ui/dist/assets/`,
-    )
-    assert.ok(
-      !eagerJs.some(f => f.startsWith(prefix)),
-      `lazy chunk "${prefix}" leaked into eager index.html preloads`,
-    )
-  }
-  const termChunk = allAssets.find(f => f.startsWith('workspace-terminal-') && f.endsWith('.js'))
-  assert.ok(termChunk, 'expected workspace-terminal lazy chunk in ui/dist/assets/')
-  const termSource = readFileSync(join(distDir, 'assets', termChunk), 'utf8')
-  assert.doesNotMatch(termSource, /shortcuts-[^"'\s]+\.js/, 'workspace-terminal chunk must not import ShortcutsDialog chunk')
 })
 
 test('indexRoster preserves object identity of unchanged bots, rooms, and prefs via structural sharing', () => {

@@ -22,6 +22,7 @@ const stubs = {
     export const AgentActivityRow = ({ items, live, viewKey }) => ({ type: 'agent-activity', props: { items, live, viewKey, children: items ?? [] } })
     export const EarlierParts = ({ sessionId }) => ({ type: 'earlier-parts', props: { sessionId, children: ['earlier-parts:' + sessionId] } })
     export const PartLine = ({ time }) => ({ type: 'part-line', props: { time, children: [] } })
+    export const ReadAloudButton = () => null
     export const NewDivider = () => ({ type: 'new-divider', props: { className: 'bt-new-sep', children: [] } })
     export const unseenSince = (visit, time) => typeof visit?.seen === 'number' && Number.isFinite(time) && time > visit.seen && time <= visit.entered
     export const ChatRows = (props) => ({ type: 'chat-rows', props: { ...props, children: [] } })
@@ -96,7 +97,7 @@ const entryCode = `
   export { createSlotRegistry, SlotErrorBoundary, TOOL_VIEW_SLOT, CHAT_NODE_SLOT } from './ui/src/slots.js'
   export { buildSessionRowParts, buildSessionRows, extractTurnFacts, isBareHandoffTurn, makeToolArgs, resolvePendingInboxUsers, splitReasoning, streamReasoningMs } from './ui/src/session-transcript.js'
   export { ToolCallCard, argSummary, clipLongText, formatArgs, formatResult } from './ui/src/tool-card.js'
-  export { SessionTranscript, advanceReplyWatermark, captureViewportAnchor, computeAnchorDrift, reasoningStartFrom, useSessionFollow } from './ui/src/session-chat.js'
+  export { SessionTranscript, advanceReplyWatermark, captureViewportAnchor, computeAnchorDrift, computeVirtualListTop, findLeadingPartStartIndex, findOffsetEndIndex, reasoningStartFrom, useSessionFollow } from './ui/src/session-chat.js'
   export { Chat } from './ui/src/chat.js'
   export { createTeam } from './ui/src/team.js'
 `
@@ -267,7 +268,7 @@ const {
   openSessionFollow,
   createSlotRegistry, TOOL_VIEW_SLOT,
   buildSessionRowParts, buildSessionRows, extractTurnFacts, isBareHandoffTurn, makeToolArgs, resolvePendingInboxUsers, argSummary, clipLongText, ToolCallCard,
-  SessionTranscript, advanceReplyWatermark, captureViewportAnchor, computeAnchorDrift, reasoningStartFrom, useSessionFollow, Chat, createTeam,
+  SessionTranscript, advanceReplyWatermark, captureViewportAnchor, computeAnchorDrift, computeVirtualListTop, findLeadingPartStartIndex, findOffsetEndIndex, reasoningStartFrom, useSessionFollow, Chat, createTeam,
 } = module.exports
 
 const resolveType = type => (type && typeof type === 'object' && type.$$typeof === MEMO_TYPE ? type.type : type)
@@ -2006,7 +2007,7 @@ test('createTeam propagates live api/apiVia on unchanged revision, wires browser
   }
 })
 
-test('SessionTranscript in classic DSH mode renders unboxed Markdown prose, soft DSH user bubbles, hover actions, and zero iMessage date separators while keeping Bot DM unchanged', async () => {
+test('SessionTranscript in classic DSH mode renders unboxed Markdown prose, soft DSH user bubbles, hover actions, and 30-minute time separators while keeping Bot DM unchanged', async () => {
   const snapshot = {
     type: 'snapshot',
     header: { id: 'agent-s1', cwd: '/repo' },
@@ -2028,11 +2029,11 @@ test('SessionTranscript in classic DSH mode renders unboxed Markdown prose, soft
     actions: {},
   }
 
-  // Classic DSH Agent mode: unboxed Markdown prose, soft DSH user bubble, zero bt-time-sep / bt-umsg / Bubbles.
+  // Classic DSH Agent mode: unboxed Markdown prose, soft DSH user bubble, bt-time-sep / no bt-umsg / Bubbles.
   const classicInst = mount(SessionTranscript, { ...baseProps, classic: true })
   try {
     const tree = classicInst.render()
-    assert.equal(all(tree, n => n.props?.className === 'bt-time-sep').length, 0, 'classic DSH transcript omits iMessage date separators')
+    assert.equal(all(tree, n => n.props?.className === 'bt-time-sep').length, 1, 'classic DSH transcript keeps the opening time separator')
     assert.equal(all(tree, n => n.props?.className === 'bt-umsg').length, 0, 'classic DSH user prompt does not render DS Bot bubble')
     assert.equal(all(tree, n => n.props?.className === 'dsb-dsh-user-bubble').length, 1, 'classic DSH user prompt renders soft-tinted DSH bubble')
     assert.equal(all(tree, n => n.props?.className === 'dsb-dsh-user-actions').length, 1, 'classic DSH user prompt provides hover action bar')
@@ -2040,9 +2041,75 @@ test('SessionTranscript in classic DSH mode renders unboxed Markdown prose, soft
     assert.equal(all(tree, n => n.type === 'markdown').length, 1, 'classic DSH assistant reply renders MarkdownText directly without Bot Bubbles')
     assert.equal(all(tree, n => n.type === 'bubbles').length, 0, 'classic DSH assistant reply does not wrap prose in DS Bot Bubbles')
     assert.equal(all(tree, n => n.props?.className === 'dsb-dsh-asst-actions').length, 1, 'classic DSH assistant reply renders subtle tail action bar')
-    assert.equal(all(tree, n => String(n.props?.className ?? '').includes('dsb-dsh-asst-time')).length, 1, 'classic DSH assistant timestamp is hover-scoped')
+    assert.equal(all(tree, n => String(n.props?.className ?? '').includes('dsb-dsh-asst-time')).length, 0, 'classic DSH assistant bubble drops the per-message clock')
+    assert.equal(all(tree, n => n.props?.className === 'dsb-dsh-user-stack' && typeof n.props?.title === 'string').length, 1, 'classic DSH user stack keeps exact time as title tooltip')
+    assert.equal(all(tree, n => n.props?.className === 'dsb-dsh-user-bubble' && n.props?.title !== undefined).length, 0, 'classic DSH user bubble does not duplicate the timestamp title')
+    const [classicAsst] = all(tree, n => n.props?.className === 'dsb-dsh-asst')
+    assert.ok(classicAsst, 'classic DSH assistant container exists')
+    assert.equal(classicAsst.props.title, undefined, 'classic DSH assistant container does not title over its action buttons')
+    const [classicAsstBody] = all(tree, n => n.props?.className === 'dsb-dsh-asst-body')
+    assert.ok(classicAsstBody, 'classic DSH assistant body exists')
+    assert.equal(typeof classicAsstBody.props.title, 'string', 'classic DSH assistant body keeps exact time as title tooltip')
+    assert.match(classicAsstBody.props.title, /\d{4}.*\d{1,2}:\d{2}|\d{1,2}:\d{2}/, 'classic assistant title is the precise clock label')
+    assert.doesNotMatch(textOf(classicAsst), /dsb-dsh-asst-time|^\d{1,2}:\d{2}$/m, 'classic assistant shows no visible per-message clock text')
+    assert.equal(classicAsstBody.props.title.includes('undefined'), false, 'classic assistant title has no undefined leak')
   } finally {
     classicInst.unmount()
+  }
+
+  // Classic reply without a finite row.time must not hang a title at all.
+  {
+    const noTimeSnapshot = {
+      type: 'snapshot',
+      header: { id: 'agent-s1', cwd: '/repo' },
+      cursor: 3,
+      hasMore: false,
+      records: [
+        { type: 'event', event: { type: 'turn/start', seq: 1, data: { turn: 1 } } },
+        { type: 'event', event: { type: 'assistant/message', seq: 2, data: { turn: 1, step: 1, message: { content: [{ type: 'text', text: 'No-time reply' }] } } } },
+        { type: 'event', event: { type: 'turn/end', seq: 3, data: { turn: 1, reason: { kind: 'done' } } } },
+      ],
+    }
+    const { log: noTimeLog } = applyFrame(emptyLog(), noTimeSnapshot)
+    const noTimeInst = mount(SessionTranscript, { ...baseProps, log: noTimeLog, classic: true })
+    try {
+      const noTimeTree = noTimeInst.render()
+      const [noTimeBody] = all(noTimeTree, n => n.props?.className === 'dsb-dsh-asst-body')
+      assert.ok(noTimeBody, 'classic DSH no-time assistant body exists')
+      assert.equal(noTimeBody.props.title, undefined, 'classic assistant without row.time hangs no title')
+    } finally {
+      noTimeInst.unmount()
+    }
+  }
+
+  // Classic mode inserts the same 30-minute separator before the first visible row after a gap.
+  {
+    const t0 = 1_700_000_000_000
+    const gapMs = 45 * 60 * 1000
+    const gapSnapshot = {
+      type: 'snapshot',
+      header: { id: 'agent-s2', cwd: '/repo' },
+      cursor: 8,
+      hasMore: false,
+      records: [
+        { type: 'event', event: { type: 'user/message', seq: 1, time: t0, data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'First' }] } } },
+        { type: 'event', event: { type: 'turn/start', seq: 2, time: t0 + 1000, data: { turn: 1 } } },
+        { type: 'event', event: { type: 'assistant/message', seq: 3, time: t0 + 2000, data: { turn: 1, step: 1, message: { content: [{ type: 'text', text: 'Reply one' }] } } } },
+        { type: 'event', event: { type: 'turn/end', seq: 4, time: t0 + 3000, data: { turn: 1, reason: { kind: 'done' } } } },
+        { type: 'event', event: { type: 'user/message', seq: 5, time: t0 + gapMs, data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'Second' }] } } },
+        { type: 'event', event: { type: 'turn/start', seq: 6, time: t0 + gapMs + 1000, data: { turn: 2 } } },
+        { type: 'event', event: { type: 'assistant/message', seq: 7, time: t0 + gapMs + 2000, data: { turn: 2, step: 1, message: { content: [{ type: 'text', text: 'Reply two' }] } } } },
+        { type: 'event', event: { type: 'turn/end', seq: 8, time: t0 + gapMs + 3000, data: { turn: 2, reason: { kind: 'done' } } } },
+      ],
+    }
+    const { log: gapLog } = applyFrame(emptyLog(), gapSnapshot)
+    const gapInst = mount(SessionTranscript, { ...baseProps, sessionId: 'agent-s2', log: gapLog, classic: true })
+    try {
+      const gapTree = gapInst.render()
+      assert.equal(all(gapTree, n => n.props?.className === 'bt-time-sep').length, 2, 'classic DSH transcript keeps opening and 45-minute time separators')
+    } finally {
+      gapInst.unmount()
+    }
   }
 
   // Bot DM mode (classic: false): preserves iMessage date separator, DS Bot user bubble, and Bubbles.
@@ -2053,8 +2120,69 @@ test('SessionTranscript in classic DSH mode renders unboxed Markdown prose, soft
     assert.equal(all(tree, n => n.props?.className === 'bt-umsg').length, 1, 'Bot DM keeps DS Bot user bubble')
     assert.equal(all(tree, n => n.type === 'bubbles').length, 1, 'Bot DM keeps DS Bot assistant Bubbles')
     assert.equal(all(tree, n => n.props?.className === 'dsb-dsh-asst').length, 0)
+    assert.equal(all(tree, n => n.props?.className === 'bt-group-time').length, 0, 'Bot DM speaker head drops the inline clock')
   } finally {
     botInst.unmount()
+  }
+})
+
+test('classic attachment-only prompts keep a hover time and image-only replies keep no empty action bar', () => {
+  const snapshot = {
+    type: 'snapshot',
+    header: { id: 'agent-media', cwd: '/repo' },
+    cursor: 5,
+    hasMore: false,
+    records: [
+      {
+        type: 'event',
+        event: {
+          type: 'user/message',
+          seq: 1,
+          time: 1_700_000_000_000,
+          data: {
+            source: { kind: 'user' },
+            content: [{ type: 'image', attachment: { attachmentId: 'att-user-img', name: 'in.png', width: 20, height: 20 } }],
+          },
+        },
+      },
+      { type: 'event', event: { type: 'turn/start', seq: 2, time: 1_700_000_001_000, data: { turn: 1 } } },
+      {
+        type: 'event',
+        event: {
+          type: 'assistant/message',
+          seq: 3,
+          time: 1_700_000_002_000,
+          data: {
+            turn: 1,
+            step: 1,
+            message: { content: [{ type: 'image', attachment: { attachmentId: 'att-asst-img', name: 'out.png', width: 20, height: 20 } }] },
+          },
+        },
+      },
+      { type: 'event', event: { type: 'turn/end', seq: 4, time: 1_700_000_003_000, data: { turn: 1, reason: { kind: 'done' } } } },
+    ],
+  }
+  const { log } = applyFrame(emptyLog(), snapshot)
+  const inst = mount(SessionTranscript, {
+    log,
+    sessionId: 'agent-media',
+    bot: undefined,
+    roster: { bots: [], rooms: [], byId: {}, roomsById: {}, prefs: {} },
+    actions: {},
+    classic: true,
+  })
+  try {
+    const tree = inst.render()
+    const [stack] = all(tree, n => n.props?.className === 'dsb-dsh-user-stack')
+    assert.ok(stack, 'classic attachment-only user row renders its stack')
+    assert.equal(typeof stack.props.title, 'string', 'classic attachment-only user row keeps exact time as hover title')
+    assert.equal(all(tree, n => n.props?.className === 'dsb-dsh-user-actions').length, 0, 'classic attachment-only user row renders no empty action bar')
+    const [asstBody] = all(tree, n => n.props?.className === 'dsb-dsh-asst-body')
+    assert.ok(asstBody, 'classic image-only assistant reply renders its body')
+    assert.equal(typeof asstBody.props.title, 'string', 'classic image-only assistant reply keeps exact time as hover title')
+    assert.equal(all(tree, n => n.props?.className === 'dsb-dsh-asst-actions').length, 0, 'classic image-only assistant reply renders no empty action bar')
+  } finally {
+    inst.unmount()
   }
 })
 
@@ -2104,6 +2232,115 @@ test('buildSessionRows preserves closed/superseded ask_user and show_view cards 
     assert.equal(row.block.phase, 'result', `${row.block.callId} must settle as result`)
     assert.equal(row.block.isError, false, `${row.block.callId} must not be marked INTERRUPTED_ERROR on step/turn end`)
   }
+})
+
+test('calls that share a short call id keep a row each, in the order they ran', () => {
+  const events = []
+  const add = (type, data) => events.push({ type: 'event', event: { type, seq: events.length + 1, time: 1000 + events.length, data } })
+  const call = (turn, step, args) => {
+    add('step/start', { turn, step })
+    add('assistant/message', { turn, step, message: { content: [{ type: 'tool-call', id: 'call_0', name: 'show_view', arguments: args }] } })
+    add('tool/call', { turn, step, callId: 'call_0', name: 'show_view', arguments: args })
+    add('tool/result', { turn, step, message: { toolCallId: 'call_0', content: [{ type: 'text', text: 'The view is on screen.' }] } })
+    add('step/end', { turn, step })
+  }
+  add('turn/start', { turn: 1 })
+  call(1, 1, { title: 'First' })
+  call(1, 2, { title: 'Second' })
+  add('turn/end', { turn: 1, reason: { kind: 'completed' } })
+  add('turn/start', { turn: 2 })
+  call(2, 1, { title: 'Third' })
+  add('turn/end', { turn: 2, reason: { kind: 'completed' } })
+  const { log } = applyFrame(emptyLog(), { type: 'snapshot', header: { id: 'writer', cwd: '/repo' }, cursor: events.length, hasMore: false, records: events })
+  const tools = buildSessionRows(log, { sessionId: 'writer' }).filter(row => row.kind === 'tool')
+  assert.deepEqual(plain(tools.map(row => [row.turn, row.block.step, JSON.parse(row.block.argsRaw).title, row.phase])), [
+    [1, 1, 'First', 'result'], [1, 2, 'Second', 'result'], [2, 1, 'Third', 'result'],
+  ])
+  assert.deepEqual(plain(tools.map(row => row.key)), ['call:call_0', 'call:call_0@1.2', 'call:call_0@2.1'])
+  // A waiting form or an approval is found by call id, so only the newest call answers to it.
+  assert.deepEqual(plain(tools.map(row => [row.callId, row.block.callId, row.block.modelCallId])), [
+    ['call_0@1.1', 'call_0@1.1', 'call_0'], ['call_0@1.2', 'call_0@1.2', 'call_0'], ['call_0', 'call_0', null],
+  ])
+  assert.deepEqual(plain(tools.map(row => row.block.callSeq)), events.filter(({ event }) => event.type === 'tool/call').map(({ event }) => event.seq))
+})
+
+test('scripts that share a call id keep their own calls', () => {
+  const events = []
+  const add = (type, data) => events.push({ type: 'event', event: { type, seq: events.length + 1, time: 1000 + events.length, data } })
+  const script = (turn, names) => {
+    add('turn/start', { turn })
+    add('step/start', { turn, step: 1 })
+    add('tool/call', { turn, step: 1, callId: 'call_0', name: 'run_code', arguments: { code: `script ${turn}` } })
+    for (const [index, name] of names.entries()) {
+      const ids = { rootCallId: 'call_0', parentCallId: 'call_0', subCallId: `call_0:ptc:${index + 1}`, name, arguments: { turn } }
+      add('tool/ptc-dispatch-start', ids)
+      add('tool/ptc-dispatch', { ...ids, content: [{ type: 'text', text: `${name} ${turn}` }] })
+    }
+    add('tool/result', { turn, step: 1, message: { toolCallId: 'call_0', content: [{ type: 'text', text: 'done' }] } })
+    add('step/end', { turn, step: 1 })
+    add('turn/end', { turn, reason: { kind: 'completed' } })
+  }
+  const rowsOf = () => {
+    const { log } = applyFrame(emptyLog(), { type: 'snapshot', header: { id: 'writer', cwd: '/repo' }, cursor: events.length, hasMore: false, records: events })
+    return buildSessionRows(log, { sessionId: 'writer' }).filter(row => row.kind === 'tool')
+  }
+  script(1, ['request_connector', 'request_secret'])
+  const alone = plain(rowsOf()[0].block.subCalls)
+  script(2, ['request_connector'])
+  const [first, second, ...more] = rowsOf()
+  assert.equal(more.length, 0)
+  // What the first script asked stays with it, with the time a form is known by.
+  assert.deepEqual(plain(first.block.subCalls.map(call => [call.name, call.callId, call.modelCallId, call.callTime, call.content[0].text])), [
+    ['request_connector', 'call_0:ptc:1@1.1', 'call_0:ptc:1', alone[0].callTime, 'request_connector 1'],
+    // The second script did not use this id.
+    ['request_secret', 'call_0:ptc:2', null, alone[1].callTime, 'request_secret 1'],
+  ])
+  assert.deepEqual(plain(second.block.subCalls.map(call => [call.callId, call.modelCallId, call.content[0].text])), [['call_0:ptc:1', null, 'request_connector 2']])
+  assert.notEqual(second.block.subCalls[0].callTime, alone[0].callTime)
+})
+
+test('a call cut off with its turn keeps its row when a later turn uses its id', () => {
+  const events = []
+  const add = (type, data) => events.push({ type: 'event', event: { type, seq: events.length + 1, time: 1000 + events.length, data } })
+  for (const turn of [1, 2]) {
+    add('turn/start', { turn })
+    add('step/start', { turn, step: 1 })
+    add('tool/call', { turn, step: 1, callId: 'call_0', name: 'show_view', arguments: { title: `View ${turn}` } })
+    if (turn === 1) add('turn/end', { turn, reason: { kind: 'interrupted' } })
+  }
+  const { log } = applyFrame(emptyLog(), { type: 'snapshot', header: { id: 'writer', cwd: '/repo' }, cursor: events.length, hasMore: false, records: events })
+  const tools = buildSessionRows(log, { sessionId: 'writer' }).filter(row => row.kind === 'tool')
+  assert.deepEqual(plain(tools.map(row => [row.turn, row.block.callId, JSON.parse(row.block.argsRaw).title])), [[1, 'call_0@1.1', 'View 1'], [2, 'call_0', 'View 2']])
+})
+
+test('results whose calls are before the window keep an id each when the id comes back', () => {
+  const events = []
+  const add = (type, data) => events.push({ type: 'event', event: { type, seq: events.length + 41, time: 1000 + events.length, data } })
+  add('tool/result', { turn: 1, message: { toolCallId: 'call_0', content: [{ type: 'text', text: 'The view is on screen.' }] } })
+  add('turn/start', { turn: 2 })
+  add('step/start', { turn: 2, step: 1 })
+  add('tool/call', { turn: 2, step: 1, callId: 'call_0', name: 'show_view', arguments: { title: 'View' } })
+  const { log } = applyFrame(emptyLog(), { type: 'snapshot', header: { id: 'writer', cwd: '/repo' }, cursor: 44, hasMore: true, records: events })
+  const ids = plain(buildSessionRows(log, { sessionId: 'writer' }).filter(row => row.kind === 'tool').map(row => row.block.callId))
+  assert.equal(new Set(ids).size, ids.length)
+  assert.equal(ids.at(-1), 'call_0')
+  assert.ok(ids.every(id => !id.includes('undefined')), ids.join(' '))
+})
+
+test('a call in a hidden turn takes its id from the card drawn earlier', () => {
+  const events = []
+  const add = (type, data) => events.push({ type: 'event', event: { type, seq: events.length + 1, time: 1000 + events.length, data } })
+  for (const turn of [1, 2]) {
+    add('turn/start', { turn })
+    add('step/start', { turn, step: 1 })
+    add('tool/call', { turn, step: 1, callId: 'call_0', name: 'show_view', arguments: { title: `View ${turn}` } })
+    add('tool/result', { turn, step: 1, message: { toolCallId: 'call_0', content: [{ type: 'text', text: 'The view is on screen.' }] } })
+    add('step/end', { turn, step: 1 })
+    add('turn/end', { turn, reason: { kind: 'completed' } })
+  }
+  const { log } = applyFrame(emptyLog(), { type: 'snapshot', header: { id: 'writer', cwd: '/repo' }, cursor: events.length, hasMore: false, records: events })
+  const tools = buildSessionRows(log, { roster: { exchangeTurns: { writer: [2] } }, sessionId: 'writer' }).filter(row => row.kind === 'tool')
+  assert.deepEqual(plain(tools.map(row => [row.key, row.block.callId, JSON.parse(row.block.argsRaw).title])), [['call:call_0', 'call_0@1.1', 'View 1']])
 })
 
 test('createTeam rescues unsubmitted question drafts on external question removal and avoids double roster.set on revision change', async () => {
@@ -3162,6 +3399,8 @@ test('pending steering (Queue->Steer & snapshot reload) renders unread bubble in
     const unreadNodes = all(classicSteer[0], n => n.props?.['data-pending-steering-label'] === '')
     assert.equal(unreadNodes.length, 1)
     assert.equal(textOf(unreadNodes[0]), 'Not read yet')
+    assert.match(String(unreadNodes[0].props?.className ?? ''), /dsb-pending-meta/, 'classic pending steering keeps its styled pending-meta label')
+    assert.doesNotMatch(String(unreadNodes[0].props?.className ?? ''), /dsb-dsh-msg-time/, 'classic pending steering does not rely on the removed per-message clock class')
   } finally {
     classicInst.unmount()
   }
@@ -4104,6 +4343,73 @@ test('virtualized transcript anchoring ignores offscreen vrows and avoids double
   assert.equal(liveAnchor?.el, liveRow)
 })
 
+test('computeVirtualListTop accounts for leading EarlierParts prefix and ignores trailing tail rows', () => {
+  const makeNode = ({ attrs = {}, classes = [], top = 0, height = 0, width = 600, visible = true } = {}) => ({
+    nextElementSibling: null,
+    classList: { contains: c => classes.includes(c) },
+    hasAttribute: name => Object.hasOwn(attrs, name),
+    getClientRects: () => (visible ? [{ top, bottom: top + height, height, width }] : []),
+    getBoundingClientRect: () => ({ top, bottom: top + height, height, width }),
+  })
+  const link = (nodes, flowTop = 76) => {
+    for (let i = 0; i < nodes.length; i += 1) nodes[i].nextElementSibling = nodes[i + 1] ?? null
+    return {
+      offsetTop: flowTop,
+      firstElementChild: nodes[0] ?? null,
+      getBoundingClientRect: () => ({ top: flowTop, bottom: flowTop + 1000, height: 1000, width: 600 }),
+    }
+  }
+  const makeScroller = (scrollTop, top = 0) => ({
+    scrollTop,
+    getBoundingClientRect: () => ({ top, bottom: top + 720, height: 720 }),
+  })
+
+  // 1. Plain flow starting directly with committed vrows returns flow top (scroll-invariant).
+  const firstRow = makeNode({ attrs: { 'data-bt-vrow': 'u:1' }, classes: ['dsb-vrow'], top: -424, height: 48 })
+  const flowPlain = link([firstRow], -424)
+  assert.equal(computeVirtualListTop(makeScroller(500), flowPlain), 76)
+
+  // 2. Leading EarlierParts sibling before __vtop / committed rows shifts list top past EarlierParts + 6px gap.
+  const earlier = makeNode({ classes: ['bt-earlier'], top: -7924, height: 6800 })
+  const vtop = makeNode({ attrs: { 'data-bt-vspacer': 'top' }, classes: ['dsb-vspacer'], top: -1118, height: 400 })
+  const flowWithEarlier = link([earlier, vtop], -7924)
+  assert.equal(computeVirtualListTop(makeScroller(8000), flowWithEarlier), 6882)
+
+  // 3. Trailing tail rows (`pendingInbox` `.bt-umsg`, `RequestTail` `[data-bt-tail]`, `[data-bt-running]`) are never miscounted as prefix, while `data-bt-history-reloaded` and visible `.bt-earlier` are included.
+  const hiddenEarlier = makeNode({ classes: ['bt-earlier'], top: 0, height: 0, width: 0, visible: false })
+  const pendingMsg = makeNode({ classes: ['bt-umsg'], attrs: { 'data-pending-steering': '' }, top: 200, height: 48 })
+  const reqTail = makeNode({ classes: ['bt-tail'], attrs: { 'data-bt-tail': '' }, top: 260, height: 52 })
+  const runningTail = makeNode({ attrs: { 'data-bt-running': '' }, top: 400, height: 36 })
+  const flowEmptyCommitted = link([hiddenEarlier, pendingMsg, reqTail, runningTail], 76)
+  assert.equal(computeVirtualListTop(makeScroller(0), flowEmptyCommitted), 76)
+
+  const reloadSep = makeNode({ classes: ['bt-time-sep'], attrs: { 'data-bt-history-reloaded': '' }, top: 76, height: 28 })
+  const firstRowAtReload = makeNode({ attrs: { 'data-bt-vrow': 'u:1' }, classes: ['dsb-vrow'], top: 110, height: 48 })
+  const flowReloaded = link([reloadSep, firstRowAtReload], 76)
+  assert.equal(computeVirtualListTop(makeScroller(0), flowReloaded), 110)
+
+  // 4. findOffsetEndIndex advances past runs of zero-height rows sitting at `bottom`.
+  const flatOffsets = new Float64Array([0, 100, 100, 100, 100, 340])
+  assert.equal(findOffsetEndIndex(flatOffsets, 100), 5)
+  assert.equal(findOffsetEndIndex(flatOffsets, 99), 1)
+  assert.equal(findOffsetEndIndex(flatOffsets, 340), 5)
+
+  // 5. findLeadingPartStartIndex skips leading hidden compaction/context rows in Bot DM, stays -1 in Classic mode.
+  assert.equal(findLeadingPartStartIndex([{ kind: 'compaction' }, { kind: 'context' }, { kind: 'part-start', key: 'part:2' }], false), 2)
+  assert.equal(findLeadingPartStartIndex([{ kind: 'user' }, { kind: 'part-start', key: 'part:1' }], false), -1)
+  assert.equal(findLeadingPartStartIndex([{ kind: 'part-start', key: 'part:0' }], true), -1)
+
+  // 6. Desktop app.css collapses empty/claimed tool `.dsb-vrow` wrappers (including Suspense `:empty` and `[data-bt-emptied]` `.dsb-tool-wrap`), keeps `.bt-earlier` bubbles visible inside virtual scrollers, and delays initial loading shimmer.
+  const css = readFileSync(new URL('../ui/src/app.css', import.meta.url), 'utf8')
+  assert.match(css, /\.dsb-tool-wrap:empty\b/)
+  assert.match(css, /\.dsb-tool-wrap\[data-bt-emptied\]/)
+  assert.match(css, /\.dsb-vrow:has\(> \.dsb-tool-wrap:only-child:empty\)/)
+  assert.match(css, /\.dsb-vrow:has\(> \.dsb-tool-wrap:only-child\[data-bt-emptied\]\)/)
+  assert.match(css, /\.dsb-vrow:has\(> \.dsb-tool-wrap:only-child > \[data-bt-empty\]\):not\(:has\(> \.dsb-tool-wrap > :not\(\[data-bt-empty\]\)\)\)/)
+  assert.match(css, /\.dsb-scroll\[data-bt-virtual\] \.bt-earlier :is\([^)]*\.bt-bubble[^)]*\)\{content-visibility:visible;contain-intrinsic-block-size:none;contain-intrinsic-size:none\}/)
+  assert.match(css, /\.dsb-initial-loading\{[^}]*animation:bt-veil-in\b/)
+})
+
 test('Bot DM transcript hides [PASS] sentinel bubbles in streaming and committed rows, keeps human pass and Classic verbatim', async () => {
   const roster = { bots: [], byId: {}, roomsById: {}, prefs: {}, exchangeTurns: {} }
   const snapshot = (records, cursor) => ({ type: 'snapshot', header: { id: 's1', cwd: '/repo' }, cursor, hasMore: false, records })
@@ -4196,6 +4502,13 @@ test('Bot DM transcript hides [PASS] sentinel bubbles in streaming and committed
   const mixedRow = buildSessionRows(mixedLog, { roster, sessionId: 's1' }).find(r => r.kind === 'assistant')
   assert.deepEqual([...(mixedRow?.texts ?? [])], ['pass'], 'human steer overrides bot silent vocabulary while stripping [PASS]')
   assert.deepEqual(JSON.parse(JSON.stringify(mixedRow?.mentionRefsByText ?? null)), [[{ botId: 'b', name: 'Bob' }]], 'mentionRefsByText stays aligned after stripping [PASS]')
+
+  const senderRows = source => buildSessionRows(applyFrame(emptyLog(), snapshot([
+    ev('turn/start', 1, 1000, { turn: 4 }),
+    ev('user/message', 2, 1001, { turn: 4, source: { kind: 'bot', role: 'reply', ...source }, content: [{ type: 'text', text: 'done' }] }),
+  ], 2)).log, { roster, sessionId: 's1' }).filter(r => r.kind === 'event').length
+  assert.equal(senderRows({ senderName: 'Check agy', workRef: 'ws_1' }), 0, 'a Worker is not another Bot, so its result draws no sender row')
+  assert.equal(senderRows({ senderSessionId: 'b', workRef: 'W13' }), 1)
 
   // #3690 review (klarkxy): on a mixed turn the HUMAN input locks the turn out of the
   // Bot-only silent-vocabulary set. Any later silent Bot event in the SAME turn — a note,
@@ -4568,4 +4881,29 @@ test('UserImageThumb retries failed preview loads with backoff, then by click, a
     sandbox.clearTimeout = realClearTimeout
     sandbox.__testCall = prevCall
   }
+})
+
+test('a turn the Bot started itself opens with one line, and leaves none when it had nothing to tell', () => {
+  const event = (type, seq, data) => ({ type, seq, time: 1000 + seq, data })
+  const turnOf = (turn, seq, source, text) => [
+    event('turn/start', seq, { turn }),
+    event('user/message', seq + 1, { turn, source: { kind: 'bot', ...source }, content: [{ type: 'text', text: '[Your own time · what you take care of]\nWork' }] }),
+    event('assistant/message', seq + 2, { turn, step: 1, message: { content: [{ type: 'text', text }] } }),
+    event('turn/end', seq + 3, { turn, reason: { kind: 'completed' } }),
+  ]
+  const log = {
+    events: [
+      ...turnOf(1, 1, { role: 'own-time' }, 'The links are checked.'),
+      ...turnOf(2, 5, { role: 'come-back', note: 'See if the build passed' }, 'It passed.'),
+      ...turnOf(3, 9, { role: 'own-time' }, '[PASS]'),
+      ...turnOf(4, 13, { role: 'own-time', retried: true }, '[PASS]'),
+    ],
+    writing: null,
+  }
+  const roster = { bots: [], byId: {}, rooms: [], roomsById: {}, prefs: {}, exchangeTurns: { s1: [3, 4] } }
+  const rows = buildSessionRows(log, { roster, sessionId: 's1' }).filter(row => row.kind === 'event')
+  assert.deepEqual([...rows].map(row => [row.turn, row.eventKind, row.text]), [[1, 'own-time', undefined], [2, 'come-back', 'See if the build passed']])
+  // The line is there while the Bot still works, before the turn turns out silent.
+  const open = buildSessionRows({ ...log, events: log.events.slice(0, 10) }, { roster: { ...roster, exchangeTurns: {} }, sessionId: 's1' })
+  assert.equal([...open].filter(row => row.kind === 'event').length, 3)
 })

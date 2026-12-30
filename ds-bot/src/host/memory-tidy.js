@@ -152,9 +152,65 @@ export function parseTidy(text) {
   return undefined
 }
 
+const isValidTidyEntryIndex = (at, entryCount) => {
+  if (typeof at === 'number') return Number.isInteger(at) && at >= 1 && at <= entryCount
+  if (typeof at === 'string' && /^\d+$/.test(at.trim())) {
+    const num = Number(at)
+    return Number.isInteger(num) && num >= 1 && num <= entryCount
+  }
+  return false
+}
+
+// Structural validator for auxiliary-model tidy replies: keeps empty `{"changes":[]}`
+// valid while rejecting unrecognized ops (e.g. `remove`), malformed required fields,
+// out-of-range entry references, `about` targeting nonexistent topics, or `move` on
+// entries already inside a topic file that `applyTidy` would silently drop, so
+// auxiliaryShot transparently falls back to the primary model instead of completing a
+// no-op pass.
+export function isValidTidyReply(raw, entriesOrCount, existingTopics) {
+  const changes = parseTidy(raw)
+  if (changes === undefined) return false
+  const entries = Array.isArray(entriesOrCount) ? entriesOrCount : undefined
+  const entryCount = entries ? entries.length : entriesOrCount
+  const knownTopics = existingTopics !== undefined ? new Set(existingTopics) : undefined
+  for (const change of changes) {
+    if (change === null || typeof change !== 'object' || Array.isArray(change)) return false
+    const op = change.op
+    if (op === 'about') {
+      const topicName = typeof change.topic === 'string' ? cleanTopic(change.topic) : undefined
+      if (topicName === undefined) return false
+      if (knownTopics !== undefined && !knownTopics.has(topicName)) return false
+      if (typeof change.text !== 'string' || cleanEntry(change.text).slice(0, NOTE_MAX) === '') return false
+      continue
+    }
+    if (op === 'merge') {
+      if (!Array.isArray(change.entries) || change.entries.length < 2) return false
+      if (!change.entries.every(at => isValidTidyEntryIndex(at, entryCount))) return false
+      if (new Set(change.entries.map(Number)).size < 2) return false
+      if (typeof change.text !== 'string' || cleanEntry(change.text) === '') return false
+      continue
+    }
+    if (op === 'retire') {
+      if (!isValidTidyEntryIndex(change.entry, entryCount)) return false
+      continue
+    }
+    if (op === 'move') {
+      if (!isValidTidyEntryIndex(change.entry, entryCount)) return false
+      if (entries !== undefined && entries[Number(change.entry) - 1]?.file?.topic !== undefined) return false
+      const topicName = typeof change.topic === 'string' ? cleanTopic(change.topic) : undefined
+      if (topicName === undefined) return false
+      knownTopics?.add(topicName)
+      continue
+    }
+    return false
+  }
+  return true
+}
+
 export function installTidy(rt, memory) {
   const { ctx, config, state } = rt
-  const { TEAM, ownScope, groupScope, keeperOf, scopeKey, dirOf, today, queued, recoverPending, writable, settled, loadScope, loadScopeAsync, searchEntries, searchEntriesAsync, publish, writeStep, removeStep, appendStep, truncateStep, writeText, botShot, languageNow, allEntries, entryProblem, changedSince, changedSinceAsync, noteWindow, windowUsable, USER, readdGuarded, teamCoreLinesAsync } = memory
+  const { TEAM, ownScope, groupScope, keeperOf, scopeKey, dirOf, today, queued, recoverPending, writable, settled, loadScope, loadScopeAsync, searchEntries, searchEntriesAsync, publish, writeStep, removeStep, appendStep, truncateStep, writeText, botShot, auxiliaryShot, languageNow, allEntries, entryProblem, changedSince, changedSinceAsync, noteWindow, windowUsable, usableWindowFor, USER, readdGuarded, teamCoreLinesAsync } = memory
+  const shot = auxiliaryShot ?? botShot
   const readScope = loadScopeAsync ?? (async scope => loadScope(scope))
   const readSearchEntries = searchEntriesAsync ?? (async scope => searchEntries(scope))
   const hasChangedSince = changedSinceAsync ?? (async (key, time) => changedSince(key, time))
@@ -211,8 +267,7 @@ export function installTidy(rt, memory) {
   const scopeEntries = (job, files) => allEntries(job.scope.kind === 'team' ? files.slice(1) : files)
   const offeredOf = (job, files) => scopeEntries(job, files).filter(entry => !isPinned(entry))
   const pinnedOf = (job, files, day) => scopeEntries(job, files).filter(entry => isPinned(entry) && !isExpired(entry, day))
-  const tidyBudget = (keeper) => {
-    const usable = windowUsable?.(keeper)
+  const tidyBudgetFor = (usable) => {
     if (usable === undefined) return TIDY_CHARS_DEFAULT
     return Math.min(TIDY_CHARS_MAX, Math.max(TIDY_CHARS_MIN, Math.floor(usable * 0.25)))
   }
@@ -228,7 +283,19 @@ export function installTidy(rt, memory) {
     const day = today()
     const profileChanged = reason === 'profile'
     const minEntries = profileChanged ? 1 : entriesMinFor()
-    if (!expiredOnly) await noteWindow?.(job.keeper)?.catch?.(() => {})
+    const roomId = job.scope.kind === 'group' ? (job.scope.roomId ?? '') : undefined
+    let usable
+    let keeperUsable
+    if (!expiredOnly) {
+      if (typeof usableWindowFor === 'function') {
+        usable = await usableWindowFor(job.keeper, { roomId, forbidCrossProvider: profileChanged }).catch(() => windowUsable?.(job.keeper))
+        keeperUsable = await usableWindowFor(job.keeper, { includeAuxiliary: false }).catch(() => windowUsable?.(job.keeper))
+      } else {
+        await noteWindow?.(job.keeper)?.catch?.(() => {})
+        usable = windowUsable?.(job.keeper)
+        keeperUsable = usable
+      }
+    }
     const files = await settled(() => readScope(job.scope))
     const offered = offeredOf(job, files)
     const pinned = pinnedOf(job, files, day)
@@ -243,7 +310,31 @@ export function installTidy(rt, memory) {
       && Array.isArray(priorForSelection?.profileAuditSkip)
       ? new Set(priorForSelection.profileAuditSkip.filter(key => typeof key === 'string' && key.includes(':')))
       : undefined
-    const { selected, omitted } = selectTidyEntries(open, tidyBudget(job.keeper), priorSkipKeys)
+    const auxBudget = tidyBudgetFor(usable)
+    const keeperBudget = tidyBudgetFor(keeperUsable)
+    const auxiliaryTrimmed = !expiredOnly && auxBudget < keeperBudget
+    const auxiliaryExpanded = !expiredOnly && auxBudget > keeperBudget
+    let useAuxiliary = !expiredOnly && shot === auxiliaryShot
+    let { selected, omitted } = selectTidyEntries(open, auxBudget, priorSkipKeys)
+    let keeperSelection
+    let abortFallbackBelowMin = false
+    if (auxiliaryTrimmed && selected.length < minEntries && open.length >= minEntries) {
+      const reselected = selectTidyEntries(open, keeperBudget, priorSkipKeys)
+      selected = reselected.selected
+      omitted = reselected.omitted
+      useAuxiliary = false
+    } else if (auxiliaryTrimmed && selected.length >= minEntries) {
+      const reselected = selectTidyEntries(open, keeperBudget, priorSkipKeys)
+      if (reselected.selected.length > selected.length) {
+        keeperSelection = reselected
+      }
+    } else if (auxiliaryExpanded && selected.length >= minEntries) {
+      const reselected = selectTidyEntries(open, keeperBudget, priorSkipKeys)
+      if (reselected.selected.length !== selected.length) {
+        if (reselected.selected.length >= minEntries) keeperSelection = reselected
+        else abortFallbackBelowMin = true
+      }
+    }
     let profileAudited = false
     let teamCoreSnapshot = ''
     let usedLlm = false
@@ -264,6 +355,9 @@ export function installTidy(rt, memory) {
       const existingTopics = files.slice(1)
         .filter(file => file.topic !== undefined && !isEmptyTopicLines(file.lines))
         .map(file => ({ name: file.topic, about: topicAbout(file) }))
+      const allTopicNames = files.slice(1)
+        .filter(file => file.topic !== undefined)
+        .map(file => file.topic)
       if (job.scope.kind === 'bot' || job.scope.kind === 'group') await rt.loadSecrets?.()
       if (job.scope.kind === 'group' && rt.groupVaultUnavailable?.()) return
       const vaultUnavailable = job.scope.kind === 'bot' && rt.groupVaultUnavailable?.() === true
@@ -297,18 +391,134 @@ export function installTidy(rt, memory) {
       const request = tidyRequest({ ...baseTidyArgs, role, instructions })
       const crossProviderRequest = role === undefined && instructions === undefined ? undefined : tidyRequest(baseTidyArgs)
       const mask = job.scope.kind === 'group' ? memory.groupMemoryMask(job.scope.roomId) : undefined
-      const shotOptions = crossProviderRequest === undefined && !profileChanged
-        ? undefined
-        : {
-            ...(crossProviderRequest === undefined ? {} : { crossProviderText: mask?.(crossProviderRequest) ?? crossProviderRequest }),
-            forbidCrossProvider: profileChanged,
-            onCrossProvider: () => { crossProviderUsed = true },
+      const maskedRequest = mask?.(request) ?? request
+      const maskedCrossProvider = crossProviderRequest === undefined ? undefined : (mask?.(crossProviderRequest) ?? crossProviderRequest)
+      const buildFallbackOptions = ({ fallbackSelection, abortBelowMin = false, includeProfile, isProfileChanged, primaryText, primaryCrossProviderText }) => {
+        const needsReselect = fallbackSelection !== undefined
+        const isGroup = job.scope.kind === 'group'
+        if (!needsReselect && !isGroup && !abortBelowMin) return {}
+        const hasFallbackCross = includeProfile && (role !== undefined || instructions !== undefined)
+        // Pre-redact reselected group prompts eagerly BEFORE the auxiliary call starts,
+        // matching startSummary/memoryAsk's pre-redaction invariant so mid-flight group
+        // deletion never builds an unredacted fallback prompt from raw group entries.
+        let fallbackPrimary = isGroup && needsReselect
+          ? (() => {
+            const raw = tidyRequest({
+              ...baseTidyArgs,
+              entries: fallbackSelection.selected,
+              omitted: fallbackSelection.omitted,
+              ...(includeProfile ? { role, instructions } : {}),
+            })
+            return mask?.(raw) ?? raw
+          })()
+          : undefined
+        let fallbackCross = isGroup && needsReselect && hasFallbackCross
+          ? (() => {
+            const raw = tidyRequest({
+              ...baseTidyArgs,
+              entries: fallbackSelection.selected,
+              omitted: fallbackSelection.omitted,
+            })
+            return mask?.(raw) ?? raw
+          })()
+          : undefined
+        let freshGroupMask
+        const getFallbackPrimary = () => {
+          if (fallbackPrimary === undefined) {
+            const raw = tidyRequest({
+              ...baseTidyArgs,
+              entries: fallbackSelection.selected,
+              omitted: fallbackSelection.omitted,
+              ...(includeProfile ? { role, instructions } : {}),
+            })
+            fallbackPrimary = mask?.(raw) ?? raw
           }
+          return fallbackPrimary
+        }
+        const getFallbackCross = () => {
+          if (!hasFallbackCross) return undefined
+          if (fallbackCross === undefined) {
+            const raw = tidyRequest({
+              ...baseTidyArgs,
+              entries: fallbackSelection.selected,
+              omitted: fallbackSelection.omitted,
+            })
+            fallbackCross = mask?.(raw) ?? raw
+          }
+          return fallbackCross
+        }
+        return {
+          ...(needsReselect ? {
+            fallbackSystem: () => tidySystem({
+              who: job.who,
+              max: maxChangesFor(fallbackSelection.selected.length + ended.length, isProfileChanged),
+              scopeKind: job.scope.kind,
+              profileChanged: isProfileChanged,
+            }),
+          } : {}),
+          ...((needsReselect && hasFallbackCross) || (isGroup && primaryCrossProviderText !== undefined) ? {
+            fallbackCrossProviderText: ({ afterAuxiliary } = {}) => {
+              const baseCross = needsReselect ? getFallbackCross() : primaryCrossProviderText
+              if (baseCross === undefined) return undefined
+              if (isGroup && afterAuxiliary) {
+                const activeMask = freshGroupMask ?? memory.groupMemoryMask(job.scope.roomId)
+                return activeMask?.(baseCross) ?? baseCross
+              }
+              return baseCross
+            },
+          } : {}),
+          fallbackText: async ({ afterAuxiliary } = {}) => {
+            if (abortBelowMin) {
+              throw Object.assign(new Error('Keeper default budget holds fewer than minimum tidy entries.'), { code: 'MEMORY_FALLBACK_BELOW_MIN' })
+            }
+            if (isGroup && afterAuxiliary) {
+              await rt.loadSecrets?.()
+              if (rt.groupVaultUnavailable?.()) throw new Error('Group secret vault locked during memory tidy.')
+              if (rt.roomOf && rt.roomOf(job.scope.roomId) === undefined) {
+                throw Object.assign(new Error('Group deleted during memory tidy.'), { code: 'MEMORY_GROUP_DELETED' })
+              }
+              freshGroupMask = memory.groupMemoryMask(job.scope.roomId)
+            }
+            const baseText = needsReselect ? getFallbackPrimary() : primaryText
+            let nextText = baseText
+            if (isGroup && afterAuxiliary) {
+              nextText = freshGroupMask?.(baseText) ?? baseText
+            }
+            if (needsReselect) {
+              selected = fallbackSelection.selected
+              omitted = fallbackSelection.omitted
+            }
+            return nextText
+          },
+        }
+      }
+      const mainSelected = selected
+      const runShot = useAuxiliary ? shot : botShot
+      const shotOptions = {
+        ...(roomId === undefined ? {} : { roomId }),
+        ...(useAuxiliary ? {
+          validate: raw => isValidTidyReply(raw, mainSelected, allTopicNames),
+          taskLabel: 'memory tidy',
+          onFallback: () => { crossProviderUsed = false },
+          ...buildFallbackOptions({
+            fallbackSelection: keeperSelection,
+            abortBelowMin: abortFallbackBelowMin,
+            includeProfile: true,
+            isProfileChanged: profileChanged,
+            primaryText: maskedRequest,
+            primaryCrossProviderText: maskedCrossProvider,
+          }),
+        } : {}),
+        ...(maskedCrossProvider === undefined ? {} : { crossProviderText: maskedCrossProvider }),
+        forbidCrossProvider: profileChanged,
+        onCrossProvider: () => { crossProviderUsed = true },
+      }
       usedLlm = true
       let reply
       try {
-        reply = await botShot(job.keeper, tidySystem({ who: job.who, max, scopeKind: job.scope.kind, profileChanged }), mask?.(request) ?? request, { sessionId: job.scope.kind === 'bot' ? rt.chatOf(job.keeper.id) : job.scope.kind === 'group' ? job.scope.roomId : rt.chatOf(job.keeper.id), kind: 'memory', cacheKey: tidyCacheKey }, shotOptions)
+        reply = await runShot(job.keeper, tidySystem({ who: job.who, max, scopeKind: job.scope.kind, profileChanged }), maskedRequest, { sessionId: job.scope.kind === 'bot' ? rt.chatOf(job.keeper.id) : job.scope.kind === 'group' ? job.scope.roomId : rt.chatOf(job.keeper.id), kind: 'memory', cacheKey: tidyCacheKey }, shotOptions)
       } catch (error) {
+        if (error?.code === 'MEMORY_GROUP_DELETED' || error?.code === 'MEMORY_FALLBACK_BELOW_MIN') return
         if (error?.code === 'MEMORY_CROSS_PROVIDER_SKIPPED') {
           skippedCrossProvider = true
           crossProviderUsed = true
@@ -322,14 +532,54 @@ export function installTidy(rt, memory) {
             const lastMs = prior?.time === undefined ? Number.NaN : Date.parse(prior.time)
             const regularDrift = prior?.day !== day && driftDays > 0 && Number.isFinite(lastMs) && Date.now() - lastMs >= driftDays * 86_400_000
             if (regularChanged || regularDrift) {
+              let safeShot = shot
+              let safeExpandedSelection
+              if (typeof usableWindowFor === 'function') {
+                const safeUsable = await usableWindowFor(job.keeper, { roomId, forbidCrossProvider: false }).catch(() => usable)
+                const safeBudget = tidyBudgetFor(safeUsable)
+                const fullBudget = tidyBudgetFor(keeperUsable)
+                if (safeBudget < fullBudget) {
+                  const reselected = selectTidyEntries(open, safeBudget, priorSkipKeys)
+                  if (reselected.selected.length >= entriesMinFor()) {
+                    const fullReselected = selectTidyEntries(open, fullBudget, priorSkipKeys)
+                    if (fullReselected.selected.length > reselected.selected.length) {
+                      safeExpandedSelection = fullReselected
+                    }
+                    selected = reselected.selected
+                    omitted = reselected.omitted
+                  } else {
+                    safeShot = botShot
+                  }
+                }
+              }
               const safeMax = maxChangesFor(selected.length + ended.length, false)
-              const safeReq = tidyRequest(baseTidyArgs)
-              reply = await botShot(
-                job.keeper,
-                tidySystem({ who: job.who, max: safeMax, scopeKind: job.scope.kind, profileChanged: false }),
-                mask?.(safeReq) ?? safeReq,
-                { sessionId: rt.chatOf(job.keeper.id), kind: 'memory', cacheKey: tidyCacheKey },
-              )
+              const safeReq = tidyRequest({ ...baseTidyArgs, entries: selected, omitted })
+              const maskedSafeReq = mask?.(safeReq) ?? safeReq
+              const safeSelected = selected
+              try {
+                reply = await safeShot(
+                  job.keeper,
+                  tidySystem({ who: job.who, max: safeMax, scopeKind: job.scope.kind, profileChanged: false }),
+                  maskedSafeReq,
+                  { sessionId: job.scope.kind === 'group' ? job.scope.roomId : rt.chatOf(job.keeper.id), kind: 'memory', cacheKey: tidyCacheKey },
+                  safeShot === shot
+                    ? {
+                      ...(roomId === undefined ? {} : { roomId }),
+                      validate: raw => isValidTidyReply(raw, safeSelected, allTopicNames),
+                      taskLabel: 'memory tidy',
+                      ...buildFallbackOptions({
+                        fallbackSelection: safeExpandedSelection,
+                        includeProfile: false,
+                        isProfileChanged: false,
+                        primaryText: maskedSafeReq,
+                      }),
+                    }
+                    : undefined,
+                )
+              } catch (safeError) {
+                if (safeError?.code === 'MEMORY_GROUP_DELETED') return
+                throw safeError
+              }
               skippedCrossProvider = false
             }
           }

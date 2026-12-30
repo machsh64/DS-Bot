@@ -11,19 +11,35 @@ import { makeStatefulReact } from './stateful-react.js'
 const PLUGIN = dirname(dirname(fileURLToPath(import.meta.url)))
 const { JSDOM } = createRequire(join(process.env.DSH_HARNESS ?? join(PLUGIN, '..', 'deepseek-harness'), 'package.json'))('jsdom')
 
+// Memoize only the immutable esbuild JS text; each test still evaluates in a fresh vm context.
+const bundleCache = new Map()
+function loadBundle(contents) {
+  let pending = bundleCache.get(contents)
+  if (!pending) {
+    pending = build({
+      stdin: { contents, resolveDir: PLUGIN },
+      bundle: true,
+      format: 'cjs',
+      platform: 'browser',
+      write: false,
+      logLevel: 'silent',
+      external: ['react', 'react-dom', '@deepseek-ai/dsh-client-ui-primitives'],
+    }).then(({ outputFiles }) => outputFiles[0].text)
+    pending.catch(() => { bundleCache.delete(contents) })
+    bundleCache.set(contents, pending)
+  }
+  return pending
+}
+
+const ACTIVITY_ROW_ENTRY = [
+  "export { ActivityIndicator, findHost, releaseHost, rowVisible, pickActivity, freshInputAt, backgroundActivity, serverTurnStart, serverSteeredAt } from './src/client/activity-row.js'",
+  "export { clientErrors } from './src/client/diagnostics.js'",
+].join('\n')
+const STYLES_ENTRY = "export { SHELL_CSS, CONVERSATION_CSS } from './src/client/styles.js'"
+
 // The activity row and the diagnostics it reports into, bundled once and run with a
 // minimal React stand-in; the row's DOM helpers only read `document` at call time.
-const { outputFiles } = await build({
-  stdin: {
-    contents: [
-      "export { findHost, releaseHost, rowVisible, pickActivity, freshInputAt, backgroundActivity, serverTurnStart, serverSteeredAt } from './src/client/activity-row.js'",
-      "export { clientErrors } from './src/client/diagnostics.js'",
-    ].join('\n'),
-    resolveDir: PLUGIN,
-  },
-  bundle: true, format: 'cjs', platform: 'browser', write: false, logLevel: 'silent',
-  external: ['react', 'react-dom', '@deepseek-ai/dsh-client-ui-primitives'],
-})
+const activityRowCode = await loadBundle(ACTIVITY_ROW_ENTRY)
 const react = {
   createContext: (initial) => { const ctx = { value: initial }; ctx.Provider = ({ value, children }) => { ctx.value = value; return children }; return ctx },
   useContext: ctx => ctx.value,
@@ -35,7 +51,7 @@ const react = {
 }
 const dom = new JSDOM('<!doctype html><body></body>')
 const module = { exports: {} }
-runInNewContext(outputFiles[0].text, {
+runInNewContext(activityRowCode, {
   module, exports: module.exports,
   document: dom.window.document,
   window: { matchMedia: () => ({ matches: false }) },
@@ -224,13 +240,9 @@ test('pickActivity prefers a newer host activity over an older chat note and hid
 // activity row remains quiet, reveals smoothly on hover/focus/touch-open/busy
 // (except while exiting), keeps :disabled dimmed, and respects reduced motion.
 test('activity-row background action stays hidden and borderless at rest, with valid cascade and reduced-motion rules', async () => {
-  const { outputFiles: styleFiles } = await build({
-    stdin: { contents: "export { CONVERSATION_CSS } from './src/client/styles.js'", resolveDir: PLUGIN },
-    bundle: true, format: 'cjs', platform: 'browser', write: false, logLevel: 'silent',
-    external: ['react', 'react-dom', '@deepseek-ai/dsh-client-ui-primitives'],
-  })
+  const styleCode = await loadBundle(STYLES_ENTRY)
   const styleMod = { exports: {} }
-  runInNewContext(styleFiles[0].text, {
+  runInNewContext(styleCode, {
     module: styleMod, exports: styleMod.exports,
     require: () => react,
   })
@@ -288,11 +300,7 @@ test('ActivityIndicator omits retired background button and backgroundActivity r
     id: 'b1',
     tasks: [{ id: 't1', title: 'Review open PRs', status: 'running', startedAt: 5000 }],
   }), null)
-  const { outputFiles: compFiles } = await build({
-    stdin: { contents: "export { ActivityIndicator } from './src/client/activity-row.js'", resolveDir: PLUGIN },
-    bundle: true, format: 'cjs', platform: 'browser', write: false, logLevel: 'silent',
-    external: ['react', 'react-dom', '@deepseek-ai/dsh-client-ui-primitives'],
-  })
+  const compCode = await loadBundle(ACTIVITY_ROW_ENTRY)
   const { React: baseReact, render: baseRender, unmount } = makeStatefulReact()
   const deferredEffects = []
   const React = {
@@ -310,7 +318,7 @@ test('ActivityIndicator omits retired background button and backgroundActivity r
   }
   const compDom = new JSDOM('<!doctype html><body><div data-bt-flow id="flow"><div data-bt-running></div></div></body>')
   const compMod = { exports: {} }
-  runInNewContext(compFiles[0].text, {
+  runInNewContext(compCode, {
     module: compMod, exports: compMod.exports,
     document: compDom.window.document,
     window: { matchMedia: () => ({ matches: false }), addEventListener() {}, removeEventListener() {} },
@@ -356,13 +364,9 @@ test('ActivityIndicator omits retired background button and backgroundActivity r
 // shimmer/live-canvas surfaces stay isolated on their own layers so ticks do not
 // repaint the full transcript scroll container.
 test('activity-row avoids hover filter on live marks and isolates shimmer/canvas layers', async () => {
-  const { outputFiles: styleFiles } = await build({
-    stdin: { contents: "export { SHELL_CSS, CONVERSATION_CSS } from './src/client/styles.js'", resolveDir: PLUGIN },
-    bundle: true, format: 'cjs', platform: 'browser', write: false, logLevel: 'silent',
-    external: ['react', 'react-dom', '@deepseek-ai/dsh-client-ui-primitives'],
-  })
+  const styleCode = await loadBundle(STYLES_ENTRY)
   const styleMod = { exports: {} }
-  runInNewContext(styleFiles[0].text, {
+  runInNewContext(styleCode, {
     module: styleMod, exports: styleMod.exports,
     require: () => react,
   })
@@ -484,11 +488,7 @@ test('serverTurnStart resolves server timestamps for group chats, rolled-over pa
 })
 
 test('ActivityIndicator keeps server-anchored elapsed timer when leaving and re-entering a running group chat (#2656)', async () => {
-  const { outputFiles: compFiles } = await build({
-    stdin: { contents: "export { ActivityIndicator } from './src/client/activity-row.js'", resolveDir: PLUGIN },
-    bundle: true, format: 'cjs', platform: 'browser', write: false, logLevel: 'silent',
-    external: ['react', 'react-dom', '@deepseek-ai/dsh-client-ui-primitives'],
-  })
+  const compCode = await loadBundle(ACTIVITY_ROW_ENTRY)
   const makeEnv = () => {
     const { React: baseReact, render: baseRender, unmount } = makeStatefulReact()
     const deferredEffects = []
@@ -507,7 +507,7 @@ test('ActivityIndicator keeps server-anchored elapsed timer when leaving and re-
     }
     const compDom = new JSDOM('<!doctype html><body><div data-bt-flow id="flow"></div></body>')
     const compMod = { exports: {} }
-    runInNewContext(compFiles[0].text, {
+    runInNewContext(compCode, {
       module: compMod, exports: compMod.exports,
       document: compDom.window.document,
       window: { matchMedia: () => ({ matches: false }), addEventListener() {}, removeEventListener() {} },
@@ -577,11 +577,7 @@ test('ActivityIndicator keeps server-anchored elapsed timer when leaving and re-
 })
 
 test('ActivityIndicator keeps the real turn clock and tool label while a steer or queued send is unread, and clears steeredAt across turns', async () => {
-  const { outputFiles: compFiles } = await build({
-    stdin: { contents: "export { ActivityIndicator } from './src/client/activity-row.js'", resolveDir: PLUGIN },
-    bundle: true, format: 'cjs', platform: 'browser', write: false, logLevel: 'silent',
-    external: ['react', 'react-dom', '@deepseek-ai/dsh-client-ui-primitives'],
-  })
+  const compCode = await loadBundle(ACTIVITY_ROW_ENTRY)
   const { React: baseReact, render: baseRender, unmount } = makeStatefulReact()
   const deferredEffects = []
   const React = {
@@ -599,7 +595,7 @@ test('ActivityIndicator keeps the real turn clock and tool label while a steer o
   }
   const compDom = new JSDOM('<!doctype html><body><div data-bt-flow id="flow"><div data-bt-running></div></div></body>')
   const compMod = { exports: {} }
-  runInNewContext(compFiles[0].text, {
+  runInNewContext(compCode, {
     module: compMod, exports: compMod.exports,
     document: compDom.window.document,
     window: { matchMedia: () => ({ matches: false }), addEventListener() {}, removeEventListener() {} },
@@ -687,18 +683,11 @@ test('ActivityIndicator keeps the real turn clock and tool label while a steer o
 })
 
 test('ActivityIndicator renders localized DM Preparing tools before running becomes true and hides immediately on release', async () => {
-  const { outputFiles: compFiles } = await build({
-    stdin: {
-      contents: [
-        "import './src/client/locales/all.js'",
-        "export { ActivityIndicator } from './src/client/activity-row.js'",
-        "export { installLocale } from './src/client/i18n.js'",
-      ].join('\n'),
-      resolveDir: PLUGIN,
-    },
-    bundle: true, format: 'cjs', platform: 'browser', write: false, logLevel: 'silent',
-    external: ['react', 'react-dom', '@deepseek-ai/dsh-client-ui-primitives'],
-  })
+  const compCode = await loadBundle([
+    "import './src/client/locales/all.js'",
+    "export { ActivityIndicator } from './src/client/activity-row.js'",
+    "export { installLocale } from './src/client/i18n.js'",
+  ].join('\n'))
   const { React: baseReact, render: baseRender, unmount } = makeStatefulReact()
   const deferredEffects = []
   const pendingTimers = []
@@ -717,7 +706,7 @@ test('ActivityIndicator renders localized DM Preparing tools before running beco
   }
   const compDom = new JSDOM('<!doctype html><body><div data-bt-flow id="flow"></div></body>')
   const compMod = { exports: {} }
-  runInNewContext(compFiles[0].text, {
+  runInNewContext(compCode, {
     module: compMod, exports: compMod.exports,
     document: compDom.window.document,
     window: { matchMedia: () => ({ matches: true }), addEventListener() {}, removeEventListener() {} },
@@ -818,7 +807,7 @@ test('ActivityIndicator renders localized DM Preparing tools before running beco
     tree = render(React.createElement(ActivityIndicator, makeProps()))
     assert.equal(textOf(findNode(tree, n => n.props?.className === 'bt-typing-label')), 'Preparing tools…')
 
-    const liveTurnStart = Date.now() - 12_000
+    const liveTurnStart = Date.now() - 12_500
     state = {
       running: true,
       live: { 'b1-part-2': { c1: { kind: 'tool', label: 'Running shell', at: liveTurnStart + 1000 } } },

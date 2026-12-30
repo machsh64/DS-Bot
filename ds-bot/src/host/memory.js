@@ -32,7 +32,8 @@ import { setImmediate as yieldToLoop } from 'node:timers/promises'
 import { HarnessError, createUserMessage } from '@deepseek-ai/dsh-llm'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { REPLY_KIND } from './constants.js'
-import { isActiveTask, openSessions } from './threads.js'
+import { warnPersistenceError } from './errors.js'
+import { executionRoomId, isActiveTask, openSessions } from './threads.js'
 import { replaceFile, replaceFileSync, syncDir, syncFile, writeFileFlushed, writeFileFlushedSync } from './files.js'
 import { assembleLlmStream } from './models.js'
 import { stableCacheKey } from './cache-key.js'
@@ -73,7 +74,7 @@ const MODEL_TIMEOUT_MS = 120_000
 // 13k-token context one spent a 2,048-token budget on reasoning alone and wrote nothing;
 // given 16,384 it wrote the answer. The first try gets that room, the retry gets more,
 // unless the adapter's default starts lower.
-const SUMMARY_MAX_TOKENS = 16_384
+export const SUMMARY_MAX_TOKENS = 16_384
 const SUMMARY_RETRY_MAX_TOKENS = 32_768
 function providerFailure(failure) {
   const label = [failure?.code, failure?.status].filter(part => part !== undefined && part !== '').join(' ')
@@ -156,6 +157,8 @@ export function install(rt) {
   const groupScope = roomId => ({ kind: 'group', roomId })
   const dirOf = scope => (scope.kind === 'team' ? join(root, 'team') : scope.kind === 'group' ? join(root, 'groups', safeId(scope.roomId)) : join(root, 'bots', safeId(scope.botId)))
   const scopeKey = scope => (scope.kind === 'team' ? 'team' : scope.kind === 'group' ? `group:${scope.roomId}` : `bot:${scope.botId}`)
+  const textFingerprint = text => createHash('sha256').update(String(text ?? '').trim()).digest('hex').slice(0, 12)
+  const shownKeyOf = (scope, id, text) => `${scope}|${id}|${textFingerprint(text)}`
   // A private Bot's before/after text never goes into the team-wide change log.
   const journalFor = (scope, op) => {
     const botId = scope?.startsWith('bot:') ? scope.slice(4) : undefined
@@ -166,7 +169,7 @@ export function install(rt) {
   }
   // The group a Session speaks in, an earlier part of it included: none for a Bot's
   // own chat. Writes check membership again, so a member that has left writes nothing.
-  const roomIdOf = sessionId => rt.groupOwners.get(sessionId)?.roomId ?? rt.taskOwners?.get(sessionId)?.roomId ?? rt.pastOwners.get(sessionId)?.roomId
+  const roomIdOf = sessionId => executionRoomId(rt, sessionId, { includePast: true })
   // The Bot whose model keeps a group's memory: its admin, else its first member.
   const keeperOf = room => rt.botOf(room.admin) ?? room.members.map(id => rt.botOf(id)).find(Boolean)
 
@@ -1286,6 +1289,7 @@ export function install(rt) {
   // A change that was interrupted is finished when the host starts, and orphaned
   // snapshots from settled tasks or retired segments are pruned once loaded.
   let snapshotPruneStopped = false
+  let offSessionReleased
   /** @type {Set<Promise<unknown>>} */
   const activePrunes = new Set()
   // Per-session-stem serialization for snapshot `.md` / `.seen` disk mutations so
@@ -1293,6 +1297,9 @@ export function install(rt) {
   /** @type {Map<string, Promise<unknown>>} */
   const snapshotOps = new Map()
   const pruneInBackground = () => pruneSnapshotsAsync().catch(error => rt.warn('ds-bot: memory snapshot cleanup failed: %s', error))
+  const offSessionForgotten = rt.onSessionForgotten?.((sessionId) => {
+    renewMemory(sessionId)
+  })
   ctx.effect(() => {
     void rt.load().then(async () => {
       if (snapshotPruneStopped) return
@@ -1303,7 +1310,10 @@ export function install(rt) {
     const timer = setInterval(() => void pruneInBackground(), SNAPSHOT_PRUNE_MS)
     timer.unref?.()
     return async () => {
+      offSessionReleased?.()
+      offSessionReleased = undefined
       snapshotPruneStopped = true
+      offSessionForgotten?.()
       clearInterval(timer)
       await Promise.allSettled([...activePrunes, ...snapshotOps.values()])
       if (activePrunes.size > 0 || snapshotOps.size > 0) {
@@ -1507,6 +1517,7 @@ export function install(rt) {
     const id = scope.kind === 'team' ? actor.id : scope.kind === 'group' ? scope.roomId : scope.botId
     if (rt.botOf(id) === undefined && rt.roomOf(id) === undefined) return
     news.set(id, { at: Date.now(), op, text: splitMeta(String(line ?? '').replace(/^- /, '')).text.slice(0, NEWS_TEXT_MAX) })
+    rt.bumpLive?.('memoryNews')
   }
 
   function addEntry(change) {
@@ -1705,7 +1716,7 @@ export function install(rt) {
     const dir = dirOf(ownScope(botId))
     summaries.delete(botId)
     summaryFailures.delete(botId)
-    news.delete(botId)
+    if (news.delete(botId)) rt.bumpLive?.('memoryNews')
     windows.delete(botId)
     contextRuntime.clearWindowCache()
     mainCache.delete(dir)
@@ -1751,7 +1762,7 @@ export function install(rt) {
     const dir = dirOf(groupScope(room.id))
     summaries.delete(room.id)
     summaryFailures.delete(room.id)
-    news.delete(room.id)
+    if (news.delete(room.id)) rt.bumpLive?.('memoryNews')
     mainCache.delete(dir)
     recallCache.delete(dir)
     tailsRead.delete(join(dir, 'journal.jsonl'))
@@ -1800,7 +1811,7 @@ export function install(rt) {
       windows.delete(bot.id)
       return
     }
-    windows.set(bot.id, linesFor({ window: resolved.window, reserve: resolved.reserve }).usable)
+    windows.set(bot.id, linesFor({ window: resolved.window, reserve: resolved.reserve, inputCeiling: resolved.inputCeiling }).usable)
   }
   const windowUsable = bot => windows.get(bot.id)
   const windowTokens = (bot) => {
@@ -2069,7 +2080,9 @@ export function install(rt) {
     if (snapshotOps.has(stem)) {
       void withSnapshotWrite(sessionId, async () => {
         if (canWriteNow() && seenTimes.get(sessionId) === time) {
-          await writeText(seenPath(sessionId), time).catch(() => {})
+          await writeText(seenPath(sessionId), time).catch((error) => {
+            warnPersistenceError(rt, `saving memory place for ${sessionId}`, error)
+          })
         }
       })
     }
@@ -2145,7 +2158,9 @@ export function install(rt) {
               void withSnapshotWrite(sessionId, async () => {
                 if (canWriteNow() && frozen.get(sessionId) === snap.text) {
                   missingSnapshots.delete(path)
-                  await writeText(path, snap.text).catch(() => {})
+                  await writeText(path, snap.text).catch((error) => {
+                    warnPersistenceError(rt, `saving memory snapshot for ${sessionId}`, error)
+                  })
                 }
               })
             }
@@ -2159,6 +2174,7 @@ export function install(rt) {
     return memoryRulesSection(bot)
   }
   const renewGen = new Map()
+  let nextRenewGen = 0
   async function sectionForAsync(sessionId) {
     if (sessionId === undefined) return ''
     const bot = rt.botOf(rt.selfOf(sessionId))
@@ -2194,16 +2210,42 @@ export function install(rt) {
   }
   const noChangeMemoryUpdates = new Map()
   const MAX_NO_CHANGE_UPDATES = 512
-  // The Session's next render freezes the memory as it is then.
-  function renewMemory(sessionId) {
-    if (sessionId === undefined) return
-    renewGen.set(sessionId, (renewGen.get(sessionId) ?? 0) + 1)
+  function clearSessionMemoryCaches(sessionId) {
     frozen.delete(sessionId)
     ownSnapshots.delete(sessionId)
     seenTimes.delete(sessionId)
-    noChangeMemoryUpdates.delete(sessionId)
     seenAtIds.delete(sessionId)
     groupSeen.delete(sessionId)
+    noChangeMemoryUpdates.delete(sessionId)
+    missingSnapshots.delete(snapshotPath(sessionId))
+  }
+  function releaseSessionMemory(sessionId, { reason } = {}) {
+    if (typeof sessionId !== 'string' || sessionId === '') return
+    clearSessionMemoryCaches(sessionId)
+    if (reason === 'idle-unload') return
+    const stem = safeId(sessionId)
+    if (!activeSnapshotWrites.has(stem)) {
+      renewGen.delete(sessionId)
+      return
+    }
+    // An async snapshot read/write is in flight for this session: bump `renewGen`
+    // immediately so any in-flight `sectionForAsync()` aborts instead of repopulating
+    // `frozen`, then drop the generation fence once the queued ops drain.
+    const fence = ++nextRenewGen
+    renewGen.set(sessionId, fence)
+    return queueSnapshotOp(stem, () => {
+      if (renewGen.get(sessionId) === fence) {
+        clearSessionMemoryCaches(sessionId)
+        renewGen.delete(sessionId)
+      }
+    })
+  }
+  offSessionReleased = rt.onSessionReleased?.(releaseSessionMemory)
+  // The Session's next render freezes the memory as it is then.
+  function renewMemory(sessionId) {
+    if (sessionId === undefined) return
+    renewGen.set(sessionId, ++nextRenewGen)
+    clearSessionMemoryCaches(sessionId)
     try { unlinkSync(snapshotPath(sessionId)) } catch { /* none saved */ }
     try { unlinkSync(seenPath(sessionId)) } catch { /* none saved */ }
     const stem = safeId(sessionId)
@@ -2251,7 +2293,7 @@ export function install(rt) {
   const canPruneSnapshots = () => !snapshotPruneStopped && rt.hasLoaded?.() !== false && rt.readOnly() === undefined
     && (rt.teamWriteAccess === undefined || rt.teamWriteAccess() !== undefined)
   function pruneSnapshotMaps(live) {
-    for (const map of [frozen, ownSnapshots, seenTimes, seenAtIds, groupSeen]) {
+    for (const map of [frozen, ownSnapshots, seenTimes, seenAtIds, groupSeen, noChangeMemoryUpdates, renewGen]) {
       for (const sid of map.keys()) {
         const stem = safeId(sid)
         if (!live.has(stem) && !activeSnapshotWrites.has(stem)) map.delete(sid)
@@ -2341,7 +2383,9 @@ export function install(rt) {
           if (snapshotOps.has(stem)) {
             void withSnapshotWrite(sessionId, async () => {
               if (canWriteNow() && frozen.get(sessionId) === ownFullLegacy) {
-                await writeText(path, ownFullLegacy).catch(() => {})
+                await writeText(path, ownFullLegacy).catch((error) => {
+                  warnPersistenceError(rt, `saving memory snapshot for ${bot.name}`, error)
+                })
               }
             })
           }
@@ -2380,6 +2424,7 @@ export function install(rt) {
     && message?.source?.failed !== true
     && (epoch === 0 ? true : (message.source?.epoch ?? 0) >= epoch)
   ctx.on('agent/pre-step', async ({ agent, signal }, next) => {
+    if (rt.workerOwners?.has(agent.id)) return next()
     const decision = await next()
     if (decision.kind === 'reject' || signal?.aborted || !Array.isArray(decision.messages)) return decision
     await rt.load()
@@ -2482,12 +2527,13 @@ export function install(rt) {
   async function omittedMainEntriesAsync(scope, bot, snapText) {
     if (typeof snapText !== 'string' || !snapText.includes(OMITTED_ENTRIES_MARK)) return []
     const tag = tagOf(scope, bot.id)
+    const sk = scopeKey(scope)
     return (await mainEntriesAsync(scope))
       .filter((entry) => {
         const id = entryId(entry)
         return !snapText.includes(`[${id}]`) && !snapText.includes(`[${id} · `)
       })
-      .map(entry => ({ ...entry, tag }))
+      .map(entry => ({ ...entry, tag, scopeKey: sk }))
   }
   async function autoRecallAsync(agent, bot, roomId, decision, front = [], historyOf) {
     if (state.prefs.memoryAutoRecall === false) return undefined
@@ -2498,16 +2544,35 @@ export function install(rt) {
     const history = historyOf !== undefined
       ? historyOf()
       : (() => { try { return agent.session?.deriveMessages?.() ?? [] } catch { return [] } })()
-    const shown = new Set(
-      history
-        .filter(message => isRecalled(message) && (epoch === 0 || (message.source?.epoch ?? 0) >= epoch))
-        .flatMap(message => message.source.ids ?? []),
-    )
+    const shownKeys = new Set()
+    const legacyShown = []
+    for (const message of [...history, ...front, ...decision.messages]) {
+      if (!(isRecalled(message) || message?.source?.kind === MEMORY_UPDATE_SOURCE)) continue
+      if (epoch !== 0 && (message.source?.epoch ?? 0) < epoch) continue
+      if (Array.isArray(message.source?.shownKeys)) {
+        for (const key of message.source.shownKeys) shownKeys.add(key)
+      } else if (Array.isArray(message.source?.ids) && message.source.ids.length > 0) {
+        // Legacy recall messages lack scope+content `shownKeys`; capture their rendered
+        // bullet lines alongside `ids` so a 4-hex-char ID collision, edited entry, or
+        // short substring inside unrelated text never suppresses an unseen fact.
+        const sectionTexts = Array.isArray(message.source?.sections)
+          ? message.source.sections.map(s => (typeof s?.text === 'string' ? s.text : '')).join('\n')
+          : ''
+        const lines = `${textOf(message.content)}\n${sectionTexts}`
+          .split(/\r?\n/)
+          .filter(line => line.startsWith('- ('))
+        legacyShown.push({ ids: new Set(message.source.ids), lines })
+      }
+    }
     const own = ownScope(bot.id)
     const scopes = [own, ...(roomId === undefined ? [] : [groupScope(roomId)]), TEAM]
     let candidates
     try {
-      const perScope = await Promise.all(scopes.map(async scope => (await recallEntriesAsync(scope)).map(entry => ({ ...entry, tag: tagOf(scope, bot.id) }))))
+      const perScope = await Promise.all(scopes.map(async (scope) => {
+        const tag = tagOf(scope, bot.id)
+        const sk = scopeKey(scope)
+        return (await recallEntriesAsync(scope)).map(entry => ({ ...entry, tag, scopeKey: sk }))
+      }))
       candidates = perScope.flat()
       // Also surface MEMORY.md entries that were omitted by the 2% resident window cap.
       const ownMsg = [...history, ...front, ...decision.messages].findLast(message => isOwnMemory(message) && message.source?.pending !== true && message.source?.failed !== true)
@@ -2534,20 +2599,41 @@ export function install(rt) {
       return undefined
     }
     const day = today()
-    const open = candidates.filter(entry => !isExpired(entry, day) && !shown.has(entryId(entry)))
+    const open = candidates.filter((entry) => {
+      if (isExpired(entry, day)) return false
+      const id = entryId(entry)
+      const prefix = `- (${entry.tag} · ${entry.file.topic ?? MAIN}) `
+      const matchesLegacyLine = (line) => {
+        if (!line.startsWith(prefix)) return false
+        const body = line.slice(prefix.length)
+        if (body === entry.text) return true
+        if (body === `${entry.text} [${id}]`) return true
+        return body.startsWith(`${entry.text} [${id} · `) && body.endsWith(']')
+      }
+      if (legacyShown.some(item => item.ids.has(id) && item.lines.some(matchesLegacyLine))) return false
+      return !shownKeys.has(shownKeyOf(entry.scopeKey, id, entry.text))
+    })
     const picked = []
     let used = 0
     for (const { entry } of pickRecalled(rankEntries(open, query), AUTO_RECALL_MAX, query)) {
       const line = `- (${entry.tag} · ${entry.file.topic ?? MAIN}) ${promptEntry(entry).slice(2)}`
       if (used + line.length > AUTO_RECALL_TEXT_MAX) break
       used += line.length
-      picked.push({ line, id: entryId(entry) })
+      const id = entryId(entry)
+      picked.push({ line, id, shownKey: shownKeyOf(entry.scopeKey, id, entry.text) })
     }
     if (picked.length === 0) return undefined
     const text = [RECALL_HEADING, RECALL_NOTE, '', ...picked.map(item => item.line)].join('\n')
     return createUserMessage({
       content: [{ type: 'text', text }],
-      source: { kind: MEMORY_RECALL_SOURCE, form: 'snapshot', epoch, ids: picked.map(item => item.id), sections: [{ name: MEMORY_RECALL_SOURCE, text }] },
+      source: {
+        kind: MEMORY_RECALL_SOURCE,
+        form: 'snapshot',
+        epoch,
+        ids: picked.map(item => item.id),
+        shownKeys: picked.map(item => item.shownKey),
+        sections: [{ name: MEMORY_RECALL_SOURCE, text }],
+      },
     })
   }
 
@@ -2801,12 +2887,20 @@ export function install(rt) {
     const groupMatched = matched.filter(row => row.scope.startsWith('group:'))
     const nextGroup = groupMatched.length > 0 && gCursor !== undefined ? advanceCursor(gCursor, groupMatched) : undefined
     const nextBase = advanceCursor(baseCursor, gCursor !== undefined ? ownTeamMatched : matched)
-    const text = updateText(changes, bot)
+    const { text, keptRows } = formatUpdateMessage(changes, bot)
+    const epoch = contextRuntime.epochOf(sessionId)
+    const updatedShownKeys = [...new Set(
+      keptRows
+        .filter(change => change.entryId && change.after)
+        .map(change => shownKeyOf(change.scope, change.entryId, change.after)),
+    )]
     const message = createUserMessage({
       content: [{ type: 'text', text }],
       source: {
         kind: MEMORY_UPDATE_SOURCE,
         form: 'snapshot',
+        epoch,
+        ...(updatedShownKeys.length > 0 ? { shownKeys: updatedShownKeys } : {}),
         ownWatermark: { time: nextBase.time, ...(nextBase.ids === undefined ? {} : { ids: [...nextBase.ids] }) },
         ...(nextGroup === undefined ? {} : { groupWatermark: { time: nextGroup.time, ...(nextGroup.ids === undefined ? {} : { ids: [...nextGroup.ids] }) } }),
         sections: [{ name: MEMORY_UPDATE_SOURCE, text }],
@@ -2830,27 +2924,34 @@ export function install(rt) {
       const next = isExpired(after, day) ? '' : after.text
       if (old === next) return []
       const op = old === '' ? 'add' : next === '' ? 'remove' : 'replace'
-      return [{ ...row, op, before: old, after: next }]
+      const id = next !== '' ? entryId(after) : undefined
+      return [{ ...row, op, before: old, after: next, ...(id ? { entryId: id } : {}) }]
     })
   }
 
-  function updateText(rows, bot) {
+  function formatUpdateMessage(rows, bot) {
     const where = row => (row.scope === 'team' ? 'team memory' : row.scope.startsWith('group:') ? 'group memory' : 'your memory')
     const who = row => (row.actor === 'user' ? 'the user' : row.actor === bot.id ? (row.auto ? 'the memory review' : 'you, elsewhere') : row.actorName)
-    const lines = rows.map((row) => {
-      if (row.op === 'add') return `- Added to ${where(row)} by ${who(row)}: ${row.after}`
-      if (row.op === 'remove') return `- Removed from ${where(row)} by ${who(row)}: ${row.before}`
-      return `- Changed in ${where(row)} by ${who(row)}: "${row.before}" is now "${row.after}"`
+    const entries = rows.map((row) => {
+      const line = row.op === 'add'
+        ? `- Added to ${where(row)} by ${who(row)}: ${row.after}`
+        : row.op === 'remove'
+          ? `- Removed from ${where(row)} by ${who(row)}: ${row.before}`
+          : `- Changed in ${where(row)} by ${who(row)}: "${row.before}" is now "${row.after}"`
+      return { row, line }
     })
     const kept = []
+    const keptRows = []
     let used = 0
-    for (const line of lines.slice(-UPDATE_ROWS_MAX).reverse()) {
-      if (used + line.length > UPDATE_TEXT_MAX) break
-      used += line.length
-      kept.unshift(line)
+    for (const item of entries.slice(-UPDATE_ROWS_MAX).reverse()) {
+      if (used + item.line.length > UPDATE_TEXT_MAX) break
+      used += item.line.length
+      kept.unshift(item.line)
+      keptRows.unshift(item.row)
     }
-    const left = lines.length - kept.length
-    return [UPDATE_HEADING, UPDATE_NOTE, '', ...(left > 0 ? [`(${left} earlier changes are not listed; bot_recall finds what is saved.)`] : []), ...kept].join('\n')
+    const left = entries.length - kept.length
+    const text = [UPDATE_HEADING, UPDATE_NOTE, '', ...(left > 0 ? [`(${left} earlier changes are not listed; bot_recall finds what is saved.)`] : []), ...kept].join('\n')
+    return { text, keptRows }
   }
 
   // ---------------------------------------------------------------------------
@@ -3152,7 +3253,7 @@ export function install(rt) {
     const own = splitRef(await rt.desiredModel(bot))
     const localOwn = rt.isLocalAgentRoute?.(own?.provider) === true
     if (reviewRoute !== undefined && !localOwn) {
-      const authorizedProvider = configured?.provider ?? splitRef(await rt.defaultModel())?.provider
+      const authorizedProvider = configured?.provider ?? own?.provider ?? splitRef(await rt.defaultModel())?.provider
       return { route: reviewRoute, authorizedProvider }
     }
     const route = own ?? splitRef(await rt.defaultModel())
@@ -3163,9 +3264,11 @@ export function install(rt) {
   const modelFor = async (bot, reviewRoute) => (await resolveShotRoute(bot, reviewRoute)).route
   const modelTimeoutMs = config.memoryModelTimeoutMs ?? MODEL_TIMEOUT_MS
   // The panel's model calls belong to the Bot or group whose memory they serve;
-  // without the tag the meter would file them under "other". Auxiliary memory calls
-  // can pass a dedicated `cacheKey` so their prompt_cache_key / session-id does not
-  // collide with the Bot's main chat session while usage still bills under `tag.sessionId`.
+  // without the tag the meter would file them under "other". On active `llm-pi-ai`
+  // routes, auxiliary memory calls use their dedicated `cacheKey` (or hashed
+  // session key) so prompt_cache_key does not collide with the Bot's main chat
+  // session; non-`llm-pi-ai` adapters receive the genuine Bot / active group part
+  // `sessionId` (or omit it when none exists) while usage still bills under `tag.sessionId`.
   const shotSignal = (signal) => {
     const timeout = AbortSignal.timeout(modelTimeoutMs)
     return signal === undefined ? timeout : AbortSignal.any([signal, timeout])
@@ -3184,7 +3287,12 @@ export function install(rt) {
     const budgets = [first, retry]
     const messages = [{ role: 'user', content: [{ type: 'text', text }] }]
     if (tag !== undefined) rt.tagUsage?.(messages, tag)
-    const cacheSessionId = stableCacheKey(tag?.cacheKey) ?? tag?.sessionId
+    const rawSessionId = typeof tag?.sessionId === 'string' && tag.sessionId !== '' ? tag.sessionId : undefined
+    const room = rawSessionId === undefined ? undefined : rt.roomOf?.(rawSessionId)
+    const realSessionId = room === undefined ? rawSessionId : (rt.sessionOfRoom?.(room) ?? rawSessionId)
+    const cacheSessionId = rt.isPiAiProvider?.(route.provider) === true
+      ? (stableCacheKey(tag?.cacheKey) ?? (realSessionId !== undefined ? stableCacheKey('session', realSessionId) : undefined))
+      : realSessionId
     let lastKind = 'stop'
     for (let attempt = 0; attempt < budgets.length; attempt += 1) {
       signal?.throwIfAborted()
@@ -3226,7 +3334,7 @@ export function install(rt) {
           if (fenced) probe = fenced[1].trim()
         }
         if (probe.startsWith('{') && probe.endsWith('}')) {
-          try { JSON.parse(probe); validJson = true } catch {}
+          try { JSON.parse(probe); validJson = true } catch { /* non-JSON probe */ }
         }
         if (!validJson) reply = stripReasoning(rawReply).trim()
       }
@@ -3302,10 +3410,137 @@ export function install(rt) {
     }
   }
 
+  const isPrivacyRestrictedAuxiliary = (bot, roomId) => {
+    const archivedPrivate = Array.isArray(state.privateArchives) ? state.privateArchives : []
+    const isArchivedPrivateId = id => archivedPrivate.some(entry => entry?.id === id)
+    const isPrivateOrArchivedPrivateId = id => typeof id === 'string' && id !== '' && (
+      isArchivedPrivateId(id) || rt.isPrivate?.(id) === true || rt.botOf?.(id)?.private === true
+    )
+    const isProvenNonPrivateBotId = (id) => {
+      if (typeof id !== 'string' || id === '') return false
+      if (isArchivedPrivateId(id)) return false
+      const liveBot = rt.botOf?.(id)
+      if (liveBot === undefined) return false
+      return liveBot.private !== true && rt.isPrivate?.(id) !== true
+    }
+    // Fail closed when ownership cannot be affirmatively proven active and non-private
+    // (including deleted/archived Private Bots in state.privateArchives or unknown room members).
+    if (bot === undefined && roomId === undefined) return true
+    if (bot !== undefined && !isProvenNonPrivateBotId(bot.id)) return true
+    if (roomId !== undefined) {
+      const room = rt.roomOf?.(roomId)
+      if (room === undefined) return true
+      if (!Array.isArray(room.members) || room.members.length === 0) return true
+      if (!room.members.every(isProvenNonPrivateBotId)) return true
+      if (Object.keys(room.sessions ?? {}).some(isPrivateOrArchivedPrivateId)) return true
+      if (Object.keys(room.segments ?? {}).some(isPrivateOrArchivedPrivateId)) return true
+      if (Array.isArray(room.log) && room.log.some(line => isPrivateOrArchivedPrivateId(line?.botId))) return true
+    }
+    return false
+  }
+
+  const auxiliaryModelRoute = (bot, { roomId, privacyRestricted: forcePrivacyRestricted = false, deferUnknownOwnProvider = false } = {}) => {
+    const route = splitRef(state.prefs.auxiliaryModel)
+    if (!route?.model || rt.isLocalAgentRoute?.(route.provider) === true) return undefined
+    const privacyRestricted = forcePrivacyRestricted === true || isPrivacyRestrictedAuxiliary(bot, roomId)
+    if (bot === undefined) {
+      return privacyRestricted ? undefined : route
+    }
+    if (rt.localAgentOf?.(bot) !== undefined) return undefined
+    // Use only the Bot's own configured/applied model here (not `state.prefs.defaultBotModel`,
+    // which only initializes new Bots at create time while `desiredModel(bot)` / `resolveShotRoute`
+    // fall back to `rt.defaultModel()` when `bot.model` is unset).
+    const ownRef = splitRef(bot.model) ?? splitRef(bot.appliedModel)
+    const ownProvider = ownRef?.provider
+    // Local-agent Bots always stay on their own CLI (avoiding duplicate CLI retries
+    // and mismatched summary failure cache keys).
+    if (ownProvider !== undefined && rt.isLocalAgentRoute?.(ownProvider) === true) return undefined
+    // Fail closed for Private Bots and mixed-privacy groups: never route to a
+    // cross-provider or unknown-provider auxiliary model. Async callers (`resolveAuxiliaryRoute`)
+    // may defer missing `ownProvider` to `resolveShotRoute(bot)` so an unconfigured Private
+    // Bot can still use a same-provider auxiliary matching its resolved runtime default.
+    if (privacyRestricted && ownProvider !== route.provider && !(deferUnknownOwnProvider && ownProvider === undefined)) {
+      return undefined
+    }
+    // Avoid duplicate retries when auxiliaryModel equals the Bot's own model.
+    if (ownRef !== undefined && ownRef.provider === route.provider && ownRef.model === route.model) return undefined
+    return route
+  }
+
+  const resolveAuxiliaryRoute = async (bot, { roomId, forbidCrossProvider = false, privacyRestricted = false } = {}) => {
+    const auxRoute = auxiliaryModelRoute(bot, { roomId, privacyRestricted, deferUnknownOwnProvider: true })
+    if (auxRoute === undefined) return undefined
+    if (bot === undefined) return forbidCrossProvider ? undefined : auxRoute
+    // Compare against the Bot's fully resolved effective route (including catalog
+    // default when bot.model/appliedModel/defaultBotModel are all unset) so an
+    // inherited-default Bot never invokes the exact same failing route twice, and
+    // local-agent / Private-Bot / mixed-privacy-group / forbidCrossProvider guards
+    // hold even when ownRef was inherited.
+    const ownInfo = await resolveShotRoute(bot).catch(() => undefined)
+    if (ownInfo === undefined) return undefined
+    const ownResolved = ownInfo.route
+    const restricted = privacyRestricted === true || isPrivacyRestrictedAuxiliary(bot, roomId)
+    if (forbidCrossProvider && (ownInfo.authorizedProvider === undefined || ownInfo.authorizedProvider !== auxRoute.provider)) {
+      return undefined
+    }
+    if (restricted && (ownResolved?.provider !== auxRoute.provider || ownInfo.authorizedProvider !== auxRoute.provider)) {
+      return undefined
+    }
+    if (ownResolved !== undefined) {
+      if (rt.isLocalAgentRoute?.(ownResolved.provider) === true) return undefined
+      if (ownResolved.provider === auxRoute.provider && ownResolved.model === auxRoute.model) {
+        return undefined
+      }
+    }
+    return auxRoute
+  }
+
+  const auxiliaryShot = async (bot, system, text, tag, options = {}) => {
+    const { validate, fallbackText, fallbackSystem, fallbackCrossProviderText, onFallback, roomId, privacyRestricted = false, taskLabel = 'memory task', ...shotOpts } = options
+    const callBotShot = (...args) => (rt.botShot ?? botShot)(...args)
+    const auxRoute = await resolveAuxiliaryRoute(bot, {
+      roomId,
+      forbidCrossProvider: shotOpts.forbidCrossProvider === true,
+      privacyRestricted,
+    })
+    const resolveFallback = async (afterAuxiliary = false) => {
+      onFallback?.({ afterAuxiliary })
+      const nextText = typeof fallbackText === 'function' ? await fallbackText({ afterAuxiliary }) : (fallbackText ?? text)
+      const nextSystem = typeof fallbackSystem === 'function' ? await fallbackSystem({ afterAuxiliary }) : (fallbackSystem ?? system)
+      const nextCrossProvider = typeof fallbackCrossProviderText === 'function'
+        ? await fallbackCrossProviderText({ afterAuxiliary })
+        : (fallbackCrossProviderText ?? shotOpts.crossProviderText)
+      return {
+        text: nextText,
+        system: nextSystem,
+        opts: nextCrossProvider === undefined ? shotOpts : { ...shotOpts, crossProviderText: nextCrossProvider },
+      }
+    }
+    if (auxRoute === undefined) {
+      const fb = await resolveFallback(false)
+      return callBotShot(bot, fb.system, fb.text, tag, fb.opts)
+    }
+    try {
+      const raw = await callBotShot(bot, system, text, tag, { ...shotOpts, reviewRoute: auxRoute })
+      if (typeof validate !== 'function' || validate(raw)) return raw
+      if (shotOpts.signal?.aborted) shotOpts.signal.throwIfAborted()
+      rt.warn?.('ds-bot: auxiliary model %s/%s returned unparseable reply for %s, falling back to Bot model', auxRoute.provider, auxRoute.model, taskLabel)
+    } catch (error) {
+      if (shotOpts.signal?.aborted) throw error
+      rt.warn?.('ds-bot: auxiliary model %s/%s failed for %s, falling back to Bot model: %s', auxRoute.provider, auxRoute.model, taskLabel, error?.message ?? error)
+    }
+    if (shotOpts.signal?.aborted) shotOpts.signal.throwIfAborted()
+    const fb = await resolveFallback(true)
+    return callBotShot(bot, fb.system, fb.text, tag, fb.opts)
+  }
+
   const reviewShot = (bot, system, text, tag, signal, options = {}) => {
-    const route = splitRef(state.prefs.memoryReviewModel)
-    const reviewRoute = route?.model && !rt.isLocalAgentRoute?.(route.provider) ? route : undefined
-    return botShot(bot, system, text, tag, { ...options, reviewRoute, signal })
+    const explicit = splitRef(state.prefs.memoryReviewModel)
+    if (explicit?.model && !rt.isLocalAgentRoute?.(explicit.provider)) {
+      const { validate: _validate, roomId: _roomId, ...shotOpts } = options
+      return botShot(bot, system, text, tag, { ...shotOpts, reviewRoute: explicit, signal })
+    }
+    return auxiliaryShot(bot, system, text, tag, { ...options, signal })
   }
 
   /** @type {Map<string, {hash:string, text:string, at:number}>} */
@@ -3327,9 +3562,44 @@ export function install(rt) {
   const formatSummaryLine = entry => `- ${entry.file.topic ? `[[${entry.file.topic}]] ` : ''}${entry.text}`
   const activeLinesFor = (files, day) => allEntries(files).filter(entry => !isExpired(entry, day)).map(formatSummaryLine)
 
-  async function panelBudget(keeper) {
-    if (keeper !== undefined) await noteWindow(keeper).catch(() => {})
-    const usable = keeper === undefined ? undefined : windowUsable(keeper)
+  async function usableWindowFor(keeper, { includeAuxiliary = true, roomId, forbidCrossProvider = false, privacyRestricted = false, maxOutputTokens = SUMMARY_MAX_TOKENS } = {}) {
+    const outputCap = Number.isInteger(maxOutputTokens) && maxOutputTokens > 0 ? maxOutputTokens : undefined
+    let usable
+    if (keeper !== undefined) {
+      if (outputCap === undefined) {
+        await noteWindow(keeper).catch(() => {})
+        usable = windowUsable(keeper)
+      } else {
+        const route = await modelFor(keeper).catch(() => undefined)
+        if (route !== undefined) {
+          const sid = rt.chatOf?.(keeper.id) ?? keeper.id
+          const resolved = await contextRuntime.resolveWindow(sid, { route, cacheMs: WINDOW_ASK_MS, maxOutputTokens: outputCap }).catch(() => undefined)
+          if (resolved !== undefined && resolved.source !== 'default' && resolved.window > 0) {
+            usable = linesFor({ window: resolved.window, reserve: resolved.reserve, inputCeiling: resolved.inputCeiling }).usable
+          }
+        }
+      }
+    }
+    const auxRoute = includeAuxiliary && keeper !== undefined
+      ? await resolveAuxiliaryRoute(keeper, { roomId, forbidCrossProvider, privacyRestricted })
+      : undefined
+    if (auxRoute !== undefined) {
+      const sid = rt.chatOf?.(keeper.id) ?? keeper.id
+      const resolved = await contextRuntime.resolveWindow(sid, {
+        route: auxRoute,
+        cacheMs: WINDOW_ASK_MS,
+        ...(outputCap === undefined ? {} : { maxOutputTokens: outputCap }),
+      }).catch(() => undefined)
+      if (resolved !== undefined && resolved.source !== 'default' && resolved.window > 0) {
+        const auxUsable = linesFor({ window: resolved.window, reserve: resolved.reserve, inputCeiling: resolved.inputCeiling }).usable
+        usable = usable === undefined ? auxUsable : Math.min(usable, auxUsable)
+      }
+    }
+    return usable
+  }
+
+  async function panelBudget(keeper, { includeAuxiliary = true, roomId } = {}) {
+    const usable = await usableWindowFor(keeper, { includeAuxiliary, roomId })
     if (usable === undefined) return PANEL_MEMORY_DEFAULT
     return Math.min(PANEL_MEMORY_MAX, Math.max(PANEL_MEMORY_MIN, Math.floor(usable * 0.25)))
   }
@@ -3411,21 +3681,44 @@ export function install(rt) {
   const panelBody = panel => (panel.group ? { roomId: panel.id } : { botId: panel.id })
   const panelLabel = (panel, scope) => (scope.kind === 'team' ? 'the team memory' : panel.group ? 'the group memory' : `${panel.name}'s memory`)
 
+  const summaryModelKeyOf = (keeper, { roomId } = {}) => {
+    if (keeper === undefined) return undefined
+    const auxRoute = auxiliaryModelRoute(keeper, { roomId })
+    return auxRoute ? `${auxRoute.provider}/${auxRoute.model}|${keeper.model ?? ''}` : keeper.model
+  }
+
   function startSummary(panel, loaded, language, hash, day) {
     const { keeper } = panel
-    const model = keeper.model
+    const roomId = panel.group ? panel.id : undefined
+    const model = summaryModelKeyOf(keeper, { roomId })
     const job = (async () => {
-      const budget = await panelBudget(keeper)
+      const budget = await panelBudget(keeper, { roomId })
+      const fullBudget = await panelBudget(keeper, { includeAuxiliary: false, roomId })
       if (panel.group && rt.groupVaultUnavailable?.()) return
-      const request = panel.group
-        ? groupSummaryRequest({ name: panel.name, lines: boundedSummaryLines(loaded.group, budget, day), language })
+      // Pre-redact both the auxiliary prompt and the expanded fallback prompt using the
+      // live group session ID BEFORE the async auxiliary call, so even if the group is
+      // deleted mid-flight the fallback model never receives unredacted vault text.
+      const redactGroup = value => (panel.group ? (rt.redactGroupVault?.(panel.tag.sessionId, value) ?? value) : value)
+      const buildSummaryPrompt = (limit) => redactGroup(panel.group
+        ? groupSummaryRequest({ name: panel.name, lines: boundedSummaryLines(loaded.group, limit, day), language })
         : summaryRequest({
             name: panel.name,
-            own: boundedSummaryLines(loaded.own, Math.ceil(budget * 0.7), day),
-            team: boundedSummaryLines(loaded.team, Math.floor(budget * 0.3), day),
+            own: boundedSummaryLines(loaded.own, Math.ceil(limit * 0.7), day),
+            team: boundedSummaryLines(loaded.team, Math.floor(limit * 0.3), day),
             language,
-          })
-      const raw = await botShot(keeper, SUMMARY_SYSTEM, projectMemory(panel.group ? panel.id : undefined, request), panel.tag)
+          }))
+      const request = buildSummaryPrompt(budget)
+      const preRedactedFallback = fullBudget > budget ? buildSummaryPrompt(fullBudget) : undefined
+      // Re-redact against the live vault if fallback runs so newly added mid-flight
+      // secrets are also masked, while pre-redaction protects against mid-flight group deletion.
+      const fallbackText = preRedactedFallback === undefined ? undefined : async () => {
+        if (panel.group) {
+          await rt.loadSecrets?.()
+          if (rt.groupVaultUnavailable?.()) throw Object.assign(new Error('Unlock the vault before summarizing group memory.'), { code: REFUSED })
+        }
+        return redactGroup(preRedactedFallback)
+      }
+      const raw = await auxiliaryShot(keeper, SUMMARY_SYSTEM, request, panel.tag, { fallbackText, roomId })
       if (panel.group && rt.groupVaultUnavailable?.()) return
       const text = panel.group ? rt.redactGroupVault?.(panel.tag.sessionId, raw) ?? raw : raw
       const value = { hash, text: text.slice(0, SUMMARY_TEXT_MAX), at: Date.now() }
@@ -3454,7 +3747,8 @@ export function install(rt) {
     const hash = createHash('sha256').update(JSON.stringify([language, ...Object.values(loaded).map(files => activeLinesFor(files, day))])).digest('hex')
     const [saved, tidy] = await Promise.all([savedSummaryAsync(panel.id), tidyViewAsync(panel.scopes)])
     const prior = summaryFailures.get(panel.id)
-    const failed = prior?.hash === hash && prior.model === panel.keeper?.model ? prior : undefined
+    const summaryModel = summaryModelKeyOf(panel.keeper, { roomId: panel.group ? panel.id : undefined })
+    const failed = prior?.hash === hash && prior.model === summaryModel ? prior : undefined
     const wanted = body.regenerate === true || (body.summarize === true && saved?.hash !== hash && failed === undefined)
     if (wanted && activeCount > 0 && panel.keeper !== undefined && !summarizing.has(panel.id)) startSummary(panel, loaded, language, hash, day)
     return {
@@ -3485,11 +3779,48 @@ export function install(rt) {
     if (text === '') throw new Error('Type a question or a change first')
     if (panel.group) await rt.loadSecrets?.()
     if (panel.group && rt.groupVaultUnavailable?.()) throw Object.assign(new Error('Unlock the vault before asking about group memory.'), { code: REFUSED })
-    const budget = await panelBudget(panel.keeper)
+    const roomId = panel.group ? panel.id : undefined
+    const budget = await panelBudget(panel.keeper, { roomId })
+    const fullBudget = await panelBudget(panel.keeper, { includeAuxiliary: false, roomId })
     const loadedScopes = await settled(async () => Promise.all(Object.entries(panel.scopes).map(async ([tag, scope]) => [tag, await loadScopeAsync(scope)])))
-    const { numbered, left } = boundedAskEntries(loadedScopes, text, budget)
-    const request = askRequest({ name: panel.name, group: panel.group, numbered, left, language: languageNow(), text })
-    const answer = parseAsk(await botShot(panel.keeper, askSystem(panel.group), projectMemory(panel.group ? panel.id : undefined, request), panel.tag))
+    let { numbered, left } = boundedAskEntries(loadedScopes, text, budget)
+    // Pre-redact both the auxiliary prompt and the expanded fallback prompt using the
+    // live group session ID BEFORE the async auxiliary call so mid-flight group deletion
+    // can never expose unredacted group vault text on fallback.
+    const redactGroup = value => (panel.group ? (rt.redactGroupVault?.(panel.tag.sessionId, value) ?? value) : value)
+    const buildAskPrompt = (entries, omitted) => redactGroup(askRequest({ name: panel.name, group: panel.group, numbered: entries, left: omitted, language: languageNow(), text }))
+    const request = buildAskPrompt(numbered, left)
+    const expandedPlan = fullBudget > budget ? boundedAskEntries(loadedScopes, text, fullBudget) : undefined
+    const preRedactedFallback = expandedPlan !== undefined ? buildAskPrompt(expandedPlan.numbered, expandedPlan.left) : undefined
+    // Re-redact against the live vault if fallback runs so newly added mid-flight
+    // secrets are also masked, while pre-redaction protects against mid-flight group deletion.
+    const fallbackText = preRedactedFallback === undefined ? undefined : async () => {
+      if (panel.group) {
+        await rt.loadSecrets?.()
+        if (rt.groupVaultUnavailable?.()) throw Object.assign(new Error('Unlock the vault before asking about group memory.'), { code: REFUSED })
+      }
+      return redactGroup(preRedactedFallback)
+    }
+    const onFallback = expandedPlan !== undefined ? () => {
+      numbered = expandedPlan.numbered
+      left = expandedPlan.left
+    } : undefined
+    const attemptedAskJson = (rawText) => rawText.startsWith('{')
+      || /```json\b/i.test(rawText)
+      || /```[a-zA-Z0-9_-]*[ \t]*\r?\n[ \t]*\{/.test(rawText)
+    const isUsableAskReply = (raw) => {
+      const trimmed = String(raw ?? '').trim()
+      if (trimmed === '') return false
+      const parsed = parseAsk(trimmed)
+      if (parsed.changes.length > 0) return true
+      // If the auxiliary model attempted JSON (raw `{...`, labeled ```json fence, or
+      // any fenced block whose body starts with `{`, including after a prose preamble)
+      // and parseAsk fell back to echoing the raw broken text as `reply`, reject it so
+      // the Bot's own model can answer cleanly.
+      if (attemptedAskJson(trimmed) && parsed.reply === trimmed) return false
+      return parsed.reply !== ''
+    }
+    const answer = parseAsk(await auxiliaryShot(panel.keeper, askSystem(panel.group), request, panel.tag, { validate: isUsableAskReply, fallbackText, onFallback, roomId }))
     const meta = { source: 'memory panel', by: 'user', added: today() }
     const home = panel.group ? 'group' : 'own'
     const changes = []
@@ -4020,7 +4351,7 @@ export function install(rt) {
     return entries.filter(entry => !isExpired(entry, day)).length
   }
 
-  const { tidyViewAsync, undoTidy, tidyNow, tidyTick, forgetScope: forgetTidyScope } = installTidy(rt, { TEAM, ownScope, groupScope, keeperOf, scopeKey, dirOf, today, queued, recoverPending, writable, settled, loadScope, loadScopeAsync, searchEntries, searchEntriesAsync, publish, writeStep, removeStep, appendStep, truncateStep, writeText, botShot, languageNow, allEntries, entryProblem, USER, changedSince, changedSinceAsync, noteWindow, windowUsable, groupMemoryMask, readdGuarded: readdGuardedAsync, teamCoreLinesAsync })
+  const { tidyViewAsync, undoTidy, tidyNow, tidyTick, forgetScope: forgetTidyScope } = installTidy(rt, { TEAM, ownScope, groupScope, keeperOf, scopeKey, dirOf, today, queued, recoverPending, writable, settled, loadScope, loadScopeAsync, searchEntries, searchEntriesAsync, publish, writeStep, removeStep, appendStep, truncateStep, writeText, botShot, auxiliaryShot, languageNow, allEntries, entryProblem, USER, changedSince, changedSinceAsync, noteWindow, windowUsable, usableWindowFor, groupMemoryMask, readdGuarded: readdGuardedAsync, teamCoreLinesAsync })
 
   async function memoryTidyUndo(body) {
     const panel = panelOf(body)
@@ -4104,6 +4435,6 @@ export function install(rt) {
     },
     memoryReviewEnabled: reviewOn, memoryReviewChanged,
     memoryNews: () => Object.fromEntries([...news].map(([id, entry]) => [id, rt.roomOf(id) === undefined ? entry : { ...entry, text: projectMemory(id, entry.text) }])),
-    botShot, tidyMemoryNow: tidyNow, tidyMemoryTick: tidyTick, pruneMemorySnapshots: pruneSnapshotsAsync,
+    botShot, auxiliaryShot, usableWindowFor, tidyMemoryNow: tidyNow, tidyMemoryTick: tidyTick, pruneMemorySnapshots: pruneSnapshotsAsync,
   })
 }

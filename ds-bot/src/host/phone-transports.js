@@ -6,7 +6,8 @@ import { execFile as nodeExecFile, spawn as nodeSpawn } from 'node:child_process
 import { homedir as nodeHomedir, networkInterfaces as nodeNetworkInterfaces } from 'node:os'
 import { join as joinPath } from 'node:path'
 import { promisify } from 'node:util'
-import { LINK_PATH } from '../../link.js'
+import { LINK_PATH, relayErrorMessage } from '../../link.js'
+import { readBoundedText } from '../shared/http-bounded-text.js'
 
 const execFileAsync = promisify(nodeExecFile)
 
@@ -974,31 +975,6 @@ export function extractSshHostname(target) {
   return host
 }
 
-async function readBoundedText(res, maxBytes = TEST_MAX_BODY_BYTES) {
-  const reader = res.body?.getReader?.()
-  if (!reader) {
-    const text = await res.text()
-    return text.length > maxBytes ? null : text
-  }
-  const chunks = []
-  let total = 0
-  try {
-    while (true) {
-      const { done, value } = await reader.read()
-      if (done) break
-      total += value.byteLength
-      if (total > maxBytes) {
-        await reader.cancel().catch(() => {})
-        return null
-      }
-      chunks.push(value)
-    }
-  } finally {
-    reader.releaseLock?.()
-  }
-  return Buffer.concat(chunks.map(c => Buffer.from(c))).toString('utf8')
-}
-
 export async function testRelayServer(rawUrl, { fetchFn = fetch } = {}) {
   let normalized
   try {
@@ -1023,14 +999,29 @@ export async function testRelayServer(rawUrl, { fetchFn = fetch } = {}) {
     })
     const latencyMs = Math.max(1, Date.now() - started)
     if (authRes.ok) {
-      const body = await readBoundedText(authRes)
+      const body = await readBoundedText(authRes, TEST_MAX_BODY_BYTES, { onOverflow: 'null' })
       let json = null
       try { json = body !== null ? JSON.parse(body) : null } catch { json = null }
       if (json && typeof json === 'object' && (json.authMode === 'required' || json.authMode === 'optional' || json.authMode === 'off')) {
+        if (json.capacityCode === 'SERVER_FULL' || json.capacityCode === 'RATE_LIMITED') {
+          return {
+            ok: false,
+            url: normalized,
+            latencyMs,
+            status: authRes.status,
+            code: json.capacityCode,
+            error: relayErrorMessage(json.capacityCode),
+          }
+        }
         const authIssuer = typeof json.authIssuer === 'string' ? json.authIssuer : null
         return { ok: true, url: normalized, latencyMs, authMode: json.authMode, authIssuer, status: authRes.status }
       }
       return { ok: false, url: normalized, latencyMs, status: authRes.status, error: 'Server did not return valid DS Bot relay auth info' }
+    }
+    if (authRes.status === 429 || authRes.status === 503) {
+      await authRes.body?.cancel?.().catch(() => {})
+      const code = authRes.status === 503 ? 'SERVER_FULL' : 'RATE_LIMITED'
+      return { ok: false, url: normalized, latencyMs, status: authRes.status, code, error: relayErrorMessage(code) }
     }
     await authRes.body?.cancel?.().catch(() => {})
     // Older self-hosted relay servers without /v1/auth-info still answer /healthz with "ok".
@@ -1041,13 +1032,17 @@ export async function testRelayServer(rawUrl, { fetchFn = fetch } = {}) {
     })
     const healthLatency = Math.max(1, Date.now() - healthStarted)
     if (healthRes.ok) {
-      const text = await readBoundedText(healthRes, 128)
+      const text = await readBoundedText(healthRes, 128, { onOverflow: 'null' })
       if (text !== null && text.trim().toLowerCase() === 'ok') {
         return { ok: true, url: normalized, latencyMs: healthLatency, authMode: 'off', authIssuer: null, status: healthRes.status }
       }
       return { ok: false, url: normalized, latencyMs: healthLatency, status: healthRes.status, error: 'Server did not answer as a DS Bot relay' }
     }
     await healthRes.body?.cancel?.().catch(() => {})
+    if (healthRes.status === 429 || healthRes.status === 503) {
+      const code = healthRes.status === 503 ? 'SERVER_FULL' : 'RATE_LIMITED'
+      return { ok: false, url: normalized, latencyMs: healthLatency, status: healthRes.status, code, error: relayErrorMessage(code) }
+    }
     return { ok: false, url: normalized, latencyMs: healthLatency, status: healthRes.status, error: `Server answered HTTP ${healthRes.status}` }
   } catch (error) {
     return {

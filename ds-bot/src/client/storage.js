@@ -11,6 +11,7 @@ export const STORAGE = Object.freeze({
   agentForks: 'ds-bot:pending-agent-forks',
   browserWidth: 'ds-bot:browser-width',
   sideApps: 'ds-bot:side-apps',
+  panelTabs: 'ds-bot:panel-tabs',
   browserImportSource: 'ds-bot:browser-import-source',
   sidebar: 'ds-bot:sidebar',
   browsers: 'ds-bot.browser.v2',

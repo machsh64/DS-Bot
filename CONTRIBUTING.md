@@ -17,6 +17,7 @@ A clear bug report, root-cause trace, or accepted feature idea is as valuable as
 3. **No real secrets anywhere.** Do not commit API keys, tokens, cookies, `DSH_HOME` folders, logs or screenshots with personal data. The tests and the test bench use a scripted mock model and need no key.
 4. **Only original material.** Do not copy code, text, icons, logos or other graphics from other products or websites. Code under a license compatible with Apache 2.0 is the only exception: say where it comes from and add its notice to a `NOTICE` file. This rule is about DS Bot's own interface. To name a third-party product that DS Bot connects to (for example the agent CLI a Bot runs on), use that product's official logo, and list it in `NOTICE` with its source and owner.
 5. **Every change is tested.** Run the unit tests and the client check for every change (see [Test a change](#test-a-change)).
+6. **Keep frontend changes minimal and consistent with DS Bot's style.** Make the smallest UI change needed within existing layouts, entry points, and interaction patterns; do not redesign unrelated surfaces or introduce foreign styling. Read [docs/design/ui-standard.md](docs/design/ui-standard.md) first and follow [Frontend & UI changes](#frontend--ui-changes).
 
 ## How we work
 
@@ -62,11 +63,12 @@ An issue that spans several areas, or none, gets no area label.
 ### Pull requests
 
 1. Open the pull request into `dev` and fill in the template. Link the issue with `Fixes #<number>`; a bug fix always names the bug it fixes. When opening a pull request from a fork, keep **Allow edits from maintainers** turned on so that the maintainer can resolve conflicts or make small adjustments before merging.
-2. Write one sentence about what users will notice in the **Changelog** field of the template, or "none". Do not edit `CHANGELOG.md`: the maintainer writes it from these sentences at release time.
-3. When CI passes and independent review is approved (`review/approved`), merge into `dev` with **Create a merge commit**, then delete the branch.
-4. A fix that is merged into `dev` does not close its issue: `Fixes #<number>` acts only on the default branch. The issue stays open until the release, which means "fixed in `dev`, not released yet".
+2. For any user-visible UI change, keep the diff minimal and focused, state the affected surface, components, and behavior in the description, and attach genuine **Before / After** comparison screenshots (covering light and dark themes). If a change needs a major layout rework, a new top-level entry point, or a shift in visual direction, align with the maintainer in an issue or Discussion before coding.
+3. Write one sentence about what users will notice in the **Changelog** field of the template, or "none". Do not edit `CHANGELOG.md`: the maintainer writes it from these sentences at release time.
+4. When CI passes and independent review is approved (`review/approved`), merge into `dev` with **Create a merge commit**, then delete the branch.
+5. A fix that is merged into `dev` does not close its issue: `Fixes #<number>` acts only on the default branch. The issue stays open until the release, which means "fixed in `dev`, not released yet".
 
-Keep one pull request to one issue. Split a large change into several pull requests.
+Keep one pull request to one issue. Split large changes—especially frontend work—into small, focused pull requests.
 
 ### Issue co-author credit
 
@@ -108,7 +110,7 @@ A clear bug report, root-cause trace, or well-reasoned idea is often as valuable
 
 You need:
 
-- Node.js `22.19` or later (or `24` and later).
+- Node.js `24.22.3` or later (or `26.13.1` or later).
 - Git.
 - For the test bench only: pnpm `11` and a checkout of DeepSeek Harness at the DSH version that the plugin is tested with.
 
@@ -131,7 +133,7 @@ For the test bench, add the DeepSeek Harness checkout next to the plugin folder 
 ```sh
 cd ..
 git clone https://github.com/deepseek-ai/deepseek-harness.git
-git -C deepseek-harness checkout dsh-v0.2.2-rc.5
+git -C deepseek-harness checkout dsh-v0.4.0-rc.1
 (cd deepseek-harness && pnpm install)
 ```
 
@@ -168,11 +170,15 @@ node scripts/build-link.mjs --check    # checks link.js
 npm run lint                           # oxlint
 ```
 
+For faster local feedback, run `npm run test:changed` to run only the top-level unit tests affected by your current git changes (staged, unstaged and untracked files; use `--base <ref>` to compare from a merge base, `--list` to print the selection). It follows static imports to find affected `test/*.test.js` files and falls back to the full top-level suite for shared test infrastructure changes. This is a local helper only: it does not replace `npm test`, and CI never runs it.
+
 Run checks for any other package you touch:
 
 ```sh
 # app/
-ELECTRON_SKIP_BINARY_DOWNLOAD=1 npm ci && npm run build && npm test
+ELECTRON_SKIP_BINARY_DOWNLOAD=1 npm ci && npm run build
+npx playwright-core install --only-shell chromium   # once; without a browser the browser tests skip locally and fail in CI
+npm test
 node ../scripts/check-desktop-selectors.mjs
 
 # link/
@@ -185,7 +191,7 @@ npm ci --prefix ../link && npm ci && npm run typecheck && npm test
 npm test
 ```
 
-CI (`.github/workflows/test.yml`) runs path-filtered PR jobs for `ds-bot` (sharded Linux unit tests + bundle checks + lint; the path filter covers `ds-bot/`, `link/`, and the source launcher `start.cmd`, `start.command`, `start.sh`, `start.ps1`, `scripts/start.mjs`), `ds-bot-browser`, `app`, `mobile`, `link`, `cloud-auth`, and `docker`, plus `scan` on every PR—all rolled up into the required **Test result** check alongside **PR merge guard** (`.github/workflows/pr-merge-guard.yml`). Cross-platform Windows, Node 22, Docker, and desktop/mobile packaging suites run on the daily `dev` Nightly CI, release/hotfix PRs to `main`, manual workflow dispatch, or opt-in `ci/full-package` PRs. To run the leak/hygiene scan locally from the repository root:
+CI (`.github/workflows/test.yml`) runs path-filtered PR jobs for `ds-bot` (sharded Linux unit tests + bundle checks + lint; the path filter covers `ds-bot/`, `link/`, and the source launcher `start.cmd`, `start.command`, `start.sh`, `start.ps1`, `scripts/start.mjs`), `ds-bot-browser`, `app`, `mobile`, `link`, `cloud-auth`, `telemetry`, and `docker`, plus `scan` on every PR—all rolled up into the required **Test result** check alongside **PR merge guard** (`.github/workflows/pr-merge-guard.yml`). Draft PRs run in **draft light** mode: only `changes` and `scan` execute while heavy/release jobs are skipped, and **Test result** intentionally fails with a prompt to mark the PR ready before merging. Add the `ci/run-draft` label to a draft PR to run the full matrix via `.github/workflows/run-draft.yml`; the label remains active on subsequent pushes (`synchronize`) and `reopened` events while the PR stays a draft. Cross-platform Windows, Node 26, Docker, and desktop/mobile packaging suites run on the daily `dev` Nightly CI, release/hotfix PRs to `main`, manual workflow dispatch, or opt-in `ci/full-package` PRs. To run the leak/hygiene scan locally from the repository root:
 
 ```sh
 mkdir -p /tmp/ds-bot-tree && git archive HEAD | tar -x -C /tmp/ds-bot-tree && node scripts/scan.mjs /tmp/ds-bot-tree
@@ -223,14 +229,21 @@ For a change to the Bot browser, check it in DSH Desktop. On Linux, the scripts 
 
 - Keep a change to one subject.
 - Do not edit generated bundles by hand (`client.js`, `assets/deep-view-rich.js`, `office.js`, `src/shared/release-notes-generated.js`, `link.js`). Edit source files, run `npm run build` in `ds-bot/`, and commit both.
-- Follow the UI and architecture guards:
-  - Compose UI in `ds-bot/src/client/` and `app/ui/src/` from the canonical carriers in `ds-bot/src/client/ui/` (`DeepView`, `DynamicIsland`, `Dialog`, `Slider`, `PopoverMenu`, `LAYER`, `controls.js`). Use `--bt-*` colors, radii from `0, 4, 6, 8, 10, 12, 16, 18, 20, 22, 999px, 50%, inherit`, and springs from `motion.js`. Enforced by `ui-architecture-guard.test.js`, `composer-slot-guard.test.js`, `style-debt.test.js`, `scripts/check-desktop-selectors.mjs`, and `mobile/src/ui/architecture-guard.test.ts`. When you remove an existing debt item, update the baseline with `node scripts/style-debt.mjs --write` or `node scripts/ui-architecture-guard.mjs --write`.
-  - Keep `ds-bot/src/host/` free of ESM import cycles (`host-cycles.test.js`) and in sync with the `rt` contract (`rt-contract.test.js`).
-  - Translate every new `t('...')` literal in `ds-bot/src/client/` and `ds-bot/src/shared/` across all locale packs (`ds-bot/src/client/locales/{zh,ja,ko,es,fr,de}.js`; enforced by `i18n.test.js`).
+- Keep `ds-bot/src/host/` free of ESM import cycles (`host-cycles.test.js`) and in sync with the `rt` contract (`rt-contract.test.js`).
 - Follow the style of the code around your change. Write a comment only when the reason for the code is not clear from the code itself.
 - Write commit messages in English. Use a short subject in the imperative mood ("Keep group replies visible") and explain the reason in the body.
 - The author of a commit is the person who made the change. When an AI tool helped, do not add it as an author or with a `Co-authored-by` line; turn that setting off in the tool. Human authors of substantive external issues or accepted ideas may still be credited as co-authors (see [Issue co-author credit](#issue-co-author-credit)).
 - Do not edit [CHANGELOG.md](CHANGELOG.md). Write the user-visible change in the Changelog field of the pull request instead.
+
+### Frontend & UI changes
+
+Frontend pull requests must stay small, restrained, and unmistakably native to DS Bot:
+
+- **Keep changes minimal.** Change only the smallest surface required to solve the issue. Reuse existing pages, menus, settings groups, and entry points instead of redesigning unrelated UI, adding unsolicited panels/toolbars/toggles, or rewriting large CSS blocks. For larger layout changes or new surfaces, get maintainer agreement in an issue or Discussion first.
+- **Match DS Bot's visual and interaction style.** Read [docs/design/ui-standard.md](docs/design/ui-standard.md) before editing UI and use existing reference surfaces (`DynamicIsland`, the settings window, and conversation cards) as your guide. Keep UI clean and self-explanatory: avoid redundant helper copy (settings rows omit subtext by default), foreign styling, hardcoded colors, glowing gradients, heavy borders/shadows, or distracting idle animations, and check both light and dark themes (including built-in themes).
+- **Compose only from canonical carriers and tokens.** In `ds-bot/src/client/` and `app/ui/src/`, build from `ds-bot/src/client/ui/index.js` (`DeepView` / `DeepViewRow`, `DynamicIsland`, `Dialog`, `LiquidSurface`, `Slider`, `PopoverMenu` / `HoverTip`, `LAYER`, `controls.js`), and in `mobile/` reuse `mobile/src/ui/`. Never introduce parallel card shells, raw native controls (`<select>`, `<input type="range">`, ad-hoc `role="switch"`), private modal shells, or status docks above the composer. Use `--bt-*` theme variables, radii from `0, 4, 6, 8, 10, 12, 16, 18, 20, 22, 999px, 50%, inherit`, and springs from `motion.js`. Enforced by `ui-architecture-guard.test.js`, `composer-slot-guard.test.js`, `style-debt.test.js`, `ui-standard-guards.test.js`, `scripts/check-desktop-selectors.mjs`, and `mobile/src/ui/architecture-guard.test.ts`. When you remove an existing debt item, lower the baseline from the repo root with `node ds-bot/scripts/style-debt.mjs --write` or `node ds-bot/scripts/ui-architecture-guard.mjs --write`; never raise debt baselines or expand allowlists without maintainer `ui-slot-approved` sign-off.
+- **Respect first-load budgets and i18n.** Keep heavy non-initial UI behind lazy boundaries so desktop startup JS stays within budget (check with `npm run first-load` in `app/` when touching desktop UI). Translate every new `t('...')` literal in `ds-bot/src/client/`, `ds-bot/src/shared/`, and `app/ui/src/` across the six maintained locale packs (`ds-bot/src/client/locales/{zh,ja,ko,es,fr,de}.js`; `zh-TW` is auto-derived from `zh.js`, with `zh-tw.js` `DICT_OVERRIDES` only for special terms; enforced by `i18n.test.js`).
+- **Verify visually before opening the PR.** Inspect the rendered UI in both light and dark themes and across affected interaction states, and attach genuine Before / After comparison screenshots in the PR template.
 
 ## Report a problem
 

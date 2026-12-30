@@ -6,6 +6,7 @@ import { Switch } from './ui/controls.js'
 import { Dialog } from './ui/dialog.js'
 import { ShieldIcon } from './icons.js'
 import { t } from './i18n.js'
+import { InfoLabel } from './info-label.js'
 import { SPRING_SHAPE } from './motion.js'
 
 const linkProps = href => ({ className: 'bt-soft bt-soft-sm bt-about-link', href, target: '_blank', rel: 'noopener noreferrer' })
@@ -59,8 +60,7 @@ export function PrivacyPage({ actions, run, Section, Row, readOnly = false }) {
       : null,
     h(Section, { key: 'dsbot', title: t('DS Bot data') },
       h(Row, {
-        label: t('Anonymous usage statistics'),
-        hint: t('Daily active count, versions, OS, built-in features, and rough token totals.'),
+        label: h(InfoLabel, { label: t('Anonymous usage statistics'), info: t('Daily active count, versions, OS, built-in features, and rough token totals.') }),
         settingId: 'privacy-usage',
       }, h(Switch, {
         label: t('Anonymous usage statistics'),
@@ -69,8 +69,7 @@ export function PrivacyPage({ actions, run, Section, Row, readOnly = false }) {
         onChange: usage => save(state?.noticeAccepted === true ? { usage } : { usage, errors: false, noticeAccepted: true }),
       })),
       h(Row, {
-        label: t('Anonymous error reports'),
-        hint: t('Error codes and DS Bot source frames only. No messages, file paths, or chats.'),
+        label: h(InfoLabel, { label: t('Anonymous error reports'), info: t('Error codes and DS Bot source frames only. No messages, file paths, or chats.') }),
         settingId: 'privacy-errors',
       }, h(Switch, {
         label: t('Anonymous error reports'),
@@ -79,12 +78,10 @@ export function PrivacyPage({ actions, run, Section, Row, readOnly = false }) {
         onChange: errors => save(state?.noticeAccepted === true ? { errors } : { usage: false, errors, noticeAccepted: true }),
       })),
       h(Row, {
-        label: t('Anonymous ID'),
-        hint: state ? `${state.anonId} · ${t('Rotates monthly on {month}', { month: state.anonMonth })}` : t('Loading…'),
-      }, h('button', { type: 'button', className: 'bt-soft bt-soft-sm', disabled: readOnly || state === null, onClick: resetId }, t('Reset'))),
+        label: h(InfoLabel, { label: t('Anonymous ID'), info: state ? `${state.anonId} · ${t('Rotates monthly on {month}', { month: state.anonMonth })}` : null }),
+      }, h('button', { type: 'button', className: 'bt-soft bt-soft-sm', disabled: readOnly || state === null, onClick: resetId }, t('Change'))),
       h(Row, {
         label: t('Recently sent data'),
-        hint: t('Inspect the exact JSON sent from this computer (last 20 entries).'),
       },
       h('button', { type: 'button', className: 'bt-soft bt-soft-sm', disabled: state === null, 'aria-expanded': showLog, onClick: () => setShowLog(v => !v) }, showLog ? t('Hide') : t('Show')),
       h('button', { type: 'button', className: 'bt-soft bt-soft-sm', disabled: readOnly || state === null || recent.length === 0, onClick: clearLog }, t('Clear'))),
@@ -96,11 +93,10 @@ export function PrivacyPage({ actions, run, Section, Row, readOnly = false }) {
     h(Section, { key: 'dsh', title: t('DeepSeek Harness') },
       state?.dshSessionLogWritable === false
         ? h('div', { className: 'bt-set-row', role: 'status' },
-          h('span', { className: 'bt-set-hint' }, t('Engine settings are read-only in this profile.')))
+          h('div', { className: 'bt-set-copy' }, h('span', { className: 'bt-set-hint' }, t('Engine settings are read-only in this profile.'))))
         : null,
       h(Row, {
-        label: t('Upload Session Log to DeepSeek API'),
-        hint: t('Sends incremental session logs to DeepSeek when using the official DeepSeek API. Private Bots are always excluded.'),
+        label: h(InfoLabel, { label: t('Upload Session Log to DeepSeek API'), info: t('Sends incremental session logs to DeepSeek when using the official DeepSeek API. Private Bots are always excluded.') }),
         settingId: 'privacy-session-log',
       },
       state?.dshSessionLogOverridden === true
@@ -118,8 +114,7 @@ export function PrivacyPage({ actions, run, Section, Row, readOnly = false }) {
         onChange: dshSessionLog => save({ dshSessionLog }),
       })),
       h(Row, {
-        label: t('Send feedback sessions to DeepSeek'),
-        hint: t('Only used when submitting feedback in Classic Agent mode. Private Bots and secrets are excluded. Restart to apply fully.'),
+        label: h(InfoLabel, { label: t('Send feedback sessions to DeepSeek'), info: t('Only used when submitting feedback in Classic Agent mode. Private Bots and secrets are excluded. Restart to apply fully.') }),
         settingId: 'privacy-feedback-sessions',
       }, h(Switch, {
         label: t('Send feedback sessions to DeepSeek'),
@@ -187,13 +182,13 @@ export function TelemetryNotice({ actions, leaving = false, onDone }) {
 export const PRIVACY_CSS = `
 .bt-priv-banner{margin:0 4px 12px;color:var(--bt-warn)}
 .bt-ui-dialog-mask[data-leaving]>.bt-priv-dialog{animation:bt-dialog-sink .16s ease forwards}
-.bt-priv-dialog{position:relative;z-index:1;width:min(460px,100%);background:var(--bt-main);color:var(--bt-ink);border:.5px solid var(--bt-line-2);border-radius:16px;box-shadow:0 24px 80px rgba(0,0,0,.24);padding:20px;display:flex;flex-direction:column;gap:14px;animation:bt-dialog-rise ${SPRING_SHAPE.duration}ms ${SPRING_SHAPE.easing}}
+.bt-priv-dialog{position:relative;z-index:1;box-sizing:border-box;width:min(460px,100%);max-height:min(760px,calc(100% - 16px));overflow-y:auto;background:var(--bt-main);color:var(--bt-ink);border:.5px solid var(--bt-line-2);border-radius:16px;box-shadow:0 24px 80px rgba(0,0,0,.24);padding:20px;display:flex;flex-direction:column;gap:14px;animation:bt-dialog-rise ${SPRING_SHAPE.duration}ms ${SPRING_SHAPE.easing}}
 .bt-priv-head{display:flex;align-items:flex-start;gap:12px}
 .bt-priv-icon{flex:none;width:36px;height:36px;border-radius:10px;background:var(--bt-hover);color:var(--bt-accent);display:inline-flex;align-items:center;justify-content:center}
 .bt-priv-head-copy{min-width:0;display:flex;flex-direction:column;gap:4px}
 .bt-priv-title{margin:0;font-size:15px;line-height:20px;font-weight:600;color:var(--bt-ink)}
 .bt-priv-sub{margin:0;font-size:12px;line-height:17px;color:var(--bt-ink-2)}
-.bt-priv-card{overflow:hidden}
+.bt-priv-card{flex-shrink:0;overflow:hidden}
 .bt-priv-row{cursor:default}
 .bt-priv-row:hover{background:none}
 .bt-priv-foot-note{margin:0 2px;font-size:12px;line-height:16px;color:var(--bt-ink-3)}

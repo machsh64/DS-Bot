@@ -1,11 +1,11 @@
-import { isHex } from './inks.js'
-import { SHAPES, markupCache, maskCache, bumpShapeRevision } from './characters.js'
+import { INKS, isHex, luminance } from '../shared/inks.js'
+import { SHAPES, markupCache, maskCache, bumpShapeRevision } from '../shared/characters.js'
 import { createSource } from './sources.js'
 import { BASE_KEYS, contrast, READABLE, THEME_KEYS } from '../shared/appearance.js'
 import { FONT_RANGES, FONT_ROUTE, REPLY_FACES, REPLY_FAMILY } from '../shared/reply-fonts.js'
-import { accentIn, accentInk, BUILT_IN_THEMES, darkAccent, derivePaletteTokens, rgba, resolveThemes } from '../shared/theme-palette.js'
+import { accentInk, bubbleFollows, bubbleTint, BUILT_IN_THEMES, darkAccent, derivePaletteTokens, lightAccent, rgba, resolveThemes } from '../shared/theme-palette.js'
 
-export { accentIn, darkAccent }
+export { accentIn, botTintStyle, darkAccent } from '../shared/theme-palette.js'
 
 // -------------------------------------------------------------------------
 // Themes. A theme names eight colors per mode; every `--bt-*` variable and the shell
@@ -82,6 +82,13 @@ export function followBasics(mode, change) {
     if (user !== undefined) next.user = next[user]
     if (userText !== undefined) next.userText = next[userText]
   }
+  // A bubble that is the tint of the accent (DeepSeek) stays one, for the new text color.
+  if (bubbleFollows(mode)) {
+    const onDark = luminance(next.text) > 0.4
+    next.user = bubbleTint(next.accent, onDark)
+    next.userText = [next.text, onDark ? '#ffffff' : '#141414'].find(color => contrast(color, next.user) >= READABLE)
+    return next
+  }
   // One of the pair keeps its own color (Moonlight's blue bubble): the other one follows
   // whichever basic color reads on it, when the one it sat on no longer does.
   const basics = [next.bg, next.text]
@@ -102,6 +109,11 @@ export function moveBasics(colors, change) {
   const base = colors.base ?? Object.fromEntries(BASE_KEYS.map(key => [key, colors[key]]))
   const moved = followBasics({ ...colors, ...base }, { bg: colors.bg, text: colors.text, ...change })
   return { ...colors, ...Object.fromEntries(BASE_KEYS.map(key => [key, moved[key]])), base }
+}
+/** The colors with a new accent. A bubble that is the tint of the accent moves with it. */
+export function moveAccent(colors, accent) {
+  const follow = mode => (bubbleFollows({ ...mode, accent: colors.accent }) ? { ...mode, user: bubbleTint(accent, luminance(mode.userText) > 0.4) } : mode)
+  return { ...follow(colors), accent, ...colors.base ? { base: follow(colors.base) } : {} }
 }
 // Deriving a whole mode from two picked colors (the canvas and the accent, in Settings →
 // Appearance): the surfaces are small lightness steps off the canvas in the mode's
@@ -172,6 +184,16 @@ export function deriveThemeMode(canvasHex, accentHex, appearance) {
     userText: accentInk(accent),
   }
 }
+// Series colors of charts after the first, which takes the accent. An ink the accent sits on
+// goes last in a muted shade, so no two series look the same.
+const CHART_INKS = ['tangerine', 'green', 'violet', 'sky', 'rose', 'yellow', 'brown']
+export function chartInks(accent, dark) {
+  const taken = ink => isHex(accent) && distance(INKS[ink][dark ? 1 : 0], accent) < 40
+  return [
+    ...CHART_INKS.filter(ink => !taken(ink)).map(ink => `var(--bt-ink-${ink})`),
+    ...CHART_INKS.filter(taken).map(ink => `color-mix(in srgb,var(--bt-ink-${ink}) 45%,var(--bt-ink))`),
+  ]
+}
 export function themeVars(mode, dark, accent = mode.accent) {
   const tokens = derivePaletteTokens(mode, dark, accent)
   return {
@@ -184,13 +206,27 @@ export function themeVars(mode, dark, accent = mode.accent) {
     '--bt-user': tokens.user, '--bt-user-ink': tokens.userInk,
     '--bt-tag-bg': tokens.tagBg, '--bt-tag-ink': tokens.tagInk,
     '--bt-warn': tokens.warn,
+    '--bt-danger-ink': tokens.dangerInk,
+    ...Object.fromEntries(chartInks(tokens.accent, dark).map((color, index) => [`--bt-chart-${index + 2}`, color])),
   }
 }
 const declarations = vars => Object.entries(vars).map(([name, value]) => `${name}:${value}`).join(';')
 // `html body` outranks the base sheet's `body` rules without !important.
-export const themeCss = (theme, accent) => `html body{${declarations(themeVars(theme.light, false, accent ?? theme.light.accent))}}
+// In a chat with one Bot your bubble takes that Bot's color, in the modes whose bubble follows
+// (bubbleFollows). The chat's root carries the Bot's tints (botTintStyle).
+const botBubbleCss = ({ light, dark }, accent) => {
+  if (!bubbleFollows(light) && !bubbleFollows(dark)) return ''
+  const rule = (mode, scope, own, pale, deep) => {
+    const { user, userOnDark, userFollows } = derivePaletteTokens(mode, scope !== '', own ?? mode.accent)
+    // The settings preview shows the team's look, not the open chat's Bot.
+    return `html body${scope}[data-bt-bot-tint],html body${scope} [data-bt-bot-tint]{--bt-user:${userFollows ? (userOnDark ? deep : pale) : user}}\nhtml body${scope} .bt-look{--bt-user:${user}}\n`
+  }
+  return rule(light, '', lightAccent(accent), 'var(--bt-bot-light-pale)', 'var(--bt-bot-light-deep)')
+    + rule(dark, '[data-ds-dark-theme]', darkAccent(accent), 'var(--bt-bot-dark-pale)', 'var(--bt-bot-dark-deep)')
+}
+export const themeCss = (theme, accent) => `html body{${declarations(themeVars(theme.light, false, lightAccent(accent) ?? theme.light.accent))}}
 html body[data-ds-dark-theme]{${declarations(themeVars(theme.dark, true, darkAccent(accent) ?? theme.dark.accent))}}
-${theme.css ?? ''}`
+${botBubbleCss(theme, accent)}${theme.css ?? ''}`
 // `surfaces` replaces the base and sidebar fills, so a background shows through DSH's frame too.
 export const shellTokens = ({ light, dark }, surfaces = { light, dark }) => ({
   '--dsw-alias-bg-base': { light: surfaces.light.bg, dark: surfaces.dark.bg },

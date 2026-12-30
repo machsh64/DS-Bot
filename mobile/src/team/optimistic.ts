@@ -16,6 +16,8 @@ export function optimistic(team: TeamState | null, endpoint: string, payload: Re
       const { id: _id, changeEngine, ...patch } = payload
       const prev = team.bots[index]
       const bot: Bot = { ...prev, ...patch }
+      // A switch or a text alone keeps the other half.
+      if (typeof patch.duty === 'object' && patch.duty !== null) bot.duty = { text: '', on: false, ...prev.duty, ...patch.duty }
       // The computer reads `null`/`''` as "clear"; the state omits the key.
       if (patch.effort === null) delete bot.effort
       if (patch.workDir === '') delete bot.workDir
@@ -58,10 +60,18 @@ export function optimistic(team: TeamState | null, endpoint: string, payload: Re
       const { id: _id, ...patch } = payload
       const next: Room[] = [...rooms]
       const room: Room = { ...rooms[index], ...patch }
-      if (typeof patch.name === 'string' && patch.name.trim() !== '') room.named = true
+      if (typeof patch.name === 'string') {
+        room.named = patch.name.trim() !== ''
+        // A cleared name is the members', put together as the computer does (store.js autoRoomName).
+        if (!room.named) {
+          delete room.named
+          room.name = ['You', ...(room.members ?? []).map(member => team.bots.find(bot => bot.id === member)?.name).filter(Boolean)].join(', ')
+        }
+      }
       // The computer reads `''`/`null` as "clear" and the state omits the key.
       if (patch.workDir === '') delete room.workDir
       if (patch.permission === null || patch.permission === '') delete room.permission
+      if (patch.avatar === null) delete room.avatar
       next[index] = room
       return { ...team, rooms: next }
     }

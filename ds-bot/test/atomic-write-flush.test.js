@@ -1043,8 +1043,8 @@ test('learning.js completes FileHandle.sync for both learning/state.json and AGE
     { event: { seq: 11, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'Done.' }] } } } },
   ]
   const replies = [
-    JSON.stringify({ action: 'none', reason: 'no skill' }),
     JSON.stringify({ action: 'edit', edits: [{ op: 'add', after: '', text: '# Project\n- Flush before rename.', why: 'Repeated guidance.' }] }),
+    JSON.stringify({ action: 'none', reason: 'no skill' }),
   ]
 
   const ctx = fakeContext()

@@ -1,7 +1,7 @@
 import { Avatar } from './engine.js'
 import { rigFor, rigJob, rigReady } from './rig.js'
 import { drawShapes, shapesOf } from './render.js'
-import { GRADIENTS, INKS, inkName, isHex } from '../inks.js'
+import { GRADIENTS, INKS, inkName, isHex } from '../../shared/inks.js'
 import { reducedEffects, reducedMotion } from '../effects.js'
 import { REST_MS } from '../motion-rest.js'
 import { CONFETTI_INKS, DOZE_MS, FLAT_ORIGIN, flatPose, MARGIN } from './stage.js'
@@ -142,6 +142,21 @@ function aim() {
   }
 }
 
+function clearRestTimer() {
+  if (restTimer) {
+    clearTimeout(restTimer)
+    restTimer = 0
+  }
+}
+
+function scheduleRest() {
+  clearRestTimer()
+  if (!watching || document.hidden === true || (resting && dozing)) return
+  const idle = now() - lastInput
+  const nextAt = !resting ? REST_MS : DOZE_MS
+  restTimer = setTimeout(checkRest, Math.max(1, Math.ceil(nextAt - idle)))
+}
+
 function onInput() {
   lastInput = now()
   if (resting || dozing) {
@@ -149,10 +164,14 @@ function onInput() {
     dozing = false
     for (const mark of marks) { mark.engine.rest(false); mark.engine.doze(false); mark.dirty = true }
     kick()
+    scheduleRest()
+    return
   }
+  if (!restTimer) scheduleRest()
 }
 
 function checkRest() {
+  clearRestTimer()
   const idle = now() - lastInput
   if (!resting && idle >= REST_MS) {
     resting = true
@@ -176,13 +195,16 @@ function checkRest() {
     }
     if (woke) kick()
   }
+  scheduleRest()
 }
 
 function onVisibility() {
   if (document.hidden === true) {
     pauseLoop()
+    clearRestTimer()
     return
   }
+  checkRest()
   for (const mark of marks) mark.sync()
   kick()
 }
@@ -219,7 +241,7 @@ function watch() {
   for (const type of INPUTS) window.addEventListener(type, onInput, { passive: true, capture: true })
   document.documentElement.addEventListener('pointerleave', onPointerLeave)
   document.addEventListener('visibilitychange', onVisibility)
-  restTimer = setInterval(checkRest, 5000)
+  scheduleRest()
   if (typeof IntersectionObserver === 'function') {
     observer = new IntersectionObserver((records) => {
       let becameVisible = false
@@ -252,7 +274,7 @@ function unwatch() {
   document.documentElement.removeEventListener('pointerleave', onPointerLeave)
   document.removeEventListener('visibilitychange', onVisibility)
   pointer = null
-  clearInterval(restTimer)
+  clearRestTimer()
   observer?.disconnect()
   observer = null
   settingsObserver?.disconnect()

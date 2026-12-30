@@ -260,6 +260,15 @@ export function install(rt) {
   const liveImages = message => Array.isArray(message?.content)
     && message.content.some(block => block?.type === 'image' && !block.offloaded)
 
+  // Scripts used to leave image blocks that name no stored image. A request with one of them
+  // fails before it is sent, so a Session that has one could never answer again.
+  const isUnsavedImage = block => block?.type === 'image' && !block.offloaded && typeof block.attachment?.attachmentId !== 'string'
+  const withoutUnsavedImages = messages => (messages.some(message => liveImages(message) && message.content.some(isUnsavedImage))
+    ? messages.map(message => (liveImages(message) && message.content.some(isUnsavedImage)
+        ? { ...message, content: message.content.map(block => (isUnsavedImage(block) ? { type: 'text', text: '[Image not available: it was not saved]' } : block)) }
+        : message))
+    : messages)
+
   const liveFiles = message => Array.isArray(message?.content)
     && message.content.some(block => block?.type === 'file')
 
@@ -570,7 +579,14 @@ export function install(rt) {
     // of the provider name), so the offloaded-image case can still be filtered
     // here; the bot/team checks run after the load below.
     const notLocalAgent = rt.isLocalAgentRef?.(`${options.provider}/${options.model}`) !== true
-    if (rt.isCacheAffinityRewritten?.(options) || options.sessionId === undefined || rt.ownRequest(options)
+    // A side chat sends the history of its chat as a request of DS Bot's own.
+    if (options.sessionId !== undefined && rt.ownRequest(options)) {
+      const saved = withoutUnsavedImages(incoming)
+      if (saved === incoming) return next()
+      rt.carryUsageTag?.(incoming, saved)
+      return ctx.llm.stream({ ...options, messages: saved })
+    }
+    if (rt.isCacheAffinityRewritten?.(options) || options.sessionId === undefined
       || !(incoming.some(liveImages) || incoming.some(liveFiles) || (notLocalAgent && incoming.some(hasOffloadedImage)))) return next()
     return (async function* imagesAsTextOrPass() {
       await rt.load()
@@ -578,7 +594,8 @@ export function install(rt) {
       const session = bot
         ? (ctx.get?.('agents')?.get?.(options.sessionId)?.session ?? ctx.get?.('sessions')?.get?.(options.sessionId))
         : undefined
-      const projected = bot ? withOffloadedImagesAsText(incoming, session) : incoming
+      // Offloaded images first: they are looked up by their place among the images of the message.
+      const projected = withoutUnsavedImages(bot ? withOffloadedImagesAsText(incoming, session) : incoming)
       const hinted = withFileHints(projected, isTeamSession(options.sessionId))
       // `next` cannot take new messages, so a rewritten request starts over. Its
       // file blocks are already followed by their hints and its converted
@@ -725,7 +742,7 @@ export function install(rt) {
             checkedSessions.add(session)
             return
           }
-          const warm = isSessionPrefixWarm(session)
+          const warm = (rt.prefixTracker?.isSessionPrefixWarm ?? isSessionPrefixWarm)(session)
           const highPressure = await pressureTriggered(session, { warm })
           if (!isLiveSession()) return
           if (blockedInsideLock()) {
@@ -760,7 +777,7 @@ export function install(rt) {
             checkedSessions.add(session)
             return
           }
-          const warm = isSessionPrefixWarm(session)
+          const warm = (rt.prefixTracker?.isSessionPrefixWarm ?? isSessionPrefixWarm)(session)
           const highPressure = await pressureTriggered(session, { warm })
           if (!isLiveSession()) return
           if (blockedBeforeLock()) {

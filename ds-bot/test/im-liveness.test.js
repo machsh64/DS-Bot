@@ -360,11 +360,12 @@ test('Feishu preserves already acknowledged fragments when a message continues a
   assert.equal(fake.messages.length, 1)
 })
 
-test('DingTalk times out a hung send as retryable, while stop still aborts it as stopped', async (t) => {
+test('DingTalk times out a hung send as unknown, in-flight stop rejects retryably, and post-stop rejects as stopped', async (t) => {
   // A hung sessionWebhook POST used to hold the send queue forever: the bare
   // stopping.signal bypassed the boundedFetch timeout entirely. Now the head
-  // wait is bounded per request: the timeout surfaces as a retryable failure
-  // (never permanent, never dropped), and a real stop still wins instantly.
+  // wait is bounded per request: a delivery timeout is marked unknown (so the
+  // queue does not double-send), an in-flight stop rejects retryably for replay
+  // on restart, and a post-stop send rejects with stopped=true before the wire.
   const fake = fixture(t, 'dingtalk', { hang: ['/webhook/'] })
   await flush()
   assert.equal(fake.sockets.length, 1)
@@ -372,14 +373,14 @@ test('DingTalk times out a hung send as retryable, while stop still aborts it as
     type: 'CALLBACK', headers: { messageId: 'fixture-callback' },
     data: JSON.stringify({
       conversationType: '1', senderStaffId: 'fixture-user', msgtype: 'text',
-      text: { content: 'hello' }, sessionWebhook: 'https://fixture.invalid/webhook/fixture-session',
+      text: { content: 'hello' }, sessionWebhook: 'https://oapi.dingtalk.com/webhook/fixture-session',
     }),
   }))
   await fake.settle()
   const timedOut = fake.handle.send({ key: 'fixture-user', kind: 'direct' }, { text: 'answer' })
   const outcome = timedOut.then(
     () => ({ resolved: true }),
-    error => ({ permanent: error?.permanent === true, stopped: error?.stopped === true, name: error?.name }),
+    error => ({ permanent: error?.permanent === true, stopped: error?.stopped === true, unknown: error?.unknown === true, causeName: error?.cause?.name }),
   )
   assert.equal(await flushUntil(() => fake.calls.some(path => path.includes('/webhook/'))), true, 'the webhook send was attempted')
   await fake.advance(60_001)
@@ -387,36 +388,46 @@ test('DingTalk times out a hung send as retryable, while stop still aborts it as
   const verdict = await outcome
   assert.equal(verdict.resolved, undefined)
   assert.equal(verdict.stopped, false, 'a timeout is not a stop')
-  assert.equal(verdict.permanent, false, 'a timeout is retryable, not permanent')
-  assert.equal(verdict.name, 'TimeoutError')
+  assert.equal(verdict.permanent, false, 'a timeout is not permanent')
+  assert.equal(verdict.unknown, true, 'a delivery timeout is unknown so retries do not duplicate')
+  assert.equal(verdict.causeName, 'TimeoutError')
 
-  // A real stop while the same kind of send hangs still aborts it immediately,
-  // long before the timeout would fire.
+  // A real stop while an already-launched delivery POST hangs aborts it
+  // immediately as unknown (never replayed as a duplicate message/card).
   const hanging = fake.handle.send({ key: 'fixture-user', kind: 'direct' }, { text: 'again' })
   const stoppedOutcome = hanging.then(
     () => ({ resolved: true }),
-    error => ({ stopped: error?.stopped === true }),
+    error => ({ stopped: error?.stopped === true, unknown: error?.unknown === true, message: error?.message }),
   )
   await fake.settle()
   fake.handle.stop()
-  assert.deepEqual(await stoppedOutcome, { stopped: true })
+  const inFlight = await stoppedOutcome
+  assert.equal(inFlight.stopped, false)
+  assert.equal(inFlight.unknown, true)
+  assert.match(inFlight.message, /stopped while delivery was in flight/i)
+
+  // A send invoked after stop() rejects immediately with stopped=true.
+  await assert.rejects(
+    () => fake.handle.send({ key: 'fixture-user', kind: 'direct' }, { text: 'after stop' }),
+    error => error?.stopped === true,
+  )
 })
 
-test('DingTalk times out a hung robot API send as retryable', async (t) => {
-  // The OpenAPI path carried the same bare stopping.signal: a hung batchSend
-  // stalled the queue the same way.
+test('DingTalk times out a hung robot API send as unknown', async (t) => {
+  // The OpenAPI delivery path marks a hung batchSend timeout as unknown so the
+  // send queue never double-posts a message that may already have landed.
   const fake = fixture(t, 'dingtalk', { hang: ['/oToMessages/batchSend'] })
   await flush()
   assert.equal(fake.sockets.length, 1)
   const sending = fake.handle.send({ key: 'fixture-user', kind: 'direct' }, { text: 'push without a webhook' })
   const outcome = sending.then(
     () => ({ resolved: true }),
-    error => ({ permanent: error?.permanent === true, stopped: error?.stopped === true, name: error?.name }),
+    error => ({ permanent: error?.permanent === true, stopped: error?.stopped === true, unknown: error?.unknown === true, causeName: error?.cause?.name }),
   )
   assert.equal(await flushUntil(() => fake.calls.some(path => path.includes('/oToMessages/batchSend'))), true, 'the robot send was attempted')
   await fake.advance(60_001)
   await fake.settle()
-  assert.deepEqual(await outcome, { permanent: false, stopped: false, name: 'TimeoutError' })
+  assert.deepEqual(await outcome, { permanent: false, stopped: false, unknown: true, causeName: 'TimeoutError' })
 })
 
 test('Slack times out a hung apps.connections.open and retries it', async (t) => {
@@ -824,7 +835,8 @@ test('fetchWithDeadline and DingTalk/Slack/QQ time out when a local HTTP server 
   )
   assert.ok(Date.now() - startedDirect < 2_000, 'fetchWithDeadline timed out promptly on stalled body')
 
-  // 2. DingTalk OpenAPI send with stalled JSON body times out as retryable TimeoutError.
+  // 2. DingTalk OpenAPI send with HTTP 200 stalled JSON body times out with unknown=true
+  // (avoiding duplicate delivery after DingTalk already sent 200 headers).
   const dt = dingtalk.connect(
     { clientId: 'cli-1', clientSecret: 'sec-1' },
     { fetch: globalThis.fetch, WebSocket: globalThis.WebSocket, config: { api: base, gateway: base, oapi: base, fetchTimeoutMs: TIMEOUT_MS }, log: { warn() {} } },
@@ -834,7 +846,7 @@ test('fetchWithDeadline and DingTalk/Slack/QQ time out when a local HTTP server 
   const dtStarted = Date.now()
   await assert.rejects(
     () => dt.send({ key: 'u1', kind: 'direct' }, { text: 'stalled dt' }),
-    error => error?.name === 'TimeoutError' && error?.permanent !== true && error?.stopped !== true,
+    error => error?.unknown === true && error?.cause?.name === 'TimeoutError' && error?.permanent !== true && error?.stopped !== true,
   )
   assert.ok(Date.now() - dtStarted < 2_000, 'DingTalk stalled body timed out promptly')
 
@@ -853,7 +865,8 @@ test('fetchWithDeadline and DingTalk/Slack/QQ time out when a local HTTP server 
   )
   assert.ok(Date.now() - slStarted < 2_000, 'Slack stalled body timed out promptly')
 
-  // 4. QQ /messages send with stalled JSON body times out as retryable TimeoutError.
+  // 4. QQ /messages send with HTTP 200 stalled JSON body times out with unknown=true
+  // (avoiding duplicate delivery after QQ already sent 200 headers).
   const q = qq.connect(
     { appId: '1020', appSecret: 'sekret' },
     { fetch: globalThis.fetch, WebSocket: globalThis.WebSocket, config: { api: base, token: base, fetchTimeoutMs: TIMEOUT_MS }, log: { warn() {} } },
@@ -863,7 +876,7 @@ test('fetchWithDeadline and DingTalk/Slack/QQ time out when a local HTTP server 
   const qqStarted = Date.now()
   await assert.rejects(
     () => q.send({ key: 'u1', kind: 'direct' }, { text: 'stalled qq' }),
-    error => error?.name === 'TimeoutError' && error?.permanent !== true && error?.stopped !== true,
+    error => error?.unknown === true && error?.cause?.name === 'TimeoutError' && error?.permanent !== true && error?.stopped !== true,
   )
   assert.ok(Date.now() - qqStarted < 2_000, 'QQ stalled body timed out promptly')
 })

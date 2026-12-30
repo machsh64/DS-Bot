@@ -4,13 +4,14 @@
 // - `uiSession.pendingInteractions`, dotted `uiSession.*`, and `uiResponsive` in third-party DSH plugin bridge
 // - `session/not-found` feedback error code
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { createRequire } from 'node:module'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { runInNewContext } from 'node:vm'
+import { parseEntryYaml } from '@deepseek-ai/cordis-plugin-include'
 import { build } from 'esbuild'
 import { createOwnPrimitivesPlugin, resolveDshClientEntry, tryResolveDshClientEntry, tryResolveDshClientSubpath } from '../vite.config.js'
 import { createUiPluginsResource } from '../engine/ui-plugins.js'
@@ -27,8 +28,9 @@ const entryCode = `
   export { createDshClientLoader } from './ui/src/dsh-client-bridge.js'
   export { feedbackErrorMessage } from './ui/src/classic-feedback-state.js'
   export { createSource } from '../ds-bot/src/client/sources.js'
-  export { InteractionTail } from '../ds-bot/src/client/plugin-tail.js'
-  export { makeTailContext } from '../ds-bot/src/client/request-registry.js'
+  export { InteractionTail, PLUGIN_REQUEST_KINDS } from '../ds-bot/src/client/plugin-tail.js'
+  export { DESKTOP_REQUEST_KINDS } from './ui/src/chat-tail.js'
+  export { makeTailContext, visibleKinds } from '../ds-bot/src/client/request-registry.js'
 `
 
 const { outputFiles } = await build({
@@ -51,6 +53,7 @@ const { outputFiles } = await build({
           const Dummy = ({ children }) => h('div', null, children)
           export const MarkdownText = ({ text, children }) => h('div', null, text ?? children)
           export const Tooltip = Dummy
+          export const writeClipboard = async () => {}
           export const Shimmer = Dummy
           export const Button = ({ children, ...p }) => h('button', p, children)
           export const Modal = Dummy
@@ -445,24 +448,38 @@ test('dsh-session-services and dsh-client-bridge expose pendingInteractions, dot
               mobile: dshCtx.get('uiResponsive')?.isMobile(),
               hasRuntimeOnlyUiSession: dshCtx.has('uiSession'),
               hasRemoteSpeech: dshCtx.has('remote.speech'),
+              hasColonRemoteSpeech: dshCtx.has('remote:speech'),
               hasRemoteProto: dshCtx.has('remote.toString'),
+              hasColonRemoteProto: dshCtx.has('remote:toString'),
               remoteProto: dshCtx.get('remote.toString'),
               hasRemoteEmpty: dshCtx.has('remote.'),
+              hasColonRemoteEmpty: dshCtx.has('remote:'),
               hasDottedAdapter: dshCtx.has('uiSession.adapter'),
+              hasColonAdapter: dshCtx.has('uiSession:adapter'),
               hasDottedStatus: dshCtx.has('uiSession.sessionStatus'),
+              hasColonStatus: dshCtx.has('uiSession:sessionStatus'),
               hasDottedPending: dshCtx.has('uiSession.pendingInteractions'),
+              hasColonPending: dshCtx.has('uiSession:pendingInteractions'),
               hasDottedProto: dshCtx.has('uiSession.toString'),
+              hasColonProto: dshCtx.has('uiSession:toString'),
               dottedProto: dshCtx.get('uiSession.toString'),
               hasDottedConstructor: dshCtx.has('uiSession.constructor'),
               dottedConstructor: dshCtx.get('uiSession.constructor'),
               hasDottedEmpty: dshCtx.has('uiSession.'),
+              hasColonEmpty: dshCtx.has('uiSession:'),
               hasMissing: dshCtx.has('nonexistentService'),
               dottedAdapter: dshCtx.get('uiSession.adapter')?.current?.getSnapshot()?.key,
+              colonAdapter: dshCtx.get('uiSession:adapter')?.current?.getSnapshot()?.key,
               propAdapter: dshCtx['uiSession.adapter']?.current?.getSnapshot()?.key,
+              propColonAdapter: dshCtx['uiSession:adapter']?.current?.getSnapshot()?.key,
               dottedPending: dshCtx.get('uiSession.pendingInteractions')?.getSnapshot()?.get('s1'),
+              colonPending: dshCtx.get('uiSession:pendingInteractions')?.getSnapshot()?.get('s1'),
               dottedStatus: dshCtx.get('uiSession.sessionStatus')?.getSnapshot()?.get('s1'),
+              colonStatus: dshCtx.get('uiSession:sessionStatus')?.getSnapshot()?.get('s1'),
               propPending: dshCtx['uiSession.pendingInteractions']?.getSnapshot()?.get('s1'),
+              propColonPending: dshCtx['uiSession:pendingInteractions']?.getSnapshot()?.get('s1'),
               propStatus: dshCtx['uiSession.sessionStatus']?.getSnapshot()?.get('s1'),
+              propColonStatus: dshCtx['uiSession:sessionStatus']?.getSnapshot()?.get('s1'),
             }
           },
         }),
@@ -491,24 +508,38 @@ test('dsh-session-services and dsh-client-bridge expose pendingInteractions, dot
   assert.equal(seen?.mobile, false)
   assert.equal(seen?.hasRuntimeOnlyUiSession, true)
   assert.equal(seen?.hasRemoteSpeech, true)
+  assert.equal(seen?.hasColonRemoteSpeech, true)
   assert.equal(seen?.hasRemoteProto, false)
+  assert.equal(seen?.hasColonRemoteProto, false)
   assert.equal(seen?.remoteProto, undefined)
   assert.equal(seen?.hasRemoteEmpty, false)
+  assert.equal(seen?.hasColonRemoteEmpty, false)
   assert.equal(seen?.hasDottedAdapter, true)
+  assert.equal(seen?.hasColonAdapter, true)
   assert.equal(seen?.hasDottedStatus, true)
+  assert.equal(seen?.hasColonStatus, true)
   assert.equal(seen?.hasDottedPending, true)
+  assert.equal(seen?.hasColonPending, true)
   assert.equal(seen?.hasDottedProto, false)
+  assert.equal(seen?.hasColonProto, false)
   assert.equal(seen?.dottedProto, undefined)
   assert.equal(seen?.hasDottedConstructor, false)
   assert.equal(seen?.dottedConstructor, undefined)
   assert.equal(seen?.hasDottedEmpty, false)
+  assert.equal(seen?.hasColonEmpty, false)
   assert.equal(seen?.hasMissing, false)
   assert.equal(seen?.dottedAdapter, 's1')
+  assert.equal(seen?.colonAdapter, 's1')
   assert.equal(seen?.propAdapter, 's1')
+  assert.equal(seen?.propColonAdapter, 's1')
   assert.equal(seen?.dottedPending, approval)
+  assert.equal(seen?.colonPending, approval)
   assert.equal(seen?.dottedStatus?.running, true)
+  assert.equal(seen?.colonStatus?.running, true)
   assert.equal(seen?.propPending, approval)
+  assert.equal(seen?.propColonPending, approval)
   assert.equal(seen?.propStatus?.running, true)
+  assert.equal(seen?.propColonStatus?.running, true)
   for (const fn of cleanups) fn()
 })
 
@@ -539,6 +570,25 @@ test('slots registry declares DSH 0.3.0 general group item slots, settings.notic
   assert.equal(typeof captured.theme?.active?.tokens, 'object')
   assert.ok(Array.isArray(captured.theme?.themes))
   assert.equal(typeof captured.theme?.revision, 'number')
+})
+
+test('desktop and plugin admit group Worker questions without exposing private cards', () => {
+  const { DESKTOP_REQUEST_KINDS, PLUGIN_REQUEST_KINDS, visibleKinds } = mod.exports
+  const question = { id: 'w1', botId: 'a', roomId: 'r', status: 'needs_input', title: 'Group check', report: { summary: 'Which file?' } }
+  const room = { id: 'r', sessionId: 'r-current', workers: [question] }
+  const ctx = makeTailContext({
+    sessionId: room.sessionId, isRoom: true,
+    hooks: { useRoster: select => select({ roomsById: { r: room, [room.sessionId]: room }, byId: {} }) },
+  })
+  for (const registry of [DESKTOP_REQUEST_KINDS, PLUGIN_REQUEST_KINDS]) {
+    const kinds = visibleKinds(registry, ctx).map(item => item.kind)
+    assert.ok(kinds.includes('worker-question'))
+    assert.ok(!kinds.includes('request_secret'))
+  }
+  const card = PLUGIN_REQUEST_KINDS.find(item => item.kind === 'worker-question')
+  assert.match(renderToStaticMarkup(card.render(ctx)), /Which file\?/)
+  assert.equal(renderToStaticMarkup(card.render({ ...ctx, sessionId: room.id })), '')
+  assert.equal(renderToStaticMarkup(card.render({ ...ctx, sessionId: 'another-room' })), '')
 })
 
 test('PluginTail InteractionTail renders DSH 0.3.0 split usePendingInteractions even when useSessionStatus omits pendingInteraction', () => {
@@ -746,8 +796,17 @@ test('createDshClientLoader resolves primitives require.async split chunks, KaTe
   }
   try {
     loaderA.invalidate('@deepseek-ai/dsh-client-ui-primitives')
+    // Before reload, an already-materialized plugin must not receive the aborted seed module.
+    assert.throws(
+      () => mountA({ id: 'plugin-a', slots: createSlotRegistry(), effect: () => () => {} }),
+      /not available in DS Bot desktop/,
+    )
+    loadedLang = null
     const mountA2 = await loaderA.loadDshClientPlugin({ packageName: 'plugin-a', url: '/plugins/a/client.js' })
     mountA2({ id: 'plugin-a', slots: createSlotRegistry(), effect: () => () => {} })
+    const [pyChunk2, rbChunk2] = await loadedLang
+    assert.deepEqual(pyChunk2, { lang: 'python' })
+    assert.deepEqual(rbChunk2, { lang: 'ruby', dep: 'c' })
     assert.ok(
       styles.some(el => el.attrs['data-plugin'] === '@deepseek-ai/dsh-client-ui-primitives' && el.textContent.includes('KaTeX_Main-Regular.woff2')),
       'seed meta stylesheets must re-mount after invalidate()',
@@ -756,4 +815,316 @@ test('createDshClientLoader resolves primitives require.async split chunks, KaTe
     if (prevDoc === undefined) delete vmGlobals.document
     else vmGlobals.document = prevDoc
   }
+})
+
+test('createDshClientLoader does not resurrect invalidated seeds across overlapping in-flight getSeeds reloads', async () => {
+  const sharedTarget = {}
+  let slotsLoadCount = 0
+  let primsLoadCount = 0
+  let releaseFirstSlots = null
+  let releaseSecondSlots = null
+
+  let seen = null
+  const loader = createDshClientLoader({
+    targetGlobal: sharedTarget,
+    seedLoaders: {
+      '@deepseek-ai/dsh-client-ui-slots': async () => {
+        slotsLoadCount += 1
+        const gen = slotsLoadCount
+        if (gen === 2) await new Promise((resolve) => { releaseFirstSlots = resolve })
+        if (gen === 3) await new Promise((resolve) => { releaseSecondSlots = resolve })
+        sharedTarget.__ModuleLoader__.load({
+          id: '@deepseek-ai/dsh-client-ui-slots',
+          factory: () => ({ slotGen: gen, apply() {} }),
+        })
+        return {}
+      },
+      '@deepseek-ai/dsh-client-ui-primitives': async () => {
+        primsLoadCount += 1
+        const gen = primsLoadCount
+        sharedTarget.__ModuleLoader__.load({
+          id: '@deepseek-ai/dsh-client-ui-primitives',
+          factory: (req) => ({
+            primGen: gen,
+            depSlotGen: req('@deepseek-ai/dsh-client-ui-slots').slotGen,
+            apply() {},
+          }),
+        })
+        return {}
+      },
+    },
+    scriptLoader: async () => {
+      sharedTarget.__ModuleLoader__.load({
+        id: 'plugin-overlap',
+        factory: (req) => ({
+          apply() {
+            const prims = req('@deepseek-ai/dsh-client-ui-primitives')
+            seen = {
+              slotGen: req('@deepseek-ai/dsh-client-ui-slots').slotGen,
+              primGen: prims.primGen,
+              depSlotGen: prims.depSlotGen,
+            }
+          },
+        }),
+      })
+    },
+  })
+
+  // Warm initial epoch (gen 1).
+  const mount1 = await loader.loadDshClientPlugin({ packageName: 'plugin-overlap', url: '/plugins/overlap/client.js' })
+  mount1({ id: 'plugin-overlap', slots: createSlotRegistry(), effect: () => () => {} })
+  assert.deepEqual(seen, { slotGen: 1, primGen: 1, depSlotGen: 1 })
+
+  // Start reload (gen 2), invalidate primitives while slots gen 2 is suspended,
+  // then start gen 3 and invalidate slots again while gen 3 is suspended.
+  loader.invalidate('@deepseek-ai/dsh-client-ui-slots')
+  const pendingLoad = loader.loadDshClientPlugin({ packageName: 'plugin-overlap', url: '/plugins/overlap/client.js' })
+  await Promise.resolve()
+  assert.equal(typeof releaseFirstSlots, 'function')
+
+  loader.invalidate('@deepseek-ai/dsh-client-ui-primitives')
+  releaseFirstSlots()
+  await new Promise(resolve => setTimeout(resolve, 10))
+  // While gen 3 is suspended, primitives must remain unavailable (not resurrected by stale gen 2).
+  assert.throws(
+    () => mount1({ id: 'plugin-overlap', slots: createSlotRegistry(), effect: () => () => {} }),
+    /not available in DS Bot desktop/,
+  )
+  assert.equal(typeof releaseSecondSlots, 'function')
+
+  // Trigger an overlapping second invalidation during retry; while-loop must converge to clean gen 4.
+  loader.invalidate('@deepseek-ai/dsh-client-ui-slots')
+  releaseSecondSlots()
+
+  const mount2 = await pendingLoad
+  seen = null
+  mount2({ id: 'plugin-overlap', slots: createSlotRegistry(), effect: () => () => {} })
+  assert.equal(seen.slotGen, 4)
+  assert.equal(seen.primGen, 2)
+  assert.equal(seen.depSlotGen, 4)
+})
+
+test('createDshClientLoader refreshes invalidated primitives even when slots falls back to {}', async () => {
+  const sharedTarget = {}
+  let primsLoadCount = 0
+  let seenPrim = null
+  const loader = createDshClientLoader({
+    targetGlobal: sharedTarget,
+    seedLoaders: {
+      '@deepseek-ai/dsh-client-ui-slots': async () => ({}),
+      '@deepseek-ai/dsh-client-ui-primitives': async () => {
+        primsLoadCount += 1
+        const gen = primsLoadCount
+        sharedTarget.__ModuleLoader__.load({
+          id: '@deepseek-ai/dsh-client-ui-primitives',
+          factory: (req) => ({
+            primGen: gen,
+            loadChunk: () => req.async('./client.extra.js'),
+            apply() {},
+          }),
+        })
+        return {}
+      },
+    },
+    scriptLoader: async (url) => {
+      if (url.endsWith('/client.extra.js')) {
+        sharedTarget.__ModuleLoader__.load({
+          id: '@deepseek-ai/dsh-client-ui-primitives',
+          chunk: 'client.extra.js',
+          factory: () => ({ ok: primsLoadCount }),
+        })
+        return
+      }
+      sharedTarget.__ModuleLoader__.load({
+        id: 'plugin-fallback-slots',
+        factory: (req) => ({
+          apply() {
+            const slots = req('@deepseek-ai/dsh-client-ui-slots')
+            const prims = req('@deepseek-ai/dsh-client-ui-primitives')
+            seenPrim = { slots, gen: prims.primGen, chunk: prims.loadChunk() }
+          },
+        }),
+      })
+    },
+  })
+
+  const mount1 = await loader.loadDshClientPlugin({ packageName: 'plugin-fallback-slots', url: '/plugins/fs/client.js' })
+  mount1({ id: 'plugin-fallback-slots', slots: createSlotRegistry(), effect: () => () => {} })
+  assert.deepEqual({ ...seenPrim.slots }, {})
+  assert.equal(seenPrim.gen, 1)
+  assert.deepEqual(await seenPrim.chunk, { ok: 1 })
+
+  loader.invalidate('@deepseek-ai/dsh-client-ui-primitives')
+  assert.throws(
+    () => mount1({ id: 'plugin-fallback-slots', slots: createSlotRegistry(), effect: () => () => {} }),
+    /not available in DS Bot desktop/,
+  )
+
+  const mount2 = await loader.loadDshClientPlugin({ packageName: 'plugin-fallback-slots', url: '/plugins/fs/client.js' })
+  seenPrim = null
+  mount2({ id: 'plugin-fallback-slots', slots: createSlotRegistry(), effect: () => () => {} })
+  assert.deepEqual({ ...seenPrim.slots }, {})
+  assert.equal(seenPrim.gen, 2)
+  assert.deepEqual(await seenPrim.chunk, { ok: 2 })
+
+  // Invalidating slots while slots resolves to {} fallback must still allow subsequent loads to use {}.
+  loader.invalidate('@deepseek-ai/dsh-client-ui-slots')
+  assert.throws(
+    () => mount2({ id: 'plugin-fallback-slots', slots: createSlotRegistry(), effect: () => () => {} }),
+    /not available in DS Bot desktop/,
+  )
+  const mount3 = await loader.loadDshClientPlugin({ packageName: 'plugin-fallback-slots', url: '/plugins/fs/client.js' })
+  seenPrim = null
+  mount3({ id: 'plugin-fallback-slots', slots: createSlotRegistry(), effect: () => () => {} })
+  assert.deepEqual({ ...seenPrim.slots }, {})
+  assert.equal(seenPrim.gen, 3)
+  assert.deepEqual(await seenPrim.chunk, { ok: 3 })
+})
+
+test('createDshClientLoader drops stale concurrent multi-plugin seed registrations and post-completion late arrivals', async () => {
+  const sharedTarget = {}
+  let slotsLoadCount = 0
+  let releaseGen2 = null
+  let seenSlot = null
+
+  const loader = createDshClientLoader({
+    targetGlobal: sharedTarget,
+    seedLoaders: {
+      '@deepseek-ai/dsh-client-ui-slots': async () => {
+        slotsLoadCount += 1
+        const gen = slotsLoadCount
+        if (gen === 2) await new Promise((resolve) => { releaseGen2 = resolve })
+        sharedTarget.__ModuleLoader__.load({
+          id: '@deepseek-ai/dsh-client-ui-slots',
+          factory: () => ({ slotGen: gen, apply() {} }),
+        })
+        return {}
+      },
+      '@deepseek-ai/dsh-client-ui-primitives': async () => {
+        sharedTarget.__ModuleLoader__.load({
+          id: '@deepseek-ai/dsh-client-ui-primitives',
+          factory: (req) => ({ depSlotGen: req('@deepseek-ai/dsh-client-ui-slots').slotGen, apply() {} }),
+        })
+        return {}
+      },
+    },
+    scriptLoader: async (url) => {
+      const id = url.includes('/a/') ? 'plugin-conc-a' : 'plugin-conc-b'
+      sharedTarget.__ModuleLoader__.load({
+        id,
+        factory: (req) => ({
+          apply() {
+            seenSlot = {
+              slotGen: req('@deepseek-ai/dsh-client-ui-slots').slotGen,
+              depSlotGen: req('@deepseek-ai/dsh-client-ui-primitives').depSlotGen,
+            }
+          },
+        }),
+      })
+    },
+  })
+
+  // Warm epoch 1.
+  const mountA1 = await loader.loadDshClientPlugin({ packageName: 'plugin-conc-a', url: '/plugins/a/client.js' })
+  mountA1({ id: 'plugin-conc-a', slots: createSlotRegistry(), effect: () => () => {} })
+  assert.deepEqual(seenSlot, { slotGen: 1, depSlotGen: 1 })
+
+  // Plugin A starts reload (gen 2, suspended), then invalidate fires and Plugin B concurrently starts reload.
+  loader.invalidate('@deepseek-ai/dsh-client-ui-slots')
+  const loadA = loader.loadDshClientPlugin({ packageName: 'plugin-conc-a', url: '/plugins/a/client.js' })
+  await Promise.resolve()
+  assert.equal(typeof releaseGen2, 'function')
+
+  loader.invalidate('@deepseek-ai/dsh-client-ui-slots')
+  const loadB = loader.loadDshClientPlugin({ packageName: 'plugin-conc-b', url: '/plugins/b/client.js' })
+  await Promise.resolve()
+
+  // Release stale gen 2: its global __ModuleLoader__.load must be dropped, and both plugins must converge on gen 3.
+  releaseGen2()
+  const [mountA2, mountB2] = await Promise.all([loadA, loadB])
+  seenSlot = null
+  mountA2({ id: 'plugin-conc-a', slots: createSlotRegistry(), effect: () => () => {} })
+  assert.deepEqual(seenSlot, { slotGen: 3, depSlotGen: 3 })
+  seenSlot = null
+  mountB2({ id: 'plugin-conc-b', slots: createSlotRegistry(), effect: () => () => {} })
+  assert.deepEqual(seenSlot, { slotGen: 3, depSlotGen: 3 })
+
+  // Post-completion late arrival on the global __ModuleLoader__ must not poison factories.
+  sharedTarget.__ModuleLoader__.load({
+    id: '@deepseek-ai/dsh-client-ui-slots',
+    factory: () => ({ slotGen: 999, apply() {} }),
+  })
+  const mountA3 = await loader.loadDshClientPlugin({ packageName: 'plugin-conc-a', url: '/plugins/a/client.js' })
+  seenSlot = null
+  mountA3({ id: 'plugin-conc-a', slots: createSlotRegistry(), effect: () => () => {} })
+  assert.deepEqual(seenSlot, { slotGen: 3, depSlotGen: 3 })
+})
+
+test('createDshClientLoader keeps overridden slots usable when primitives reloads after invalidate(slots)', async () => {
+  const sharedTarget = {}
+  const customSlots = { SlotCore: class CustomSlotCore {}, marker: 'override' }
+  let primsLoadCount = 0
+  let seen = null
+  const loader = createDshClientLoader({
+    targetGlobal: sharedTarget,
+    seedOverrides: { '@deepseek-ai/dsh-client-ui-slots': customSlots },
+    seedLoaders: {
+      '@deepseek-ai/dsh-client-ui-primitives': async () => {
+        primsLoadCount += 1
+        const gen = primsLoadCount
+        sharedTarget.__ModuleLoader__.load({
+          id: '@deepseek-ai/dsh-client-ui-primitives',
+          factory: (req) => ({
+            primGen: gen,
+            slotsMarker: req('@deepseek-ai/dsh-client-ui-slots').marker,
+            apply() {},
+          }),
+        })
+        return {}
+      },
+    },
+    scriptLoader: async () => {
+      sharedTarget.__ModuleLoader__.load({
+        id: 'plugin-override-slots',
+        factory: (req) => ({
+          apply() {
+            const prims = req('@deepseek-ai/dsh-client-ui-primitives')
+            seen = { primGen: prims.primGen, slotsMarker: prims.slotsMarker }
+          },
+        }),
+      })
+    },
+  })
+
+  const mount1 = await loader.loadDshClientPlugin({ packageName: 'plugin-override-slots', url: '/plugins/os/client.js' })
+  mount1({ id: 'plugin-override-slots', slots: createSlotRegistry(), effect: () => () => {} })
+  assert.deepEqual(seen, { primGen: 1, slotsMarker: 'override' })
+
+  loader.invalidate('@deepseek-ai/dsh-client-ui-slots')
+  const mount2 = await loader.loadDshClientPlugin({ packageName: 'plugin-override-slots', url: '/plugins/os/client.js' })
+  seen = null
+  mount2({ id: 'plugin-override-slots', slots: createSlotRegistry(), effect: () => () => {} })
+  assert.deepEqual(seen, { primGen: 2, slotsMarker: 'override' })
+})
+
+test('engine/preset-ptc.patch.yml configures and resolves customSkillDirs matching preset-standard.patch.yml', () => {
+  const ptcPath = join(appDir, 'engine', 'preset-ptc.patch.yml')
+  const stdPath = join(appDir, 'engine', 'preset-standard.patch.yml')
+  const extractCustomSkillDirs = (patchPath, presetId) => {
+    const patches = parseEntryYaml(readFileSync(patchPath, 'utf8'))
+    const preset = patches.flatMap(patch => patch.insert ?? [patch]).find(row => row?.id === presetId)
+    assert.ok(preset, `${presetId} must exist in ${patchPath}`)
+    const skillFs = (preset.config?.plugins ?? []).find(plugin => plugin?.id === 'skill-filesystem')
+    assert.ok(skillFs, `${presetId} must mount skill-filesystem`)
+    return skillFs.config?.customSkillDirs
+  }
+  const ptcDirs = extractCustomSkillDirs(ptcPath, 'preset-ptc')
+  const stdDirs = extractCustomSkillDirs(stdPath, 'preset-standard')
+  assert.ok(Array.isArray(ptcDirs) && ptcDirs.length > 0, 'preset-ptc customSkillDirs must be a non-empty list')
+  assert.deepEqual(ptcDirs, stdDirs, 'preset-ptc customSkillDirs must match preset-standard')
+  const baseUrl = pathToFileURL(ptcPath).href
+  const resolved = ptcDirs.map(entry => (typeof entry === 'string'
+    ? entry
+    : new Function('baseUrl', `return (${entry.__jsExpr})`)(baseUrl)))
+  assert.ok(resolved.some(dir => existsSync(dir) && existsSync(join(dir, 'dsh-doc', 'SKILL.md'))), `expected dsh-doc/SKILL.md in ${resolved.join(', ')}`)
 })

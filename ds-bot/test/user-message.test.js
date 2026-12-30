@@ -136,16 +136,22 @@ test('attachments, references and skills go to the host as it draws them itself'
     { type: 'text', text: '看 @Docs' }, { type: 'image', attachment: image }, { type: 'file', attachment: file }, extra,
   ], { data: { referenceLabels: ['Docs'], skillNames: ['pdf'] } })
   const tree = render(current, props)
-  const { input } = drawn.find(item => item.name === 'conversation.chat.user.content')
-  // The reference line is DS Bot's, under the host's stack, so a fold's fade lands on the text.
-  assert.deepEqual(JSON.parse(JSON.stringify(input.content)), {
-    text: '看 @Docs',
+  assert.deepEqual(drawn.map(item => item.name), ['conversation.chat.user.content', 'conversation.chat.user.content'])
+  const [attachmentLayer, textLayer] = drawn.map(item => item.input)
+  assert.deepEqual(JSON.parse(JSON.stringify(attachmentLayer.content)), {
+    text: '',
     attachments: [{ type: 'image', image: { attachment: image } }, { type: 'file', file }],
+    extraBlocks: [],
+  })
+  assert.deepEqual(JSON.parse(JSON.stringify(textLayer.content)), {
+    text: '看 @Docs',
+    attachments: [],
     extraBlocks: [extra],
   })
-  assert.deepEqual(JSON.parse(JSON.stringify(input.facts)), { sessionLabels: ['Docs'], skillNames: ['pdf'], botMentionTime: props.node.data.time })
-  assert.equal(input.loadImage, props.loadImage)
-  assert.equal(input.interactive, true)
+  assert.deepEqual(JSON.parse(JSON.stringify(textLayer.facts)), { sessionLabels: ['Docs'], skillNames: ['pdf'], botMentionTime: props.node.data.time })
+  assert.equal(attachmentLayer.loadImage, props.loadImage)
+  assert.equal(textLayer.interactive, true)
+  // Keep DS Bot's reference line below the host content.
   assert.match(words(find(tree, node => node.props?.className === 'bt-urefs')[0]), /Docs/)
 })
 
@@ -158,12 +164,18 @@ test('text blocks join as the host joins them, and no facts are made up', () => 
   assert.deepEqual(JSON.parse(JSON.stringify(input.facts)), {})
 })
 
-test('the shell keeps the time, the copy of the whole text and the steering mark', () => {
+test('the shell keeps the exact time as a tooltip, the copy of the whole text and the steering mark', () => {
   fresh()
   const text = lines(60)
   const { props } = hostProps([{ type: 'text', text }])
   const tree = render(current, { ...props, node: { ...props.node, kind: 'steering' } })
-  assert.equal(find(tree, node => node.props?.className === 'bt-utime').length, 1)
+  // No visible clock strip at all; the exact time rides the message stack as a title,
+  // not the row container, so HoverTip tools never see it inherited as a native tooltip.
+  assert.equal(find(tree, node => node.props?.className === 'bt-utime').length, 0)
+  assert.equal(tree.props.className, 'bt-umsg')
+  assert.equal(tree.props.title, undefined)
+  const [stack] = find(tree, node => node.props?.className === 'bt-ustack')
+  assert.equal(typeof stack.props.title, 'string')
   assert.equal(find(tree, node => node.props?.['data-steering'] === true).length, 1)
   const [copy] = find(tree, node => node.type?.name === 'CopyButton')
   assert.equal(copy.props.text, text)
@@ -213,6 +225,52 @@ test('DS Bot draws the user rows only while no plugin marks where a message came
   off()
   assert.equal(drawn, 0)
   assert.equal(slots.listeners.get(current.USER_SOURCE_SLOT).size, 0)
+  assert.equal(slots.listeners.get(current.USER_TEXT_NODE_SLOT).size, 0)
+})
+
+test('HostContent avoids folding long quoted messages while DSH quote rendering is registered', () => {
+  const slots = registry()
+  const off = current.installUserBubble(slots, () => () => {})
+  const longQuote = Array.from({ length: 35 }, (_, i) => `> 引用第 ${i + 1} 行：${'较长的引用内容用于测试长文本引用。'.repeat(4)}`).join('\n')
+  const withReply = `${longQuote}\n\n我建议保留`
+  try {
+    // Without DSH's quote node entry, the long quote still folds as plain text.
+    fresh()
+    const withoutQuote = hostProps([{ type: 'text', text: withReply }])
+    const foldedTree = render(current, withoutQuote.props)
+    assert.equal(find(foldedTree, node => node.props?.['data-folded'] === true).length, 1)
+
+    // Once DSH's message-quotes plugin registers the `quote` node, HostContent passes the full
+    // message through so DSH's compact QuotePreview renders cleanly alongside the user's reply.
+    slots.add(current.USER_TEXT_NODE_SLOT, { options: { key: 'quote' }, component: () => null })
+    fresh()
+    const withQuote = hostProps([{ type: 'text', text: withReply }])
+    const openTree = render(current, withQuote.props)
+    assert.equal(find(openTree, node => node.props?.['data-folded'] === true).length, 0)
+    assert.equal(withQuote.drawn.at(-1).input.content.text, withReply)
+
+    // CommonMark 1-3 leading spaces before `>` are also recognized by DSH's quoteRule; 4 spaces still fold.
+    for (const n of [1, 2, 3, 4]) {
+      const indented = `${Array(28).fill(`${' '.repeat(n)}> ${'文'.repeat(33 - n)}`).join('\n')}\n\n好的`
+      fresh()
+      const res = hostProps([{ type: 'text', text: indented }])
+      const tree = render(current, res.props)
+      const expectFolded = n > 3
+      assert.equal(find(tree, node => node.props?.['data-folded'] === true).length, expectFolded ? 1 : 0, `indent n=${n}`)
+      assert.equal(res.drawn.at(-1).input.content.text.endsWith('好的'), !expectFolded, `reply visible n=${n}`)
+    }
+
+    // Repeat disposal of an older install does not clobber a newer active install.
+    const off2 = current.installUserBubble(slots, () => () => {})
+    off()
+    off()
+    fresh()
+    const stillOpen = hostProps([{ type: 'text', text: withReply }])
+    assert.equal(find(render(current, stillOpen.props), node => node.props?.['data-folded'] === true).length, 0)
+    off2()
+  } finally {
+    off()
+  }
 })
 
 test('a source mark already there when DS Bot installs keeps DSH\'s own rows', () => {
@@ -357,4 +415,95 @@ test('plugin user-message Copy masks tokens, URL passwords, and PEM keys by defa
   assert.equal(clipboardWrites[1].includes(token), true, 'Copy includes explicitly revealed token')
   assert.equal(clipboardWrites[1].includes(urlPass), false, 'Copy keeps unrevealed URL password masked')
   assert.equal(clipboardWrites[1].includes(pemBody), false, 'Copy keeps unrevealed PEM masked')
+})
+
+test('P1-23: UserMessageCell and hostContent strip Live voice headers and drop shifted mentionRefs', () => {
+  const header = '[Live voice · Live voice mode: reply short. Visible workspace: file=/secret/app.js:12]\n'
+  const full = `${header}Check @Writer please`
+  const shiftedRefs = [{ start: header.length + 6, end: header.length + 13, botId: 'b' }]
+  const plainRefs = [{ start: 6, end: 13, botId: 'b' }]
+
+  // hostContent drops stale botMentionRefs when Live voice header is stripped, and preserves them when untouched.
+  const strippedHost = current.hostContent([{ type: 'text', text: full }], { mentionRefs: shiftedRefs })
+  assert.equal(strippedHost.text, 'Check @Writer please')
+  assert.equal(strippedHost.facts.botMentionRefs, undefined)
+  const plainHost = current.hostContent([{ type: 'text', text: 'Check @Writer please' }], { mentionRefs: plainRefs })
+  assert.equal(plainHost.text, 'Check @Writer please')
+  assert.deepEqual(JSON.parse(JSON.stringify(plainHost.facts.botMentionRefs)), plainRefs)
+
+  // Current DSH (HostContent)
+  fresh()
+  const { props: curProps, drawn } = hostProps([{ type: 'text', text: full }], { data: { mentionRefs: shiftedRefs } })
+  const curTree = render(current, curProps)
+  assert.equal(drawn[0].input.content.text, 'Check @Writer please')
+  assert.equal(drawn[0].input.facts.botMentionRefs, undefined)
+  const [copyCur] = find(curTree, node => node.type?.name === 'CopyButton')
+  assert.equal(copyCur.props.text, 'Check @Writer please')
+
+  // Legacy DSH (ProjectedContent)
+  fresh()
+  const { props: oldProps } = hostProps([{ type: 'text', text: full }])
+  const oldTree = render(older, oldProps)
+  assert.doesNotMatch(words(oldTree), /Live voice/)
+  assert.match(words(oldTree), /Check/)
+  assert.equal(find(oldTree, node => node.props?.className === 'bt-umention').length, 1)
+})
+
+test('both HostContent and ProjectedContent anchor .bt-utools on .bt-ubody-line and keep fold controls outside it', async () => {
+  const longText = 'Long folded message text that exceeds the 1500 character threshold. '.repeat(26)
+  for (const [label, mod] of [['current', current], ['older', older]]) {
+    // 1. Folded long message (> FOLD_AT chars): .bt-fold stays a sibling outside .bt-ubody-line.
+    fresh()
+    const { props } = hostProps([{ type: 'text', text: longText }])
+    const foldedTree = render(mod, props)
+    const [hostWrap] = find(foldedTree, node => node.props?.className === 'bt-uhost')
+    assert.ok(hostWrap, `${label}: folded message wraps bubble line and fold control in .bt-uhost`)
+    const directChildren = hostWrap.children.filter(child => child && typeof child === 'object')
+    assert.equal(directChildren[0]?.props?.className, 'bt-ubody-line', `${label}: .bt-ubody-line is the first child inside .bt-uhost`)
+    assert.equal(directChildren[1]?.props?.className, 'bt-fold', `${label}: .bt-fold sits directly beside .bt-ubody-line`)
+    assert.equal(find(directChildren[0], node => node.props?.className === 'bt-utools').length, 1, `${label}: .bt-utools sits inside .bt-ubody-line`)
+    assert.equal(find(directChildren[0], node => node.props?.className === 'bt-fold').length, 0, `${label}: .bt-fold must not sit inside .bt-ubody-line`)
+    assert.equal(find(foldedTree, node => node.props?.['data-folded'] === true).length, 1, `${label}: exactly one data-folded marker`)
+    if (label === 'older') {
+      const [bubble] = find(directChildren[0], node => node.props?.className === 'bt-ubody')
+      assert.ok(bubble, 'older: .bt-ubody sits inside .bt-ubody-line')
+      assert.equal(bubble.props['data-folded'], true, 'older: data-folded stays on .bt-ubody')
+      assert.equal(find(bubble, node => node.props?.className === 'bt-fold').length, 0, 'older: .bt-fold sits outside .bt-ubody')
+    }
+    // Expand and verify .bt-fold ("Show less") remains outside .bt-ubody-line.
+    const [showAll] = find(directChildren[1], node => node.type === 'button' && node.props?.className === 'bt-more')
+    await showAll.props.onClick()
+    const expandedTree = render(mod, props)
+    const [expandedWrap] = find(expandedTree, node => node.props?.className === 'bt-uhost')
+    const expandedChildren = expandedWrap.children.filter(child => child && typeof child === 'object')
+    assert.equal(expandedChildren[0]?.props?.className, 'bt-ubody-line', `${label}: expanded keeps .bt-ubody-line`)
+    assert.equal(expandedChildren[1]?.props?.className, 'bt-fold', `${label}: expanded keeps .bt-fold outside .bt-ubody-line`)
+    assert.match(words(expandedChildren[1]), /Show less/)
+
+    // 2. Message with attachments and text keeps attachments outside .bt-ubody-line.
+    fresh()
+    const withAtt = hostProps([
+      { type: 'file', attachment: { attachmentId: 'f1', name: 'notes.pdf', bytes: 12 } },
+      { type: 'text', text: 'Please review.' },
+    ])
+    const attTree = render(mod, withAtt.props)
+    const [bodyLine] = find(attTree, node => node.props?.className === 'bt-ubody-line')
+    assert.ok(bodyLine, `${label}: text message wraps body and tools in .bt-ubody-line`)
+    assert.equal(find(bodyLine, node => node.props?.className === 'bt-utools').length, 1)
+    assert.equal(find(bodyLine, node => node.props?.className === 'bt-uattach').length, 0)
+    if (label === 'current') {
+      const factoryInLine = find(bodyLine, node => node.type === 'factory:conversation.chat.user.content')
+      assert.equal(factoryInLine.length, 1, 'current: only text layer sits in .bt-ubody-line')
+      assert.equal(factoryInLine[0].props.content.attachments.length, 0)
+    }
+
+    // 3. Attachment-only message renders no .bt-utools and no .bt-ubody-line.
+    fresh()
+    const attOnly = hostProps([
+      { type: 'file', attachment: { attachmentId: 'f1', name: 'notes.pdf', bytes: 12 } },
+    ])
+    const attOnlyTree = render(mod, attOnly.props)
+    assert.equal(find(attOnlyTree, node => node.props?.className === 'bt-ubody-line').length, 0, `${label}: attachment-only has no .bt-ubody-line`)
+    assert.equal(find(attOnlyTree, node => node.props?.className === 'bt-utools').length, 0, `${label}: attachment-only has no .bt-utools`)
+  }
 })

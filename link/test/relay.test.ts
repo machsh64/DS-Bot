@@ -763,3 +763,55 @@ test('RelayTransport watchdog grants wake grace on mobile 5s/15s mid-probe stall
     globalThis.clearInterval = realClearInterval
   }
 })
+
+test('RelayTransport unrefs handshake, watchdog, and probe timers', async () => {
+  const realSetTimeout = globalThis.setTimeout
+  const realSetInterval = globalThis.setInterval
+  let timeoutUnrefs = 0
+  let intervalUnrefs = 0
+  globalThis.setTimeout = ((...args: Parameters<typeof setTimeout>) => {
+    const handle = realSetTimeout(...args)
+    const origUnref = handle.unref.bind(handle)
+    handle.unref = () => {
+      timeoutUnrefs += 1
+      return origUnref()
+    }
+    return handle
+  }) as typeof setTimeout
+  globalThis.setInterval = ((...args: Parameters<typeof setInterval>) => {
+    const handle = realSetInterval(...args)
+    const origUnref = handle.unref.bind(handle)
+    handle.unref = () => {
+      intervalUnrefs += 1
+      return origUnref()
+    }
+    return handle
+  }) as typeof setInterval
+  try {
+    const socket = new FakeSocket()
+    const transport = new RelayTransport('ws://unused', {
+      deviceId: 'd-phone',
+      identityKey: 'k',
+      accessToken: 't',
+      targetDeviceId: 'd-host',
+      handshakeTimeoutMs: 10_000,
+      watchdogIntervalMs: 5_000,
+      probeTimeoutMs: 10_000,
+      createSocket: () => socket as unknown as WebSocket,
+    })
+    void transport.connect().catch(() => {})
+    socket.readyState = 1
+    socket.onopen?.()
+    ;(transport as unknown as { connectionId?: string }).connectionId = 'conn-unref'
+    ;(transport as unknown as { finishConnection(): void }).finishConnection()
+    assert.equal(timeoutUnrefs, 1, 'handshakeTimer must be unrefed')
+    assert.equal(intervalUnrefs, 1, 'watchdog interval must be unrefed')
+
+    transport.probe(10_000)
+    assert.equal(timeoutUnrefs, 2, 'probeTimer must be unrefed')
+    await transport.close()
+  } finally {
+    globalThis.setTimeout = realSetTimeout
+    globalThis.setInterval = realSetInterval
+  }
+})

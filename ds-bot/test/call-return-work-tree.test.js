@@ -7,7 +7,7 @@ import { setTimeout as realDelay } from 'node:timers/promises'
 import { Context } from '@deepseek-ai/cordis'
 import { createUserMessage, LlmAdapter, LlmError } from '@deepseek-ai/dsh-llm'
 import { SessionId } from '@deepseek-ai/dsh-session'
-import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { createTestAgent, mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { createRuntime } from '../index.js'
 import { SOURCE_KIND } from '../src/host/constants.js'
 import { fakeContext } from './fake-ctx.js'
@@ -246,7 +246,7 @@ async function createRealAgentRig(t, { bots, rooms, prefs = {}, streamHandler, p
   let nextFork = 0
 
   const registerSession = async (sid) => {
-    const agent = await root.agentLoop.create(SessionId(sid), {
+    const agent = await createTestAgent(root, SessionId(sid), {
       provider: 'test',
       model: 'mock',
       cwd: workDir,
@@ -363,7 +363,7 @@ test('F3 (atomic delivery rollback): pre-enqueue deliver failure rolls back dele
     return origEnsure(sid)
   }
 
-  await assert.rejects(() => tool('delegate_work', { to: 'Writer', goal: 'will fail pre-enqueue' }, 'dm-a'), /capability mount failed/)
+  await assert.rejects(() => tool('delegate_work', { to: 'Writer', goal: 'will fail pre-enqueue', deliver_to: 'me' }, 'dm-a'), /capability mount failed/)
   assert.equal(activeNonFg().length, 0, 'pre-enqueue failure must drop opened work in coordDb')
   assert.equal(agents.get('dm-b').calls.length, 0, 'pre-enqueue failure must not enqueue onto target agent')
 
@@ -375,7 +375,7 @@ test('F3 (atomic delivery rollback): pre-enqueue deliver failure rolls back dele
     if (session?.id === failFlushFor) throw new Error('disk flush failed')
     return origFlush(session)
   }
-  await assert.rejects(() => tool('delegate_work', { to: 'Writer', goal: 'enqueued then flush fails' }, 'dm-a'), /disk flush failed/)
+  await assert.rejects(() => tool('delegate_work', { to: 'Writer', goal: 'enqueued then flush fails', deliver_to: 'me' }, 'dm-a'), /disk flush failed/)
   assert.equal(activeNonFg().length, 1, 'post-enqueue flush failure must keep work open in coordDb')
   assert.equal(agents.get('dm-b').calls.length, 1, 'enqueued message must remain on target agent')
   failFlushFor = undefined
@@ -445,7 +445,7 @@ test('F3 (atomic delivery rollback): pre-enqueue deliver failure rolls back dele
   const writerAgent = agents.get('dm-b')
   writerAgent.inbox.nextStep.length = 0
   writerAgent.inbox.nextTurn.length = 0
-  await tool('delegate_work', { to: 'Writer', goal: 'original unread task', when: 'queue' }, 'dm-a')
+  await tool('delegate_work', { to: 'Writer', goal: 'original unread task', when: 'queue', deliver_to: 'me' }, 'dm-a')
   const originalMsg = writerAgent.inbox.nextTurn.at(-1)
   assert.ok(originalMsg, 'first delegation sits unread in nextTurn')
   const firstWorkId = originalMsg.source.coordWorkId
@@ -511,7 +511,7 @@ test('F3 (real ReactLoopAgent): fast answer_work before ask_back turn/end does N
     return out
   }
 
-  await rig.tool('delegate_work', { to: 'Writer', goal: 'deploy service' }, 'dm-a')
+  await rig.tool('delegate_work', { to: 'Writer', goal: 'deploy service', deliver_to: 'me' }, 'dm-a')
 
   await settle(
     () => rig.rt.coordDb.listWorks({ activeOnly: true }).filter(w => w.kind !== 'foreground' && w.originKind !== 'request_dedup').length === 0 && writerStep >= 2,
@@ -548,12 +548,12 @@ test('F8: 3-Bot chain completes without false pause while hard-signal stagnation
   // 1) 3-Bot chain: Chief -> Writer (0 own work tools) -> Reviewer (runs bash) x3 -> NEVER false pause!
   //    Reviewer dispatches concurrently without waiting on a folder-level write lock.
   for (let i = 1; i <= 3; i += 1) {
-    const out = await tool('delegate_work', { to: 'Writer', goal: `coordinate task ${i}` }, 'dm-a')
+    const out = await tool('delegate_work', { to: 'Writer', goal: `coordinate task ${i}`, deliver_to: 'me' }, 'dm-a')
     assert.match(out, /^Delegated work #W/, `round ${i} must not pause`)
     const reqW = agents.get('dm-b').calls.at(-1)[1]
     emit('dm-b', 'turn/start', { turn: i * 10 + 1 })
     emit('dm-b', 'user/message', { content: reqW.content, source: reqW.source })
-    await tool('delegate_work', { to: 'Reviewer', goal: `execute bash ${i}` }, 'dm-b')
+    await tool('delegate_work', { to: 'Reviewer', goal: `execute bash ${i}`, deliver_to: 'me' }, 'dm-b')
     emit('dm-b', 'turn/end', { turn: i * 10 + 1, reason: { kind: 'completed' } })
     await settle(() => agents.get('dm-c').calls.length >= i, 2000, 'Reviewer must dispatch immediately')
     const reqR = agents.get('dm-c').calls.at(-1)[1]
@@ -582,7 +582,7 @@ test('F8: 3-Bot chain completes without false pause while hard-signal stagnation
 
 
   // 2) Hard-signal stagnation pauses ONLY the stalled chain when digests repeat unchanged.
-  await tool("delegate_work", { to: "Writer", goal: "stagnation check" }, "dm-a")
+  await tool("delegate_work", { to: "Writer", goal: "stagnation check", deliver_to: "me" }, "dm-a")
   const reqT = agents.get("dm-b").calls.at(-1)[1]
   const stalledId = reqT.source.exchangeId
   rt.recordWorkProgress({ workId: stalledId, unresolvedKey: 'retry-step', outputDigest: 'same-out', errorSignature: 'E1', threshold: 3 })
@@ -618,7 +618,7 @@ test('Empirical #1 (real ReactLoopAgent): preStep hard error (info === undefined
   })
 
   // Case 1: preStep throws LOCAL_AGENT_MISSING before user/message is logged (entry.info === undefined).
-  await rig.tool('delegate_work', { to: 'Writer', goal: 'run cli task' }, 'dm-a')
+  await rig.tool('delegate_work', { to: 'Writer', goal: 'run cli task', deliver_to: 'me' }, 'dm-a')
   await settle(
     () => rig.rt.coordDb.listWorks({ activeOnly: true }).filter(w => w.kind !== 'foreground' && w.originKind !== 'request_dedup').length === 0,
     4000,
@@ -639,9 +639,9 @@ test('Empirical #1 (real ReactLoopAgent): preStep hard error (info === undefined
     source: { kind: SOURCE_KIND, form: 'relay', role: 'request', audience: 'user', exchangeId: 'w-user-facing', senderSessionId: 'a', senderName: 'Chief' },
   })
   // Start a turn on dm-b (paused inside streamHandler) so we can deterministically queue both a peer work and a user-facing message before the quota failure.
-  await rig.tool('delegate_work', { to: 'Writer', goal: 'first failing work', when: 'queue' }, 'dm-a')
+  await rig.tool('delegate_work', { to: 'Writer', goal: 'first failing work', when: 'queue', deliver_to: 'me' }, 'dm-a')
   await quotaEntered.promise
-  await rig.tool('delegate_work', { to: 'Writer', goal: 'queued work 2', when: 'queue' }, 'dm-c')
+  await rig.tool('delegate_work', { to: 'Writer', goal: 'queued work 2', when: 'queue', deliver_to: 'me' }, 'dm-c')
   const w2 = rig.rt.coordDb.listWorks({ botId: 'b', activeOnly: true }).find(w => w.title === 'queued work 2')
   assert.ok(w2, 'queued work 2 must exist in coordDb')
   dmB.inbox.append('next-turn', userFacingQueued)
@@ -727,7 +727,7 @@ test('R1 P0-1 & P2-1: direct user text reply closes user_question wait without p
 
 test('R1 P1-1: user turn abort/yield and direct non-coordDb relay end do NOT settle or ack activeClaims, while pre-step hard failure does', async (t) => {
   const { rt, agents, emit, tool } = await startHost(t)
-  await tool('delegate_work', { to: 'Writer', goal: 'audit schema' }, 'dm-a')
+  await tool('delegate_work', { to: 'Writer', goal: 'audit schema', deliver_to: 'me' }, 'dm-a')
   await settle(() => agents.get('dm-b').calls.length >= 1, 2000)
   const reqMsg = agents.get('dm-b').calls[0][1]
   const workId = reqMsg.source.coordWorkId

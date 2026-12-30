@@ -205,3 +205,72 @@ test('an abort that arrives before the teardown keeps the approval wait open (#3
   assert.equal(db.listWaits({ workId: 'fg:dm-appr', kind: 'approval', status: 'open' }).length, 1, 'an aborted shutdown keeps the wait open')
   assert.equal(db.listWaits({ workId: 'fg:dm-appr', kind: 'approval', status: 'cancelled' }).length, 0, 'and does not record it as cancelled')
 })
+
+test('startup delivery status checks unref their timeout timer and abort promptly on host dispose', async (t) => {
+  const realSetTimeout = globalThis.setTimeout
+  let unrefCalls = 0
+  let sawLongTimer = false
+  globalThis.setTimeout = (...args) => {
+    const handle = realSetTimeout(...args)
+    if (args[1] === 30_000) {
+      sawLongTimer = true
+      const origUnref = handle.unref?.bind(handle)
+      handle.unref = () => {
+        unrefCalls += 1
+        return origUnref?.() ?? handle
+      }
+    }
+    return handle
+  }
+  t.after(() => { globalThis.setTimeout = realSetTimeout })
+
+  const built = host(t, { home: tempHome() })
+  const leaks = []
+  const onRejection = (error) => { leaks.push(error) }
+  process.on('unhandledRejection', onRejection)
+  t.after(() => process.off('unhandledRejection', onRejection))
+
+  let receivedSignal
+  const queryStarted = Promise.withResolvers()
+  built.rt.eventsBackwards = async function* () {}
+  built.rt.kickScheduler = async () => {}
+  built.rt.queryDeliveryStatus = (_sessionId, _query, { signal } = {}) => {
+    receivedSignal = signal
+    queryStarted.resolve()
+    return new Promise(() => {})
+  }
+  installCoordDb(built.rt)
+  const beforeResume = built.disposers.length
+  installResume(built.rt)
+  const resumeDisposers = built.disposers.slice(beforeResume)
+
+  const db = built.rt.coordDb
+  db.ensureForegroundWork({ botId: 'dm-appr', sessionId: 'dm-appr' })
+  const fg = db.getForegroundWork('dm-appr')
+  db.receiveMessage({ workId: fg.workId, kind: 'request', bodyPreview: 'work', payload: { role: 'request', text: 'work' }, wake: true })
+  const claim = db.claimReady({ workId: fg.workId })
+  db.beginDeliveryAttempt({
+    workId: fg.workId,
+    claimToken: claim.claimToken,
+    throughSeq: claim.claimedInboxSeq,
+    sessionId: 'dm-appr',
+    idempotencyKey: 'dk-hang-startup',
+  })
+
+  const startedAt = Date.now()
+  const adopting = built.rt.adoptLiveWork()
+  await queryStarted.promise
+  assert.ok(receivedSignal, 'queryDeliveryStatus received an AbortSignal')
+  assert.equal(sawLongTimer, true, '30s startup delivery check timer was scheduled')
+  assert.ok(unrefCalls >= 1, '30s startup delivery check timer must be unrefed')
+  assert.equal(receivedSignal.aborted, false)
+
+  for (const dispose of resumeDisposers) dispose?.()
+  await adopting
+
+  const elapsedMs = Date.now() - startedAt
+  assert.equal(receivedSignal.aborted, true, 'dispose aborts active startup delivery check controller')
+  assert.ok(elapsedMs < 2_000, `adoptLiveWork must settle immediately on dispose rather than waiting 30s (took ${elapsedMs}ms)`)
+  await new Promise(resolve => realSetTimeout(resolve, 25))
+  assert.deepEqual(leaks, [], 'no unhandledRejection after aborting startup delivery status check')
+})

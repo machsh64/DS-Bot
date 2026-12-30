@@ -6,76 +6,85 @@
 // are read and managed through this module so parts.js, memory.js, groups.js,
 // channel.js, tools.js, and local-agents/ share one source of truth.
 import { isContextWindowExceededError } from '@deepseek-ai/dsh-llm'
+import {
+  COMBINED_IO_TOKENS_TERM,
+  MIN_LEARNED_WINDOW,
+  RATE_OR_QUOTA_LIMIT,
+  httpStatusOfError,
+  isCombinedOverflowMessage,
+  isContextOverflowMessage,
+  isOutputConfigLimitMessage,
+  parseCombinedOutputReserve,
+  parseContextWindowLimit,
+} from './overload.js'
 import { DEFAULT_WINDOW, linesFor } from './steward.js'
 import { splitRef } from './text.js'
 import { engineOf, isLocalAgentRoute } from './local-agents/engines.js'
 
+export { COMBINED_IO_TOKENS_TERM, parseCombinedOutputReserve, parseContextWindowLimit }
+
 const PREFIX_WARN_RATIO = 0.4
 const DEFAULT_CACHE_MS = 0
 const CATALOG_CACHE_TTL_MS = 5 * 60_000
-const MIN_LEARNED_WINDOW = 1_024
 const DSH_SYNTHETIC_PI_AI_WINDOW = 1_000_000
+const DSH_SYNTHETIC_PI_AI_MAX_TOKENS = 128_000
 
-const RATE_UNIT_AFTER = /^\s*(?:tokens?\s+)?(?:per\s+(?:minute|second|hour|day|month)|\/\s*(?:min|minute|sec|second|s|m|h|hr|hour|day)\b|\b(?:tpm|rpm|tpd|rpd)\b)/i
-const NON_TOKEN_UNIT_AFTER = /^\s*(?:\)?\s*(?:bytes?|octets?|kib|mib|gib|kb|mb|gb|tb|characters?|chars?|codepoints?|words?|lines?|messages?|images?|files?|requests?|ms|sec(?:ond)?s?|min(?:ute)?s?)\b|b\b)/i
-const NON_TOKEN_UNIT_IN_MATCH = /\b(?:bytes?|octets?|kib|mib|gib|kb|mb|gb|tb|characters?|chars?)\b/i
-const RATE_LIMIT_TEXT = /\b(?:rate[\s_-]*limit|tpm|rpm|tpd|rpd|quota)\b/i
-const OUTPUT_LIMIT_TEXT = /\b(?:output|completion|max[_\s-]?output|max[_\s-]?completion|max_tokens)\b/i
 const PROMPT_TOKEN_OVERFLOW = /\b(?:prompt|input)\s+(?:is\s+)?too\s+long\b|\btoo\s+many\s+(?:input|prompt|context)\s+tokens\b|\b(?:context|prompt|input)\s+token\s+limit\s+exceeded\b/i
-const NON_CONTEXT_OVERFLOW = /\b(?:rate[\s_-]*limit|tokens?\s+per\s+(?:minute|second|hour|day)|tpm|rpm|tpd|rpd|quota|output\s+tokens?\s+limit|completion\s+tokens?\s+limit)\b/i
 const BYTE_PAYLOAD_OVERFLOW = /(?:^|\b)(?:413(?:\s|:|$|\))|http\s*413\b|status(?:\s+code)?\s*413\b)|(?<![a-z0-9_])request_too_large(?![a-z0-9_])|\b(?:payload|request\s+entity|entity|request\s+body|body|content|upload)\s+(?:is\s+)?too\s+large\b|\bfailed\s+to\s+buffer\s+the\s+request\s+body\b|\b(?:body|payload|request|content)\s+size\b[^.\n;]{0,40}\b(?:exceed(?:s|ed)?|limit|too\s+large)\b|\b\d+(?:[.,]\d+)?\s*(?:bytes?|octets?|kib|mib|gib|kb|mb|gb|tb)\b/i
 
-const CONTEXT_WINDOW_LIMIT_PATTERNS = [
-  { regex: /(?:max(?:imum)?\s+)?context\s+(?:length|window|size)\s*(?:limit)?\s*(?:is|of|:|=|\()\s*([\d,]+)/gi, contextAnchored: true },
-  { regex: /\btokens?\s*>\s*([\d,]+)\s*(?:max(?:imum)?|limit|tokens?)/gi, contextAnchored: false },
-  { regex: /maximum\s+(?:number\s+of\s+)?(?:input\s+|prompt\s+|context\s+)?tokens?\s*(?:allowed|supported|permitted)?\s*(?:is|of|:|=|\()\s*([\d,]+)/gi, contextAnchored: false },
-  { regex: /\bcontext(?:\s+tokens?)?\s+limit\s*(?:is|of|:|=|\()\s*([\d,]+)/gi, contextAnchored: true },
-  { regex: /\b(?:(?:input|prompt)\s+)?tokens?\s+limit\s*(?:is|of|:|=|\()\s*([\d,]+)/gi, contextAnchored: false },
-  { regex: /\b(?:input|prompt)\s+limit\s*(?:is|of|:|=|\()\s*([\d,]+)\s*\)?\s*tokens?\b/gi, contextAnchored: false },
-  { regex: /\b(?:context|prompt|input|window)\b[^.\n;]{0,40}\blimit\s*(?:is|of|:|=)\s*([\d,]+)\s*tokens?\b/gi, contextAnchored: false },
-]
-
-const parsePositiveTokens = (raw) => {
-  const value = Number(String(raw ?? '').replace(/,/g, ''))
-  return Number.isInteger(value) && value >= MIN_LEARNED_WINDOW ? value : undefined
+function collectErrorMessages(errorOrFailure, fallbackMessage) {
+  const messages = []
+  if (typeof fallbackMessage === 'string' && fallbackMessage !== '') messages.push(fallbackMessage)
+  if (errorOrFailure === undefined || errorOrFailure === null) return messages
+  if (typeof errorOrFailure === 'string') {
+    if (errorOrFailure !== '' && errorOrFailure !== fallbackMessage) messages.push(errorOrFailure)
+    return messages
+  }
+  const seen = new Set()
+  let current = errorOrFailure
+  for (let depth = 0; current !== undefined && current !== null && depth < 8; depth += 1) {
+    if (typeof current === 'object') {
+      if (seen.has(current)) break
+      seen.add(current)
+    }
+    const msg = typeof current === 'string'
+      ? current
+      : (typeof current?.message === 'string' ? current.message : (typeof current?.failure?.message === 'string' ? current.failure.message : ''))
+    if (msg !== '' && !messages.includes(msg)) messages.push(msg)
+    current = typeof current === 'object' ? (current.cause ?? current.failure?.cause) : undefined
+  }
+  return messages
 }
 
-const clausePrefixBefore = (text, index) => {
-  const start = Math.max(0, index - 40)
-  const raw = text.slice(start, index)
-  const breakAt = Math.max(raw.lastIndexOf('.'), raw.lastIndexOf(';'), raw.lastIndexOf('\n'))
-  return breakAt >= 0 ? raw.slice(breakAt + 1) : raw
-}
-
-// Extracts an explicit maximum context-window token limit reported by an LLM
-// provider inside an overflow error message (OpenAI, Anthropic, Gemini, vLLM,
-// Ollama, OpenRouter, DeepSeek, etc.). Avoids matching HTTP status codes,
-// byte/character payload limits, oversized input token counts, output/completion
-// limits, and rate/TPM limits.
-export function parseContextWindowLimit(message) {
-  const text = String(message ?? '')
-  if (text === '') return undefined
-  for (const { regex, contextAnchored } of CONTEXT_WINDOW_LIMIT_PATTERNS) {
-    regex.lastIndex = 0
-    for (const match of text.matchAll(regex)) {
-      const parsed = parsePositiveTokens(match[1])
-      if (parsed === undefined) continue
-      if (NON_TOKEN_UNIT_IN_MATCH.test(match[0])) continue
-      const after = text.slice(match.index + match[0].length)
-      if (RATE_UNIT_AFTER.test(after) || NON_TOKEN_UNIT_AFTER.test(after)) continue
-      const span = `${clausePrefixBefore(text, match.index)}${match[0]}`
-      if (RATE_LIMIT_TEXT.test(span)) continue
-      if (!contextAnchored && OUTPUT_LIMIT_TEXT.test(span)) continue
-      return parsed
+function hasRateOrOutputConfigRejection(errorOrFailure, fallbackMessage) {
+  const messages = collectErrorMessages(errorOrFailure, fallbackMessage)
+  if (httpStatusOfError(errorOrFailure, fallbackMessage) === 429) return true
+  if (errorOrFailure && typeof errorOrFailure === 'object') {
+    const seen = new Set()
+    let current = errorOrFailure
+    for (let depth = 0; current !== undefined && current !== null && depth < 8; depth += 1) {
+      if (typeof current === 'object') {
+        if (seen.has(current)) break
+        seen.add(current)
+      }
+      const code = current?.code ?? current?.failure?.code
+      if (code === 'RATE_LIMIT' || code === 'QUOTA') return true
+      const status = current?.status ?? current?.statusCode ?? current?.failure?.status ?? current?.failure?.statusCode
+      if (status === 429) return true
+      const msg = typeof current === 'string'
+        ? current
+        : String(current?.message ?? current?.failure?.message ?? '')
+      if (httpStatusOfError(current, msg) === 429) return true
+      current = typeof current === 'object' ? (current.cause ?? current.failure?.cause) : undefined
     }
   }
-  return undefined
+  return messages.some(msg => RATE_OR_QUOTA_LIMIT.test(msg) || isOutputConfigLimitMessage(msg))
 }
 
 // Distinguishes genuine token/context-window overflow evidence from HTTP
 // byte-size payload rejections (including HTTP 413 / payload-too-large errors
 // that DSH's pi-ai adapter maps to `CONTEXT_WINDOW_EXCEEDED`) and unrelated
-// rate-limit or output-token errors.
+// rate-limit, periodic-quota, or standalone/unrecoverable output-token errors.
 export function isTokenContextOverflow(errorOrFailure) {
   if (errorOrFailure === undefined || errorOrFailure === null) return false
   let sawContextCode = false
@@ -88,13 +97,13 @@ export function isTokenContextOverflow(errorOrFailure) {
   const inspectMessage = (msg) => {
     if (msg === '') return
     if (BYTE_PAYLOAD_OVERFLOW.test(msg)) sawByteOr413 = true
-    if (NON_CONTEXT_OVERFLOW.test(msg)) {
+    if (RATE_OR_QUOTA_LIMIT.test(msg) || isOutputConfigLimitMessage(msg)) {
       sawNonContext = true
       return
     }
     if (parseContextWindowLimit(msg) !== undefined) {
       sawParsedLimit = true
-    } else if (isContextWindowExceededError(msg)) {
+    } else if (isContextOverflowMessage(msg) || isContextWindowExceededError(msg)) {
       sawClassifierMatch = true
       if (/\btokens?\b/i.test(msg)) sawTokenPromptOverflow = true
     } else if (PROMPT_TOKEN_OVERFLOW.test(msg)) {
@@ -103,6 +112,7 @@ export function isTokenContextOverflow(errorOrFailure) {
     }
   }
   if (typeof errorOrFailure === 'string') {
+    if (httpStatusOfError(undefined, errorOrFailure) === 429) return false
     inspectMessage(errorOrFailure)
   } else {
     const seen = new Set()
@@ -113,41 +123,44 @@ export function isTokenContextOverflow(errorOrFailure) {
         seen.add(current)
       }
       const code = current?.code ?? current?.failure?.code
+      if (code === 'RATE_LIMIT' || code === 'QUOTA') sawNonContext = true
       if (code === 'CONTEXT_WINDOW_EXCEEDED') sawContextCode = true
       const status = current?.status ?? current?.statusCode ?? current?.failure?.status ?? current?.failure?.statusCode
+      if (status === 429) sawNonContext = true
       if (status === 413) sawByteOr413 = true
       const message = typeof current === 'string'
         ? current
         : String(current?.message ?? current?.failure?.message ?? '')
+      if (httpStatusOfError(current, message) === 429) sawNonContext = true
       inspectMessage(message)
       current = typeof current === 'object' ? (current.cause ?? current.failure?.cause) : undefined
     }
   }
+  if (sawNonContext) return false
   if (sawParsedLimit) return true
   if (sawByteOr413) return sawTokenPromptOverflow
-  if (sawNonContext) return false
   if (sawClassifierMatch || sawPromptOverflow) return true
   return sawContextCode
 }
 
 function parseContextWindowLimitFromError(errorOrFailure, fallbackMessage) {
-  const direct = parseContextWindowLimit(fallbackMessage)
-  if (direct !== undefined) return direct
-  if (errorOrFailure === undefined || errorOrFailure === null) return undefined
-  if (typeof errorOrFailure === 'string') return parseContextWindowLimit(errorOrFailure)
-  const seen = new Set()
-  let current = errorOrFailure
-  for (let depth = 0; current !== undefined && current !== null && depth < 8; depth += 1) {
-    if (typeof current === 'object') {
-      if (seen.has(current)) break
-      seen.add(current)
-    }
-    const message = current?.message ?? current?.failure?.message ?? (typeof current === 'string' ? current : undefined)
-    const parsed = parseContextWindowLimit(message)
+  for (const msg of collectErrorMessages(errorOrFailure, fallbackMessage)) {
+    const parsed = parseContextWindowLimit(msg)
     if (parsed !== undefined) return parsed
-    current = typeof current === 'object' ? (current.cause ?? current.failure?.cause) : undefined
   }
   return undefined
+}
+
+function parseCombinedOutputReserveFromError(errorOrFailure, fallbackMessage) {
+  for (const msg of collectErrorMessages(errorOrFailure, fallbackMessage)) {
+    const parsed = parseCombinedOutputReserve(msg)
+    if (parsed !== undefined) return parsed
+  }
+  return undefined
+}
+
+function isCombinedOverflowError(errorOrFailure, fallbackMessage) {
+  return collectErrorMessages(errorOrFailure, fallbackMessage).some(isCombinedOverflowMessage)
 }
 
 export function capabilitiesForKind(kind) {
@@ -190,7 +203,9 @@ export function install(rt) {
   const catalogWindowCache = new Map()
   const learnedCeilings = new Map()
   const lastDeclared = new Map()
+  const lastDeclaredMaxTokens = new Map()
   const prefixWarned = new Set()
+  const reserveWarned = new Set()
   let nextRouteGeneration = 1
   let globalRouteGeneration = 0
   let nonSettingsRouteGeneration = 0
@@ -255,6 +270,15 @@ export function install(rt) {
     return baseProfile.defaultContextWindow !== DSH_SYNTHETIC_PI_AI_WINDOW
   }
 
+  const allowExplicitBaseDefaultMaxTokens = (provider, baseProfile, rawInherited = rawPiAiInheritedOf()) => {
+    if (!baseProfile || typeof baseProfile !== 'object') return false
+    if (rawInherited !== undefined) {
+      const rawBaseProfile = rawInherited.providers?.[provider]
+      return rawBaseProfile !== null && typeof rawBaseProfile === 'object' && rawBaseProfile.defaultMaxTokens !== undefined
+    }
+    return baseProfile.defaultMaxTokens !== DSH_SYNTHETIC_PI_AI_MAX_TOKENS
+  }
+
   const hasExplicitModelWindow = (profile, model, { allowDefaultWindow = true } = {}) => {
     if (!profile || typeof profile !== 'object') return false
     if (allowDefaultWindow && Number.isInteger(profile.defaultContextWindow) && profile.defaultContextWindow > 0) return true
@@ -265,6 +289,80 @@ export function install(rt) {
       if (entry && typeof entry === 'object' && Number.isInteger(entry.contextWindow) && entry.contextWindow > 0) return true
     }
     return false
+  }
+
+  const hasExplicitModelMaxTokens = (profile, model, { allowDefaultMaxTokens = true } = {}) => {
+    if (!profile || typeof profile !== 'object') return false
+    if (allowDefaultMaxTokens && Number.isInteger(profile.defaultMaxTokens) && profile.defaultMaxTokens > 0) return true
+    const override = profile.modelOverrides && typeof profile.modelOverrides === 'object' ? profile.modelOverrides[model] : undefined
+    if (Number.isInteger(override?.maxTokens) && override.maxTokens > 0) return true
+    if (Array.isArray(profile.models)) {
+      const entry = profile.models.find(m => (typeof m === 'string' ? m : m?.id) === model)
+      if (entry && typeof entry === 'object' && Number.isInteger(entry.maxTokens) && entry.maxTokens > 0) return true
+    }
+    return false
+  }
+
+  // Shared check for whether `(provider, model)` on `llm-pi-ai` is either a
+  // custom declared route or an uncataloged model added onto a built-in
+  // provider (e.g. openrouter/openai/google) where DSH schema fills synthetic
+  // `defaultContextWindow: 1_000_000` and `defaultMaxTokens: 128_000`.
+  async function isCustomOrUncatalogedPiAiRoute(provider, model, userProfile, baseProfile) {
+    let cfgEntry
+    try {
+      cfgEntry = ctx?.llm?.listConfigurableProviders?.()?.find(entry => entry?.provider === provider)
+    } catch {}
+    const isCustomRoute = cfgEntry?.declared === true
+      || (cfgEntry === undefined && typeof (userProfile ?? baseProfile)?.api === 'string')
+    if (isCustomRoute) return true
+    if (cfgEntry?.declared === false && typeof ctx?.llm?.discoverModels === 'function') {
+      const now = Date.now()
+      let cached = catalogWindowCache.get(provider)
+      if (cached !== undefined && now - cached.at >= CATALOG_CACHE_TTL_MS) {
+        catalogWindowCache.delete(provider)
+        cached = undefined
+      }
+      if (cached === undefined) {
+        const byModel = new Map()
+        try {
+          const catalogModels = await ctx.llm.discoverModels('llm-pi-ai', { provider })
+          if (Array.isArray(catalogModels)) {
+            for (const entry of catalogModels) {
+              if (typeof entry?.id === 'string' && Number.isInteger(entry?.contextWindow) && entry.contextWindow > 0) {
+                byModel.set(entry.id, entry.contextWindow)
+              }
+            }
+          }
+        } catch {
+          return false
+        }
+        if (byModel.size === 0) return false
+        cached = { byModel, at: Date.now() }
+        catalogWindowCache.set(provider, cached)
+      }
+      return !hasCatalogModel(cached.byModel, provider, model)
+    }
+    return false
+  }
+
+  // Symmetric guard for DSH's schema-filled `defaultMaxTokens: 128_000` on
+  // custom or uncataloged `llm-pi-ai` models so an undeclared 131,072-window
+  // model is never stripped of >95% of its usable budget by a synthetic 128k reserve.
+  async function isSyntheticPiAiDefaultMaxTokens(provider, model, declaredMaxTokens) {
+    if (declaredMaxTokens !== DSH_SYNTHETIC_PI_AI_MAX_TOKENS) return false
+    const section = piAiSectionOf()
+    if (!section || (section.user === undefined && section.base === undefined)) return false
+    const userProfile = section.user?.providers?.[provider]
+    const baseProfile = section.base?.providers?.[provider]
+    const valueProfile = section.value?.providers?.[provider]
+    if (userProfile === undefined && baseProfile === undefined && valueProfile === undefined) return false
+    if (hasExplicitModelMaxTokens(userProfile, model)) return false
+    const rawInherited = rawPiAiInheritedOf()
+    const allowBaseDefault = allowExplicitBaseDefaultMaxTokens(provider, baseProfile, rawInherited)
+    if (hasExplicitModelMaxTokens(baseProfile, model, { allowDefaultMaxTokens: allowBaseDefault })) return false
+    const rawBaseProfile = rawInherited?.providers?.[provider]
+    if (hasExplicitModelMaxTokens(rawBaseProfile, model)) return false
+    return isCustomOrUncatalogedPiAiRoute(provider, model, userProfile, baseProfile)
   }
 
   const stripProviderPrefix = (provider, id) => {
@@ -310,41 +408,7 @@ export function install(rt) {
     if (hasExplicitModelWindow(baseProfile, model, { allowDefaultWindow: allowBaseDefault })) return false
     const rawBaseProfile = rawInherited?.providers?.[provider]
     if (hasExplicitModelWindow(rawBaseProfile, model)) return false
-    let cfgEntry
-    try {
-      cfgEntry = ctx?.llm?.listConfigurableProviders?.()?.find(entry => entry?.provider === provider)
-    } catch {}
-    const isCustomRoute = cfgEntry?.declared === true
-      || (cfgEntry === undefined && typeof (userProfile ?? baseProfile)?.api === 'string')
-    if (isCustomRoute) return true
-    if (cfgEntry?.declared === false && typeof ctx?.llm?.discoverModels === 'function') {
-      const now = Date.now()
-      let cached = catalogWindowCache.get(provider)
-      if (cached !== undefined && now - cached.at >= CATALOG_CACHE_TTL_MS) {
-        catalogWindowCache.delete(provider)
-        cached = undefined
-      }
-      if (cached === undefined) {
-        const byModel = new Map()
-        try {
-          const catalogModels = await ctx.llm.discoverModels('llm-pi-ai', { provider })
-          if (Array.isArray(catalogModels)) {
-            for (const entry of catalogModels) {
-              if (typeof entry?.id === 'string' && Number.isInteger(entry?.contextWindow) && entry.contextWindow > 0) {
-                byModel.set(entry.id, entry.contextWindow)
-              }
-            }
-          }
-        } catch {
-          return false
-        }
-        if (byModel.size === 0) return false
-        cached = { byModel, at: Date.now() }
-        catalogWindowCache.set(provider, cached)
-      }
-      return !hasCatalogModel(cached.byModel, provider, model)
-    }
-    return false
+    return isCustomOrUncatalogedPiAiRoute(provider, model, userProfile, baseProfile)
   }
 
   const snapshotSettingsProviders = (described = describeSettingsSections(), rawInherited = rawPiAiInheritedOf()) => {
@@ -363,6 +427,7 @@ export function install(rt) {
           user: piAiSection.user?.providers?.[name] ?? null,
           base: piAiSection.base?.providers?.[name] ?? null,
           rawBaseDefaultWindow: rawInherited?.providers?.[name]?.defaultContextWindow ?? null,
+          rawBaseDefaultMaxTokens: rawInherited?.providers?.[name]?.defaultMaxTokens ?? null,
         }))
       }
     }
@@ -404,6 +469,9 @@ export function install(rt) {
         const explicitBaseDefaultWindow = allowExplicitBaseDefaultWindow(provider, piAiBase, inherited)
           ? (piAiBase?.defaultContextWindow ?? null)
           : null
+        const explicitBaseDefaultMaxTokens = allowExplicitBaseDefaultMaxTokens(provider, piAiBase, inherited)
+          ? (piAiBase?.defaultMaxTokens ?? null)
+          : null
         const entry = Array.isArray(piAi.models) ? piAi.models.find(m => (typeof m === 'string' ? m : m?.id) === model) : undefined
         const override = piAi.modelOverrides && typeof piAi.modelOverrides === 'object' ? piAi.modelOverrides[model] : undefined
         const userEntry = Array.isArray(piAiUser?.models) ? piAiUser.models.find(m => (typeof m === 'string' ? m : m?.id) === model) : undefined
@@ -412,6 +480,8 @@ export function install(rt) {
           api: piAi.api ?? null,
           defaultContextWindow: piAi.defaultContextWindow ?? null,
           userDefaultContextWindow: piAiUser?.defaultContextWindow ?? explicitBaseDefaultWindow ?? null,
+          defaultMaxTokens: piAi.defaultMaxTokens ?? null,
+          userDefaultMaxTokens: piAiUser?.defaultMaxTokens ?? explicitBaseDefaultMaxTokens ?? null,
           entry: entry ?? null,
           userEntry: userEntry ?? null,
           override: override ?? null,
@@ -424,6 +494,7 @@ export function install(rt) {
           parts.push(`deepseek:${JSON.stringify({
             baseURL: ds.baseURL ?? null,
             defaultContextWindow: ds.defaultContextWindow ?? null,
+            maxTokens: ds.maxTokens ?? null,
             entry: entry ?? null,
           })}`)
         }
@@ -447,7 +518,7 @@ export function install(rt) {
     }
   }
 
-  function learnedCeilingOf(provider, model, { route, declared } = {}) {
+  function learnedEntryOf(provider, model, { route, declared, declaredMaxTokens } = {}) {
     const key = modelRouteKey(provider, model)
     if (key === undefined) return undefined
     const entry = learnedCeilings.get(key)
@@ -465,19 +536,28 @@ export function install(rt) {
         return undefined
       }
     }
-    return entry.window
+    if (declaredMaxTokens !== undefined) {
+      if (entry.declaredMaxTokens === undefined) {
+        entry.declaredMaxTokens = declaredMaxTokens
+      } else if (entry.declaredMaxTokens !== declaredMaxTokens) {
+        learnedCeilings.delete(key)
+        return undefined
+      }
+    }
+    return entry
+  }
+
+  function learnedCeilingOf(provider, model, options = {}) {
+    return learnedEntryOf(provider, model, options)?.window
   }
 
   // Learns or tightens a per-`provider/model` runtime ceiling after genuine
   // token/context-window overflow: prefers an explicit context limit parsed
-  // from the error message (even on HTTP 413), and only falls back to 90% of
-  // `lastInputTokens` when the failure carries genuine token-context overflow
-  // evidence on a non-local route AND either the route has no known capacity
-  // (`currentWindowSource === 'default'`) or the overflow occurred prematurely
-  // below the route's known hard line (never for bare HTTP 413 / byte-size
-  // payload rejections, local CLI DSH-log heuristics, stale in-flight requests
-  // whose provider/config generation has moved on, or expected overflows at/past
-  // a known hard line that would falsely shrink a healthy window).
+  // from the error message (even on HTTP 413), learns gateway default output
+  // reservations (strictly scoped away from sessions with an explicit
+  // `route.maxTokens`) or conservative input ceilings on combined input+output
+  // overflows, and only falls back to 90% of `lastInputTokens` when genuine
+  // token-context overflow evidence is present on a non-local route.
   function learnWindowCeiling(route, { error, code, status, message, lastInputTokens, currentHard, currentWindowSource, routeEpoch, expectedGeneration, expectedFingerprint } = {}) {
     const key = modelRouteKey(route?.provider, route?.model)
     if (key === undefined) return undefined
@@ -488,10 +568,15 @@ export function install(rt) {
     if (wantGeneration !== undefined && wantGeneration !== currentGeneration) return undefined
     const wantFingerprint = expectedFingerprint ?? routeEpoch?.fingerprint
     if (wantFingerprint !== undefined && wantFingerprint !== fingerprint) return undefined
-    const parsed = parseContextWindowLimitFromError(error, message)
     const failureSignal = error !== undefined && error !== null
       ? { code, status, message, cause: error }
       : { code, status, message }
+    if (hasRateOrOutputConfigRejection(failureSignal, message)) return undefined
+    const parsed = parseContextWindowLimitFromError(error, message)
+    const parsedReserve = parseCombinedOutputReserveFromError(error, message)
+    if (parsed !== undefined && parsedReserve !== undefined && (parsedReserve >= parsed || parsed - parsedReserve < MIN_LEARNED_WINDOW)) {
+      return undefined
+    }
     const genuineOverflow = parsed !== undefined || isTokenContextOverflow(failureSignal)
     if (!genuineOverflow) return undefined
     const localRoute = isLocalProvider(route.provider)
@@ -503,15 +588,98 @@ export function install(rt) {
     const candidate = parsed ?? estimated
     if (candidate === undefined) return undefined
     const declared = lastDeclared.get(key)
+    const declaredMaxTokens = lastDeclaredMaxTokens.get(key)
     const existing = learnedCeilings.get(key)
-    const previous = existing !== undefined && existing.fingerprint === fingerprint ? existing.window : undefined
-    const next = previous !== undefined ? Math.min(previous, candidate) : candidate
+    const sameFp = existing !== undefined && existing.fingerprint === fingerprint ? existing : undefined
+    const explicitRouteMaxTokens = Number.isInteger(route?.maxTokens) && route.maxTokens > 0 ? route.maxTokens : undefined
+    const combinedSignal = parsedReserve !== undefined || isCombinedOverflowError(failureSignal, message)
+
+    // Keep parsed total-window limits (`limitWindow`), unparsed non-combined
+    // input estimates (`inputEstimate`), and `route.maxTokens`-scoped combined
+    // input ceilings (`defaultInputCeiling` / `explicitInputCeilings`) orthogonal
+    // so merging overflows in any order never drops a tighter combined cliff,
+    // subtracts a reserve against a mismatched window, or leaks across sessions
+    // with different `route.maxTokens`. `window` stays the monotonic minimum for
+    // `learnedCeilingOf()`.
+    const nextLimitWindow = parsed !== undefined
+      ? (sameFp?.limitWindow !== undefined ? Math.min(sameFp.limitWindow, parsed) : parsed)
+      : sameFp?.limitWindow
+    const nextInputEstimate = !combinedSignal && estimated !== undefined
+      ? (sameFp?.inputEstimate !== undefined ? Math.min(sameFp.inputEstimate, estimated) : estimated)
+      : sameFp?.inputEstimate
+    const next = sameFp !== undefined ? Math.min(sameFp.window, candidate) : candidate
+
+    // Store the proven default-route combined input ceiling (`parsed - parsedReserve`)
+    // directly on `defaultInputCeiling` (monotonic min), plus the paired reserve when
+    // it applies to the exact same `parsed` window so `resolveWindow().reserve` is
+    // accurate without ever subtracting against a different window.
+    let nextDefaultInputCeiling = sameFp?.defaultInputCeiling
+    let nextDefaultReserve = sameFp?.defaultReserve
+    let nextDefaultReserveWindow = sameFp?.defaultReserveWindow
+    if (explicitRouteMaxTokens === undefined && parsed !== undefined && parsedReserve !== undefined
+      && parsedReserve < parsed && parsed - parsedReserve >= MIN_LEARNED_WINDOW) {
+      const provenCeiling = Math.max(MIN_LEARNED_WINDOW, parsed - parsedReserve)
+      nextDefaultInputCeiling = nextDefaultInputCeiling !== undefined
+        ? Math.min(nextDefaultInputCeiling, provenCeiling)
+        : provenCeiling
+      if (nextDefaultReserveWindow === undefined || provenCeiling <= (nextDefaultReserveWindow - nextDefaultReserve)) {
+        nextDefaultReserve = parsedReserve
+        nextDefaultReserveWindow = parsed
+      }
+    }
+
+    // When a combined input+output overflow lacks an explicit output-reserve number
+    // (whether or not a numeric total ceiling was reported) and occurred prematurely
+    // below `currentHard`, infer a conservative effective input ceiling scoped to
+    // the session's `route.maxTokens` (default vs explicit).
+    let nextExplicitInputCeilings = sameFp?.explicitInputCeilings instanceof Map
+      ? new Map(sameFp.explicitInputCeilings)
+      : undefined
+    const inferredCombinedCeiling = combinedSignal && parsedReserve === undefined && !localRoute
+      && belowKnownHard && Number.isFinite(lastInputTokens) && lastInputTokens > 0
+      && (parsed === undefined || lastInputTokens < parsed)
+      ? Math.max(MIN_LEARNED_WINDOW, Math.floor(lastInputTokens * 0.9))
+      : undefined
+    if (inferredCombinedCeiling !== undefined) {
+      if (explicitRouteMaxTokens === undefined) {
+        nextDefaultInputCeiling = nextDefaultInputCeiling !== undefined
+          ? Math.min(nextDefaultInputCeiling, inferredCombinedCeiling)
+          : inferredCombinedCeiling
+      } else {
+        if (nextExplicitInputCeilings === undefined) nextExplicitInputCeilings = new Map()
+        const prevExplicit = nextExplicitInputCeilings.get(explicitRouteMaxTokens)
+        nextExplicitInputCeilings.set(
+          explicitRouteMaxTokens,
+          prevExplicit !== undefined ? Math.min(prevExplicit, inferredCombinedCeiling) : inferredCombinedCeiling,
+        )
+      }
+    } else if (explicitRouteMaxTokens !== undefined && parsed !== undefined && parsedReserve !== undefined
+      && (parsedReserve > explicitRouteMaxTokens || parsed - explicitRouteMaxTokens < MIN_LEARNED_WINDOW)
+      && parsed - parsedReserve >= MIN_LEARNED_WINDOW) {
+      // Gateway enforced/added a larger output reservation than the session's
+      // explicit route.maxTokens: record the proven input ceiling scoped strictly
+      // to that explicit maxTokens setting without polluting default sessions.
+      const enforcedCeiling = Math.max(MIN_LEARNED_WINDOW, parsed - parsedReserve)
+      if (nextExplicitInputCeilings === undefined) nextExplicitInputCeilings = new Map()
+      const prevExplicit = nextExplicitInputCeilings.get(explicitRouteMaxTokens)
+      nextExplicitInputCeilings.set(explicitRouteMaxTokens, prevExplicit !== undefined ? Math.min(prevExplicit, enforcedCeiling) : enforcedCeiling)
+    }
+
     learnedCeilings.set(key, {
       window: next,
-      source: parsed !== undefined ? 'learned-limit' : 'learned-overflow',
+      ...(nextLimitWindow !== undefined ? { limitWindow: nextLimitWindow } : {}),
+      ...(nextInputEstimate !== undefined ? { inputEstimate: nextInputEstimate } : {}),
+      ...(nextDefaultReserve !== undefined ? { defaultReserve: nextDefaultReserve, defaultReserveWindow: nextDefaultReserveWindow } : {}),
+      ...(nextDefaultInputCeiling !== undefined ? { defaultInputCeiling: nextDefaultInputCeiling } : {}),
+      ...(nextExplicitInputCeilings !== undefined && nextExplicitInputCeilings.size > 0 ? { explicitInputCeilings: nextExplicitInputCeilings } : {}),
+      combinedLimit: Boolean(sameFp?.combinedLimit || combinedSignal),
+      source: nextLimitWindow !== undefined && (nextInputEstimate === undefined || nextLimitWindow <= nextInputEstimate)
+        ? 'learned-limit'
+        : 'learned-overflow',
       at: Date.now(),
       fingerprint,
       declared,
+      declaredMaxTokens,
     })
     return next
   }
@@ -523,6 +691,7 @@ export function install(rt) {
       globalRouteGeneration = gen
       learnedCeilings.clear()
       lastDeclared.clear()
+      lastDeclaredMaxTokens.clear()
       providerSnapshots.clear()
       deepseekSnapshot = undefined
       return
@@ -538,6 +707,9 @@ export function install(rt) {
       for (const key of lastDeclared.keys()) {
         if (key.startsWith(prefix)) lastDeclared.delete(key)
       }
+      for (const key of lastDeclaredMaxTokens.keys()) {
+        if (key.startsWith(prefix)) lastDeclaredMaxTokens.delete(key)
+      }
       return
     }
     const key = modelRouteKey(provider, model)
@@ -545,6 +717,7 @@ export function install(rt) {
       modelRouteGeneration.set(key, gen)
       learnedCeilings.delete(key)
       lastDeclared.delete(key)
+      lastDeclaredMaxTokens.delete(key)
     }
   }
 
@@ -654,7 +827,7 @@ export function install(rt) {
     const sid = sessionIdOf(target)
     if (sid !== undefined) {
       const bot = rt.botOf?.(rt.selfOf?.(sid))
-      const ref = bot?.model ?? bot?.appliedModel
+      const ref = rt.workerOwners?.get(sid)?.model ?? bot?.model ?? bot?.appliedModel
       const parsed = splitRef(ref)
       if (parsed?.provider) return parsed.provider
     }
@@ -677,7 +850,7 @@ export function install(rt) {
       const sid = sessionIdOf(target)
       if (sid !== undefined && rt.isLocalAgentSession?.(sid) === true) {
         const bot = rt.botOf?.(rt.selfOf?.(sid))
-        const ref = rt.localAgentOf?.(bot) ?? bot?.model ?? bot?.appliedModel
+        const ref = rt.workerOwners?.get(sid)?.model ?? rt.localAgentOf?.(bot) ?? bot?.model ?? bot?.appliedModel
         const parsed = splitRef(ref)
         const spec = parsed?.provider ? engineOf(parsed.provider, state?.localAgents?.custom) : undefined
         const base = capabilitiesForKind(spec?.kind ?? 'acp')
@@ -691,6 +864,8 @@ export function install(rt) {
 
   async function resolveRoute(target, explicitRoute) {
     if (explicitRoute?.provider && explicitRoute?.model) return explicitRoute
+    const worker = rt.workerOwners?.get(sessionIdOf(target))
+    if (worker) return splitRef(worker.model)
     if (target !== null && typeof target === 'object') {
       const fromSession = routeFromSession(target.session ?? target)
       if (fromSession?.provider && fromSession?.model) return fromSession
@@ -730,21 +905,121 @@ export function install(rt) {
   // learned overflow ceilings, explicit config overrides, and unknown windows
   // (source: 'default'), without ever letting a stale local CLI context
   // override a served API model route.
-  async function resolveWindow(target, { route: explicitRoute, info: explicitInfo, cacheMs = DEFAULT_CACHE_MS } = {}) {
+  async function resolveWindow(target, { route: explicitRoute, info: explicitInfo, cacheMs = DEFAULT_CACHE_MS, maxOutputTokens } = {}) {
     const sid = sessionIdOf(target)
     const route = await resolveRoute(target, explicitRoute)
     if (!route?.provider || !route?.model) return undefined
     const key = modelRouteKey(route.provider, route.model)
-    const applyLearned = (resolved, observedDeclared) => {
+    const local = isLocalProvider(route.provider)
+    const outputCap = Number.isInteger(maxOutputTokens) && maxOutputTokens > 0 ? maxOutputTokens : undefined
+    const explicitRouteMaxTokens = Number.isInteger(route?.maxTokens) && route.maxTokens > 0 ? route.maxTokens : undefined
+    const applyLearned = (resolved, observedDeclared, observedDeclaredMaxTokens, effectiveMaxTokens = explicitRouteMaxTokens, fallbackExplicitMaxTokens = undefined) => {
       if (key !== undefined && observedDeclared !== undefined) lastDeclared.set(key, observedDeclared)
-      const ceiling = learnedCeilingOf(route.provider, route.model, { route, declared: observedDeclared })
-      if (ceiling !== undefined && (resolved.window === undefined || ceiling < resolved.window)) {
-        return { ...resolved, window: ceiling, source: 'learned' }
+      if (key !== undefined && observedDeclaredMaxTokens !== undefined) lastDeclaredMaxTokens.set(key, observedDeclaredMaxTokens)
+      const entry = learnedEntryOf(route.provider, route.model, {
+        route,
+        declared: observedDeclared,
+        declaredMaxTokens: observedDeclaredMaxTokens,
+      })
+      if (entry === undefined) return resolved
+
+      const currentWindow = resolved.window
+      const currentReserve = resolved.reserve ?? 0
+
+      // 1) Parsed total-window limits tighten `window` directly; an unparsed
+      //    input-only estimate (`inputEstimate`) tightens `window` only when no
+      //    parsed limit is tighter and it is strictly tighter than `currentUsable`,
+      //    without subtracting `reserve` a second time.
+      const limitWindow = entry.limitWindow
+      const inputEstimate = entry.inputEstimate
+      const tightenByLimit = limitWindow !== undefined && (currentWindow === undefined || limitWindow < currentWindow)
+      const windowAfterLimit = tightenByLimit ? limitWindow : currentWindow
+      const effectiveBaseReserve = !local && tightenByLimit && outputCap !== undefined && currentReserve === 0
+        ? outputCap
+        : currentReserve
+      const reserveAfterLimit = tightenByLimit && windowAfterLimit - effectiveBaseReserve < MIN_LEARNED_WINDOW
+        ? Math.ceil(windowAfterLimit / 2)
+        : effectiveBaseReserve
+      const usableAfterLimit = windowAfterLimit - reserveAfterLimit >= MIN_LEARNED_WINDOW
+        ? windowAfterLimit - reserveAfterLimit
+        : Math.floor(windowAfterLimit / 2)
+
+      const useInputEstimateAsWindow = inputEstimate !== undefined
+        && !tightenByLimit
+        && inputEstimate < usableAfterLimit
+      const tightenWindow = tightenByLimit || useInputEstimateAsWindow
+      const nextWindow = useInputEstimateAsWindow ? inputEstimate : windowAfterLimit
+
+      // 2) Only apply a paired gateway-default reserve directly to `nextReserve`
+      //    when its exact paired `defaultReserveWindow === nextWindow` (preventing
+      //    double-subtraction against a smaller window); otherwise `defaultInputCeiling`
+      //    below enforces the exact combined input cliff cleanly.
+      const tightenReserve = effectiveMaxTokens === undefined
+        && !useInputEstimateAsWindow
+        && entry.defaultReserve !== undefined
+        && entry.defaultReserveWindow === nextWindow
+        && entry.defaultReserve > reserveAfterLimit
+        && entry.defaultReserve < nextWindow
+        && nextWindow - entry.defaultReserve >= MIN_LEARNED_WINDOW
+
+      const nextReserve = useInputEstimateAsWindow
+        ? 0
+        : (tightenReserve ? entry.defaultReserve : reserveAfterLimit)
+
+      // 3) Combine all applicable input-only ceilings (`inputEstimate` when not
+      //    already used as `nextWindow`, plus `defaultInputCeiling` /
+      //    `explicitInputCeilings`) monotonically against `baseUsable`.
+      const baseUsable = nextWindow - nextReserve >= MIN_LEARNED_WINDOW
+        ? nextWindow - nextReserve
+        : Math.floor(nextWindow / 2)
+      // Only drop `defaultInputCeiling` when reducing `outputCap` below
+      // `observedDeclaredMaxTokens` genuinely explains the ceiling on a known
+      // `limitWindow`; preserve it whenever `limitWindow` is unknown or the
+      // gateway enforced a reserve/cliff tighter than `limitWindow - declaredMaxTokens`.
+      const explainedByDeclaredReserve = entry.limitWindow !== undefined
+        && entry.defaultInputCeiling !== undefined
+        && observedDeclaredMaxTokens !== undefined
+        && observedDeclaredMaxTokens !== null
+        && entry.limitWindow > observedDeclaredMaxTokens
+        && (entry.defaultReserve !== undefined
+          ? entry.defaultReserve <= observedDeclaredMaxTokens
+            && entry.defaultInputCeiling >= entry.limitWindow - observedDeclaredMaxTokens
+          : entry.defaultInputCeiling >= Math.floor((entry.limitWindow - observedDeclaredMaxTokens) * 0.9))
+      const defaultScoped = effectiveMaxTokens === undefined
+        || (explicitRouteMaxTokens === undefined
+            && outputCap !== undefined
+            && observedDeclaredMaxTokens !== undefined
+            && observedDeclaredMaxTokens !== null
+            && effectiveMaxTokens < observedDeclaredMaxTokens
+            && !explainedByDeclaredReserve)
+        ? entry.defaultInputCeiling
+        : undefined
+      const explicitKey = effectiveMaxTokens ?? fallbackExplicitMaxTokens
+      const explicitScoped = explicitKey !== undefined ? entry.explicitInputCeilings?.get(explicitKey) : undefined
+      const scopedCeiling = defaultScoped !== undefined && explicitScoped !== undefined
+        ? Math.min(defaultScoped, explicitScoped)
+        : (defaultScoped ?? explicitScoped)
+      const estimateCeiling = !useInputEstimateAsWindow ? inputEstimate : undefined
+      const candidateCeiling = scopedCeiling !== undefined && estimateCeiling !== undefined
+        ? Math.min(scopedCeiling, estimateCeiling)
+        : (scopedCeiling ?? estimateCeiling)
+      const effectiveInputCeiling = candidateCeiling !== undefined
+        && candidateCeiling >= MIN_LEARNED_WINDOW
+        && candidateCeiling < baseUsable
+        ? candidateCeiling
+        : undefined
+      const tightenCeiling = effectiveInputCeiling !== undefined
+
+      if (!tightenWindow && !tightenReserve && !tightenCeiling) return resolved
+      return {
+        ...resolved,
+        window: nextWindow,
+        reserve: nextReserve,
+        source: 'learned',
+        ...(effectiveInputCeiling !== undefined ? { inputCeiling: effectiveInputCeiling } : {}),
       }
-      return resolved
     }
     const configuredWindow = Number.isInteger(config.contextWindow) && config.contextWindow > 0 ? config.contextWindow : undefined
-    const local = isLocalProvider(route.provider)
     if (local) {
       const localContext = sid === undefined ? undefined : rt.localAgentContext?.(sid)
       const reported = Number.isFinite(localContext?.size) && localContext.size > 0 ? localContext.size : undefined
@@ -755,12 +1030,12 @@ export function install(rt) {
       const declared = info?.context?.contextWindow
       const validDeclared = Number.isInteger(declared) && declared > 0 ? declared : null
       if (validDeclared !== null) {
-        return applyLearned({ window: validDeclared, reserve: 0, source: 'model-declared', reported: false, localContext }, validDeclared)
+        return applyLearned({ window: validDeclared, reserve: 0, source: 'model-declared', reported: false, localContext }, validDeclared, null)
       }
       if (configuredWindow !== undefined) {
-        return applyLearned({ window: configuredWindow, reserve: 0, source: 'config', reported: false, localContext }, validDeclared)
+        return applyLearned({ window: configuredWindow, reserve: 0, source: 'config', reported: false, localContext }, validDeclared, null)
       }
-      return applyLearned({ window: DEFAULT_WINDOW, reserve: 0, source: 'default', reported: false, localContext }, validDeclared)
+      return applyLearned({ window: DEFAULT_WINDOW, reserve: 0, source: 'default', reported: false, localContext }, validDeclared, null)
     }
     const info = explicitInfo ?? await resolveModelInfoCached(route.provider, route.model, { cacheMs })
     const declared = info?.context?.contextWindow
@@ -768,15 +1043,51 @@ export function install(rt) {
     const validDeclared = rawDeclared !== null && await isSyntheticPiAiDefaultWindow(route.provider, route.model, rawDeclared)
       ? null
       : rawDeclared
-    const reserve = route.maxTokens ?? info?.defaultMaxTokens
+    const rawDeclaredMaxTokens = Number.isInteger(info?.defaultMaxTokens) && info.defaultMaxTokens > 0 ? info.defaultMaxTokens : null
+    const declaredMaxTokens = rawDeclaredMaxTokens !== null && await isSyntheticPiAiDefaultMaxTokens(route.provider, route.model, rawDeclaredMaxTokens)
+      ? null
+      : rawDeclaredMaxTokens
+    const uncappedReserve = route.maxTokens ?? declaredMaxTokens
+    const knownWindow = validDeclared ?? configuredWindow ?? null
+    const reserve = outputCap !== undefined
+      ? (Number.isInteger(uncappedReserve) && uncappedReserve > 0
+          ? Math.min(uncappedReserve, outputCap)
+          : (knownWindow !== null ? outputCap : 0))
+      : uncappedReserve
     const validReserve = Number.isInteger(reserve) && reserve > 0 ? reserve : 0
-    if (validDeclared !== null) {
-      return applyLearned({ window: validDeclared, reserve: validReserve, source: 'model-declared', reported: false }, validDeclared)
+    const baseResolved = validDeclared !== null
+      ? { window: validDeclared, reserve: validReserve, source: 'model-declared', reported: false }
+      : configuredWindow !== undefined
+        ? { window: configuredWindow, reserve: validReserve, source: 'config', reported: false }
+        : { window: DEFAULT_WINDOW, reserve: validReserve, source: 'default', reported: false }
+    if (outputCap === undefined && baseResolved.source !== 'default' && validReserve > 0 && baseResolved.window - validReserve < MIN_LEARNED_WINDOW) {
+      const warnKey = `${route.provider}/${route.model}:${baseResolved.window}:${validReserve}`
+      if (!reserveWarned.has(warnKey)) {
+        reserveWarned.add(warnKey)
+        rt.warn?.(
+          'ds-bot: configured maxTokens (%d) for %s/%s leaves insufficient input room in contextWindow (%d)',
+          validReserve,
+          route.provider,
+          route.model,
+          baseResolved.window,
+        )
+      }
     }
-    if (configuredWindow !== undefined) {
-      return applyLearned({ window: configuredWindow, reserve: validReserve, source: 'config', reported: false }, validDeclared)
-    }
-    return applyLearned({ window: DEFAULT_WINDOW, reserve: validReserve, source: 'default', reported: false }, validDeclared)
+    // When `outputCap` does not prove a reduction below a known larger default output
+    // budget (i.e. `declaredMaxTokens` is undeclared/synthetic or already <= `outputCap`),
+    // keep `effectiveMaxTokens` undefined so learned default-route gateway ceilings still
+    // apply, while ALSO checking `explicitInputCeilings` for the exact budget `oneShot`
+    // sends (`sentCappedMaxTokens`) and taking the tighter bound when both exist.
+    const sentCappedMaxTokens = outputCap !== undefined
+      ? (validReserve > 0 ? validReserve : outputCap)
+      : undefined
+    const effectiveMaxTokens = outputCap !== undefined
+      ? (explicitRouteMaxTokens !== undefined
+          ? Math.min(explicitRouteMaxTokens, outputCap)
+          : (declaredMaxTokens === null || declaredMaxTokens <= outputCap ? undefined : outputCap))
+      : explicitRouteMaxTokens
+    const fallbackExplicitMaxTokens = effectiveMaxTokens === undefined ? sentCappedMaxTokens : undefined
+    return applyLearned(baseResolved, validDeclared, declaredMaxTokens, effectiveMaxTokens, fallbackExplicitMaxTokens)
   }
 
   async function linesForSession(session, { route, info, checkRatio = config.checkRatio, checkTokens = config.checkTokens, cacheMs = DEFAULT_CACHE_MS } = {}) {
@@ -787,6 +1098,7 @@ export function install(rt) {
       reserve: resolved.reserve,
       checkRatio,
       checkTokens,
+      inputCeiling: resolved.inputCeiling,
     })
     return { ...lines, source: resolved.source, reported: resolved.reported, localContext: resolved.localContext }
   }
@@ -904,6 +1216,19 @@ export function install(rt) {
     saveSoon()
   }
 
+  const featurePacksEpochOf = (sessionId) => {
+    const raw = entryOf(sessionId)?.featurePacksEpoch
+    return Number.isInteger(raw) && raw >= 0 ? raw : undefined
+  }
+
+  function setFeaturePacksEpoch(sessionId, epoch) {
+    if (typeof sessionId !== 'string' || sessionId === '' || !Number.isInteger(epoch) || epoch < 0) return
+    if (featurePacksEpochOf(sessionId) === epoch) return
+    const entry = ensureEntry(sessionId)
+    entry.featurePacksEpoch = epoch
+    saveSoon()
+  }
+
   const groupMetaOf = (sessionId) => {
     const meta = entryOf(sessionId)?.groupMeta
     return meta && typeof meta === 'object' ? meta : undefined
@@ -982,6 +1307,8 @@ export function install(rt) {
     lowerPartBase,
     cliCompactionsOf,
     setCliCompactions,
+    featurePacksEpochOf,
+    setFeaturePacksEpoch,
     groupMetaOf,
     setGroupMeta,
     deferredPruneOf,

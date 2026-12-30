@@ -148,11 +148,14 @@ function projectSchedule(task, mask) {
   }))
 }
 const TIMING_KINDS = { at: 'at', every_seconds: 'every', daily: 'daily', weekly: 'weekly' }
-const OWN_TASK_TOOLS = ['schedule_edit', 'schedule_view']
+const OWN_TASK_TOOLS = ['schedule_edit', 'schedule_view', 'schedule_delete']
+const SCHEDULE_UNOWNED_DENIED_TOOLS = [...OWN_TASK_TOOLS, 'schedule_create']
 // DSH 0.2.2's list page: 100 by default, at most 500.
 const LIST_PAGE = 100
 const LIST_READ_LIMIT = 500
 const OTHER_TASK_REFUSAL = 'This task belongs to another chat. A Bot reads and changes only the tasks of its own chat.'
+const NO_OWNER_SCHEDULE_REFUSAL = 'This Bot session has no scheduled-task owner and cannot create, read, or change scheduled tasks.'
+const callerSessionId = exec => exec?.agent?.id ?? exec?.agent?.session?.id
 const sameOwner = (a, b) => a !== undefined && b !== undefined && a.botId === b.botId && a.roomId === b.roomId
 const timingOf = (selector) => {
   const [key] = Object.keys(selector)
@@ -212,8 +215,10 @@ export function install(rt) {
         attachWaiters.delete(done)
         resolve(attached)
       }
+      // Keep the bounded RPC wait timer ref'd so Node 22 does not drain the event
+      // loop while an active `schedule-enable` call is awaiting it; `done()` clears
+      // it on attach, timeout, and `ctx.dispose()` via `settleAttachWaiters(false)`.
       const timer = setTimeout(() => done(service !== null), ms)
-      timer.unref?.()
       attachWaiters.add(done)
     })
   }
@@ -268,12 +273,17 @@ export function install(rt) {
     void rt.retireTasks?.()
     void rt.heldBack?.()?.catch?.(error => rt.warn('ds-bot: handing on input kept in earlier parts failed: %s', error))
   }
+  const offPartRetirement = rt.registerPartRetirementHook?.({
+    isPending: () => rt.schedulesPending?.() === true,
+    prepare: (fromId, toId, opts) => rt.moveSchedules(fromId, toId, opts),
+  })
+  ctx.effect?.(() => () => {
+    disposed = true
+    offPartRetirement?.()
+    clearGraceTimer()
+    settleAttachWaiters(false)
+  }, 'ds-bot: schedule attach grace')
   if (typeof ctx.inject === 'function') {
-    ctx.effect(() => () => {
-      disposed = true
-      clearGraceTimer()
-      settleAttachWaiters(false)
-    }, 'ds-bot: schedule attach grace')
     ctx.inject(['schedule'], attach)
   } else if (ctx.get?.('schedule') !== undefined) attach({ schedule: ctx.get('schedule'), effect: (execute, label) => ctx.effect(execute, label) })
 
@@ -394,7 +404,7 @@ export function install(rt) {
       if (readOnly !== undefined) throw Object.assign(new Error(readOnly), { code: 'bot/read-only' })
       const agent = exec.agent
       const depth = Math.max(agent?.session?.header?.delegationDepth ?? 0, agent?.options?.subagentDepth ?? 0)
-      const room = depth === 0 ? groupScheduleRoomFor(agent?.id) : undefined
+      const room = depth === 0 ? groupScheduleRoomFor(callerSessionId(exec)) : undefined
       if (room === undefined) throw invalid('Only a Bot speaking as a member of its current group chat can schedule a message there.')
       if (!hasGroupScheduleService()) throw invalid('Automation tasks for group chats are unavailable in DSH.')
       const title = args.title.trim()
@@ -616,7 +626,7 @@ export function install(rt) {
         const entryId = row.entryId ?? row.id
         if (row.enabled === false) {
           reason = 'disabled'
-          canEnable = !remote && row.readOnlyReason === undefined && typeof entryId === 'string' && entryId !== '' && typeof pm.setPluginEnabled === 'function'
+          canEnable = !remote && row.readOnlyReason === undefined && typeof entryId === 'string' && entryId !== '' && typeof pm.setPluginEnabled === 'function' && typeof rt.plugins?.enableDshPluginGated === 'function'
         } else if (row.fiberPhase === 'failed' || row.status === 'error' || diagnosticOf(row) !== undefined) {
           reason = 'error'
           if (!remote) error = diagnosticOf(row)
@@ -632,7 +642,7 @@ export function install(rt) {
         const { bundle } = target
         if (bundle.enabled === false) {
           reason = 'disabled'
-          canEnable = !remote && bundle.readOnlyReason === undefined && typeof pm.setBundleEnabled === 'function'
+          canEnable = !remote && bundle.readOnlyReason === undefined && typeof pm.setBundleEnabled === 'function' && typeof rt.plugins?.enableDshBundleGated === 'function'
         } else if (diagnosticOf(bundle) !== undefined) {
           reason = 'error'
           if (!remote) error = diagnosticOf(bundle)
@@ -698,17 +708,17 @@ export function install(rt) {
           const { row } = target
           const entryId = row.entryId ?? row.id
           if (row.readOnlyReason !== undefined) throw refused('Scheduled tasks cannot be changed here.')
-          if (typeof entryId !== 'string' || entryId === '' || typeof pm.setPluginEnabled !== 'function') {
+          if (typeof entryId !== 'string' || entryId === '' || typeof pm.setPluginEnabled !== 'function' || typeof rt.plugins?.enableDshPluginGated !== 'function') {
             throw refused('Scheduled tasks cannot be turned on from here.')
           }
-          outcome = await pm.setPluginEnabled(entryId, true)
+          outcome = await rt.plugins.enableDshPluginGated(entryId, { row, allowHostSystemEntry: true, allowBuiltinScheduleEntry: true })
         } else {
           const { bundle } = target
           if (bundle.readOnlyReason !== undefined) throw refused('Scheduled tasks cannot be changed here.')
-          if (typeof pm.setBundleEnabled !== 'function') {
+          if (typeof pm.setBundleEnabled !== 'function' || typeof rt.plugins?.enableDshBundleGated !== 'function') {
             throw refused('Scheduled tasks cannot be turned on from here.')
           }
-          outcome = await pm.setBundleEnabled(bundle.name, true)
+          outcome = await rt.plugins.enableDshBundleGated(bundle.name, { bundle, manage: false })
         }
         if (outcome?.application === 'overridden' || outcome?.outcome === 'overridden') {
           throw refused('Scheduled tasks are locked by your configuration.')
@@ -759,7 +769,7 @@ export function install(rt) {
         return schedulesView()
       }
       if (service === null) throw invalid('Automation tasks are off in DSH')
-      if (ownerOf(body.sessionId) === undefined) throw invalid('No such task')
+      if (typeof body.sessionId !== 'string' || ownerOf(body.sessionId) === undefined) throw invalid('No such task')
       if (hostWide(service)) {
         // Ids are Host-wide here, so the task must still deliver to the team Session named.
         if (await teamTask(body.id, body.sessionId) === undefined) throw invalid('No such task')
@@ -779,6 +789,7 @@ export function install(rt) {
       }
       if (service === null) throw invalid('Automation tasks are off in DSH')
       if (!hostWide(service)) throw invalid('No such task')
+      if (typeof body.sessionId !== 'string') throw invalid('No such task')
       const active = body.active === true
       for (let attempt = 0; attempt < 2; attempt += 1) {
         const entry = await teamTask(body.id, body.sessionId)
@@ -893,17 +904,24 @@ export function install(rt) {
 
   // DSH 0.2.2's task ids are Host-wide, so a Bot's schedule tools reach only the tasks
   // that deliver to its own chat, or to the same group place, in any of its parts.
+  // A Bot session with no schedule owner (for example a Router Worker or an unmapped Bot
+  // session) must fail closed rather than probing Host tasks or creating orphan schedules.
   ctx.on('tools/pre-execute', async (exec, next) => {
     const decision = await next()
-    if (decision.kind !== 'allow' || !OWN_TASK_TOOLS.includes(exec.name) || service === null || !hostWide(service)) return decision
+    if (decision.kind !== 'allow' || service === null) return decision
+    const isOwnTaskTool = OWN_TASK_TOOLS.includes(exec.name)
+    if (!isOwnTaskTool && exec.name !== 'schedule_create') return decision
     await rt.load()
-    const caller = exec.agent?.id
+    const caller = callerSessionId(exec)
     if (!rt.isBotSession(caller)) return decision
+    const own = ownerOf(caller)
+    if (own === undefined) return { kind: 'deny', reason: NO_OWNER_SCHEDULE_REFUSAL }
+    if (!isOwnTaskTool || !hostWide(service)) return decision
     const entry = (await service.catalog()).find(task => task.id === exec.arguments?.id)
     // An unknown id gets DSH's own not-found result.
     if (entry === undefined) return decision
     const target = sessionOf(entry)
-    if (target !== undefined && sameOwner(ownerOf(caller), ownerOf(target))) return decision
+    if (target !== undefined && sameOwner(own, ownerOf(target))) return decision
     return { kind: 'deny', reason: OTHER_TASK_REFUSAL }
   })
   // schedule_list pages over every Host task and cannot filter by Session, and only the
@@ -923,7 +941,26 @@ export function install(rt) {
   // Both filters share this single `tools/execute` listener so plugin hook registration
   // order stays identical for downstream listeners (such as secret redaction).
   ctx.on('tools/execute', async function listOwnSchedules(exec, next) {
-    if (service === null || !hostWide(service)) return next()
+    if (service === null) return next()
+    const isList = exec.name === 'schedule_list'
+    const isUnownedDenied = SCHEDULE_UNOWNED_DENIED_TOOLS.includes(exec.name)
+    if (!isList && !isUnownedDenied) return next()
+    await rt.load()
+    const caller = callerSessionId(exec)
+    const isBot = rt.isBotSession(caller)
+    const own = isBot ? ownerOf(caller) : undefined
+    if (isBot && own === undefined) {
+      if (isList) {
+        const asked = exec.arguments ?? {}
+        const rawLimit = asked.limit ?? LIST_PAGE
+        const rawOffset = asked.offset ?? 0
+        const limit = Number.isSafeInteger(rawLimit) && rawLimit >= 1 && rawLimit <= LIST_READ_LIMIT ? rawLimit : LIST_PAGE
+        const offset = Number.isSafeInteger(rawOffset) && rawOffset >= 0 ? rawOffset : 0
+        return { isError: false, value: { items: [], shown: 0, total: 0, limit, offset } }
+      }
+      throw refused(NO_OWNER_SCHEDULE_REFUSAL)
+    }
+    if (!hostWide(service)) return next()
     if (exec.name === 'schedule_edit') {
       // The no-op fast path answers from cache instead of running the tool, so it must never
       // bypass DSH's own caller authorization: a call without an Agent is `internal_error` in
@@ -937,12 +974,15 @@ export function install(rt) {
       if (args?.action !== 'update' || typeof args.id !== 'string' || args.id === '') return next()
       let entry
       try {
-        await rt.load()
         entry = (await service.catalog()).find(task => task.id === args.id)
       } catch {
         return next()
       }
       if (entry === undefined) return next()
+      if (isBot) {
+        const target = sessionOf(entry)
+        if (target === undefined || !sameOwner(own, ownerOf(target))) return next()
+      }
       // The optimistic lock is part of the write contract: a caller editing against a stale
       // `updatedAt` must hit the real service so it gets `schedule_conflict` and nothing
       // changes — even when every field it passed already matches the current record.
@@ -1008,10 +1048,7 @@ export function install(rt) {
         return next()
       }
     }
-    if (exec.name !== 'schedule_list') return next()
-    await rt.load()
-    const own = rt.isBotSession(exec.agent?.id) ? ownerOf(exec.agent.id) : undefined
-    if (own === undefined) return next()
+    if (!isList || !isBot) return next()
     const asked = exec.arguments ?? {}
     const limit = asked.limit ?? LIST_PAGE
     const offset = asked.offset ?? 0

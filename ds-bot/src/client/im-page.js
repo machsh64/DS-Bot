@@ -418,23 +418,25 @@ function BotRow({ conn, status, roster, onOpen }) {
     h('span', { className: 'bt-chevron' }, h(ChevronRightIcon)))
 }
 
-function PlatformTile({ platform, count, onOpen, disabled = false }) {
+function PlatformTile({ platform, count, onOpen, disabled = false, hint = null }) {
   return h('div', { className: 'bt-app', 'data-state': count > 0 ? 'ready' : 'off' },
     h('button', { type: 'button', className: 'bt-app-main', disabled, onClick: onOpen },
       h(ImMark, { id: platform.id }),
       h('span', { className: 'bt-app-text' },
         h('span', { className: 'bt-app-name' }, t(platform.name)),
-        count > 0 ? h('span', { className: 'bt-app-status' }, t('{count} added', { count })) : null)),
+        count > 0 ? h('span', { className: 'bt-app-status' }, t('{count} added', { count })) : hint ? h('span', { className: 'bt-app-status' }, hint) : null)),
     h('button', { type: 'button', className: 'bt-app-btn', disabled, onClick: onOpen }, t('Connect')))
 }
 
-export function ImPage({ roster, actions }) {
+// `only`: one platform by itself, for the Settings input.
+export function ImPage({ roster, actions, only = null }) {
   const readOnly = Boolean(roster?.readOnly)
   const [view, setView] = useState(null)
   const { busy, error, run } = useRun()
-  const list = roster.im?.connections ?? []
+  const wanted = id => only === null || id === only
+  const list = (roster.im?.connections ?? []).filter(conn => wanted(conn.platform))
   const statuses = roster.imStatus ?? {}
-  const platforms = (roster.im?.platforms ?? []).map(platformOf)
+  const platforms = (roster.im?.platforms ?? []).filter(wanted).map(platformOf)
   const back = () => setView(null)
 
   if (view?.add && !readOnly) return h(AddView, { key: view.add, platform: view.add, roster, actions, onBack: back })
@@ -448,12 +450,12 @@ export function ImPage({ roster, actions }) {
       h('h3', null, t('Waiting for approval')),
       h('div', { className: 'bt-set-card bt-im-attn' }, waiting.map(conn => h(Requests, { key: conn.id, conn, run, busy, actions, readOnly, withSource: true })))) : null,
     list.length > 0 ? h('section', { className: 'bt-set-section' },
-      h('h3', null, t('Your IM bots')),
+      only !== null ? null : h('h3', null, t('Your IM bots')),
       h('div', { className: 'bt-set-card' }, list.map(conn => h(BotRow, { key: conn.id, conn, status: statuses[conn.id], roster, onOpen: () => setView({ conn: conn.id }) })))) : null,
     h('section', { className: 'bt-app-section', 'data-tour': 'im-platforms' },
-      h('div', { className: 'bt-app-section-head' }, h('h3', null, list.length > 0 ? t('Add an IM bot') : t('Choose a platform'))),
+      only !== null || list.length === 0 ? null : h('div', { className: 'bt-app-section-head' }, h('h3', null, t('Add an IM bot'))),
       h('div', { className: 'bt-app-grid' }, platforms.map(platform => h(PlatformTile, {
-        key: platform.id, platform, count: list.filter(conn => conn.platform === platform.id).length, disabled: readOnly, onOpen: () => { if (!readOnly) setView({ add: platform.id }) },
+        key: platform.id, platform, count: list.filter(conn => conn.platform === platform.id).length, disabled: readOnly, hint: only !== null ? t('IM') : null, onOpen: () => { if (!readOnly) setView({ add: platform.id }) },
       })))))
 }
 

@@ -336,7 +336,9 @@ test('a retried reply resends only the chunks QQ did not take', async (t) => {
   const sent = await handle.send({ key: 'u1', kind: 'direct' }, job)
   const posts = fake.calls.filter(call => call.path === '/v2/users/u1/messages').map(call => call.params.markdown.content[0])
   assert.deepEqual(posts, ['a', 'b', 'b', 'c'], 'the delivered first chunk is not posted again')
-  assert.equal(sent.messageId, 'id-4')
+  const seqs = fake.calls.filter(call => call.path === '/v2/users/u1/messages').map(call => call.params.msg_seq)
+  assert.deepEqual(seqs, [1, 2, 2, 3], 'the retried chunk reuses the same msg_seq for server-side dedupe')
+  assert.equal(sent.messageId, 'id-3')
   // A finished job starts over if it is ever sent again.
   await handle.send({ key: 'u1', kind: 'direct' }, job)
   assert.equal(fake.calls.filter(call => call.path === '/v2/users/u1/messages').length, 7)
@@ -510,8 +512,8 @@ test('C2C and group messages download image and file attachments with magic-byte
   fake.media['/huge.png'] = { headers: { 'content-type': 'image/png', 'content-length': String(30 * 1024 * 1024) }, body: pngBytes }
   const messages = []
   const base = env(fake)
-  // Map protocol-relative //cdn.qq.test/img.bin onto the local fake HTTP server so we test real // normalization.
-  const fetch = (url, ...rest) => base.fetch(String(url).replace('https://cdn.qq.test', fake.api), ...rest)
+  // Map protocol-relative //multimedia.nt.qq.com.cn/img.bin onto the local fake HTTP server so we test real // normalization.
+  const fetch = (url, ...rest) => base.fetch(String(url).replace('https://multimedia.nt.qq.com.cn', fake.api), ...rest)
   const handle = qq.connect(FIELDS, { ...base, fetch }, { onMessage: async msg => { messages.push(msg) }, onAction: () => {}, onStatus: () => {} })
   t.after(() => { handle.stop(); fake.close() })
   const ws = await until(() => fake.sockets[0])
@@ -525,7 +527,7 @@ test('C2C and group messages download image and file attachments with magic-byte
       content: '看看这张图',
       author: { user_openid: 'u1' },
       attachments: [
-        { content_type: 'image/jpeg', filename: 'photo.jpg', url: '//cdn.qq.test/img.bin' },
+        { content_type: 'image/jpeg', filename: 'photo.jpg', url: '//multimedia.nt.qq.com.cn/img.bin' },
         { content_type: 'image/png', filename: 'huge.png', url: `${fake.api}/huge.png` },
         { content_type: 'application/pdf', filename: 'report.pdf', url: `${fake.api}/doc.pdf` },
       ],
@@ -1589,4 +1591,418 @@ test('a 4004 before authentication after transient socket-construction failures 
   assert.equal(tokenCalls, 2, 'the token rotated exactly once — the construction retries neither reset the verdict nor re-rotated, and the terminal verdict ended the loop')
   assert.equal(raw.connections.length, 2, 'no further socket is dialed after the fresh token itself is refused')
   assert.equal(statuses.at(-1)?.state, 'error')
+})
+
+test('QQ persists passiveContext across restarts, warns without dropping msg_id past window, and orders msgId inside inOrder', async (t) => {
+  const fake = await fakeQq()
+  const runtime = {}
+  const warns = []
+  const messages = []
+  const handle1 = qq.connect(FIELDS, {
+    ...env(fake, runtime),
+    log: { warn: (...args) => warns.push(args.join(' ')) },
+  }, { onMessage: async msg => { messages.push(msg) }, onStatus() {} })
+  t.after(() => { handle1.stop(); fake.close() })
+  const ws1 = await until(() => fake.sockets[0])
+  await until(() => fake.packets.some(p => p.op === 2))
+
+  fake.push(ws1, { op: 0, t: 'C2C_MESSAGE_CREATE', s: 2, d: { id: 'm-persist', content: 'hi', author: { user_openid: 'u1' } } })
+  await until(() => messages.length === 1)
+  await handle1.send({ key: 'u1', kind: 'direct' }, { text: 'reply 1' })
+  assert.equal(runtime.passiveContext?.u1?.msgId, 'm-persist')
+  assert.equal(runtime.passiveContext?.u1?.seq, 1)
+  handle1.stop()
+
+  // Restart with the same runtime: stays passive and continues from msg_seq 2.
+  const handle2 = qq.connect(FIELDS, {
+    ...env(fake, runtime),
+    log: { warn: (...args) => warns.push(args.join(' ')) },
+  }, { onMessage: async msg => { messages.push(msg) }, onStatus() {} })
+  t.after(() => handle2.stop())
+  await until(() => fake.sockets.length >= 2)
+  await handle2.send({ key: 'u1', kind: 'direct' }, { text: 'reply 2 after restart' })
+  const posts = fake.calls.filter(c => c.path === '/v2/users/u1/messages')
+  assert.equal(posts.at(-1).params.msg_id, 'm-persist')
+  assert.equal(posts.at(-1).params.msg_seq, 2)
+
+  // Age past 5 minutes: warns and KEEPS msg_id instead of burning proactive quota.
+  runtime.passiveContext.u1.receivedAt = Date.now() - 10 * 60_000
+  const handle3 = qq.connect(FIELDS, {
+    ...env(fake, runtime),
+    log: { warn: (...args) => warns.push(args.join(' ')) },
+  }, { onMessage: () => {}, onStatus() {} })
+  t.after(() => handle3.stop())
+  await handle3.send({ key: 'u1', kind: 'direct' }, { text: 'reply 3 late' })
+  const latePost = fake.calls.filter(c => c.path === '/v2/users/u1/messages').at(-1)
+  assert.equal(latePost.params.msg_id, 'm-persist', 'msg_id is kept instead of silently dropping to proactive send')
+  assert.ok(warns.some(w => /passive reply window\/quota/.test(w)))
+})
+
+test('QQ HTTP 200 frequency errors stay transient, HTTP 200 token-expired codes trigger refresh, and getToken surfaces real message', async (t) => {
+  const fake = await fakeQq()
+  rotatingTokens(fake)
+  const messages = []
+  const handle = qq.connect(FIELDS, env(fake), { onMessage: msg => { messages.push(msg) }, onStatus() {} })
+  t.after(() => { handle.stop(); fake.close() })
+  const ws = await until(() => fake.sockets[0])
+  await until(() => fake.packets.some(p => p.op === 2))
+  fake.push(ws, { op: 0, t: 'C2C_MESSAGE_CREATE', s: 2, d: { id: 'm1', content: 'hi', author: { user_openid: 'u1' } } })
+  await until(() => messages.length === 1)
+
+  // HTTP 200 with "frequency" message stays transient (permanent: false) with Retry-After.
+  fake.replies['/v2/users/u1/messages'] = {
+    status: 200,
+    headers: { 'retry-after': '4' },
+    result: { err_code: 304026, message: 'hit frequency limit' },
+  }
+  await assert.rejects(
+    () => handle.send({ key: 'u1', kind: 'direct' }, { text: 'fast' }),
+    error => error.permanent === false && error.retryAfter === 4,
+  )
+
+  // HTTP 200 with token-expired bizCode 11244 refreshes token once and succeeds.
+  fake.replies['/v2/users/u1/messages'] = (_params, call) => (
+    call.auth === 'QQBot qqtok-1'
+      ? { status: 200, result: { code: 11244, message: 'access_token expired' } }
+      : { result: { id: 'refreshed-200' } }
+  )
+  assert.deepEqual(await handle.send({ key: 'u1', kind: 'direct' }, { text: 'after 200 11244' }), { messageId: 'refreshed-200' })
+  assert.equal(tokenCalls(fake).length, 2)
+
+  // getToken() surfaces real body.message + body.code (e.g. IP whitelist refusal).
+  fake.replies['/app/getAppAccessToken'] = { status: 200, result: { code: 11254, message: 'IP not in whitelist' } }
+  await assert.rejects(
+    () => qq.check(FIELDS, env(fake)),
+    error => error.permanent === true && /IP not in whitelist/.test(error.message) && /11254/.test(error.message),
+  )
+})
+
+test('QQ pre-stop guard, cached markdownUnsupported across 40054005/50056, delivery timeout unknown, and group sender username (#1200)', async (t) => {
+  const fake = await fakeQq()
+  const messages = []
+  const handle = qq.connect(FIELDS, env(fake), { onMessage: msg => { messages.push(msg) }, onStatus() {} })
+  t.after(() => { handle.stop(); fake.close() })
+  const ws = await until(() => fake.sockets[0])
+  await until(() => fake.packets.some(p => p.op === 2))
+
+  // #1200: group sender reads author.username / author.nick when present, else falls back to member_openid.
+  fake.push(ws, { op: 0, t: 'GROUP_AT_MESSAGE_CREATE', s: 2, d: { id: 'mg1', content: 'hi', group_openid: 'g1', author: { member_openid: 'm_id_1', username: 'Alice' } } })
+  fake.push(ws, { op: 0, t: 'GROUP_AT_MESSAGE_CREATE', s: 3, d: { id: 'mg2', content: 'hi2', group_openid: 'g1', author: { member_openid: 'm_id_2', nick: 'Bob' } } })
+  fake.push(ws, { op: 0, t: 'GROUP_AT_MESSAGE_CREATE', s: 4, d: { id: 'mg3', content: 'hi3', group_openid: 'g1', author: { member_openid: 'm_id_3' } } })
+  await until(() => messages.length === 3)
+  assert.deepEqual(messages.map(m => m.sender), [
+    { id: 'm_id_1', name: 'Alice' },
+    { id: 'm_id_2', name: 'Bob' },
+    { id: 'm_id_3', name: 'm_id_3' },
+  ])
+
+  // markdownUnsupported cached on 50056: second send skips msg_type 2 completely.
+  fake.replies['/v2/groups/g1/messages'] = (params) => (params.msg_type === 2
+    ? { result: { err_code: 50056, message: 'markdown disabled' } }
+    : { result: { id: 'plain-ok' } })
+  await handle.send({ key: 'g1', kind: 'group' }, { text: '**hello**' })
+  await handle.send({ key: 'g1', kind: 'group' }, { text: '**second**' })
+  const groupPosts = fake.calls.filter(c => c.path === '/v2/groups/g1/messages')
+  assert.deepEqual(groupPosts.map(p => p.params.msg_type), [2, 0, 0], 'markdownUnsupported cached so second send skips msg_type 2')
+  assert.equal(groupPosts[2].params.content, 'second')
+
+  // Pre-stop guard throws stopped: true before touching the wire.
+  handle.stop()
+  for (const call of [
+    () => handle.send({ key: 'g1', kind: 'group' }, { text: 'late' }),
+    () => handle.sendImage({ key: 'g1', kind: 'group' }, { data: Buffer.from([1]) }),
+    () => handle.sendFile({ key: 'g1', kind: 'group' }, { name: 'a.txt', data: Buffer.from('x') }),
+  ]) {
+    await assert.rejects(call, error => error.stopped === true)
+  }
+})
+
+test('QQ multi-chunk retry preserves undelivered tail after markdown-to-plain fallback or concurrent markdownUnsupported flip', async (t) => {
+  // Markdown text splits into >=2 chunks (>2000 chars), while plain text is 1 chunk (<1000 chars).
+  const text = `${Array.from({ length: 450 }, () => '**a**').join(' ')} TAIL_MARKER_END`
+
+  // Case A: chunk 0 succeeds as markdown, chunk 1 hits 40034090, plain fallback fails transiently (500), then retry succeeds.
+  {
+    const fake = await fakeQq()
+    const handle = qq.connect(FIELDS, env(fake), { onMessage() {}, onStatus() {} })
+    t.after(() => { handle.stop(); fake.close() })
+    await until(() => fake.packets.some(p => p.op === 2))
+
+    let mdCalls = 0
+    let plainCalls = 0
+    fake.replies['/v2/users/u1/messages'] = (params) => {
+      if (params.msg_type === 2) {
+        mdCalls += 1
+        if (mdCalls === 1) return { result: { id: 'md-0' } }
+        return { result: { err_code: 40034090, message: 'markdown unsupported' } }
+      }
+      plainCalls += 1
+      if (plainCalls === 1) return { status: 500, result: { message: 'transient backend failure' } }
+      return { result: { id: 'plain-1' } }
+    }
+
+    const msg = { text }
+    await assert.rejects(() => handle.send({ key: 'u1', kind: 'direct' }, msg), err => err.status === 500 && err.permanent === false)
+    const final = await handle.send({ key: 'u1', kind: 'direct' }, msg)
+    assert.equal(final.messageId, 'plain-1')
+    const plainPosts = fake.calls.filter(c => c.path === '/v2/users/u1/messages' && c.params.msg_type === 0)
+    assert.equal(plainPosts.length, 2, 'retry re-sent the failed plain tail instead of silently dropping it')
+    assert.match(plainPosts[1].params.content, /TAIL_MARKER_END/)
+    assert.doesNotMatch(plainPosts[1].params.content, /\*\*a\*\*/)
+    assert.equal(mdCalls, 2, 'chunk 0 was never re-sent')
+  }
+
+  // Case B: chunk 0 succeeds as markdown, chunk 1 fails transiently (500), another chat flips markdownUnsupported, then retry delivers plain tail.
+  {
+    const fake = await fakeQq()
+    const handle = qq.connect(FIELDS, env(fake), { onMessage() {}, onStatus() {} })
+    t.after(() => { handle.stop(); fake.close() })
+    await until(() => fake.packets.some(p => p.op === 2))
+
+    let g1MdCalls = 0
+    fake.replies['/v2/groups/g1/messages'] = (params) => {
+      if (params.msg_type === 2) {
+        g1MdCalls += 1
+        if (g1MdCalls === 1) return { result: { id: 'g1-md-0' } }
+        return { status: 500, result: { message: 'transient error' } }
+      }
+      return { result: { id: 'g1-plain-1' } }
+    }
+    fake.replies['/v2/groups/g2/messages'] = (params) => (params.msg_type === 2
+      ? { result: { err_code: 40034090, message: 'markdown unsupported' } }
+      : { result: { id: 'g2-plain' } })
+
+    const msg = { text }
+    await assert.rejects(() => handle.send({ key: 'g1', kind: 'group' }, msg), err => err.status === 500)
+    await handle.send({ key: 'g2', kind: 'group' }, { text: '**flip**' })
+    const final = await handle.send({ key: 'g1', kind: 'group' }, msg)
+    assert.equal(final.messageId, 'g1-plain-1')
+    const g1PlainPosts = fake.calls.filter(c => c.path === '/v2/groups/g1/messages' && c.params.msg_type === 0)
+    assert.equal(g1PlainPosts.length, 1, 'retry delivered the undelivered tail as plain text')
+    assert.match(g1PlainPosts[0].params.content, /TAIL_MARKER_END/)
+    assert.doesNotMatch(g1PlainPosts[0].params.content, /\*\*a\*\*/)
+    assert.equal(g1MdCalls, 2, 'chunk 0 was never duplicated')
+  }
+
+  // Case 3: count === 0 retry after markdownUnsupported flips when toPlain(text) strips to empty still sends a non-empty fallback.
+  {
+    const fake = await fakeQq()
+    t.after(() => fake.close())
+    const handle = qq.connect(FIELDS, env(fake), { onMessage() {}, onStatus() {} })
+    t.after(() => handle.stop())
+    await until(() => fake.packets.some(p => p.op === 2))
+    let g3First = true
+    fake.replies['/v2/groups/g3/messages'] = (params) => {
+      if (params.msg_type === 2 && g3First) {
+        g3First = false
+        return { status: 500, result: { message: 'transient error' } }
+      }
+      return { result: { id: 'g3-fallback' } }
+    }
+    fake.replies['/v2/groups/g4/messages'] = (params) => (params.msg_type === 2
+      ? { result: { err_code: 40034090, message: 'markdown unsupported' } }
+      : { result: { id: 'g4-plain' } })
+    const emptyPlainMsg = { text: '```\n```' }
+    await assert.rejects(() => handle.send({ key: 'g3', kind: 'group' }, emptyPlainMsg), err => err.status === 500)
+    await handle.send({ key: 'g4', kind: 'group' }, { text: '**flip**' })
+    const res = await handle.send({ key: 'g3', kind: 'group' }, emptyPlainMsg)
+    assert.equal(res.messageId, 'g3-fallback', 'count === 0 plain fallback must still send instead of silently dropping')
+  }
+})
+
+test('QQ marks pre-headers TCP reset on delivery as unknown: true while keeping ECONNREFUSED retryable', async (t) => {
+  const fake = await fakeQq()
+  const resetServer = createServer((req) => {
+    req.resume()
+    req.on('end', () => req.socket.destroy())
+  })
+  await new Promise(resolve => resetServer.listen(0, '127.0.0.1', resolve))
+  const resetUrl = `http://127.0.0.1:${resetServer.address().port}/reset`
+  t.after(() => { resetServer.close(); fake.close() })
+
+  const base = env(fake)
+  let mode = 'reset'
+  const fetchImpl = async (url, init) => {
+    if (String(url).endsWith('/v2/users/u1/messages')) {
+      if (mode === 'reset') return globalThis.fetch(resetUrl, init)
+      if (mode === 'refused') {
+        throw Object.assign(new TypeError('fetch failed'), {
+          cause: Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:1'), { code: 'ECONNREFUSED' }),
+        })
+      }
+    }
+    return base.fetch(url, init)
+  }
+  const handle = qq.connect(FIELDS, { ...base, fetch: fetchImpl }, { onMessage() {}, onStatus() {} })
+  t.after(() => handle.stop())
+  await until(() => fake.packets.some(p => p.op === 2))
+
+  await assert.rejects(
+    () => handle.send({ key: 'u1', kind: 'direct' }, { text: 'hello' }),
+    error => error.unknown === true && error.cause !== undefined,
+  )
+  mode = 'refused'
+  await assert.rejects(
+    () => handle.send({ key: 'u1', kind: 'direct' }, { text: 'hello' }),
+    error => error.unknown !== true && error.permanent !== true,
+  )
+})
+
+test('QQ sendMedia reuses allocated passive msg_seq across retryable POST /messages failures', async (t) => {
+  const fake = await fakeQq()
+  t.after(() => fake.close())
+  const base = env(fake)
+  const messages = []
+  const handle = qq.connect(FIELDS, base, { onMessage: msg => messages.push(msg), onStatus() {} })
+  t.after(() => handle.stop())
+  const ws = await until(() => fake.sockets[0])
+  await until(() => fake.packets.some(p => p.op === 2))
+
+  // Deliver one inbound direct message to establish passive context (msg_id = 'in-1').
+  fake.push(ws, {
+    op: 0,
+    s: 1,
+    t: 'C2C_MESSAGE_CREATE',
+    d: { id: 'in-1', author: { user_openid: 'u1' }, content: 'send photo' },
+  })
+  await until(() => messages.length === 1)
+
+  fake.replies['/v2/users/u1/files'] = () => ({ result: { file_info: 'fi-1' } })
+  let postAttempt = 0
+  const postedSeqs = []
+  fake.replies['/v2/users/u1/messages'] = (params) => {
+    postAttempt += 1
+    postedSeqs.push({ msg_id: params.msg_id, msg_seq: params.msg_seq })
+    if (postAttempt === 1) return { status: 500, result: { message: 'transient 500' } }
+    return { result: { id: 'media-ok' } }
+  }
+
+  const photo = { name: 'pic.png', data: Buffer.from([0x89, 0x50, 0x4e, 0x47]) }
+  await assert.rejects(() => handle.sendImage({ key: 'u1', kind: 'direct' }, photo), err => err.status === 500)
+  const res = await handle.sendImage({ key: 'u1', kind: 'direct' }, photo)
+  assert.equal(res.messageId, 'media-ok')
+  assert.deepEqual(postedSeqs, [
+    { msg_id: 'in-1', msg_seq: 1 },
+    { msg_id: 'in-1', msg_seq: 1 },
+  ], 'retrying sendImage reuses the allocated msg_seq instead of burning another passive slot')
+})
+
+test('QQ blocks untrusted attachment SSRF and redirects, allows trusted redirects/CDNs, and aborts stalled body reads on stop()', async (t) => {
+  const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x33, 0x44])
+  const canaryHits = []
+  const canary = createServer((req, res) => {
+    canaryHits.push(req.url)
+    res.writeHead(200, { 'content-type': 'image/png' })
+    res.end(pngBytes)
+  })
+  await new Promise(resolve => canary.listen(0, '127.0.0.1', resolve))
+  const canaryBase = `http://127.0.0.1:${canary.address().port}`
+
+  let stalledStarted = false
+  let stalledCancelled = false
+  const mediaServer = createServer((req, res) => {
+    if (req.url === '/ok.png') {
+      res.writeHead(200, { 'content-type': 'image/png' })
+      res.end(pngBytes)
+      return
+    }
+    if (req.url === '/redir-canary') {
+      res.writeHead(302, { location: `${canaryBase}/stolen.png` })
+      res.end()
+      return
+    }
+    if (req.url === '/redir-trusted') {
+      res.writeHead(302, { location: '/ok.png' })
+      res.end()
+      return
+    }
+    res.writeHead(404)
+    res.end()
+  })
+  await new Promise(resolve => mediaServer.listen(0, '127.0.0.1', resolve))
+  const mediaPort = mediaServer.address().port
+  const mediaBase = `http://127.0.0.1:${mediaPort}`
+
+  const fake = await fakeQq()
+  const base = env(fake)
+  const prodFetches = []
+  const warns = []
+  const messages = []
+  const fetchImpl = async (url, init) => {
+    const href = String(url)
+    if (href === `${mediaBase}/stalled.png`) {
+      stalledStarted = true
+      return new Response(new ReadableStream({
+        pull() { return new Promise(() => {}) },
+        cancel() { stalledCancelled = true },
+      }), { status: 200, headers: { 'content-type': 'image/png' } })
+    }
+    if (href === 'https://multimedia.nt.qq.com.cn/c2c/ok.png' || href === 'https://gchat.qpic.cn/gchatpic/ok.png') {
+      prodFetches.push(href)
+      return new Response(pngBytes, { status: 200, headers: { 'content-type': 'image/png' } })
+    }
+    if (href.startsWith('http://169.254.169.254/')) {
+      canaryHits.push(href)
+      return new Response(pngBytes, { status: 200, headers: { 'content-type': 'image/png' } })
+    }
+    return base.fetch(url, init)
+  }
+  const handle = qq.connect(FIELDS, {
+    ...base,
+    fetch: fetchImpl,
+    config: { api: fake.api, token: fake.api, cdn: mediaBase },
+    log: { warn: (...args) => warns.push(args.join(' ')) },
+  }, { onMessage: async msg => { messages.push(msg) }, onAction: () => {}, onStatus: () => {} })
+  t.after(() => {
+    handle.stop()
+    fake.close()
+    mediaServer.closeAllConnections?.()
+    mediaServer.close()
+    canary.closeAllConnections?.()
+    canary.close()
+  })
+  const ws = await until(() => fake.sockets[0])
+  await until(() => fake.packets.some(packet => packet.op === 2))
+
+  fake.push(ws, {
+    op: 0, t: 'C2C_MESSAGE_CREATE', s: 2,
+    d: {
+      id: 'm-sec',
+      content: 'anchor',
+      author: { user_openid: 'u1' },
+      attachments: [
+        { content_type: 'image/png', filename: 'canary.png', url: `${canaryBase}/direct.png` },
+        { content_type: 'image/png', filename: 'meta.png', url: 'http://169.254.169.254/latest/meta-data/' },
+        { content_type: 'image/png', filename: 'userinfo.png', url: `http://u@127.0.0.1:${mediaPort}/ok.png` },
+        { content_type: 'image/png', filename: 'proto-rel-evil.png', url: `//127.0.0.1:${canary.address().port}/proto.png` },
+        { content_type: 'image/png', filename: 'redir-canary.png', url: `${mediaBase}/redir-canary` },
+        { content_type: 'image/png', filename: 'redir-ok.png', url: `${mediaBase}/redir-trusted` },
+        { content_type: 'image/png', filename: 'prod-nt.png', url: '//multimedia.nt.qq.com.cn/c2c/ok.png' },
+        { content_type: 'image/png', filename: 'prod-qpic.png', url: 'https://gchat.qpic.cn/gchatpic/ok.png' },
+      ],
+    },
+  })
+  await until(() => messages.some(m => m.messageId === 'm-sec'))
+  const msg = messages.find(m => m.messageId === 'm-sec')
+  assert.equal(msg.text, 'anchor', 'text message still delivered safely')
+  assert.equal(canaryHits.length, 0, `untrusted hosts and redirects must never be fetched: ${JSON.stringify(canaryHits)}`)
+  assert.equal(msg.images.length, 3, 'trusted redirect and official QQ CDN attachments succeed')
+  assert.equal(prodFetches.length, 2)
+  assert.ok(warns.some(w => /untrusted/i.test(w)), JSON.stringify(warns))
+
+  // Stalled body stream after 200 OK must cancel promptly on stop() because signal is wired into readCappedBytes.
+  fake.push(ws, {
+    op: 0, t: 'C2C_MESSAGE_CREATE', s: 3,
+    d: {
+      id: 'm-stalled',
+      content: 'wait',
+      author: { user_openid: 'u2' },
+      attachments: [{ content_type: 'image/png', filename: 'stalled.png', url: `${mediaBase}/stalled.png` }],
+    },
+  })
+  assert.equal(await until(() => stalledStarted, 80), true, 'stalled media download started')
+  const stopAt = Date.now()
+  handle.stop()
+  assert.equal(await until(() => stalledCancelled, 30), true, 'stop() must cancel stalled media body stream via readCappedBytes signal')
+  assert.ok(Date.now() - stopAt < 2_000, 'stalled body read aborted promptly')
 })

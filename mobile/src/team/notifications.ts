@@ -9,6 +9,7 @@ export type BackgroundDeliveryMode = 'off' | 'periodic' | 'instant'
 export interface NoticeEntry {
   seq?: number
   kind?: string
+  need?: string
   botId?: string
   name?: string
   roomId?: string | null
@@ -175,7 +176,12 @@ export function formatNoticeNotification(
     case 'view':
       return { title, body: show ? t('Card: {text}', { text: snippet }) : t('Waiting for your response') }
     case 'secret':
-      return { title, body: show ? t('Asks for the secret {name}', { name: snippet }) : t('Waiting for a secret') }
+      return {
+        title,
+        body: show
+          ? t(notice.need === 'replace' ? 'Asks to update the secret {name}' : 'Asks for the secret {name}', { name: snippet })
+          : t('Waiting for a secret'),
+      }
     case 'connector':
       return { title, body: show ? t('Needs connector: {name}', { name: snippet }) : t('Needs connector sign-in') }
     case 'handoff':

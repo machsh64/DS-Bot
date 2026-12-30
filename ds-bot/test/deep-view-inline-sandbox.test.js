@@ -132,7 +132,7 @@ test('capture script falls back to memory Storage and History in opaque sandboxe
     assert.ok(sizingText.startsWith('html{font-family:system-ui, -apple-system'))
     assert.ok(sizingText.includes('html :where(*,*::before,*::after){box-sizing:border-box}'))
     assert.ok(sizingText.includes('html[data-card-sizing="content"]{height:auto;overflow-y:hidden}'))
-    assert.ok(sizingText.includes('html:where([data-card-sizing="content"])>:where(body){padding:12px}'))
+    assert.ok(sizingText.includes('html:where([data-card-sizing="content"])>:where(body){padding:var(--dvui-page-inset,12px)}'))
     assert.ok(designText.includes('system-ui'))
     assert.ok(!designText.includes('font-family: inherit;'))
   } finally {
@@ -424,7 +424,7 @@ test('dynamic and static sandbox documents share the same hardened capture and s
       escapedFontStack,
       'html :where(*,*::before,*::after){box-sizing:border-box}',
       'html[data-card-sizing=\\"content\\"]{height:auto;overflow-y:hidden}',
-      'html:where([data-card-sizing=\\"content\\"])>:where(body){padding:12px}',
+      'html:where([data-card-sizing=\\"content\\"])>:where(body){padding:var(--dvui-page-inset,12px)}',
     ]) {
       assert.ok(doc.includes(marker), `${name} sandbox document is missing ${marker}`)
     }

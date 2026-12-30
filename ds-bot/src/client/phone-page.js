@@ -4,7 +4,8 @@ import { Segmented, Switch } from './ui/controls.js'
 import { dateLocale, hostText, t } from './i18n.js'
 import { browserPairingUrl } from './phone-browser.js'
 
-const OFFICIAL_RELAY = 'wss://relay.dsbot.app/v1/link'
+const OFFICIAL_RELAY = 'https://dsh.r2049.cn'
+const LEGACY_OFFICIAL_RELAY = 'wss://relay.dsbot.app/v1/link'
 const DEFAULT_TS = { useServe: true, servePort: 8443, localPort: 8789, publicUrl: '' }
 const DEFAULT_SSH = {
   managed: false,
@@ -26,7 +27,7 @@ const OFF = {
   customServer: '',
   on: false,
   status: 'off',
-  webSupported: true,
+  webSupported: false,
   tailscale: DEFAULT_TS,
   ssh: DEFAULT_SSH,
   phones: [],
@@ -46,12 +47,28 @@ function effectiveMode(phone) {
   if (phone.mode === 'official' || phone.mode === 'custom-relay' || phone.mode === 'tailscale' || phone.mode === 'ssh') {
     return phone.mode
   }
-  return phone.server && phone.server !== OFFICIAL_RELAY ? 'custom-relay' : 'official'
+  return phone.server && phone.server !== OFFICIAL_RELAY && phone.server !== LEGACY_OFFICIAL_RELAY ? 'custom-relay' : 'official'
+}
+
+const CAPACITY_ERROR_COPY = {
+  RATE_LIMITED: 'The relay server is busy right now due to high traffic. Please try again later.',
+  SERVER_FULL: 'The relay server is currently at capacity. Please try again later.',
+  HOST_BUSY: 'The computer has too many remote connections right now. Please try again shortly.',
+  SLOW_CONSUMER: 'The relay connection was interrupted by heavy traffic. Please try again shortly.',
+}
+
+function phoneErrorText(phone) {
+  const raw = typeof phone.error === 'string' ? phone.error : ''
+  const code = typeof phone.errorCode === 'string' && phone.errorCode !== ''
+    ? phone.errorCode
+    : raw.trim()
+  if (Object.hasOwn(CAPACITY_ERROR_COPY, code)) return t(CAPACITY_ERROR_COPY[code])
+  return hostText(raw)
 }
 
 function statusText(phone, mode) {
-  if (phone.error) return hostText(phone.error)
-  if (!phone.on) return t('Off')
+  if (phone.error) return phoneErrorText(phone)
+  if (!phone.on) return null
   if (phone.status === 'online') {
     return (phone.phones ?? []).some(entry => entry.connected) ? t('Phone online') : t('Ready')
   }
@@ -119,11 +136,12 @@ export function PhonePage({ roster, actions, Section, Row }) {
   const ssh = { ...DEFAULT_SSH, ...(phone.ssh ?? {}), commands: { ...DEFAULT_SSH.commands, ...(phone.ssh?.commands ?? {}) } }
   const cloudAuth = roster.cloudAuth ?? null
   const cloudSignedIn = Boolean(cloudAuth?.signedIn && cloudAuth?.user)
-  const showCloudRow = Boolean(actions.openSettings) && (
-    mode === 'official' || (mode === 'custom-relay' && (cloudSignedIn || phone.authRequired))
-  )
+  const dshAuth = phone.dshAuth ?? null
+  const dshSignedIn = Boolean(dshAuth?.signedIn)
+  const dshPending = dshAuth?.pending ?? null
+  const showCustomCloudRow = Boolean(actions.openSettings) && mode === 'custom-relay' && (cloudSignedIn || phone.authRequired)
 
-  const savedCustomServer = phone.customServer ?? (phone.server && phone.server !== OFFICIAL_RELAY ? phone.server : '')
+  const savedCustomServer = phone.customServer ?? (phone.server && phone.server !== OFFICIAL_RELAY && phone.server !== LEGACY_OFFICIAL_RELAY ? phone.server : '')
   const [server, setServer] = useState(savedCustomServer)
   const [tsServePort, setTsServePort] = useState(String(ts.servePort))
   const [tsLocalPort, setTsLocalPort] = useState(String(ts.localPort))
@@ -293,6 +311,16 @@ export function PhonePage({ roster, actions, Section, Row }) {
     }))
   }
 
+  const startOfficialAuth = () => {
+    if (readOnly || busy || !actions.phoneAuthStart) return
+    void run(Promise.resolve(actions.phoneAuthStart()).then((next) => {
+      const scanUrl = next?.dshAuth?.pending?.scanUrl ?? next?.phone?.dshAuth?.pending?.scanUrl
+      if (typeof scanUrl === 'string' && scanUrl !== '') {
+        window.open(scanUrl, '_blank', 'noopener,noreferrer')
+      }
+    }))
+  }
+
   const startPair = () => {
     if (readOnly || busy) return
     if (phone.on && phone.status === 'online') {
@@ -329,10 +357,34 @@ export function PhonePage({ roster, actions, Section, Row }) {
   const sshCommand = ssh.managed ? ssh.commands.reverseForward : ssh.commands.localForward
   const tsProbe = phone.probe?.tailscale
   const tsWarn = Boolean(tsProbe && !tsProbe.running)
+  const tsNoHttps = Boolean(
+    mode === 'tailscale'
+    && ts.useServe
+    && tsProbe?.running
+    && tsProbe.cliPath !== null
+    && Boolean(tsProbe.dnsName)
+    && tsProbe.httpsEnabled === false,
+  )
+  const sshNeedsPublicUrl = mode === 'ssh' && ssh.managed && ssh.remoteBind === '127.0.0.1' && !phone.server
+  const officialNeedsSignIn = mode === 'official' && dshAuth !== null && !dshSignedIn
+  const officialPending = mode === 'official' && Boolean(dshPending) && !dshSignedIn
+  const qrHint = sshNeedsPublicUrl
+    ? t('Set a wss:// Public address first')
+    : tsNoHttps && !online
+      ? t('Enable HTTPS Certificates in Tailscale Admin DNS, then click Refresh, or turn off Tailscale HTTPS')
+      : null
+  const accessHint = officialPending
+    ? t('Connecting…')
+    : (officialNeedsSignIn && phone.on && phone.authRequired)
+      ? t('Not signed in')
+      : statusText(phone, mode)
+  const accessWarn = !officialPending
+    && !(officialNeedsSignIn && phone.authRequired)
+    && Boolean(phone.error || phone.status === 'offline')
 
   return h('div', { className: 'bt-phone' },
-    h(Section, { title: t('Connection') },
-      h(Row, { label: t('Phone access'), settingId: 'phone-access', hint: statusText(phone, mode), className: phone.error || phone.status === 'offline' ? 'bt-phone-warn' : '' },
+    h(Section, {},
+      h(Row, { label: t('Phone access'), settingId: 'phone-access', hint: accessHint, className: accessWarn ? 'bt-phone-warn' : '' },
         h(Switch, {
           on: phone.on,
           label: t('Phone access'),
@@ -353,8 +405,57 @@ export function PhonePage({ roster, actions, Section, Row }) {
             onClick: () => switchMode(id),
           }, t(label))))),
 
-      // Official relay details
-      showCloudRow ? h(Row, {
+      // Official relay details (DSH Remote via DS Bot OAuth)
+      mode === 'official' && actions.phoneAuthStart ? h(Row, {
+        label: t('DS Bot'),
+        hint: dshSignedIn
+          ? (dshAuth.account || t('Signed in'))
+          : dshPending
+            ? t('Complete sign-in in your browser')
+            : dshAuth?.error
+              ? hostText(dshAuth.error)
+              : (phone.authRequired ? t('Sign in required for this Relay Server') : t('Not signed in')),
+        className: !dshSignedIn && !dshPending && (phone.authRequired || dshAuth?.error) ? 'bt-phone-warn' : '',
+      },
+      dshSignedIn
+        ? h('button', {
+          type: 'button',
+          className: 'bt-soft bt-soft-sm',
+          disabled: busy || readOnly || !actions.phoneAuthSignOut,
+          onClick: () => void run(actions.phoneAuthSignOut()),
+        }, t('Sign out'))
+        : dshPending
+          ? h('div', { className: 'bt-cloud-actions' },
+            h('a', {
+              className: 'bt-send bt-soft-sm',
+              href: dshPending.scanUrl,
+              target: '_blank',
+              rel: 'noopener noreferrer',
+            }, t('Open browser')),
+            h('button', {
+              type: 'button',
+              className: 'bt-soft bt-soft-sm',
+              disabled: busy,
+              onClick: () => copyText('dsh-auth', dshPending.scanUrl),
+            }, copiedKey === 'dsh-auth' ? t('Copied') : t('Copy link')),
+            h('button', {
+              type: 'button',
+              className: 'bt-soft bt-soft-sm',
+              disabled: busy || readOnly || !actions.phoneAuthCancel,
+              onClick: () => void run(actions.phoneAuthCancel()),
+            }, t('Cancel')))
+          : h('button', {
+            type: 'button',
+            className: phone.authRequired ? 'bt-send bt-soft-sm' : 'bt-soft bt-soft-sm',
+            disabled: busy || readOnly,
+            onClick: startOfficialAuth,
+          }, t('Sign in'))) : null,
+      mode === 'official'
+        ? h(Row, { label: t('Server'), hint: serverHost(phone.server || OFFICIAL_RELAY) })
+        : null,
+
+      // Custom relay cloud-auth details
+      showCustomCloudRow ? h(Row, {
         label: t('DS Bot'),
         hint: cloudSignedIn
           ? (cloudAuth.user.displayName || cloudAuth.user.email || t('Signed in'))
@@ -366,9 +467,6 @@ export function PhonePage({ roster, actions, Section, Row }) {
         className: !cloudSignedIn && phone.authRequired ? 'bt-send bt-soft-sm' : 'bt-soft bt-soft-sm',
         onClick: () => actions.openSettings('account'),
       }, cloudSignedIn ? t('Manage') : t('Sign in'))) : null,
-      mode === 'official'
-        ? h(Row, { label: t('Server'), hint: serverHost(OFFICIAL_RELAY) })
-        : null,
 
       // Custom relay details
       mode === 'custom-relay' ? h('div', { className: 'bt-set-row bt-phone-server' },
@@ -419,7 +517,10 @@ export function PhonePage({ roster, actions, Section, Row }) {
         h(Row, {
           key: 'ts-serve',
           label: t('Tailscale HTTPS'),
-          hint: ts.useServe ? 'tailscale serve' : t('Direct IP'),
+          hint: tsNoHttps
+            ? t('HTTPS Certificates not enabled in Tailscale DNS')
+            : ts.useServe ? 'tailscale serve' : t('Direct IP'),
+          className: tsNoHttps ? 'bt-phone-warn' : '',
         },
         h(Switch, {
           on: ts.useServe,
@@ -663,10 +764,8 @@ export function PhonePage({ roster, actions, Section, Row }) {
       : h(Row, {
         key: 'qr',
         label: t('Show QR code'),
-        hint: mode === 'ssh' && ssh.managed && ssh.remoteBind === '127.0.0.1' && !phone.server
-          ? t('Set a wss:// Public address first')
-          : null,
-        className: mode === 'ssh' && ssh.managed && ssh.remoteBind === '127.0.0.1' && !phone.server ? 'bt-phone-warn' : '',
+        hint: qrHint,
+        className: qrHint ? 'bt-phone-warn' : '',
       },
         wantPair
           ? [
@@ -676,9 +775,9 @@ export function PhonePage({ roster, actions, Section, Row }) {
           : h('button', {
             type: 'button',
             className: 'bt-send bt-soft-sm',
-            disabled: busy || readOnly || (phone.on && phone.status === 'offline') || (online && !phone.server),
+            disabled: busy || readOnly || officialNeedsSignIn || (phone.on && phone.status === 'offline') || (online && !phone.server),
             onClick: startPair,
-          }, online ? t('Show QR code') : phone.on ? t('Connecting…') : t('Turn on & pair'))),
+          }, online ? t('Show QR code') : officialNeedsSignIn ? t('Show QR code') : phone.on ? t('Connecting…') : t('Turn on & pair'))),
       h(Row, { key: 'app', label: t('Android beta') },
         h('a', { className: 'bt-soft bt-soft-sm', href: APP_DOWNLOAD, target: '_blank', rel: 'noopener noreferrer' }, t('Download')))),
 

@@ -40,6 +40,15 @@
     "plugins": [
       "expo-secure-store",
       [
+        "expo-splash-screen",
+        {
+          "image": "./assets/splash-icon.png",
+          "imageWidth": 288,
+          "backgroundColor": "#fcfcfc",
+          "dark": { "backgroundColor": "#141414" }
+        }
+      ],
+      [
         "expo-camera",
         {
           "cameraPermission": "DS Bot uses the camera to scan the pairing code that your computer shows.",

@@ -14,18 +14,21 @@ import { connectorCanConnectOnMobile } from '../team/connectors.ts'
 import { onPrefsChange, peekPrefs, readPrefs } from '../store.ts'
 import { enterMode, sendsOnEnter } from './chat/enter-key.ts'
 import { useTeam } from '../team/context.tsx'
+import { Sheet } from '../nav/sheet.tsx'
 import { computerAsksForChat, questionsForChat, viewsForChat } from '../nav/pending.ts'
 import { markSeen } from '../team/seen.ts'
-import { messageClock, t } from '../ui/i18n.ts'
+import { t } from '../ui/i18n.ts'
 import { ErrorBoundary } from '../ui/error-boundary.tsx'
-import { shadow, useTheme } from '../ui/tokens.ts'
+import { afterSheets } from '../ui/sheet-exit.ts'
+import { botPalette, floorOf, shadow, useTheme } from '../ui/tokens.ts'
+import { TopBar } from '../ui/top-bar.tsx'
 import { Avatar, RoomAvatar } from '../ui/marks.tsx'
 import { ArrowDownIcon, FishLogo } from '../ui/icons.tsx'
 import { roomTitle, workPhrase } from '../ui/phrases.ts'
 import { ActionRow } from './chat/action-row.tsx'
 import { ACTIVITY_FADE_MS, resolveActivityTransition, type ActivitySnapshot, type ActivityTarget } from './chat/activity.ts'
 import { PendingTailCard } from './chat/pending-cards.tsx'
-import { buildChatRows, buildTailCards, emptyOf, focusSettled, resolveFocusTarget, tailScrollDecision, type ChatRow } from './chat/tail-model.ts'
+import { buildChatRows, buildTailCards, emptyOf, focusSettled, resolveFocusTarget, tailScrollDecision, withTimeDividers, type ChatRow } from './chat/tail-model.ts'
 import { feedStreamingStores, streamingStoreFor } from './chat/streaming-store.ts'
 import { createSensitiveWipeRegistry, SensitiveWipeProvider } from './chat/sensitive-wipe.ts'
 import { DraftProvider, keepDrafts, type Drafts } from './chat/draft-state.ts'
@@ -37,13 +40,15 @@ import { canCallEndpoint } from '../../../ds-bot/src/shared/browser-endpoints.js
 import { shouldOpenSideAfterSubmit, type LocalSlashAction } from './chat/composer-picker.ts'
 import { abortStagedAttachment, uploadAttachment } from '../team/upload.ts'
 import { queueStagedSend } from './chat/staged-send.ts'
-import { createOutboxHistory, keysOf, outboxWindow, reconcileOutbox, sendBaseline, type Outgoing } from './chat/rows.ts'
+import { createOutboxHistory, keepSame, keysOf, outboxWindow, reconcileOutbox, sendBaseline, type Outgoing } from './chat/rows.ts'
+import { startChainedPoll } from './chat/polling.ts'
+import { useAppActive } from './use-foreground-active.ts'
 import { DocumentView } from './chat/document-view'
 import { Actions, Item, PhotoViewer, PhotoViewerCtx, type ChatItem, type ImageRef } from './chat/items.tsx'
 import { bumpMarkdownImageCache } from './chat/markdown.tsx'
 import { isComputerHandoff } from '../../../ds-bot/src/shared/mark-states.js'
 import { directChatBlock, ownWorkOf, workMarkState } from '../team/mark-state.ts'
-import { ModelSheetContent } from './model-menu.tsx'
+import { ModelSheet } from './model-menu.tsx'
 import { currentChatFailure } from './chat/failure-copy.ts'
 
 // Feed events refresh the chat as things happen; the poll only catches what a
@@ -54,23 +59,7 @@ const POLL_MS = 15_000
 const KEYBOARD_GAP = 6
 
 interface ChatPage { sessionId?: string; items: ChatItem[]; cursor: unknown; read: number; tip?: { part?: number; sessionId?: string } }
-interface Row { item: ChatItem; key: string; stamp?: string }
-
-// A refreshed page reuses the item objects that did not change, so the memoized
-// rows keep their identity and only new or changed rows render again.
-function keepSame(prev: ChatItem[], next: ChatItem[]): ChatItem[] {
-  const prevKeys = keysOf(prev)
-  const known = new Map(prev.map((item, index) => [prevKeys[index], item]))
-  const nextKeys = keysOf(next)
-  let same = prev.length === next.length
-  const merged = next.map((item, index) => {
-    const old = known.get(nextKeys[index])
-    if (old !== undefined && JSON.stringify(old) === JSON.stringify(item)) { if (prev[index] !== old) same = false; return old }
-    same = false
-    return item
-  })
-  return same ? prev : merged
-}
+interface Row { item: ChatItem; key: string }
 
 // The last page of each chat opened in this run, so going back to a chat shows it at
 // once and the read only brings what changed. Kept in memory only.
@@ -169,6 +158,11 @@ export function ChatView({ bot, room, agent, focus, focusToken, header, onMissin
   const kind: ChatKind = room !== undefined ? 'room' : agent !== undefined ? 'agent' : 'bot'
   const id = bot?.id ?? room?.id ?? agent?.id ?? ''
   const chatKey = `${computer?.hostDeviceId ?? ''}:${kind}:${id}`
+  const isFocused = useIsFocused()
+  const focusedRef = useRef(isFocused)
+  focusedRef.current = isFocused
+  const appActive = useAppActive()
+  const foregroundActive = isFocused && appActive
   const [prefs, setPrefs] = useState(peekPrefs)
   useEffect(() => {
     const read = () => void readPrefs().then(setPrefs)
@@ -320,14 +314,21 @@ export function ChatView({ bot, room, agent, focus, focusToken, header, onMissin
     setUnreadBelow(0)
     setFileError(null)
     setLoadError(null)
-    let timer: ReturnType<typeof setTimeout> | undefined
-    const loop = async () => {
-      await refresh(gen)
-      if (generation.current === gen) timer = setTimeout(() => void loop(), POLL_MS)
-    }
-    void loop()
-    return () => { clearTimeout(timer); if (generation.current === gen) generation.current += 1 }
-  }, [refresh, chatKey, kind])
+    return () => { if (generation.current === gen) generation.current += 1 }
+  }, [chatKey, kind])
+
+  // Poll only while this chat screen is focused and the app is active in the foreground;
+  // resume refreshes immediately to pick up anything missed while away.
+  useEffect(() => {
+    if (!foregroundActive) return
+    const gen = generation.current
+    const poller = startChainedPoll({
+      task: () => refresh(gen),
+      intervalMs: POLL_MS,
+      immediate: true,
+    })
+    return () => poller.stop()
+  }, [refresh, chatKey, foregroundActive])
 
   // Track newly appended messages while scrolled up reading history.
   const latestItemsLen = page?.items.length ?? 0
@@ -467,8 +468,7 @@ export function ChatView({ bot, room, agent, focus, focusToken, header, onMissin
   const [chatWidth, setChatWidth] = useState(() => Math.max(0, Dimensions.get('window').width - 24))
   const [menuText, setMenuText] = useState<string | null>(null)
   const [modelPickerOpen, setModelPickerOpen] = useState(false)
-  const [modelPickerBusy, setModelPickerBusy] = useState(false)
-  useEffect(() => { setModelPickerOpen(false); setModelPickerBusy(false) }, [chatKey])
+  useEffect(() => { setModelPickerOpen(false) }, [chatKey])
   const [readerText, setReaderText] = useState<string | null>(null)
   const [readerTitle, setReaderTitle] = useState<string | null>(null)
   const [fileError, setFileError] = useState<string | null>(null)
@@ -499,12 +499,13 @@ export function ChatView({ bot, room, agent, focus, focusToken, header, onMissin
     })()
   }, [call, callBinary, sessionId])
   const readLongMessage = useCallback((file: FileRef) => {
-    void call('file-text', { file }).then(result => {
+    const target = fileTarget(file, sessionId)
+    void call('file-text', { file, ...(target.sessionId ? { sessionId: target.sessionId } : {}) }).then(result => {
       const read = result as { text?: string; truncated?: boolean } | string
       setReaderTitle(file.name)
       setReaderText(typeof read === 'string' ? read : read?.text ?? '')
     }, (failure: { code?: string; message?: string }) => setFileError(failure?.message ?? t('This file cannot be read here')))
-  }, [call])
+  }, [call, sessionId])
   const openFile = useCallback((file: FileRef) => {
     const mode = attachmentOpenMode(file, Platform.OS === 'android')
     if (mode === 'save') { saveFile(file); return }
@@ -526,15 +527,16 @@ export function ChatView({ bot, room, agent, focus, focusToken, header, onMissin
   }, [call, callBinary, readLongMessage, saveFile, sessionId])
   // One stable toggle per steps row, so a memoized row is not redrawn for a new closure.
   const toggles = useRef(new Map<string, () => void>())
+  useEffect(() => {
+    toggles.current.clear()
+    return () => { toggles.current.clear() }
+  }, [chatKey])
   const toggleOf = (key: string) => {
     let toggle = toggles.current.get(key)
     if (toggle === undefined) { toggle = () => setOpenSteps(prev => ({ ...prev, [key]: !prev[key] })); toggles.current.set(key, toggle) }
     return toggle
   }
   const hostId = computer?.hostDeviceId ?? ''
-  const isFocused = useIsFocused()
-  const focusedRef = useRef(isFocused)
-  focusedRef.current = isFocused
   const latestAt = useMemo(() => {
     let max = bot?.lastAt ?? room?.lastAt ?? 0
     for (const item of page?.items ?? []) {
@@ -827,7 +829,7 @@ export function ChatView({ bot, room, agent, focus, focusToken, header, onMissin
     }
   }, [bot, room, sessionId, chatKey, call, navigation])
 
-  // Chronological rows (oldest first) with stable keys and the desktop's time stamps.
+  // Chronological rows (oldest first) with stable keys.
   const items = useMemo(() => [...older, ...(page?.items ?? [])], [page, older])
   // Render a new echo in the same frame that removes its local bubble.
   const visiblePending = useMemo(() => {
@@ -844,11 +846,23 @@ export function ChatView({ bot, room, agent, focus, focusToken, header, onMissin
     }
   }, [chatKey, pending, visiblePending])
   const messageRows = useMemo<Row[]>(() => {
-    const all = [...items, ...visiblePending.map(o => o.item)]
+    const base = [...items, ...visiblePending.map(o => o.item)]
+    const baseKeys = keysOf(base)
+    const baseRows = base.map((item, index) => ({ item, key: baseKeys[index] }))
+    const inlineByKey = splitChatViews(baseRows, shownViews).inlineByKey
+    const inlineKeys = new Set<string>()
+    base.forEach((_, index) => {
+      const key = baseKeys[index]
+      if (key !== undefined && inlineByKey.has(key)) inlineKeys.add(key)
+    })
+    const all = withTimeDividers(base, { inlineView: (_, index) => {
+      const key = baseKeys[index]
+      return key !== undefined && inlineKeys.has(key)
+    } })
     const keys = keysOf(all)
     // Inverted list: index 0 sits at the bottom, so the newest row comes first.
-    return all.map((item, index) => ({ item, key: keys[index], stamp: room !== undefined || item.local !== undefined ? undefined : stampOf(all, index) })).reverse()
-  }, [items, visiblePending, room !== undefined])
+    return all.map((item, index) => ({ item, key: keys[index] })).reverse()
+  }, [items, visiblePending, shownViews])
 
   const { inline: inlineViews, tail: tailViews, inlineByKey } = useMemo(
     () => splitChatViews(messageRows, shownViews),
@@ -1039,6 +1053,7 @@ export function ChatView({ bot, room, agent, focus, focusToken, header, onMissin
   const canStop = room !== undefined ? roomWork.length > 0 : running
   const inRoom = room !== undefined
   const admin = room?.admin
+  const rowP = useMemo(() => (bot === undefined ? p : botPalette(p, bot.color, dark)), [p, dark, bot === undefined, bot?.color])
 
   const renderRow = useCallback<ListRenderItem<ChatRow<ChatItem>>>(({ item: row }) => {
     if (row.kind === 'tail') {
@@ -1061,20 +1076,20 @@ export function ChatView({ bot, room, agent, focus, focusToken, header, onMissin
     const skey = row.key
     return (
       <ErrorBoundary inline>
-        <Item rowKey={row.rawKey} stamp={row.stamp} author={inRoom && item.botId !== undefined ? botsById.get(item.botId) : undefined} admin={inRoom && item.botId !== undefined && item.botId === admin}
-          item={item} p={p} flat={flat} maxWidth={item.kind === 'bot' || item.kind === 'post' ? botMax : userMax} inRoom={inRoom} sessionId={sessionId}
+        <Item rowKey={row.rawKey} author={inRoom && item.botId !== undefined ? botsById.get(item.botId) : undefined} admin={inRoom && item.botId !== undefined && item.botId === admin}
+          item={item} p={rowP} flat={flat} maxWidth={item.kind === 'bot' || item.kind === 'post' ? botMax : userMax} inRoom={inRoom} sessionId={sessionId}
           pendingView={inlineByKey.get(row.rawKey)} onViewSettled={handleViewSettled}
           onLongPress={setMenuText} onOpenFile={openFile} onReadLongMessage={readLongMessage} onSaveFile={saveFile} onRetry={retry} open={openSteps[skey]} onToggle={toggleOf(skey)} />
       </ErrorBoundary>
     )
-  }, [inRoom, flat, p, call, handleViewSettled, jumpToRowKey, navigation, bot, botsById, admin, botMax, userMax, sessionId, inlineByKey, streamStore, openFile, readLongMessage, saveFile, retry, openSteps])
+  }, [inRoom, flat, p, rowP, call, handleViewSettled, jumpToRowKey, navigation, bot, botsById, admin, botMax, userMax, sessionId, inlineByKey, streamStore, openFile, readLongMessage, saveFile, retry, openSteps])
 
   const empty = emptyOf(page !== null, messageRows.length, tailSpecs.length, streamActive)
   return (
     <DraftProvider value={drafts}>
     <SensitiveWipeProvider value={wipeRegistry}>
     <PhotoViewerCtx.Provider value={setPhotos}>
-    <KeyboardAvoidingView behavior="padding" keyboardVerticalOffset={KEYBOARD_GAP - insets.bottom} style={[styles.screen, { backgroundColor: p.main }]}>
+    <KeyboardAvoidingView behavior="padding" keyboardVerticalOffset={KEYBOARD_GAP - floorOf(insets.bottom)} style={[styles.screen, { backgroundColor: p.main }]}>
       {header}
       {room !== undefined && (room as { goal?: Goal }).goal ? <GoalBar goal={(room as { goal?: Goal }).goal!} p={p} /> : null}
       <View style={styles.list} onLayout={event => setChatWidth(event.nativeEvent.layout.width - 24)}>
@@ -1197,27 +1212,19 @@ export function ChatView({ bot, room, agent, focus, focusToken, header, onMissin
       />
       <Actions visible={menuText !== null} text={menuText ?? ''} p={p}
         onClose={() => setMenuText(null)}
-        onSelect={() => { setReaderTitle(null); setReaderText(menuText); setMenuText(null) }} />
+        onSelect={() => { const text = menuText; setMenuText(null); afterSheets(() => { setReaderTitle(null); setReaderText(text) }) }} />
       <Modal visible={readerText !== null} animationType="slide" presentationStyle="pageSheet" onRequestClose={() => setReaderText(null)}>
-        <View style={[styles.reader, { backgroundColor: p.main }]}>
-          <ScrollView contentContainerStyle={{ padding: 20, paddingTop: 24, paddingBottom: 100 }}>
-            {readerTitle !== null ? <Text style={[type.caption, { color: p.ink3, marginBottom: 10 }]}>{readerTitle}</Text> : null}
+        <Sheet>
+          <TopBar title={readerTitle ?? t('Select text')} leave="close" onBack={() => setReaderText(null)} />
+          <ScrollView contentContainerStyle={{ padding: 20, paddingTop: 8, paddingBottom: insets.bottom + 24 }}>
             <Text selectable style={[type.bubble, { color: p.ink, fontFamily: readerTitle === null || readerTitle.match(/\.(md|markdown|txt)$/i) ? undefined : 'monospace' }]}>{readerText ?? ''}</Text>
           </ScrollView>
-          <Pressable accessibilityRole="button" onPress={() => setReaderText(null)} style={[styles.readerClose, { backgroundColor: p.card, borderColor: p.line, bottom: insets.bottom + 16 }]}>
-            <Text style={[type.settingsRow, { color: p.accent }]}>{t('Done')}</Text>
-          </Pressable>
-        </View>
+        </Sheet>
       </Modal>
       <Modal visible={preview !== null} animationType="slide" onRequestClose={closePreview}>
         {preview !== null ? (
           <View style={[styles.reader, { backgroundColor: p.main, paddingTop: insets.top, paddingBottom: insets.bottom }]}>
-            <View style={{ flexDirection: 'row', alignItems: 'center', paddingHorizontal: 20, paddingTop: 8, borderBottomWidth: StyleSheet.hairlineWidth, borderColor: p.line }}>
-              <Text accessibilityRole="header" numberOfLines={1} style={[type.settingsRow, { color: p.ink, flex: 1 }]}>{preview.name}</Text>
-              <Pressable accessibilityRole="button" onPress={closePreview} style={{ minHeight: 44, paddingLeft: 16, justifyContent: 'center' }}>
-                <Text style={[type.settingsRow, { color: p.accent }]}>{t('Done')}</Text>
-              </Pressable>
-            </View>
+            <TopBar title={preview.name} leave="close" onBack={closePreview} />
             {preview.error !== undefined ? <Text accessibilityRole="alert" style={[type.bubble, { color: p.ink, margin: 20 }]}>{preview.error}</Text>
               : preview.body === undefined ? <ActivityIndicator style={styles.loading} color={p.accent} />
                 : preview.body.kind === 'html' ? <DocumentView content={preview.body.content} p={p} />
@@ -1225,17 +1232,8 @@ export function ChatView({ bot, room, agent, focus, focusToken, header, onMissin
           </View>
         ) : null}
       </Modal>
-      <Modal visible={modelPickerOpen && bot !== undefined} transparent animationType="slide" onRequestClose={() => { if (!modelPickerBusy) setModelPickerOpen(false) }}>
-        {modelPickerOpen && bot !== undefined ? (
-          <ModelSheetContent
-            bot={bot}
-            fallback={team?.defaultModel}
-            onManage={() => navigation.navigate('Settings', { screen: 'Providers', initial: false })}
-            onBusyChange={setModelPickerBusy}
-            onClose={() => setModelPickerOpen(false)}
-          />
-        ) : null}
-      </Modal>
+      <ModelSheet visible={modelPickerOpen && bot !== undefined} bot={bot} fallback={team?.defaultModel} onClose={() => setModelPickerOpen(false)}
+        onManage={() => navigation.navigate('Settings', { screen: 'Providers', initial: false })} />
       <PhotoViewer open={photos} onClose={() => setPhotos(null)} />
     </KeyboardAvoidingView>
     </PhotoViewerCtx.Provider>
@@ -1254,18 +1252,6 @@ function EmptyChat({ bot, room, agent, bots, p, dark }: { bot?: Bot; room?: Room
       <Text style={[type.caption, { color: p.ink3, marginTop: 10 }]}>{t('No messages yet')}</Text>
     </View>
   )
-}
-
-// As on the desktop, a run of one Bot's bubbles ends with the time of its last one,
-// and each user message carries its own.
-function stampOf(items: ChatItem[], index: number): string | undefined {
-  const item = items[index]
-  if (typeof item.time !== 'number') return undefined
-  if (item.kind === 'user') return messageClock(item.time)
-  if (item.kind !== 'bot' && item.kind !== 'post') return undefined
-  const next = items[index + 1]
-  if (next !== undefined && (next.kind === 'bot' || next.kind === 'post') && (next.name ?? '') === (item.name ?? '')) return undefined
-  return messageClock(item.time)
 }
 
 // A group's goal, as the desktop's goal island (goal.js goalView) shows it: the goal
@@ -1316,7 +1302,7 @@ function GoalBar({ goal, p }: { goal: Goal; p: ReturnType<typeof useTheme>['p'] 
 function StreamingRow({ store, p, flat, maxWidth, inRoom, sessionId }: { store: ReturnType<typeof streamingStoreFor>; p: ReturnType<typeof useTheme>['p']; flat: boolean; maxWidth: number; inRoom: boolean; sessionId: string }) {
   const text = useSyncExternalStore(store.subscribeText, store.getSnapshot)
   if (text === '') return null
-  return <Item item={{ kind: 'bot', text }} p={p} flat={flat} maxWidth={maxWidth} inRoom={inRoom} sessionId={sessionId} />
+  return <Item item={{ kind: 'bot', text }} p={p} flat={flat} maxWidth={maxWidth} inRoom={inRoom} sessionId={sessionId} streaming />
 }
 
 // A recoverable failure in a conversation — a file that would not download, a page
@@ -1430,5 +1416,4 @@ const styles = StyleSheet.create({
   alertToast: { position: 'absolute', top: 6, left: 16, right: 16, zIndex: 8, flexDirection: 'row', alignItems: 'center', gap: 4, borderRadius: 14, borderWidth: StyleSheet.hairlineWidth, paddingLeft: 12, paddingRight: 4, paddingVertical: 8 },
   alertAction: { minWidth: 44, minHeight: 44, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 6 },
   goal: { marginHorizontal: 12, marginBottom: 6, borderRadius: 16, borderWidth: StyleSheet.hairlineWidth, paddingHorizontal: 14, paddingVertical: 10 },
-  readerClose: { position: 'absolute', bottom: 30, alignSelf: 'center', paddingHorizontal: 24, paddingVertical: 10, borderRadius: 20, borderWidth: 1 },
 })

@@ -13,6 +13,7 @@ import { imageOffloadProjection } from '@deepseek-ai/dsh-compaction-image-offloa
 import { LocalJobRegistry } from '@deepseek-ai/dsh-jobs-local'
 import { createToolResultMessage, createUserMessage, LlmAdapter } from '@deepseek-ai/dsh-llm'
 import { PtcRuntime } from '@deepseek-ai/dsh-ptc-runtime'
+import { createScope } from '@deepseek-ai/dsh-scope'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { releasedV4SessionFormatCodec } from '@deepseek-ai/dsh-session-format-v3-to-v4'
 import { SessionPersistenceCorruptionError } from '@deepseek-ai/dsh-session-persistence'
@@ -21,7 +22,7 @@ import { TokenMeter } from '@deepseek-ai/dsh-token-meter'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import * as toolJobs from '@deepseek-ai/dsh-tool-jobs'
 import { createRuntime } from '../index.js'
-import { CodeModeExecutor } from '../src/host/code-mode.js'
+import * as codeMode from '../code-mode.js'
 import { mountBrowserPlugin } from '../src/host/browser/mount.js'
 import {
   diagnoseV4Log,
@@ -452,7 +453,7 @@ test('fail-all diagnostics report multiple distinct violations in one pass and r
   assert.equal(plan.repaired, false)
 })
 
-test('host prevention: CodeModeExecutor refuses tool/call and tool/result appends when turn or step is closed', async (t) => {
+test('the Code Mode root leaves model-call logging to DSH for calls without a model step', async (t) => {
   const ctx = new Context()
   t.after(() => ctx.fiber.dispose())
   await mountAgentLoopTestDependencies(ctx)
@@ -465,7 +466,6 @@ test('host prevention: CodeModeExecutor refuses tool/call and tool/result append
   await ctx.plugin(InlinePtcRuntime)
   await provideWorkingDirectoryFixture(ctx)
 
-  const executor = new CodeModeExecutor(ctx, { mode: 'hybrid' })
   const events = [
     { seq: 0, type: 'turn/start', data: { turn: 1 } },
     { seq: 1, type: 'step/start', data: { turn: 1, step: 1 } },
@@ -487,15 +487,16 @@ test('host prevention: CodeModeExecutor refuses tool/call and tool/result append
     },
   }
 
-  await assert.rejects(
-    () => executor.execute({
-      calls: [{ type: 'tool-call', id: 'tc-code', name: 'run_code', arguments: JSON.stringify({ code: 'return 1', description: 'test' }) }],
-      agent,
-      log: { turn: 1, step: 1 },
-      signal: new AbortController().signal,
-    }),
-    err => err?.code === 'CODE_MODE_CLOSED_TURN',
-  )
+  const scope = createScope(ctx, agent)
+  agent.ctx = scope.ctx
+  t.after(() => scope.dispose())
+  await scope.ctx.plugin(codeMode, { mode: 'hybrid' })
+  const result = await ctx.tools.execute({
+    calls: [{ type: 'tool-call', id: 'tc-code', name: 'run_code', arguments: JSON.stringify({ code: 'return 1', description: 'test' }) }],
+    agent,
+    signal: new AbortController().signal,
+  })
+  assert.equal(result.results[0].result.isError, false)
   assert.equal(events.length, 4, 'must not append tool/call or tool/result after turn/end')
 })
 

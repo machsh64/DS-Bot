@@ -18,7 +18,9 @@ function start(state, { config = {}, services } = {}) {
     route = options
     return register(options)
   }
-  rt = createRuntime(ctx, { home, ...config })
+  // Supply an existing executable path by default so startup Bot Browser pre-mount
+  // is deterministic on headless Linux/container hosts without system Chrome.
+  rt = createRuntime(ctx, { home, browserExecutablePath: process.execPath, ...config })
   const call = async (endpoint, payload) => {
     const response = await route.fetch(new Request('http://localhost/api/bot', { method: 'POST', body: JSON.stringify({ endpoint, payload }) }))
     return response.json()
@@ -56,15 +58,23 @@ test('apply registers listeners and effects in a fixed order', (t) => {
   const { ctx, stop } = start()
   t.after(stop)
   assert.deepEqual(ctx.calls, [
+    'effect ds-bot: prefix tracker',
     'effect ds-bot: diagnostics log',
     'effect ds-bot: state lock',
+    'effect ds-bot: resolved views',
     'effect ds-bot: session recovery',
     'on workspace/session-archived',
+    'on workspace/session-deleted',
     'on workspace/session-unarchiving',
     'effect ds-bot: session lifecycle',
     'effect ds-bot: coordination db',
     'effect ds-bot: ledger',
     'on session/event',
+    'on agent/inbox/claimed',
+    'on session/event',
+    'on agent/inbox/claimed',
+    'on agent/status',
+    'on agent/disposed',
     'on workspace/session-archived',
     'on agent/pre-step',
     'effect ds-bot: dsh adapter',
@@ -75,27 +85,36 @@ test('apply registers listeners and effects in a fixed order', (t) => {
     'on agent/inbox/discarded',
     'on agent/error',
     'on agent/request-error (prepend)',
+    'on agent/request-finish (prepend)',
     'on llm/adapters-updated',
     'on credentials/reference-updated',
     'on credentials/record-updated',
     'on settings/document-updated',
     'on agent/disposed',
     'effect ds-bot: auxiliary llm retry',
+    'effect ds-bot: provider route repair invalidation',
+    'on settings/document-updated',
+    'on llm/adapters-updated',
     'on tools/pre-execute (prepend)',
+    'effect ds-bot: dispatched session cleanup',
     'on subagent/start',
     'on subagent/end',
     'on agent/inbox/claimed',
     'on agent/assistant-stream',
     'on session/event',
+    'on ds-bot/ptc-dispatch',
     'on subagent/start',
     'on subagent/end',
     'on tools/result',
     'on agent/disposed',
     'on agent/inbox/inserted',
+    'on agent/disposed',
     'on agent/assistant-stream',
     'on session/event',
+    'on ds-bot/ptc-dispatch',
     'effect ds-bot: lost hand-offs',
     'effect ds-bot: requests dedup cache',
+    'on workspace/session-stop',
     'on session/event',
     'on agent/status',
     'on agent/disposed',
@@ -105,6 +124,10 @@ test('apply registers listeners and effects in a fixed order', (t) => {
     'effect ds-bot: privacy cache',
     'on tools/execute',
     'on session-manager/session-deleted',
+    'effect ds-bot: worker sessions',
+    'on tools/execute (prepend)',
+    'on agent/pre-step',
+    'on session/event',
     'effect ds-bot: identity section',
     'prompt bot-team-rules 640',
     'prompt bot-identity 10300',
@@ -131,7 +154,7 @@ test('apply registers listeners and effects in a fixed order', (t) => {
     'effect ds-bot: group rounds',
     'on session/event',
     'effect ds-bot: group step lines',
-    'effect ds-bot: clean room scan cache on agent dispose',
+    'effect ds-bot: clean group session state on release or dispose',
     'on agent/disposed',
     // groups.js: group inbox-to-ledger ownership handover, dispatch recovery, and pre-step backstop.
     'on agent/created',
@@ -142,7 +165,9 @@ test('apply registers listeners and effects in a fixed order', (t) => {
     'on agent/created',
     'on agent/disposed',
     'on commands/change',
+    'on tools/change',
     'effect ds-bot: command shield cleanup',
+    'on llm/stream',
     'on session/event',
     'on tools/pre-execute (prepend)',
     'on tools/result',
@@ -162,6 +187,8 @@ test('apply registers listeners and effects in a fixed order', (t) => {
     'on agent/disposed',
     'effect ds-bot: memory review',
     'effect ds-bot: memory tidy',
+    'on tools/post-execute',
+    'on agent/pre-step (prepend)',
     'on agent/inbox/inserted',
     'effect ds-bot: idle compaction cleanup',
     'effect ds-bot: Bot compaction',
@@ -171,7 +198,10 @@ test('apply registers listeners and effects in a fixed order', (t) => {
     'on agent/pre-step (prepend)',
     'on system-prompt/assemble (prepend)',
     'on agent/request-error (prepend)',
+    'on agent/request-finish (prepend)',
     'on agent/request-error (prepend)',
+    'on agent/request-finish (prepend)',
+    'effect ds-bot: notes written ahead',
     'effect ds-bot: hand on input kept in earlier parts',
     'on workspace/session-stop',
     'on workspace/session-activity',
@@ -195,6 +225,9 @@ test('apply registers listeners and effects in a fixed order', (t) => {
     // mcp-calls.js: the MCP call log. It runs outside the secrets wrapper, so it
     // measures what the model is given, not what the tool returned before redaction.
     'on tools/execute',
+    // mcp-lazy.js: on-demand MCP tool discovery/execution session latch cleanup.
+    'on agent/disposed',
+    'effect ds-bot: lazy mcp tools',
     'on tools/execute',
     'on llm/stream',
     'effect ds-bot: load secrets',
@@ -211,12 +244,14 @@ test('apply registers listeners and effects in a fixed order', (t) => {
     'effect ds-bot: learning',
     'on agent/disposed',
     'on workspace/session-archived',
+    'effect ds-bot: schedule attach grace',
     'effect ds-bot: script schedules lifecycle',
     'on tools/pre-execute',
     'on tools/execute',
     'on agent/inbox/inserted',
     'on agent/created',
     'effect ds-bot: browser plugin',
+    'effect ds-bot: browser plugins cleanup',
     'on agent/status',
     'on agent/created',
     'on agent/disposed',
@@ -232,11 +267,18 @@ test('apply registers listeners and effects in a fixed order', (t) => {
     'on workspace/session-archived',
     'effect ds-bot: computer use',
     'effect ds-bot: inbox',
+    'on llm/adapters-updated',
+    'on settings/document-updated',
+    'on loader/volatile-update',
     'on llm/stream',
     'on llm-pi-ai/request-headers',
     'effect ds-bot: xai-plan',
     'on llm/stream',
     'effect ds-bot: provider concurrency gate',
+    'on session-telemetry/record',
+    'on llm/stream (prepend)',
+    'on session/event',
+    'effect ds-bot: telemetry',
     'effect ds-bot: usage ledger',
     'on llm/stream',
     'on session/event',
@@ -244,10 +286,8 @@ test('apply registers listeners and effects in a fixed order', (t) => {
     'on session/disposed',
     'on agent/disposed',
     'effect ds-bot: update check',
+    'effect ds-bot: announcements',
     'effect ds-bot: dsh update install',
-    'on session-telemetry/record',
-    'on session/event',
-    'effect ds-bot: telemetry',
     'on session/event',
     'effect ds-bot: mobile room signals',
     'on user-questions/request (prepend)',
@@ -273,6 +313,8 @@ test('apply registers listeners and effects in a fixed order', (t) => {
     'route GET /api/bot/deep-view-rich.js',
     'effect ds-bot: deep-view html frame route',
     'route GET /api/bot/deep-view-html-frame.html',
+    'effect ds-bot: map route',
+    'route GET /api/bot/map',
     'effect ds-bot: session follow route',
     'route GET /api/bot/session',
     'effect ds-bot: session follows',
@@ -289,9 +331,18 @@ test('apply registers listeners and effects in a fixed order', (t) => {
     'effect ds-bot: api route',
     'route POST /api/bot/upload',
     'route GET,HEAD /api/bot/workspace-media',
+    'route GET,HEAD /api/bot/live-pcm-worklet.js',
     'route POST /api/bot',
     'effect ds-bot: load state',
+    'on session/event',
+    'on agent/status',
+    'on agent/assistant-stream',
+    'on agent/disposed',
+    'effect ds-bot: events',
     'effect ds-bot: local agents',
+    'on session/event',
+    'on subagent/start',
+    'effect ds-bot: initiative',
   ])
 })
 
@@ -324,7 +375,7 @@ test('the client channel answers from the saved state', async (t) => {
   assert.deepEqual(await call('room-progress', { roomId: 'r' }), { ok: true, value: [] })
   assert.deepEqual(await call('send', { text: ' ' }), { ok: false, error: { code: 'bot/invalid', message: 'Nothing to send', details: {} } })
   assert.deepEqual(await call('nope'), { ok: false, error: { code: 'bot/not-found', message: 'Unknown endpoint nope', details: {} } })
-  assert.deepEqual(await call('set-prefs', { accent: 'red' }), { ok: false, error: { code: 'bot/invalid', message: 'Accent must be a #rrggbb color', details: {} } })
+  assert.deepEqual(await call('set-prefs', { accent: 'red' }), { ok: false, error: { code: 'bot/invalid', message: 'Accent must be a preset name or a #rrggbb color', details: {} } })
   // The motion level is kept unless it is the default, and only the three levels pass.
   assert.equal((await call('set-prefs', { motion: 'lively' })).value.motion, 'lively')
   assert.equal('motion' in (await call('set-prefs', { motion: 'normal' })).value, false)

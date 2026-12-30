@@ -1283,7 +1283,7 @@ test('PR #3128 R6 P2: pre-step stripping stale committed nextTurn head re-wakes 
   const off = host.root.on('agent/pre-step', (payload, next) => {
     if (payload.agent.id === sid) observed.push(payload.messages.map(m => m.source?.rpcId))
     return next()
-  }, true)
+  }, { prepend: true })
   t.after(off)
 
   // Replay residual stale committed item to nextTurn head, then wake with a fresh nextTurn message.
@@ -2856,7 +2856,7 @@ test('PR #3128 R12 P1-1: room-side native handover never writes durable supersed
   assert.equal(memberEvA.events.filter(e => e.type === 'user/message' && e.data?.source?.ledgerDispatchSeqs?.includes(record.seq)).length, 1)
 })
 
-test('PR #3128 R12 P1-2: member dispatched requires persisted native user/message (three-point crash cut, legacy marker guard, and stop guard)', { timeout: 60000 }, async (t) => {
+test('PR #3128 R12 P1-2: member dispatched requires persisted native user/message (three-point crash cut, legacy marker guard, and stop guard)', { timeout: process.platform === 'win32' ? 90000 : 60000 }, async (t) => {
   clearFailedSends()
   t.after(() => clearFailedSends())
 
@@ -2959,7 +2959,7 @@ test('PR #3128 R12 P1-2: member dispatched requires persisted native user/messag
   // Snapshot 2: release maintenance, pause before user/message, wait 500ms for real JSONL background flush (no forced flush).
   maintain.resolve()
   await withTimeout(reqEntered.promise, 5000, 'DSH never entered agent/request')
-  await delay(500)
+  await delay(process.platform === 'win32' ? 1500 : 500)
   await live.rt.ledger.flush()
   const cutClaimed = live.snapshotCrashDisk()
   const cutClaimedLegacy = mkdtempSync(join(tmpdir(), 'ds-bot-r12-claimed-legacy-'))

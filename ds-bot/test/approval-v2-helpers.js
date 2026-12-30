@@ -120,6 +120,7 @@ export function setupV2(t, options = {}) {
     botOf: id => bots[id], roomOf: id => rooms[id], resolveAgent: async id => agents[id],
     sessionOfRoom: room => room?.sessionId ?? room?.id,
     defaultBotModel: async () => 'mock/default', save: async () => {}, warn() {},
+    isPiAiProvider: options.isPiAiProvider ?? (provider => provider === 'mock'),
     ...(options.redactSecrets ? { redactSecrets: options.redactSecrets } : {}),
     async *eventsBackwards(id) { yield* [...(id === 'b' ? events : groupEvents.get(id) ?? [])].reverse() },
     groupLinesAfter: options.groupLines ?? (async () => []),

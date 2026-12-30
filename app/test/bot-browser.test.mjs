@@ -27,13 +27,34 @@ test('pages go anywhere on http(s) but the app’s own Host', () => {
     'not a url',
     'http://169.254.169.254/latest/meta-data/',
     'http://[::ffff:169.254.169.254]/latest/meta-data/',
+    'http://[::169.254.169.254]/latest/meta-data/',
+    'http://[::ffff:0:169.254.169.254]/latest/meta-data/',
+    'http://[0::ffff:169.254.169.254]/latest/meta-data/',
     'http://168.63.129.16/',
+    'http://[::ffff:0:168.63.129.16]/',
     'http://100.100.100.200/latest/meta-data/',
+    'http://[::100.100.100.200]/latest/meta-data/',
     'http://[fe80::1]/',
+    'http://[febf::1]/',
     'http://[fd00:ec2::254]/',
+    'http://[fd00:0ec2:0:0:0:0:0:254]/',
+    'http://[64:ff9b::a9fe:a9fe]/latest/meta-data/',
+    'http://[64:ff9b::169.254.169.254]/latest/meta-data/',
+    'http://[64:ff9b::6464:64c8]/latest/meta-data/',
+    'http://[64:ff9b::a83f:8110]/',
+    'http://[64:ff9b:1::a9fe:a9fe]/latest/meta-data/',
     'http://metadata.google.internal/',
   ]) {
     assert.equal(allowedNavigation(url, ORIGIN), false, url)
+  }
+  for (const safeUrl of [
+    'http://[fec0::1]/',
+    'http://[fd00:ec2::255]/',
+    'http://[::ffff:0:93.184.216.34]/',
+    'http://[64:ff9b::0808:0808]/',
+    'http://[64:ff9b:1::0808:0808]/',
+  ]) {
+    assert.equal(allowedNavigation(safeUrl, ORIGIN), true, safeUrl)
   }
 })
 
@@ -45,6 +66,12 @@ test('a page’s requests reach the network and inert local schemes, not the Hos
   assert.equal(requestAllowed('file:///etc/passwd', ORIGIN), false)
   assert.equal(requestAllowed('http://169.254.169.254/latest/meta-data/', ORIGIN), false)
   assert.equal(requestAllowed('http://[::ffff:169.254.169.254]/', ORIGIN), false)
+  assert.equal(requestAllowed('http://[::169.254.169.254]/', ORIGIN), false)
+  assert.equal(requestAllowed('http://[::ffff:0:169.254.169.254]/', ORIGIN), false)
+  assert.equal(requestAllowed('http://[fd00:0ec2:0:0:0:0:0:254]/', ORIGIN), false)
+  assert.equal(requestAllowed('http://[64:ff9b::a9fe:a9fe]/', ORIGIN), false)
+  assert.equal(requestAllowed('http://[64:ff9b:1::a9fe:a9fe]/', ORIGIN), false)
+  assert.equal(requestAllowed('http://[64:ff9b::0808:0808]/', ORIGIN), true)
   assert.equal(requestAllowed('ws://metadata.google.internal/ws', ORIGIN), false)
 })
 

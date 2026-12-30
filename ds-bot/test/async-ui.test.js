@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { panelHasStrip, stripMenuKeys } from '../src/client/side-model.js'
+import { NEW_WORKER, panelHasStrip, stripMenuKeys } from '../src/client/side-model.js'
 import { teamActions } from '../src/client/team-actions.js'
 
 function fakeSource(initial) {
@@ -11,7 +11,7 @@ function fakeSource(initial) {
   }
 }
 
-test('teamActions task deck, right-panel read-only task viewer, stopTask, sendTask, readTask, and panelHasStrip', async () => {
+test('teamActions task deck, right-panel read-only task viewer, stopTask, sendTask, readTask, and stripMenuKeys', async () => {
   const calls = []
   const ui = fakeSource({ details: null, view: 'details', task: null, taskDeck: null, approvalOpen: 'a', goalOpen: 'r1', goalCompose: null, menu: null, palette: null })
   const roster = fakeSource({ byId: { a: { id: 'a' } }, roomsById: {}, sideChats: {} })
@@ -27,8 +27,6 @@ test('teamActions task deck, right-panel read-only task viewer, stopTask, sendTa
     turnClock: fakeSource({}),
   })
 
-  assert.equal(panelHasStrip(false, 0, 0, true), true)
-  assert.equal(panelHasStrip(false, 0, 0, false), false)
   assert.deepEqual(stripMenuKeys({ canBrowse: false, canSide: false, canTerminal: true, canFiles: false }), ['terminal'])
   assert.deepEqual(stripMenuKeys({ canBrowse: false, canSide: false, canTerminal: false, canFiles: false }), [])
   assert.deepEqual(stripMenuKeys({ canBrowse: true, canSide: true, canTerminal: true, canFiles: false }), ['new-tab', 'side', 'sep', 'terminal'])
@@ -78,4 +76,38 @@ test('teamActions task deck, right-panel read-only task viewer, stopTask, sendTa
     ['bot-task-send', { botId: 'a', taskId: 'k_1', text: 'Focus on API tests' }],
     ['bot-task-read', { botId: 'a', taskId: 'k_1', steps: true }],
   ])
+})
+
+test('Worker Sessions are panel tabs of their own Bot or group', async () => {
+  const ui = fakeSource({ details: null, view: 'details', workerTabs: {}, worker: null })
+  const roster = fakeSource({ byId: { a: { id: 'a' }, 'a-part': { id: 'a' }, b: { id: 'b' } }, roomsById: {}, sideChats: {} })
+  const source = () => fakeSource({})
+  const actions = teamActions({ call: async endpoint => (endpoint === 'worker-start' ? { id: 'w3', title: 'Three' } : {}), after: p => p, partFor: id => id, roster, ui, live: source(), cards: source(), heldCards: source(), turnClock: source() })
+  const at = () => { const { view, worker, tab } = ui.getSnapshot(); return { view, worker, tab } }
+
+  actions.openWorker('a', { id: 'w1', title: 'One' })
+  actions.openWorker('a-part', { id: 'w2', title: 'Two' })
+  actions.openWorker('a', { id: 'w1', title: 'One' })
+  assert.deepEqual(ui.getSnapshot().workerTabs, { a: [{ id: 'w1', title: 'One' }, { id: 'w2', title: 'Two' }] })
+  assert.equal(panelHasStrip(false, 0, 0, false, 0, 0, 2), true)
+
+  actions.closeWorker('a', 'w2')
+  assert.deepEqual(at(), { view: 'worker', worker: 'w1', tab: null })
+  actions.followPanel('b')
+  assert.equal(at().view, 'details')
+  actions.openWorker('a', { id: 'w1', title: 'One' })
+  actions.closeWorker('a', 'w1')
+  assert.deepEqual(at(), { view: 'details', worker: null, tab: 'workers' })
+
+  // The user's own order: its tab becomes the Worker, once, and only closes for its own subject.
+  const fresh = { id: NEW_WORKER, title: 'New' }
+  actions.openWorker('b', fresh)
+  actions.openWorker('a', fresh)
+  actions.closeWorker('b', NEW_WORKER)
+  assert.deepEqual(at(), { view: 'worker', worker: NEW_WORKER, tab: null })
+  await actions.startWorker('a', 'a', { goal: 'Three' })
+  assert.equal(at().worker, 'w3')
+  actions.openWorker('a', fresh)
+  await actions.startWorker('a', 'a', { goal: 'Three' })
+  assert.deepEqual(ui.getSnapshot().workerTabs.a.map(tab => tab.id), ['w3'])
 })

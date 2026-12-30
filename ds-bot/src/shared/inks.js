@@ -12,9 +12,28 @@ export const INKS = {
 // above is the text color. Aurora is the first star mascot's gradient.
 export const GRADIENTS = { aurora: [[0, '#A4FFB0'], [0.42, '#00F0E4'], [1, '#2E9EF7']] }
 export const ACCENT_INKS = ['deepseek', 'charcoal', 'graphite', 'rose', 'sky', 'tangerine', 'cobalt']
+// The accent presets (light, dark). A Bot's character can be loud; an accent is on every
+// screen, so past the brand blue the hues share one lightness and chroma per mode, and
+// white text reads on each light value.
+export const ACCENTS = {
+  deepseek: INKS.deepseek, charcoal: ['#202225', '#E7E8EB'], graphite: ['#5B6678', '#A9B2C3'],
+  rose: ['#E11D62', '#FF7D97'], sky: ['#0A7FBF', '#45C1F0'], tangerine: ['#D04500', '#FF9A57'],
+  cobalt: ['#1D4ED8', '#5FA0FF'],
+}
+// The preset a saved accent names. A preset is saved as its id; before that, Settings
+// saved the ink's exact uppercase light value (LEGACY: INKS light values), which still
+// names its preset. A lower-case hex was a custom pick and stays literal.
+export const accentPreset = accent => (typeof accent !== 'string' ? undefined
+  : ACCENT_INKS.includes(accent) ? accent
+  : ACCENT_INKS.find(id => INKS[id][0] === accent))
+// Phone apps from before preset ids take a saved accent as a color. The preset's old
+// saved value is one, and accentPreset reads it back as the preset.
+export const legacyAccent = accent => (ACCENT_INKS.includes(accent) ? INKS[accent][0] : accent)
 // Renamed ink ids still found in saved Bots and Bot-to-Bot replies (LEGACY: old id → new id).
 const LEGACY_INKS = { kimi: 'charcoal', zai: 'graphite', minimax: 'rose', stepfun: 'sky', mimo: 'tangerine', qwen: 'cobalt' }
 export const isHex = color => typeof color === 'string' && /^#[0-9a-f]{6}$/i.test(color)
+// A saved accent is a preset id or a literal #rrggbb color.
+export const isAccent = accent => ACCENT_INKS.includes(accent) || isHex(accent)
 export const luminance = hex => [1, 3, 5]
   .map(index => parseInt(hex.slice(index, index + 2), 16) / 255)
   .map(channel => (channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4))

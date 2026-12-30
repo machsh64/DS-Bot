@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { performance } from 'node:perf_hooks'
 import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
 import { deflateRawSync, gzipSync } from 'node:zlib'
@@ -11,6 +12,7 @@ import {
   buildHexPreview,
   decodeTextBytes,
   gunzipBounded,
+  inflateRawExact,
   normalizeArchivePath,
   readTarDirectory,
   readZipDirectory,
@@ -257,7 +259,7 @@ test('ZIP64, non-UTF-8 member names, zip-slip defense, and ZIP64 xlsx parsing', 
   const z64 = buildZip({ 'docs/readme.txt': 'hello zip64', 'data/num.json': '{"ok":true}' }, { zip64: true })
   const dir = readZipDirectory(z64)
   assert.equal(dir.size, 2)
-  assert.equal(readZipEntryBuffer(z64, dir.get('docs/readme.txt')).toString('utf8'), 'hello zip64')
+  assert.equal((await readZipEntryBuffer(z64, dir.get('docs/readme.txt'))).toString('utf8'), 'hello zip64')
   const listing = buildArchiveListing(dir, { format: 'ZIP' })
   assert.equal(listing.kind, 'archive')
   assert.equal(listing.fileCount, 2)
@@ -280,7 +282,7 @@ test('ZIP64, non-UTF-8 member names, zip-slip defense, and ZIP64 xlsx parsing', 
   // 4. Encrypted entry refused on extraction
   const encZip = buildZip([{ name: 'secret.txt', data: 'abc', flags: 0x0001 }])
   const encDir = readZipDirectory(encZip)
-  assert.throws(() => readZipEntryBuffer(encZip, encDir.get('secret.txt')), /encrypted/i)
+  await assert.rejects(() => readZipEntryBuffer(encZip, encDir.get('secret.txt')), /encrypted/i)
 
   // 5. ZIP64 .xlsx parses through parseXlsxBuffer
   const z64Xlsx = buildZip({
@@ -404,7 +406,7 @@ test('Native document parsers (DOCX, ODT, RTF, EPUB) and LibreOffice fallback co
       </w:body>
     </w:document>`,
   })
-  const docx = parseDocxBuffer(docxBuf)
+  const docx = await parseDocxBuffer(docxBuf)
   assert.equal(docx.kind, 'document')
   assert.equal(docx.format, 'docx')
   assert.equal(docx.blocks[0].type, 'heading')
@@ -430,7 +432,7 @@ test('Native document parsers (DOCX, ODT, RTF, EPUB) and LibreOffice fallback co
       </office:text></office:body>
     </office:document-content>`,
   })
-  const odt = parseOdtBuffer(odtBuf)
+  const odt = await parseOdtBuffer(odtBuf)
   assert.equal(odt.kind, 'document')
   assert.equal(odt.format, 'odt')
   assert.equal(odt.blocks[0].type, 'heading')
@@ -460,7 +462,7 @@ test('Native document parsers (DOCX, ODT, RTF, EPUB) and LibreOffice fallback co
     'OEBPS/cover.png': TINY_PNG,
     'OEBPS/ch1.xhtml': '<html xmlns="http://www.w3.org/1999/xhtml"><body><h1>Chapter 1</h1><p>Once upon a time.</p><img src="cover.png" alt="Cover"/></body></html>',
   })
-  const epub = parseEpubBuffer(epubBuf)
+  const epub = await parseEpubBuffer(epubBuf)
   assert.equal(epub.kind, 'document')
   assert.equal(epub.format, 'epub')
   assert.equal(epub.title, 'Sample Book')
@@ -530,7 +532,7 @@ test('Presentation (PPTX/ODP), ODS spreadsheet, Jupyter Notebook, and EML parser
       <p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>Backup slide</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld>
     </p:sld>`,
   })
-  const pptx = parsePptxBuffer(pptxBuf)
+  const pptx = await parsePptxBuffer(pptxBuf)
   assert.equal(pptx.kind, 'presentation')
   assert.equal(pptx.totalSlides, 2)
   assert.equal(pptx.slides[0].title, 'Launch Deck')
@@ -549,7 +551,7 @@ test('Presentation (PPTX/ODP), ODS spreadsheet, Jupyter Notebook, and EML parser
       </office:presentation></office:body>
     </office:document-content>`,
   })
-  const odp = parseOdpBuffer(odpBuf)
+  const odp = await parseOdpBuffer(odpBuf)
   assert.equal(odp.kind, 'presentation')
   assert.equal(odp.format, 'odp')
   assert.equal(odp.slides[0].title, 'ODP Title')
@@ -572,7 +574,7 @@ test('Presentation (PPTX/ODP), ODS spreadsheet, Jupyter Notebook, and EML parser
       </office:spreadsheet></office:body>
     </office:document-content>`,
   })
-  const ods = parseOdsBuffer(odsBuf)
+  const ods = await parseOdsBuffer(odsBuf)
   assert.equal(ods.sheets[0].name, 'Budget')
   assert.equal(ods.sheets[0].merges.length, 1)
   assert.equal(ods.sheets[0].rows[1][1].v, '20')
@@ -908,7 +910,7 @@ test('Security & edge-case hardening: SQLite symlink WAL / infinite CTE view, RT
       </office:spreadsheet></office:body>
     </office:document-content>`,
   })
-  const odsParsed = parseOdsBuffer(odsBomb)
+  const odsParsed = await parseOdsBuffer(odsBomb)
   assert.equal(odsParsed.truncatedText, true, 'ODS repeated rows must enforce workbook text budget')
   assert.ok(odsParsed.sheets[0].rows[0][0].f.length <= 520, 'ODS formula must be capped')
   assert.ok(odsParsed.sheets[0].rows.length < 500, 'ODS repeat expansion must stop once textBudget is exhausted')
@@ -974,7 +976,7 @@ test('Security & edge-case hardening: SQLite symlink WAL / infinite CTE view, RT
   ])
   const dotDir = readZipDirectory(dotZip, undefined, { includeDirs: true })
   assert.equal(dotDir.get('sub')?.isDir, true)
-  assert.equal(readZipEntryBuffer(dotZip, dotDir.get('sub/hello.txt')).toString('utf8'), 'hi')
+  assert.equal((await readZipEntryBuffer(dotZip, dotDir.get('sub/hello.txt'))).toString('utf8'), 'hi')
 
   // 7. P1 #9: Encrypted .xlsx rejects with explicit "encrypted" error
   const encXlsx = buildZip([
@@ -1012,7 +1014,7 @@ test('Security & edge-case hardening: SQLite symlink WAL / infinite CTE view, RT
       <w:p><w:r><w:t>Before </w:t></w:r><w:drawing><w:txbxContent><w:p><w:r><w:t>BoxText</w:t></w:r></w:p></w:txbxContent></w:drawing><w:r><w:t>After</w:t></w:r></w:p>
     </w:body></w:document>`,
   })
-  const parsedNested = parseDocxBuffer(nestedDocx)
+  const parsedNested = await parseDocxBuffer(nestedDocx)
   const allDocText = parsedNested.blocks.map(b => (b.runs ?? []).map(r => r.text).join('')).join(' | ')
   assert.match(allDocText, /Before After/, 'nested drawing w:p must not clobber outer paragraph')
 
@@ -1025,7 +1027,7 @@ test('Security & edge-case hardening: SQLite symlink WAL / infinite CTE view, RT
       </office:text></office:body>
     </office:document-content>`,
   })
-  const parsedSvgOdt = parseOdtBuffer(svgOdt)
+  const parsedSvgOdt = await parseOdtBuffer(svgOdt)
   assert.ok(parsedSvgOdt.blocks.some(b => b.runs?.[0]?.text === 'Survives'), 'closing svg:text must not terminate ODT office:text body')
 
   const encodedEpub = buildZip({
@@ -1037,7 +1039,7 @@ test('Security & edge-case hardening: SQLite symlink WAL / infinite CTE view, RT
     'OEBPS/my pic.png': TINY_PNG,
     'OEBPS/ch 1.xhtml': '<html xmlns="http://www.w3.org/1999/xhtml" xmlns:xlink="http://www.w3.org/1999/xlink"><body><p>Hello</p><svg><image xlink:href="my%20pic.png#frag"/></svg></body></html>',
   })
-  const parsedEncodedEpub = parseEpubBuffer(encodedEpub)
+  const parsedEncodedEpub = await parseEpubBuffer(encodedEpub)
   assert.ok(parsedEncodedEpub.blocks.some(b => b.type === 'image' && b.src.startsWith('data:image/png;base64,')))
 
   // 10. Round 2 hardening: SQLite 64-bit BigInt, virtual generated column skip, DOCX hyperlink URL budget,
@@ -1067,7 +1069,7 @@ test('Security & edge-case hardening: SQLite symlink WAL / infinite CTE view, RT
     'word/_rels/document.xml.rels': `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="${longUrl}" TargetMode="External"/></Relationships>`,
     'word/document.xml': `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body>${manyLinkRuns}</w:body></w:document>`,
   })
-  const linkParsed = parseDocxBuffer(linkBombDocx)
+  const linkParsed = await parseDocxBuffer(linkBombDocx)
   assert.equal(linkParsed.blocks.length, 100, 'all paragraph text must remain intact')
   const withHref = linkParsed.blocks.filter(b => b.runs?.[0]?.href).length
   assert.ok(withHref > 0 && withHref < 100, `expected hyperlink budget to cap emitted hrefs, got ${withHref}`)
@@ -1098,4 +1100,435 @@ test('Security & edge-case hardening: SQLite symlink WAL / infinite CTE view, RT
   writeFileSync(bigFontPath, Buffer.concat([Buffer.from('wOF2'), Buffer.alloc(4 * 1024 * 1024 + 128, 2)]))
   const staleRes = await rtConv.workspaceMediaRequest(new Request(`http://127.0.0.1:4155/${bigFontRes.mediaUrl}`))
   assert.equal(staleRes.status, 409, 'preview media token must reject mutated file with 409')
+})
+
+test('Async ZIP inflate keeps event loop responsive and enforces bounds/error contracts', async () => {
+  // 1. Multi-megabyte DEFLATE entry yields to the event loop while a 5 ms timer runs
+  const payloadSize = 20 * 1024 * 1024
+  const bigPayload = Buffer.alloc(payloadSize)
+  for (let i = 0; i < payloadSize; i += 4096) {
+    bigPayload.writeUInt32LE(i, i)
+  }
+  const bigZip = buildZip({ 'large.bin': bigPayload })
+  const bigDir = readZipDirectory(bigZip)
+  const bigEntry = bigDir.get('large.bin')
+
+  let ticks = 0
+  let maxDelayMs = 0
+  let lastTick = performance.now()
+  const timer = setInterval(() => {
+    const now = performance.now()
+    const delay = now - lastTick - 5
+    if (delay > maxDelayMs) maxDelayMs = delay
+    lastTick = now
+    ticks += 1
+  }, 5)
+  try {
+    const inflated = await readZipEntryBuffer(bigZip, bigEntry)
+    assert.equal(inflated.length, payloadSize)
+    assert.equal(inflated.readUInt32LE(4096), 4096)
+  } finally {
+    clearInterval(timer)
+  }
+  assert.ok(ticks >= 1, `expected 5 ms timer to fire during 20 MiB async inflate, got ${ticks} ticks`)
+  assert.ok(maxDelayMs < 100, `expected low event-loop delay during 20 MiB async inflate, got ${maxDelayMs.toFixed(2)} ms`)
+
+  // 2. Zip bomb inflating past declared uncompSize rejects with exact error
+  const bombZip = buildZip({ 'bomb.txt': Buffer.alloc(256 * 1024, 0x41) })
+  const bombDir = readZipDirectory(bombZip)
+  const bombEntry = { ...bombDir.get('bomb.txt'), uncompSize: 1024 }
+  await assert.rejects(
+    () => readZipEntryBuffer(bombZip, bombEntry),
+    /Archive entry bomb\.txt inflates past its declared size/,
+  )
+
+  // 3. Corrupt DEFLATE payload rejects with exact error
+  const corruptZip = Buffer.from(buildZip({ 'bad.txt': 'hello world'.repeat(50) }))
+  const corruptDir = readZipDirectory(corruptZip)
+  const corruptEntry = corruptDir.get('bad.txt')
+  corruptZip.fill(0xff, corruptEntry.dataStart, corruptEntry.dataEnd)
+  await assert.rejects(
+    () => readZipEntryBuffer(corruptZip, corruptEntry),
+    /Corrupt compressed data in bad\.txt/,
+  )
+
+  // 4. Shared total budget overflow rejects cleanly
+  const smallZip = buildZip({ 'a.txt': 'hello world', 'b.txt': 'goodbye world' })
+  const smallDir = readZipDirectory(smallZip)
+  const tightBudget = { inflated: 0, maxTotalBytes: 15 }
+  await readZipEntryBuffer(smallZip, smallDir.get('a.txt'), tightBudget)
+  await assert.rejects(
+    () => readZipEntryBuffer(smallZip, smallDir.get('b.txt'), tightBudget),
+    /Archive decompressed size exceeds preview limit/,
+  )
+
+  // 5. Deferred DOCX image resolution omits corrupt embedded image without leaving null/empty blocks
+  const corruptImgDocx = Buffer.from(buildZip({
+    'word/_rels/document.xml.rels': `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+      <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/broken.png"/>
+      <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/ok.png"/>
+    </Relationships>`,
+    'word/media/broken.png': Buffer.alloc(512, 0x42),
+    'word/media/ok.png': TINY_PNG,
+    'word/document.xml': `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+      <w:body>
+        <w:p><w:r><w:t>Before</w:t></w:r><w:r><w:drawing><a:blip r:embed="rId1"/></w:drawing></w:r></w:p>
+        <w:p><w:r><w:drawing><a:blip r:embed="rId2"/></w:drawing></w:r><w:r><w:t>After</w:t></w:r></w:p>
+      </w:body>
+    </w:document>`,
+  }))
+  const brokenEntry = readZipDirectory(corruptImgDocx).get('word/media/broken.png')
+  corruptImgDocx.fill(0xff, brokenEntry.dataStart, brokenEntry.dataEnd)
+  const parsedDocx = await parseDocxBuffer(corruptImgDocx)
+  assert.ok(parsedDocx.blocks.every(b => b !== null && (b.type !== 'image' || b.src.startsWith('data:image/png;base64,'))))
+  assert.equal(parsedDocx.blocks.filter(b => b.type === 'image').length, 1)
+})
+
+test('Deferred image resolution preserves MAX_DOC_BLOCKS budget, DOCX hr fallback, and EPUB trailing text', async () => {
+  // 1. DOCX with 500 text paragraphs + 500 image paragraphs does not truncate early at 800 placeholders
+  const docxParas = []
+  for (let i = 0; i < 500; i += 1) {
+    docxParas.push(`<w:p><w:r><w:t>P${i}</w:t></w:r></w:p>`)
+    docxParas.push('<w:p><w:r><w:drawing><a:blip r:embed="rId1"/></w:drawing></w:r></w:p>')
+  }
+  const manyImgDocx = buildZip({
+    'word/_rels/document.xml.rels': `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+      <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/pic.png"/>
+    </Relationships>`,
+    'word/media/pic.png': TINY_PNG,
+    'word/document.xml': `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+      <w:body>${docxParas.join('')}</w:body>
+    </w:document>`,
+  })
+  const parsedManyDocx = await parseDocxBuffer(manyImgDocx)
+  assert.equal(parsedManyDocx.truncated, false)
+  assert.equal(parsedManyDocx.blocks.filter(b => b.type === 'paragraph').length, 500)
+  assert.equal(parsedManyDocx.blocks.filter(b => b.type === 'image').length, 24)
+  assert.equal(parsedManyDocx.blocks.length, 524)
+
+  // 2. DOCX bottom-border paragraph falls back to hr when its candidate image fails extraction
+  const hrFallbackDocx = Buffer.from(buildZip({
+    'word/_rels/document.xml.rels': `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+      <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/broken.png"/>
+      <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/ok.png"/>
+    </Relationships>`,
+    'word/media/broken.png': Buffer.alloc(512, 0x42),
+    'word/media/ok.png': TINY_PNG,
+    'word/document.xml': `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+      <w:body>
+        <w:p><w:pPr><w:pBdr><w:bottom w:val="single"/></w:pBdr></w:pPr><w:r><w:drawing><a:blip r:embed="rId1"/></w:drawing></w:r></w:p>
+        <w:p><w:pPr><w:pBdr><w:bottom w:val="single"/></w:pBdr></w:pPr><w:r><w:drawing><a:blip r:embed="rId2"/></w:drawing></w:r></w:p>
+      </w:body>
+    </w:document>`,
+  }))
+  const brokenHrEntry = readZipDirectory(hrFallbackDocx).get('word/media/broken.png')
+  hrFallbackDocx.fill(0xff, brokenHrEntry.dataStart, brokenHrEntry.dataEnd)
+  const parsedHrDocx = await parseDocxBuffer(hrFallbackDocx)
+  assert.deepEqual(parsedHrDocx.blocks.map(b => b.type), ['hr', 'image'])
+
+  // 3. ODT with 500 text paragraphs + 500 image paragraphs does not truncate early
+  const odtParas = []
+  for (let i = 0; i < 500; i += 1) {
+    odtParas.push(`<text:p>O${i}</text:p>`)
+    odtParas.push('<text:p><draw:frame><draw:image xlink:href="Pictures/pic.png"/></draw:frame></text:p>')
+  }
+  const manyImgOdt = buildZip({
+    'Pictures/pic.png': TINY_PNG,
+    'content.xml': `<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0" xmlns:xlink="http://www.w3.org/1999/xlink">
+      <office:body><office:text>${odtParas.join('')}</office:text></office:body>
+    </office:document-content>`,
+  })
+  const parsedManyOdt = await parseOdtBuffer(manyImgOdt)
+  assert.equal(parsedManyOdt.truncated, false)
+  assert.equal(parsedManyOdt.blocks.filter(b => b.type === 'paragraph').length, 500)
+  assert.equal(parsedManyOdt.blocks.filter(b => b.type === 'image').length, 24)
+  assert.equal(parsedManyOdt.blocks.length, 524)
+
+  // 4. EPUB preserves trailing paragraph text after over-budget or corrupt images and avoids premature truncation
+  const epubBody = []
+  for (let i = 0; i < 24; i += 1) {
+    epubBody.push(`<p><img src="img.png" alt="ok${i}"/></p>`)
+  }
+  epubBody.push('<p>Caption <img src="img.png" alt="over-budget"/> trailing text</p>')
+  epubBody.push('<p>Before <img src="bad.png" alt="corrupt"/> after corrupt</p>')
+  for (let i = 0; i < 498; i += 1) {
+    epubBody.push(`<p>E${i}</p><p><img src="img.png" alt="extra${i}"/></p>`)
+  }
+  const epubBuf = Buffer.from(buildZip({
+    'META-INF/container.xml': '<container xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf"/></rootfiles></container>',
+    'OEBPS/content.opf': `<package xmlns="http://www.idpf.org/2007/opf">
+      <metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Images</dc:title></metadata>
+      <manifest><item id="c1" href="ch1.xhtml" media-type="application/xhtml+xml"/></manifest>
+      <spine><itemref idref="c1"/></spine>
+    </package>`,
+    'OEBPS/img.png': TINY_PNG,
+    'OEBPS/bad.png': Buffer.alloc(512, 0x42),
+    'OEBPS/ch1.xhtml': `<html xmlns="http://www.w3.org/1999/xhtml"><body>${epubBody.join('')}</body></html>`,
+  }))
+  const badEpubEntry = readZipDirectory(epubBuf).get('OEBPS/bad.png')
+  epubBuf.fill(0xff, badEpubEntry.dataStart, badEpubEntry.dataEnd)
+  const parsedEpub = await parseEpubBuffer(epubBuf)
+  assert.equal(parsedEpub.truncated, false)
+  assert.equal(parsedEpub.blocks.filter(b => b.type === 'image').length, 24)
+  const epubParas = parsedEpub.blocks.filter(b => b.type === 'paragraph')
+  assert.equal(epubParas.length, 500)
+  const overBudgetParaText = epubParas[0].runs.map(r => r.text).join('').replace(/\s+/g, ' ').trim()
+  assert.equal(overBudgetParaText, 'Caption trailing text')
+  const corruptParaText = epubParas[1].runs.map(r => r.text).join('').replace(/\s+/g, ' ').trim()
+  assert.equal(corruptParaText, 'Before after corrupt')
+
+  // 5. DOCX keeps the image attached to the 800th paragraph (801 blocks total, matching baseline)
+  const boundaryDocxParas = []
+  for (let i = 0; i < 799; i += 1) {
+    boundaryDocxParas.push(`<w:p><w:r><w:t>B${i}</w:t></w:r></w:p>`)
+  }
+  boundaryDocxParas.push('<w:p><w:r><w:t>B799</w:t></w:r><w:r><w:drawing><a:blip r:embed="rId1"/></w:drawing></w:r></w:p>')
+  boundaryDocxParas.push('<w:p><w:r><w:t>B800-dropped</w:t></w:r></w:p>')
+  const boundaryDocx = buildZip({
+    'word/_rels/document.xml.rels': `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+      <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/pic.png"/>
+    </Relationships>`,
+    'word/media/pic.png': TINY_PNG,
+    'word/document.xml': `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+      <w:body>${boundaryDocxParas.join('')}</w:body>
+    </w:document>`,
+  })
+  const parsedBoundaryDocx = await parseDocxBuffer(boundaryDocx)
+  assert.equal(parsedBoundaryDocx.truncated, true)
+  assert.equal(parsedBoundaryDocx.blocks.length, 801)
+  assert.equal(parsedBoundaryDocx.blocks[799].type, 'paragraph')
+  assert.equal(parsedBoundaryDocx.blocks[800].type, 'image')
+
+  // 6. ODT preserves consecutive tables after 799 paragraphs without hard-capping at 800 (matching baseline)
+  const boundaryOdtParts = []
+  for (let i = 0; i < 799; i += 1) {
+    boundaryOdtParts.push(`<text:p>T${i}</text:p>`)
+  }
+  boundaryOdtParts.push('<table:table><table:table-row><table:table-cell><text:p>Tbl1</text:p></table:table-cell></table:table-row></table:table>')
+  boundaryOdtParts.push('<table:table><table:table-row><table:table-cell><text:p>Tbl2</text:p></table:table-cell></table:table-row></table:table>')
+  const boundaryOdt = buildZip({
+    'content.xml': `<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0">
+      <office:body><office:text>${boundaryOdtParts.join('')}</office:text></office:body>
+    </office:document-content>`,
+  })
+  const parsedBoundaryOdt = await parseOdtBuffer(boundaryOdt)
+  assert.equal(parsedBoundaryOdt.truncated, false)
+  assert.equal(parsedBoundaryOdt.blocks.length, 801)
+  assert.equal(parsedBoundaryOdt.blocks[799].type, 'table')
+  assert.equal(parsedBoundaryOdt.blocks[800].type, 'table')
+})
+
+test('Deferred image queuing stays bounded under image-only tag floods across DOCX, ODT, EPUB, PPTX, and ODP', async () => {
+  const floodCount = 10_000
+
+  // 1. DOCX image-only paragraph flood
+  const docxFloodXml = `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+    <w:body>${'<w:p><w:r><w:drawing><a:blip r:embed="rId1"/></w:drawing></w:r></w:p>'.repeat(floodCount)}<w:p><w:r><w:t>After flood</w:t></w:r></w:p></w:body>
+  </w:document>`
+  const docxFlood = buildZip({
+    'word/_rels/document.xml.rels': `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+      <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/pic.png"/>
+    </Relationships>`,
+    'word/media/pic.png': TINY_PNG,
+    'word/document.xml': docxFloodXml,
+  })
+  const parsedDocx = await parseDocxBuffer(docxFlood)
+  assert.equal(parsedDocx.blocks.filter(b => b.type === 'image').length, 24)
+  assert.equal(parsedDocx.blocks.filter(b => b.type === 'paragraph').length, 1)
+
+  // 2. ODT image-only paragraph flood
+  const odtFloodXml = `<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0" xmlns:xlink="http://www.w3.org/1999/xlink">
+    <office:body><office:text>${'<text:p><draw:frame><draw:image xlink:href="Pictures/pic.png"/></draw:frame></text:p>'.repeat(floodCount)}<text:p>After flood</text:p></office:text></office:body>
+  </office:document-content>`
+  const odtFlood = buildZip({
+    'Pictures/pic.png': TINY_PNG,
+    'content.xml': odtFloodXml,
+  })
+  const parsedOdt = await parseOdtBuffer(odtFlood)
+  assert.equal(parsedOdt.blocks.filter(b => b.type === 'image').length, 24)
+  assert.equal(parsedOdt.blocks.filter(b => b.type === 'paragraph').length, 1)
+
+  // 3. EPUB standalone + inline image-tag flood
+  const epubFlood = buildZip({
+    'META-INF/container.xml': '<container xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf"/></rootfiles></container>',
+    'OEBPS/content.opf': `<package xmlns="http://www.idpf.org/2007/opf">
+      <metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Flood</dc:title></metadata>
+      <manifest><item id="c1" href="ch1.xhtml" media-type="application/xhtml+xml"/></manifest>
+      <spine><itemref idref="c1"/></spine>
+    </package>`,
+    'OEBPS/pic.png': TINY_PNG,
+    'OEBPS/ch1.xhtml': `<html xmlns="http://www.w3.org/1999/xhtml"><body>${'<img src="pic.png"/>'.repeat(floodCount)}<p>Tail</p></body></html>`,
+  })
+  const parsedEpub = await parseEpubBuffer(epubFlood)
+  assert.equal(parsedEpub.blocks.filter(b => b.type === 'image').length, 24)
+  assert.equal(parsedEpub.blocks.filter(b => b.type === 'paragraph').length, 1)
+
+  // 4. PPTX slide image-tag flood
+  const pptxFlood = buildZip({
+    'ppt/presentation.xml': `<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+      <p:sldIdLst><p:sldId id="256" r:id="rId1"/></p:sldIdLst>
+    </p:presentation>`,
+    'ppt/_rels/presentation.xml.rels': `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+      <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/>
+    </Relationships>`,
+    'ppt/slides/_rels/slide1.xml.rels': `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+      <Relationship Id="rImg1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/pic.png"/>
+    </Relationships>`,
+    'ppt/media/pic.png': TINY_PNG,
+    'ppt/slides/slide1.xml': `<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+      <p:cSld><p:spTree>${'<p:pic><p:blipFill><a:blip r:embed="rImg1"/></p:blipFill></p:pic>'.repeat(floodCount)}</p:spTree></p:cSld>
+    </p:sld>`,
+  })
+  const parsedPptx = await parsePptxBuffer(pptxFlood)
+  assert.equal(parsedPptx.slides.length, 1)
+  assert.equal(parsedPptx.slides[0].images.length, 24)
+
+  // 5. ODP presentation image-tag flood
+  const odpFlood = buildZip({
+    'Pictures/pic.png': TINY_PNG,
+    'content.xml': `<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0" xmlns:xlink="http://www.w3.org/1999/xlink">
+      <office:body><office:presentation><draw:page>${'<draw:frame><draw:image xlink:href="Pictures/pic.png"/></draw:frame>'.repeat(floodCount)}</draw:page></office:presentation></office:body>
+    </office:document-content>`,
+  })
+  const parsedOdp = await parseOdpBuffer(odpFlood)
+  assert.equal(parsedOdp.slides.length, 1)
+  assert.equal(parsedOdp.slides[0].images.length, 24)
+})
+
+test('Pending image queue enforces per-member/8x caps on corrupt floods, skips encrypted entries, and flags EPUB 800-block trailing text', async () => {
+  // 1. Per-member cap (24): 1,000 references to 1 corrupt PNG only reserve 24 of 192 slots, so a trailing valid PNG still extracts
+  const singleCorruptDocx = Buffer.from(buildZip({
+    'word/_rels/document.xml.rels': `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+      <Relationship Id="rBad" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/bad.png"/>
+      <Relationship Id="rOk" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/ok.png"/>
+    </Relationships>`,
+    'word/media/bad.png': Buffer.alloc(512, 0x42),
+    'word/media/ok.png': TINY_PNG,
+    'word/document.xml': `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+      <w:body>${'<w:p><w:r><w:drawing><a:blip r:embed="rBad"/></w:drawing></w:r></w:p>'.repeat(1000)}<w:p><w:r><w:drawing><a:blip r:embed="rOk"/></w:drawing></w:r></w:p></w:body>
+    </w:document>`,
+  }))
+  const badEntry = readZipDirectory(singleCorruptDocx).get('word/media/bad.png')
+  singleCorruptDocx.fill(0xff, badEntry.dataStart, badEntry.dataEnd)
+  const parsedSingleCorrupt = await parseDocxBuffer(singleCorruptDocx)
+  assert.equal(parsedSingleCorrupt.blocks.filter(b => b.type === 'image').length, 1)
+
+  // 2. Total 8x cap (192 = 8 * 24): 8 distinct corrupt PNGs * 24 refs each fill all 192 slots, rejecting a 193rd valid PNG during XML scan
+  const corruptRels = []
+  const corruptFiles = {}
+  const corruptBody = []
+  for (let i = 0; i < 8; i += 1) {
+    corruptRels.push(`<Relationship Id="rBad${i}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/bad${i}.png"/>`)
+    corruptFiles[`word/media/bad${i}.png`] = Buffer.alloc(512, 0x40 + i)
+    corruptBody.push(`<w:p><w:r><w:drawing><a:blip r:embed="rBad${i}"/></w:drawing></w:r></w:p>`.repeat(24))
+  }
+  corruptRels.push('<Relationship Id="rOk" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/ok.png"/>')
+  corruptFiles['word/media/ok.png'] = TINY_PNG
+  corruptBody.push('<w:p><w:r><w:drawing><a:blip r:embed="rOk"/></w:drawing></w:r></w:p>')
+  const cappedCorruptDocx = Buffer.from(buildZip({
+    'word/_rels/document.xml.rels': `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${corruptRels.join('')}</Relationships>`,
+    ...corruptFiles,
+    'word/document.xml': `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+      <w:body>${corruptBody.join('')}</w:body>
+    </w:document>`,
+  }))
+  const cappedDir = readZipDirectory(cappedCorruptDocx)
+  for (let i = 0; i < 8; i += 1) {
+    const e = cappedDir.get(`word/media/bad${i}.png`)
+    cappedCorruptDocx.fill(0xff, e.dataStart, e.dataEnd)
+  }
+  const parsedCappedCorrupt = await parseDocxBuffer(cappedCorruptDocx)
+  assert.equal(parsedCappedCorrupt.blocks.filter(b => b.type === 'image').length, 0)
+
+  // 3. Encrypted entries are excluded by canExtractRaster and cannot exhaust the 192-slot pending queue
+  const encRels = []
+  const encSpecs = []
+  const encBody = []
+  for (let i = 0; i < 8; i += 1) {
+    encRels.push(`<Relationship Id="rEnc${i}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/enc${i}.png"/>`)
+    encSpecs.push({ name: `word/media/enc${i}.png`, data: TINY_PNG, flags: 0x0801 })
+    encBody.push(`<w:p><w:r><w:drawing><a:blip r:embed="rEnc${i}"/></w:drawing></w:r></w:p>`.repeat(24))
+  }
+  encRels.push('<Relationship Id="rOk" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/ok.png"/>')
+  encSpecs.push({ name: 'word/media/ok.png', data: TINY_PNG })
+  encBody.push('<w:p><w:r><w:drawing><a:blip r:embed="rOk"/></w:drawing></w:r></w:p>')
+  encSpecs.push({
+    name: 'word/_rels/document.xml.rels',
+    data: `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${encRels.join('')}</Relationships>`,
+  })
+  encSpecs.push({
+    name: 'word/document.xml',
+    data: `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+      <w:body>${encBody.join('')}</w:body>
+    </w:document>`,
+  })
+  const parsedEncryptedFlood = await parseDocxBuffer(buildZip(encSpecs))
+  assert.equal(parsedEncryptedFlood.blocks.filter(b => b.type === 'image').length, 1)
+
+  // 4. EPUB trailing text after an inline image that fills block #800 sets truncated=true (whitespace-only stays false)
+  const epub798 = Array.from({ length: 798 }, (_, i) => `<p>Line ${i}</p>`).join('')
+  const makeBoundaryEpub = (tail) => buildZip({
+    'META-INF/container.xml': '<container xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf"/></rootfiles></container>',
+    'OEBPS/content.opf': `<package xmlns="http://www.idpf.org/2007/opf">
+      <metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Boundary</dc:title></metadata>
+      <manifest><item id="c1" href="ch1.xhtml" media-type="application/xhtml+xml"/></manifest>
+      <spine><itemref idref="c1"/></spine>
+    </package>`,
+    'OEBPS/a.png': TINY_PNG,
+    'OEBPS/ch1.xhtml': `<html xmlns="http://www.w3.org/1999/xhtml"><body>${epub798}<p>Before <img src="a.png"/>${tail}</p></body></html>`,
+  })
+  const parsedTrailingText = await parseEpubBuffer(makeBoundaryEpub(' After'))
+  assert.equal(parsedTrailingText.blocks.length, 800)
+  assert.equal(parsedTrailingText.blocks[798].type, 'paragraph')
+  assert.equal(parsedTrailingText.blocks[799].type, 'image')
+  assert.equal(parsedTrailingText.truncated, true)
+
+  const parsedTrailingWs = await parseEpubBuffer(makeBoundaryEpub('   '))
+  assert.equal(parsedTrailingWs.blocks.length, 800)
+  assert.equal(parsedTrailingWs.blocks[799].type, 'image')
+  assert.equal(parsedTrailingWs.truncated, false)
+})
+
+test('inflateRawExact validates expectedSize/budget upfront and handles empty & corrupt high-declared-size entries without churn', async () => {
+  const messages = {
+    overDeclared: 'overDeclared',
+    overEntryLimit: 'overEntryLimit',
+    overTotalLimit: 'overTotalLimit',
+    sizeMismatch: 'sizeMismatch',
+    corrupt: 'corrupt',
+  }
+
+  // 1. Invalid / negative / oversized expectedSize rejected before creating zlib stream
+  await assert.rejects(
+    () => inflateRawExact(Buffer.from([0x03, 0x00]), { expectedSize: -1, maxEntryBytes: 1024, budget: { inflated: 0, maxTotalBytes: 2048 }, messages }),
+    /sizeMismatch/,
+  )
+  await assert.rejects(
+    () => inflateRawExact(Buffer.from([0x03, 0x00]), { expectedSize: 2048, maxEntryBytes: 1024, budget: { inflated: 0, maxTotalBytes: 4096 }, messages }),
+    /overEntryLimit/,
+  )
+  await assert.rejects(
+    () => inflateRawExact(Buffer.from([0x03, 0x00]), { expectedSize: 512, maxEntryBytes: 1024, budget: { inflated: 1000, maxTotalBytes: 1200 }, messages }),
+    /overTotalLimit/,
+  )
+
+  // 2. Valid 0-byte DEFLATE stream resolves empty Buffer; 0-byte raw rejects as corrupt
+  const emptyDeflated = deflateRawSync(Buffer.alloc(0))
+  const emptyOut = await inflateRawExact(emptyDeflated, { expectedSize: 0, maxEntryBytes: 1024, budget: { inflated: 0, maxTotalBytes: 1024 }, messages })
+  assert.equal(emptyOut.length, 0)
+  await assert.rejects(
+    () => inflateRawExact(Buffer.alloc(0), { expectedSize: 0, maxEntryBytes: 1024, budget: { inflated: 0, maxTotalBytes: 1024 }, messages }),
+    /corrupt/,
+  )
+
+  // 3. Corrupt 2-byte DEFLATE stream declaring 24 MiB rejects cleanly without allocating 24 MiB
+  await assert.rejects(
+    () => inflateRawExact(Buffer.from([0xff, 0xff]), {
+      expectedSize: 24 * 1024 * 1024,
+      maxEntryBytes: 24 * 1024 * 1024,
+      budget: { inflated: 0, maxTotalBytes: 48 * 1024 * 1024 },
+      messages,
+    }),
+    /corrupt/,
+  )
 })

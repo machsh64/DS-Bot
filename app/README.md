@@ -1,6 +1,6 @@
 # DS Bot desktop app
 
-Standalone Electron desktop app for Windows, macOS, and Linux. It bundles a pinned DeepSeek Harness (`0.2.2-rc.5`) and `ds-bot`, boots its own profile `ds-bot` via `@deepseek-ai/dsh/profile-boot`, keeps data in its own `DSH_HOME` (never writing to `~/.dsh`), and loads DS Bot's own frontend (`ui/dist`) served same-origin by the pure-host `dsbot-engine` (`engine/`).
+Standalone Electron desktop app for Windows, macOS, and Linux. It bundles a pinned DeepSeek Harness (`0.4.0-rc.1`) and `ds-bot`, boots its own profile `ds-bot` via `@deepseek-ai/dsh/profile-boot`, keeps data in its own `DSH_HOME` (never writing to `~/.dsh`), and loads DS Bot's own frontend (`ui/dist`) served same-origin by the pure-host `dsbot-engine` (`engine/`).
 
 Designs: [desktop app](../docs/plans/2026-10-16-desktop-app.md) · [own frontend](../docs/plans/2026-11-21-own-frontend.md).
 
@@ -16,7 +16,7 @@ npm start                               # runs prestart (vite build → ui/dist)
 - Unset `ELECTRON_RUN_AS_NODE` before `npm start` (some Electron-based editor terminals set it, which makes Electron run as plain Node).
 - On macOS, unpackaged runs with an isolated `DS_BOT_SHELL_DATA` automatically pass `--use-mock-keychain` so they never prompt against or overwrite an installed `DS Bot.app`'s login keychain entry (ChatGPT sign-in fails closed under mock keychain).
 - `npm run runtime` downloads the bundled Python/Office + standalone Node runtime into `build/runtime` (required before `npm start` on Linux so Host runs outside Electron's libvips; optional for source runs on macOS/Windows; prepared automatically during packaging by `beforePack`).
-- `.npmrc` sets `install-links=true` so `ds-bot` is copied from `../ds-bot`—re-run `npm ci` (or sync `node_modules/ds-bot`) after changing `ds-bot/`. `package.json` `overrides` pin Cordis `4.1.0` and `@deepseek-ai/dsh-*` packages to `0.2.2-rc.5`.
+- `.npmrc` sets `install-links=true` so `ds-bot` is copied from `../ds-bot`—re-run `npm ci` (or sync `node_modules/ds-bot`) after changing `ds-bot/`. `package.json` `overrides` pin Cordis `4.3.0` and `@deepseek-ai/dsh-*` packages to `0.4.0-rc.1`.
 
 ### Environment variables
 
@@ -29,7 +29,7 @@ npm start                               # runs prestart (vite build → ui/dist)
 
 ### Run from source
 
-From the repository root, with Node.js 22.19 or later and npm installed:
+From the repository root, with Node.js `24.22.3+` or `26.13.1+` and npm installed:
 
 | Platform | How to start |
 |---|---|

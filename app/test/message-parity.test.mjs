@@ -26,7 +26,7 @@ const entryCode = `
   export { mathFromMarkdown as dshMathFromMarkdown } from 'mdast-util-math'
   export { gfm as dshGfm } from 'micromark-extension-gfm'
   export { math as dshMath } from 'micromark-extension-math'
-  export { cjkFriendlyStrong as dshCjkFriendlyStrong } from '@deepseek-ai/dsh-client-ui-primitives/src/markdown/cjkFriendlyStrong.ts'
+  export { cjkFriendlyStrong as dshCjkFriendlyStrong } from '@deepseek-ai/dsh-client-ui-primitives/src/client/markdown/cjkFriendlyStrong.ts'
   export { parseFileTarget, parseLocalFileHref, isInlineCodeFilePath, extractUserFileRefs, extractProseFileRefs, matchFileMention } from './ui/src/file-references.js'
   export { UserMessageText, tokenizeUserText, copyableUserText } from './ui/src/user-text.js'
   export { SessionTranscript } from './ui/src/session-chat.js'
@@ -532,6 +532,34 @@ test('folded user messages, URL credentials, group chats, and earlier parts neve
     assert.deepEqual(plain(groupOpened), [{ path: 'README.md', line: 42 }])
   } finally {
     ownGroupView.unmount()
+  }
+})
+
+test('desktop messages keep API routes literal alongside real and explicit file references', () => {
+  // A query token may contain CJK punctuation; separate the real file with whitespace.
+  const prose = 'GET /api/v1/users，/api/v1.0，/v1/models/gpt-4.1，/v1beta/models/list，/v1alpha/models，/apis/apps/v1/deployments，/login/callback?file=a.json， /tmp/users.md and /v2/teams/42?file=a.json'
+  for (const path of ['/api/users.js', '/api/tools/README', '/api/tools/build:7', '/usr/local/bin/node', './api/v1/users']) {
+    assert.equal(isInlineCodeFilePath(path)?.display, path)
+    assert.deepEqual(plain(extractProseFileRefs(path).map(ref => ref.target.display)), [path])
+  }
+  for (const path of ['/api/v1.0', '/v1/models/gpt-4.1', '/v1beta/models/list', '/v1alpha/models', '/apis/apps/v1/deployments', '/login/callback?file=a.json', '/v1.0/robot/oToMessages/batchSend']) {
+    assert.equal(isInlineCodeFilePath(path), null)
+    assert.deepEqual(plain(extractProseFileRefs(path)), [])
+  }
+  for (const [Component, suffix] of [
+    [MarkdownText, '`/api/posts/` [local](file:///api/tools/build)'],
+    [UserMessageText, '/api/posts/ @/api/tools/build'],
+  ]) {
+    const view = mountDom(React.createElement(Component, { text: prose + ' ' + suffix, onOpenFile() {} }))
+    try {
+      const chips = Array.from(view.host.querySelectorAll('.dsb-file-ref'))
+      const refs = chips.map(el => el.getAttribute('data-file-ref'))
+      assert.deepEqual(refs, ['/tmp/users.md', '/api/tools/build'])
+      assert.ok(view.host.textContent.includes('GET /api/v1/users，'))
+      assert.ok(view.host.textContent.includes('/api/posts/'))
+    } finally {
+      view.unmount()
+    }
   }
 })
 
@@ -1836,7 +1864,7 @@ test('W6 assistant image blocks and cumulative turn thinking duration work acros
     const thinkTimes = Array.from(view.host.querySelectorAll('.bt-think-time')).map(el => el.textContent)
     assert.ok(thinkTimes.some(txt => txt.includes('5s')), `expected cumulative 5s thinking time, got ${thinkTimes.join(', ')}`)
     const previews = Array.from(view.host.querySelectorAll('.bt-think-preview')).map(el => el.textContent)
-    assert.ok(previews.includes('Final check'), `collapsed thinking preview shows latest paragraph first line, got ${previews.join(', ')}`)
+    assert.deepEqual(previews, [], 'collapsed thinking row omits inline preview text')
   } finally {
     view.unmount()
   }

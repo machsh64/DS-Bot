@@ -2,7 +2,7 @@ import { createElement as h, useRef, useState } from 'react'
 import { BotMark } from './mark.js'
 import { CharacterGrid } from './bot-settings.js'
 import { AvatarLibraryPanel, avatarImage } from './avatar-library.js'
-import { DEFAULT_SHAPES, DEFAULT_COLORS } from './characters.js'
+import { DEFAULT_SHAPES, DEFAULT_COLORS } from '../shared/characters.js'
 import { ChevronLeftIcon, CloseIcon } from './icons.js'
 import { useCloseLayer, useEscape } from './overlay-hooks.js'
 import { Dialog } from './ui/dialog.js'
@@ -12,9 +12,10 @@ import { defaultPreset, presetState } from './agent-preset.js'
 import { FolderMenu } from './folder-menu.js'
 import { ModelMenu, useAgentModels } from './model-menu.js'
 import { CliList, ReadingModels, RunModeSwitch, useLocalAgents } from './agent-cards.js'
-import { agentAvatar, modelsFor, routeOf } from './agent-routes.js'
+import { agentAvatar, modelsFor, routeOf } from '../shared/agent-routes.js'
 import { hostText, t } from './i18n.js'
 import { nameProblem } from '../shared/mentions.js'
+import { WorkMode } from './work-mode.js'
 
 const pick = list => list[Math.floor(Math.random() * list.length)]
 const randomLook = (avoid = {}) => {
@@ -31,6 +32,9 @@ export function CreateBot({ roster, actions, start, brief = '', onBack, canGoBac
   const [library, setLibrary] = useState(false)
   const [name, setName] = useState(start?.name ?? '')
   const [mode, setMode] = useState('model')
+  const defaultWorkMode = roster.prefs?.defaultWorkMode === 'router' ? 'router' : 'direct'
+  const [routing, setRouting] = useState({})
+  const workMode = routing.workMode ?? defaultWorkMode
   const [model, setModel] = useState(() => startModel(roster))
   const [agentModel, setAgentModel] = useState('')
   const [ownLook, setOwnLook] = useState(false)
@@ -71,7 +75,16 @@ export function CreateBot({ roster, actions, start, brief = '', onBack, canGoBac
     setError('')
     setBusy(true)
     try {
-      const bot = await actions.createBot(createPayload({ name: finalName, look, image, model: chosen, effort: chosenEffort, brief, role, instructions, workDir, extraDirs, agentPreset: local ? undefined : pickedPreset, ownLook, sectionId: start?.sectionId }))
+      const payload = createPayload({ name: finalName, look, image, model: chosen, effort: chosenEffort, brief, role, instructions, workDir, extraDirs, agentPreset: local ? undefined : pickedPreset, ownLook, sectionId: start?.sectionId })
+      // Omit workMode when untouched (and no custom workerModel) so the host resolves
+      // prefs.defaultWorkMode against the final model; send explicit overrides as chosen.
+      const workPatch = local ? null
+        : routing.workMode !== undefined
+          ? (routing.workMode === 'router'
+            ? { workMode: 'router', ...(routing.workerModel ? { workerModel: routing.workerModel } : {}) }
+            : { workMode: 'direct' })
+          : (workMode === 'router' && routing.workerModel ? { workMode: 'router', workerModel: routing.workerModel } : null)
+      const bot = await actions.createBot(workPatch ? { ...payload, ...workPatch } : payload)
       onCreated(bot)
     } catch (failure) {
       setError(failure?.message ?? String(failure))
@@ -139,7 +152,7 @@ export function CreateBot({ roster, actions, start, brief = '', onBack, canGoBac
           h('input', { className: 'bt-input', value: role, placeholder: t('Research, admin…'), maxLength: 24, 'aria-label': t('Label'), onChange: event => setRole(event.target.value), onKeyDown: createOnEnter }))),
       h('label', { className: 'bt-field' },
         h('span', { className: 'bt-field-label' }, t('Instructions')),
-        h('textarea', { className: 'bt-input bt-input-area bt-create-instructions', value: instructions, placeholder: t('What this Bot is responsible for…'), 'aria-label': t('Instructions'), onChange: event => setInstructions(event.target.value) })),
+        h('textarea', { className: 'bt-input bt-input-area bt-create-instructions', value: instructions, placeholder: t('What this Bot is for…'), 'aria-label': t('Instructions'), onChange: event => setInstructions(event.target.value) })),
       h('div', { className: 'bt-field' },
         h('span', { className: 'bt-field-label' }, t('Working folder')),
         h(FolderMenu, {
@@ -163,6 +176,10 @@ export function CreateBot({ roster, actions, start, brief = '', onBack, canGoBac
         !chosen ? h('span', { className: 'bt-note' }, modelsFor(roster.models).length > 0
           ? t('Pick a model here, or the Bot asks for one in its chat.')
           : t('Add a provider and a model in DeepSeek Harness first, or pick one in the Bot\'s chat later.')) : null) : null,
+      !local ? h(WorkMode, {
+        mode: workMode, model: routing.workerModel, actions, roster, portalRef, disabled: busy,
+        change: patch => setRouting(prev => ({ ...prev, ...patch })),
+      }) : null,
       !local ? h('div', { className: 'bt-field' },
         h('span', { className: 'bt-field-label' }, t('Agent preset')),
         h(AgentPresetMenu, { value: agentPreset, presets, dsBotDefault, error: presetError, onPick: setPickedPreset, onRefresh: refreshPresets, allowReselect: true, wide: true, portalRef }),

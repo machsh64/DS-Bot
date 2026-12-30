@@ -248,6 +248,7 @@ export function startSnapshot(state, now) {
   if (state.failure !== undefined) {
     snapshot.failure = {
       reason: state.failure.reason,
+      ...(state.failure.cause !== undefined ? { cause: state.failure.cause } : {}),
       ...(state.failure.running ? { running: true } : {}),
       log: [...state.failure.log],
     }
@@ -257,7 +258,15 @@ export function startSnapshot(state, now) {
   return snapshot
 }
 
-export const detailsText = ({ version, platform, arch, reason, lines }) => [`DS Bot ${version} (${platform} ${arch})`, `reason: ${reason}`, '', ...lines].join('\n')
+const VIEW_FAILED_CAUSES = new Set(['timeout', 'load', 'crashed', 'oom'])
+
+export const detailsText = ({ version, platform, arch, reason, cause, lines }) => [
+  `DS Bot ${version} (${platform} ${arch})`,
+  `reason: ${reason}`,
+  ...(cause ? [`cause: ${cause}`] : []),
+  '',
+  ...lines,
+].join('\n')
 
 const note = message => { console.log(`DS Bot: start window: ${message}`) }
 // The page sends a button's detail as { value }; anything else counts as none.
@@ -294,6 +303,7 @@ export class StartWindow {
   #readyReport
   #heldAt = 0
   #viewLate = false
+  #viewLateCause = undefined
   #teamShown
   #showTeam
 
@@ -324,6 +334,9 @@ export class StartWindow {
   }
 
   get kind() { return this.#state?.start }
+
+  /** Current view while the start window is open, or undefined once closed. */
+  get view() { return this.#open() ? this.#state?.view : undefined }
 
   /** Settles once the current window has painted its first frame (or has had time to). */
   get painted() { return this.#painted }
@@ -569,12 +582,16 @@ export class StartWindow {
     if (this.#asks > 0 || !this.#open() || this.#state.view !== 'boot') return
     if (this.#readyHeld) {
       this.#readyHeld = false
+      const report = this.#readyReport
+      this.#readyReport = undefined
       note(`the hand-off waited ${String(Date.now() - this.#heldAt)} ms for the answer`)
-      this.ready(this.#readyReport)
+      this.ready(report)
     } else if (this.#viewLate) {
       const kind = this.#viewLate
+      const cause = this.#viewLateCause
       this.#viewLate = false
-      if (kind === 'failed') this.#showViewFailed()
+      this.#viewLateCause = undefined
+      if (kind === 'failed') this.#showViewFailed(cause)
       else this.#teamViewLate()
     }
   }
@@ -584,6 +601,7 @@ export class StartWindow {
     this.#readyHeld = false
     this.#readyReport = undefined
     this.#viewLate = false
+    this.#viewLateCause = undefined
   }
 
   /** The data folder, the import or the engine is ready; the engine also again after a retry. */
@@ -605,47 +623,100 @@ export class StartWindow {
   engineDown() {
     if (!this.#open() || !this.#state.done.includes('engine')) return
     this.#engineUp = false
+    this.#holdsOff()
+    this.#clear('teamView')
     this.#update({ done: this.#state.done.filter(phase => phase !== 'engine') })
   }
 
   /** The engine's page started loading in the hidden team window: it has 20 s to call ready(). */
   teamLoading() {
-    if (!this.#open()) return
+    if (!this.#open() || this.#revealed) return
+    this.#holdsOff()
     this.#later('teamView', TEAM_VIEW_MS, () => { this.#teamViewLate() })
   }
 
-  /** The team window's loadURL failed: show the team-view failure page now instead of waiting 20 s. */
-  teamViewFailed(error) {
+  /** Cancels a pre-reveal hand-off, held ready, or pending team-view timeout while the renderer reloads. */
+  holdTeamReload() {
+    if (!this.#open() || this.#revealed) return false
+    const hadHeldReady = this.#readyHeld
+    const hadViewLate = this.#viewLate !== false
+    const hadTeamViewTimer = this.#timers.teamView !== undefined
+    if (hadHeldReady) note(`the held hand-off is dropped after ${String(Date.now() - this.#heldAt)} ms: team renderer reloading`)
+    // Drop any held ready, deferred failure, and active 20 s team-view timer before returning
+    // early so a stale timeout or dialog/card close mid-reload/backoff cannot pre-empt recovery.
+    this.#readyHeld = false
+    this.#readyReport = undefined
+    this.#viewLate = false
+    this.#viewLateCause = undefined
+    this.#clear('teamView')
+    if (this.#state.view !== 'handoff') {
+      return hadHeldReady || hadViewLate || hadTeamViewTimer
+    }
+    this.#cancelHandoff()
+    this.#clear('fallback')
+    this.#showStart('team renderer reloading', { now: true })
+    this.#update({ view: 'boot', failure: undefined })
+    this.#window.webContents.reload()
+    return true
+  }
+
+  /** The team window's load or recovery failed: show viewFailed now with the real cause instead of the 20 s timeout copy. */
+  teamViewFailed(error, { cause } = {}) {
     const midHandoff = this.#state?.view === 'handoff' && !this.#revealed
     if (!this.#open() || (!['boot', 'card'].includes(this.#state.view) && !midHandoff)) return false
     this.#clear('teamView')
+    // Supersede any held ready so #resume() shows this failure instead of revealing a crashed team window.
+    if (this.#readyHeld) note(`the held hand-off is dropped after ${String(Date.now() - this.#heldAt)} ms: team view failed`)
+    this.#readyHeld = false
+    this.#readyReport = undefined
+    const resolvedCause = VIEW_FAILED_CAUSES.has(cause) ? cause : 'load'
     const rawDetail = error instanceof Error ? error.message : String(error ?? '')
     const detail = rawDetail ? redactDetail(rawDetail) : ''
     note(detail ? `the team view failed to load: ${detail}` : 'the team view failed to load')
     if (midHandoff) {
+      this.#viewLate = false
+      this.#viewLateCause = undefined
       this.#cancelHandoff()
       this.#clear('fallback')
       this.#showStart('team view failed', { now: true })
-      this.#update({ view: 'viewFailed', failure: { reason: 'other', log: this.#o.log.tail(FAILURE_LINES) } })
+      const failure = { reason: 'other', log: this.#o.log.tail(FAILURE_LINES) }
+      if (resolvedCause !== 'timeout') failure.cause = resolvedCause
+      this.#update({ view: 'viewFailed', failure })
       this.#window.webContents.reload()
       return true
     }
-    if (this.#asks > 0 || this.#state.view === 'card') { this.#viewLate = 'failed'; return true }
-    this.#showViewFailed()
+    if (this.#asks > 0 || this.#state.view === 'card') {
+      this.#viewLate = 'failed'
+      this.#viewLateCause = resolvedCause
+      return true
+    }
+    this.#showViewFailed(resolvedCause)
     return true
   }
 
-  #showViewFailed() {
+  #showViewFailed(cause = 'timeout') {
     if (!['boot', 'card'].includes(this.#state.view)) return
-    this.#update({ view: 'viewFailed', failure: { reason: 'other', log: this.#o.log.tail(FAILURE_LINES) } })
+    this.#readyHeld = false
+    this.#readyReport = undefined
+    this.#viewLate = false
+    this.#viewLateCause = undefined
+    const failure = { reason: 'other', log: this.#o.log.tail(FAILURE_LINES) }
+    if (cause !== 'timeout') failure.cause = cause
+    this.#update({ view: 'viewFailed', failure })
   }
 
   #teamViewLate() {
     if (!['boot', 'card'].includes(this.#state.view)) return
+    this.#readyHeld = false
+    this.#readyReport = undefined
     // A dialog or a card is up: the verdict waits for the answer (#resume).
-    if (this.#asks > 0 || this.#state.view === 'card') { this.#viewLate = 'timeout'; return }
+    if (this.#asks > 0 || this.#state.view === 'card') {
+      this.#viewLate = 'timeout'
+      this.#viewLateCause = undefined
+      return
+    }
     note(`the team view did not call ready() within ${String(TEAM_VIEW_MS / 1000)} s`)
-    this.#showViewFailed()
+    this.#showViewFailed('timeout')
   }
 
   /**
@@ -657,6 +728,7 @@ export class StartWindow {
     if (!this.#open() || !['boot', 'card', 'viewFailed'].includes(this.#state.view) || !this.#engineUp) return
     this.#clear('teamView')
     this.#viewLate = false
+    this.#viewLateCause = undefined
     this.#readyReport = report
     if (this.#asks > 0 || this.#state.view === 'card') {
       if (!this.#readyHeld) {
@@ -894,6 +966,7 @@ export class StartWindow {
 
   #reload() {
     note('reloading the team view')
+    this.#holdsOff()
     this.#update({ view: 'boot', failure: undefined })
     this.teamLoading()
     this.#o.onReload()
@@ -902,7 +975,8 @@ export class StartWindow {
   #copyDetails() {
     const { version } = this.#o
     const reason = this.#state.failure?.reason ?? 'other'
-    const text = detailsText({ version, platform: process.platform, arch: process.arch, reason, lines: this.#o.log.tail(FAILURE_LINES) })
+    const cause = this.#state.failure?.cause
+    const text = detailsText({ version, platform: process.platform, arch: process.arch, reason, cause, lines: this.#o.log.tail(FAILURE_LINES) })
     void Promise.resolve(this.#o.electron.clipboard.writeText(text)).catch((error) => { note(`the details were not copied: ${error instanceof Error ? error.message : String(error)}`) })
   }
 
@@ -911,7 +985,8 @@ export class StartWindow {
     const { version, saveAs } = this.#o
     if (saveAs === undefined) return
     const reason = this.#state.failure?.reason ?? 'other'
-    const text = detailsText({ version, platform: process.platform, arch: process.arch, reason, lines: this.#o.log.tail(SAVED_LINES) })
+    const cause = this.#state.failure?.cause
+    const text = detailsText({ version, platform: process.platform, arch: process.arch, reason, cause, lines: this.#o.log.tail(SAVED_LINES) })
     try {
       const filePath = await saveAs(this.#window, 'DS-Bot-log.txt')
       if (!filePath) return

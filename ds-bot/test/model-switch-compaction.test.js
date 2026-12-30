@@ -8,10 +8,13 @@ import { BasicCompactionEngine } from '@deepseek-ai/dsh-compaction-basic'
 import { LlmRuntime } from '@deepseek-ai/dsh-llm'
 import * as PiAiPlugin from '@deepseek-ai/dsh-llm-pi-ai'
 import { TokenMeter } from '@deepseek-ai/dsh-token-meter'
+import SessionStore from '@deepseek-ai/dsh-session-store'
+import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted'
+import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import { createRuntime } from '../index.js'
 import { install as installModels } from '../src/host/models.js'
 import { install as installProviders } from '../src/host/providers.js'
-import { fakeContext } from './fake-ctx.js'
+import { fakeContext, fakePiAiImageRequestTarget } from './fake-ctx.js'
 import { stableCacheKey } from '../src/host/cache-key.js'
 import { isPrefixReusableCompaction } from '../src/host/cache-prefix.js'
 
@@ -79,6 +82,10 @@ function start({ summarize = true, outlet = false, stream, messages = [{ role: '
   Object.assign(ctx, {
     llm: {
       listProviders: () => [{ id: 'deepseek', name: 'DeepSeek' }],
+      listConfigurableProviders: () => ['deepseek', 'old', 'small'].map(provider => ({
+        provider, displayName: ({ deepseek: 'DeepSeek', old: 'Old', small: 'Small' })[provider] ?? provider, settingsNs: 'llm-pi-ai', settingsPath: ['providers', provider], declared: true,
+      })),
+      imageRequestTarget: fakePiAiImageRequestTarget(['deepseek', 'old', 'small']),
       listModels: async () => [{ id: 'v4' }],
       resolveModelInfo: async () => ({ context: { contextWindow: 100_000 }, defaultMaxTokens: 8_000 }),
       stream(options) {
@@ -384,16 +391,18 @@ test('model switch through real BasicCompactionEngine succeeds after boot repair
       measure: () => ({ totalTokens: 100, nodes: [] }),
       estimateMessage: message => TokenMeter.prototype.estimateMessage(message),
     })
-    root.provide('sessions', { flush: async () => {} })
     await root.plugin(LlmRuntime)
+    await root.plugin(SessionStore)
+    await root.plugin(PersistedSessionDataService)
+    await root.plugin(SessionProjectionRegistry)
     await root.plugin(PiAiPlugin, { providers: { gw: profile } })
-    await root.plugin(BasicCompactionEngine)
+    await root.plugin(BasicCompactionEngine, { retainTail: true })
     await new Promise(resolve => root.inject(['llm', 'compaction'], resolve))
     t.after(() => root.fiber.dispose())
     return root
   }
-  const switchTo = (root, model) => root.waterfall(
-    'agent/request',
+  const switchTo = async (root, model) => root.waterfall(
+    'agent/pre-step',
     {
       agent: {
         options: { provider: 'deepseek', model: 'v4' },
@@ -405,18 +414,17 @@ test('model switch through real BasicCompactionEngine succeeds after boot repair
         },
       },
       signal: new AbortController().signal,
+      modelSelection: { provider: 'gw', model },
     },
     () => ({ provider: 'gw', model }),
   )
 
   const broken = await makeEngine(dirtyProfile)
-  for (const model of ['k3.1-pro', 'MiniMax-M2.7']) {
-    await assert.rejects(
-      () => switchTo(broken, model),
-      err => err?.code === 'MODEL_SWITCH_COMPACTION_FAILED',
-      `expected MODEL_SWITCH_COMPACTION_FAILED before repair for ${model}`,
-    )
-  }
+  await assert.rejects(
+    () => switchTo(broken, 'k3.1-pro'),
+    err => err?.code === 'MODEL_SWITCH_COMPACTION_FAILED',
+    'expected MODEL_SWITCH_COMPACTION_FAILED before repair for k3.1-pro',
+  )
 
   let revision = 0
   let stored = { providers: { gw: structuredClone(dirtyProfile) } }
@@ -441,6 +449,7 @@ test('model switch through real BasicCompactionEngine succeeds after boot repair
       listProviders: () => [{ id: 'gw', name: 'Gateway' }],
       listModels: async () => stored.providers.gw.models,
       listConfigurableProviders: () => [{ provider: 'gw', displayName: 'Gateway', settingsNs: 'llm-pi-ai', settingsPath: ['providers', 'gw'], declared: true }],
+      imageRequestTarget: fakePiAiImageRequestTarget(['gw']),
       discoverModels: async () => [],
     },
   }

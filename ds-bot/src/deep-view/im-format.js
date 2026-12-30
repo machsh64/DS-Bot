@@ -60,14 +60,25 @@ class ImTextWriter {
     this.itemsOmitted = 0
   }
 
-  cost(line) {
-    return line.length + (this.entries.length === 0 ? 0 : 1)
+  isTableUnit(unit) {
+    return unit === 'table-header' || unit === 'row'
+  }
+
+  gapFor(unit) {
+    if (this.entries.length === 0) return ''
+    const prev = this.entries.at(-1)
+    return this.isTableUnit(prev.unit) && unit !== 'row' ? '\n\n' : '\n'
+  }
+
+  cost(line, unit = 'item') {
+    return line.length + this.gapFor(unit).length
   }
 
   add(line, unit = 'item') {
-    const cost = this.cost(line)
+    const gap = this.gapFor(unit)
+    const cost = line.length + gap.length
     if (this.used + cost > this.budget) return false
-    this.entries.push({ line, unit })
+    this.entries.push({ line, unit, gap })
     this.used += cost
     return true
   }
@@ -95,7 +106,7 @@ class ImTextWriter {
   popLast() {
     const removed = this.entries.pop()
     if (!removed) return undefined
-    this.used -= removed.line.length + (this.entries.length === 0 ? 0 : 1)
+    this.used -= removed.line.length + removed.gap.length
     if (removed.unit === 'row') this.rowsOmitted += 1
     else if (removed.unit === 'item') this.itemsOmitted += 1
     return removed
@@ -108,13 +119,14 @@ class ImTextWriter {
       const savedRows = this.rowsOmitted
       const savedItems = this.itemsOmitted
       let note = this.omissionNote()
-      while (this.entries.length > 0 && this.used + this.cost(note) > this.budget) {
+      while (this.entries.length > 0 && this.used + this.cost(note, 'note') > this.budget) {
         this.popLast()
         note = this.omissionNote()
       }
-      const cost = this.cost(note)
+      const gap = this.gapFor('note')
+      const cost = note.length + gap.length
       if (this.used + cost <= this.budget) {
-        this.entries.push({ line: note, unit: 'note' })
+        this.entries.push({ line: note, unit: 'note', gap })
         this.used += cost
       } else {
         this.entries = savedEntries
@@ -123,7 +135,7 @@ class ImTextWriter {
         this.itemsOmitted = savedItems
       }
     }
-    return this.entries.map(entry => entry.line).join('\n')
+    return this.entries.map(entry => `${entry.gap}${entry.line}`).join('')
   }
 }
 
@@ -195,7 +207,7 @@ function renderImTable(node, writer, lookup) {
   head.push(`Table:${node.caption ? ` ${imLineValue(resolve(node.caption, lookup, node.caption))}` : ''}`)
   head.push(`| ${labels.join(' | ')} |`)
   head.push(`| ${labels.map(() => '---').join(' | ')} |`)
-  if (!writer.addBlock(head, 'header')) {
+  if (!writer.addBlock(head, 'table-header')) {
     if (rows.length > 0) writer.omitRows(rows.length)
     else writer.omitItems(1)
     return

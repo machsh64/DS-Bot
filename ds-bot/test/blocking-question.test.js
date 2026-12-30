@@ -4,9 +4,11 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { Context } from '@deepseek-ai/cordis'
+import { MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { createScope } from '@deepseek-ai/dsh-scope'
+import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import SystemPrompt, { renderContextSections, renderContextSnapshot } from '@deepseek-ai/dsh-system-prompt'
-import * as nativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native'
+import * as nativeToolExecutor from '@deepseek-ai/dsh-tool-registry-native'
 import * as subagentControl from '@deepseek-ai/dsh-tool-subagent-control'
 import { ToolsService } from '@deepseek-ai/dsh-tools'
 import * as time from '@deepseek-ai/dsh-util-time'
@@ -95,7 +97,7 @@ async function setup({ served = ['read', 'ask_user', QUESTION], goals, schedule,
     sessionTitle: { rename: async () => {} },
     sessions: { flush: async () => {} },
   })
-  const rt = createRuntime(ctx, { home, github: false, diagnosticsFile: false })
+  const rt = createRuntime(ctx, { home, github: false, diagnosticsFile: false, browserExecutablePath: process.execPath })
   await rt.load()
   const guard = (name, sessionId) => ctx.guards.map(check => check({ name, agent: sessionId === undefined ? undefined : { id: sessionId } })).find(reason => reason !== undefined)
   const hiddenIn = id => hidden.filter(([sessionId, deny]) => sessionId === id && deny.includes(QUESTION))
@@ -412,6 +414,8 @@ test('a Bot schedules only into its own chat', async (t) => {
 // keep it and plugin teardown lifts the shadow cleanly.
 test('Bot Sessions shadow DSH required subagent:identity in assemble and refreshContext (#2795)', async (t) => {
   const root = new Context()
+  await root.plugin(MemorySessionDataService)
+  await root.plugin(SessionProjectionRegistry)
   await root.plugin(SystemPrompt)
   await root.plugin(ToolsService)
   await root.plugin(nativeToolExecutor)
@@ -435,7 +439,7 @@ test('Bot Sessions shadow DSH required subagent:identity in assemble and refresh
   writeFileSync(join(home, 'state.json'), JSON.stringify(team()))
 
   const makeAgent = (id) => {
-    const agent = { id, session: { id } }
+    const agent = { id, session: { id, readonlyView() { return this }, snapshotEvents: () => [] } }
     const scope = createScope(loopCtx, agent)
     t.after(() => scope.dispose())
     agent.ctx = scope.ctx
@@ -472,7 +476,7 @@ test('Bot Sessions shadow DSH required subagent:identity in assemble and refresh
     sessionTitle: { rename: async () => {} },
     sessions: { flush: async () => {} },
   })
-  const rt = createRuntime(ctx, { home, github: false, diagnosticsFile: false })
+  const rt = createRuntime(ctx, { home, github: false, diagnosticsFile: false, browserExecutablePath: process.execPath })
   await rt.load()
 
   const chief = makeAgent('chief')

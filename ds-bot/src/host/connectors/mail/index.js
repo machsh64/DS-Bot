@@ -10,8 +10,10 @@ import { defineTool } from '@deepseek-ai/dsh-tools'
 import { PRESETS, presetOf, mailSecretName } from './presets.js'
 import { connectImap, connectGmail } from './transport.js'
 import { output } from '../../tools.js'
+import { callMark } from '../../call-mark.js'
 import { preferredCallbackLang, sendOAuthCallbackPage } from '../../oauth-callback-page.js'
 import { matchSecretRefs } from '../../secret-refs.js'
+import { createTrackedMap } from '../../live-versions.js'
 import { refreshTokens, invalidGrant, discover, rediscover, beginBrowser, exchange } from '../oauth.js'
 
 const GOOGLE_ISSUER = 'https://accounts.google.com'
@@ -554,6 +556,17 @@ export function install(rt, host) {
     }
   }
 
+  const MAIL_UID_RE = /^[A-Za-z0-9_-]{1,256}$/
+  const validateMailUid = (raw) => {
+    const uid = typeof raw === 'string' || (typeof raw === 'number' && Number.isFinite(raw))
+      ? String(raw)
+      : ''
+    if (!MAIL_UID_RE.test(uid)) {
+      throw new Error('Invalid message uid.')
+    }
+    return uid
+  }
+
   const tools = [
     defineTool({
       name: 'mail_search',
@@ -585,8 +598,9 @@ export function install(rt, host) {
       },
       output,
       async execute(args, exec) {
+        const uid = validateMailUid(args.uid)
         return toolExec(exec, args, async (session) => {
-          const { messages } = await session.read({ uid: String(args.uid), folder: args.folder, thread: args.thread === true })
+          const { messages } = await session.read({ uid, folder: args.folder, thread: args.thread === true })
           const saved = []
           if (args.save_attachments === true) {
             const dir = workDir(exec)
@@ -670,6 +684,7 @@ export function install(rt, host) {
           id: randomUUID(),
           ...(exec.callId ? { callId: exec.callId } : {}),
           ...(typeof exec.rootCallId === 'string' && exec.rootCallId !== '' && exec.rootCallId !== exec.callId ? { rootCallId: exec.rootCallId } : {}),
+          ...callMark(rt, exec.agent?.id, exec.callId),
           sessionId: exec.agent?.id,
           account: account.id,
           to: String(args.to ?? ''), cc: String(args.cc ?? ''), bcc: String(args.bcc ?? ''),
@@ -721,8 +736,9 @@ export function install(rt, host) {
       },
       output,
       async execute(args, exec) {
+        const uid = validateMailUid(args.uid)
         return toolExec(exec, args, async (session) => {
-          await session.update({ uid: String(args.uid), folder: args.folder, seen: args.seen, flagged: args.flagged, move: args.move })
+          await session.update({ uid, folder: args.folder, seen: args.seen, flagged: args.flagged, move: args.move })
           return 'Done.'
         })
       },
@@ -1041,6 +1057,7 @@ export function install(rt, host) {
         return beginGoogle(address)
       }
       if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(address)) throw new Error('Enter an email address')
+      forgetGoogleFailure()
       if (adding.has(address)) return adding.get(address)
       const pending = (async () => {
         const passwordRef = typeof body.secretRef === 'string' ? body.secretRef.trim() : typeof body.passwordRef === 'string' ? body.passwordRef.trim() : ''
@@ -1084,12 +1101,14 @@ export function install(rt, host) {
           throw error
         }
         syncTools()
+        await tellBots()
         return mailView()
       })()
       adding.set(address, pending)
       try { return await pending } finally { adding.delete(address) }
     },
     async 'mail-account-remove'(body) {
+      forgetGoogleFailure()
       const account = accountOf(body.id ?? body.address)
       if (account === undefined) throw new Error('No such account')
       // Serialized with any in-flight refresh or re-login for the same address: the eager
@@ -1578,7 +1597,18 @@ export function install(rt, host) {
   // --- Google sign-in ------------------------------------------------------
 
   const SIGN_IN_TIMEOUT_MS = 10 * 60_000
-  const googlePendings = new Map()
+  const notifyConnectors = () => (rt.notifyLive ?? rt.bumpLive)?.('connectors')
+  const googlePendings = createTrackedMap(notifyConnectors)
+  // Back from Google, by attempt: 'finishing' while the account is being saved, 'failed' if it was not.
+  const googleResult = createTrackedMap(notifyConnectors)
+  // The Bots that asked for a mailbox hear about it. The mailbox is saved by now: a note that fails does not undo it.
+  const tellBots = async () => {
+    try { await host.settleRequests?.('mail') } catch (error) { rt.warn('ds-bot: mailbox note failed: %s', host.reason(error)) }
+  }
+  const googleOutcome = state => [...googleResult.values()].some(result => result.state === state)
+  const forgetGoogleFailure = () => {
+    for (const [key, result] of [...googleResult]) if (result.state === 'failed') googleResult.delete(key)
+  }
   const activeGoogleListeners = new Set()
   const closeGoogleListener = (listener, { immediate = false, response } = {}) => {
     if (!listener) return
@@ -1614,18 +1644,23 @@ export function install(rt, host) {
     if (disposed) throw new Error('Mail connector is closed')
     if (rt.readOnly?.() !== undefined) throw new Error(rt.readOnly())
     const client = googleClient()
-    const discovery = await discover(GOOGLE_ISSUER, { originFallback: true, fetch: rt.config.mail?.fetch ?? fetch })
-    if (disposed) throw new Error('Mail connector is closed')
-    if (discovery.metadata?.token_endpoint) {
-      googleDiscovery = { authorizationServerUrl: discovery.authorizationServerUrl, metadata: discovery.metadata, resource: undefined, scope: GOOGLE_SCOPES }
-    }
+    // Known from the first moment, so it can be canceled before Google has answered.
     dropGooglePending(address)
-    const pending = { discovery, address: address || undefined, key: address }
+    const pending = { address: address || undefined, key: address }
+    forgetGoogleFailure()
+    googleResult.delete(address)
     googlePendings.set(address, pending)
     let listener
     try {
+      const discovery = await discover(GOOGLE_ISSUER, { originFallback: true, fetch: rt.config.mail?.fetch ?? fetch })
+      if (disposed) throw new Error('Mail connector is closed')
+      if (discovery.metadata?.token_endpoint) {
+        googleDiscovery = { authorizationServerUrl: discovery.authorizationServerUrl, metadata: discovery.metadata, resource: undefined, scope: GOOGLE_SCOPES }
+      }
+      pending.discovery = discovery
       const { createServer } = await import('node:http')
       if (disposed) throw new Error('Mail connector is closed')
+      if (googlePendings.get(address) !== pending) return mailView()
       listener = createServer((req, res) => {
         req.on('error', () => res.destroy())
         res.on('error', () => req.destroy())
@@ -1643,6 +1678,13 @@ export function install(rt, host) {
             closeConnection: true,
           })
           rt.warn('ds-bot: mail Google sign-in failed: %s', url.searchParams.get('error') ?? 'no code')
+          // Google's own answer ends the attempt; anything else that calls this address does not.
+          if (url.searchParams.get('error') && url.searchParams.get('state') === pending.state && googlePendings.get(address) === pending) {
+            if (url.searchParams.get('error') !== 'access_denied') googleResult.set(address, { state: 'failed' })
+            clearTimeout(pending.timer)
+            googlePendings.delete(address)
+            closeGoogleListener(pending.listener, { response: res })
+          }
           return
         }
         sendOAuthCallbackPage(res, {
@@ -1684,6 +1726,7 @@ export function install(rt, host) {
       pending.url = authUrl.toString()
       pending.timer = setTimeout(() => dropGooglePending(address), SIGN_IN_TIMEOUT_MS)
       pending.timer.unref?.()
+      notifyConnectors()
     } catch (error) {
       closeGoogleListener(listener, { immediate: true })
       if (googlePendings.get(address) === pending) dropGooglePending(address)
@@ -1692,9 +1735,30 @@ export function install(rt, host) {
     return mailView()
   }
   async function googleCode(body, { response } = {}) {
+    const result = { state: 'finishing' }
+    let key
+    const settle = (next) => {
+      if (key === undefined || googleResult.get(key) !== result) return
+      if (next) googleResult.set(key, next)
+      else googleResult.delete(key)
+    }
+    try {
+      await saveGoogleAccount(body, response, (attempt) => {
+        key = attempt
+        googleResult.set(key, result)
+      })
+      settle()
+      return mailView()
+    } catch (error) {
+      settle({ state: 'failed' })
+      throw error
+    }
+  }
+  async function saveGoogleAccount(body, response, finishing) {
     if (rt.readOnly?.() !== undefined) throw new Error(rt.readOnly())
     const address = String(body.address ?? '').toLowerCase()
-    const pending = googlePendings.get(address) ?? [...googlePendings.values()][0]
+    // Only an attempt whose page was ready can have an answer.
+    const pending = [googlePendings.get(address), ...googlePendings.values()].find(attempt => attempt?.url)
     if (pending === undefined) throw new Error('No Google sign-in is waiting')
     const input = String(body.input ?? '').trim()
     const url = /^https?:/i.test(input) ? new URL(input) : undefined
@@ -1702,17 +1766,17 @@ export function install(rt, host) {
     if (!code) throw new Error('The address has no code')
     const given = url?.searchParams.get('state')
     if (given !== null && pending.state !== undefined && given !== pending.state) throw new Error('The sign-in answer is not for this attempt')
+    finishing(pending.key ?? pending.address)
     googlePendings.delete(pending.key ?? pending.address)
     if (pending.timer !== undefined) clearTimeout(pending.timer)
     closeGoogleListener(pending.listener, { response })
     const client = googleClient()
     const tokens = await exchange(pending.discovery, { client_id: client.id, client_secret: client.secret }, { code, codeVerifier: pending.codeVerifier, redirectUri: pending.redirectUri, iss: url?.searchParams.get('iss') ?? undefined }, { fetch: rt.config.mail?.fetch })
     if (disposed) throw new Error('Mail connector is closed')
-    // Prefer the email Google actually authorized; fall back to the form address only if userinfo is unavailable.
-    const email = await googleEmail(tokens.access_token).catch((error) => {
-      if (pending.address) return pending.address
-      throw error
-    })
+    // Fail closed: require Google userinfo to verify which mailbox was actually authorized.
+    // Falling back to the unverified form address would let tokens for account B overwrite
+    // account A's credentials and active session whenever userinfo fails or omits email.
+    const email = await googleEmail(tokens.access_token)
     if (disposed) throw new Error('Mail connector is closed')
     await updateCredentials(credentialKeyOf(email), async () => {
       // Read the existing row and pick the id inside the serialization: a concurrent
@@ -1735,20 +1799,27 @@ export function install(rt, host) {
       }
     })
     syncTools()
-    return mailView()
+    await tellBots()
   }
   async function googleEmail(token) {
+    if (typeof token !== 'string' || token.trim() === '') {
+      throw new Error('Google did not say which account this is')
+    }
     const response = await (rt.config.mail?.fetch ?? fetch)('https://openidconnect.googleapis.com/v1/userinfo', {
       headers: { Authorization: `Bearer ${token}` },
-      signal: AbortSignal.timeout(20_000),
+      signal: AbortSignal.any([AbortSignal.timeout(20_000), disposeController.signal]),
     })
     if (!response.ok) {
       await response.body?.cancel?.().catch(() => {})
       throw new Error(`Google userinfo answered ${response.status}`)
     }
-    const body = await response.json().catch(() => ({}))
-    if (typeof body.email !== 'string' || body.email.trim() === '') throw new Error('Google did not say which account this is')
-    return body.email.trim().toLowerCase()
+    const body = await response.json().catch(() => null)
+    const email = typeof body?.email === 'string' ? body.email.trim().toLowerCase() : ''
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) throw new Error('Google did not say which account this is')
+    if (body.email_verified === false || body.verified_email === false) {
+      throw new Error('Google did not say which account this is')
+    }
+    return email
   }
 
   const mailView = () => ({
@@ -1761,8 +1832,119 @@ export function install(rt, host) {
     allowedRecipients: state.connectors?.mail?.allowedRecipients ?? [],
     noDraftFor: state.connectors?.mail?.noDraftFor ?? [],
     offFor: state.connectors?.mail?.offFor ?? [],
-    ...(googlePendings.size > 0 ? { pending: [...googlePendings.values()].map(p => ({ kind: 'browser', url: p.url, address: p.address })) } : {}),
+    ...(googleOutcome('finishing') ? { finishing: true } : googleOutcome('failed') ? { error: 'Could not connect' } : {}),
+    ...(googlePendings.size > 0 ? { pending: [...googlePendings.values()].filter(p => p.url).map(p => ({ kind: 'browser', url: p.url, address: p.address })) } : {}),
   })
+
+  const searchUnread = async ({ botId, account: accountArg, folder = 'INBOX', from, subject, unread = true, limit = 20, perAccount = false } = {}) => {
+    await rt.load()
+    await rt.loadSecrets?.()
+    if (rt.secretStoreStatus?.().locked === true) {
+      return { ok: false, skipped: 'vault_locked', messages: [] }
+    }
+    if (botId && (state.connectors?.mail?.offFor ?? []).includes(botId)) {
+      return { ok: false, skipped: 'mail_off_for_bot', messages: [] }
+    }
+    const list = accountList()
+    if (list.length === 0) {
+      return { ok: false, skipped: 'mail_not_configured', messages: [] }
+    }
+    const hasExplicitAccount = typeof accountArg === 'string' && accountArg.trim() !== ''
+    let targets = []
+    if (hasExplicitAccount) {
+      const account = accountOf(accountArg)
+      if (account === undefined) {
+        return { ok: false, error: `Unknown mail account "${accountArg.trim()}"`, messages: [] }
+      }
+      targets = [account]
+    } else {
+      targets = list
+    }
+    const parseMailDateMs = (value) => {
+      if (typeof value === 'number' && Number.isFinite(value)) return value
+      if (value instanceof Date) {
+        const ms = value.getTime()
+        return Number.isFinite(ms) ? ms : Number.NEGATIVE_INFINITY
+      }
+      if (typeof value === 'string' && value.trim() !== '') {
+        const ms = Date.parse(value)
+        return Number.isFinite(ms) ? ms : Number.NEGATIVE_INFINITY
+      }
+      return Number.NEGATIVE_INFINITY
+    }
+    const compareDateDesc = (a, b) => {
+      const aMs = parseMailDateMs(a?.date)
+      const bMs = parseMailDateMs(b?.date)
+      return bMs === aMs ? 0 : (bMs > aMs ? 1 : -1)
+    }
+    const maxRows = Math.max(1, Number.isFinite(Number(limit)) ? Math.floor(Number(limit)) : 20)
+    const buckets = []
+    let lastError = null
+    for (const account of targets) {
+      let session
+      try {
+        session = await connect(account)
+        const rows = await session.search({
+          folder: folder || 'INBOX',
+          ...(from ? { from } : {}),
+          ...(subject ? { subject } : {}),
+          ...(unread !== false ? { unread: true } : { unread: false }),
+          limit: maxRows,
+        })
+        if (Array.isArray(rows) && rows.length > 0) {
+          const annotated = targets.length > 1
+            ? rows.map(row => ({
+                ...row,
+                accountId: row?.accountId ?? account.id,
+                accountEmail: row?.accountEmail ?? account.address,
+              }))
+            : rows
+          if (targets.length > 1) {
+            annotated.sort(compareDateDesc)
+          }
+          buckets.push(annotated)
+        }
+      } catch (error) {
+        const stale = session ?? sessions.get(account.id)
+        if (sessions.get(account.id) === stale) sessions.delete(account.id)
+        void stale?.close?.().catch(() => {})
+        lastError = error
+        if (targets.length === 1) throw error
+      }
+    }
+    if (buckets.length === 0) {
+      if (lastError !== null) throw lastError
+      return { ok: true, messages: [] }
+    }
+    if (targets.length === 1) {
+      return { ok: true, messages: buckets[0].slice(0, maxRows) }
+    }
+    // Prioritize accounts with fresher top mail when maxRows < buckets.length.
+    buckets.sort((a, b) => compareDateDesc(a[0], b[0]))
+    if (perAccount === true) {
+      // Return bounded per-account candidates without cross-account truncation so callers
+      // like probeMail can filter already-seen UIDs BEFORE applying the fair global limit.
+      const allCandidates = buckets.flatMap(bucket => bucket.slice(0, maxRows))
+      allCandidates.sort(compareDateDesc)
+      return { ok: true, messages: allCandidates }
+    }
+    // Default fair multi-account aggregation: round-robin across all non-empty accounts so
+    // a busy first account never starves subsequent accounts, and return sorted newest-first.
+    const merged = []
+    for (let round = 0; merged.length < maxRows; round += 1) {
+      let progressed = false
+      for (const bucket of buckets) {
+        if (round < bucket.length) {
+          merged.push(bucket[round])
+          progressed = true
+          if (merged.length >= maxRows) break
+        }
+      }
+      if (!progressed) break
+    }
+    merged.sort(compareDateDesc)
+    return { ok: true, messages: merged }
+  }
 
   syncTools()
   if (rt.hasLoaded?.() !== false) reconcileStrandedMailSends()
@@ -1770,6 +1952,18 @@ export function install(rt, host) {
   return {
     hasAccounts,
     mailView,
+    // Several addresses may be signing in. `url` names the one on screen; without it, it is
+    // the latest whose page is not ready yet. `read`: only the failure was closed.
+    cancelSignIn({ url, read = false } = {}) {
+      forgetGoogleFailure()
+      if (read) return
+      const all = [...googlePendings]
+      const found = typeof url === 'string'
+        ? all.find(([, pending]) => pending.url === url)
+        : all.findLast(([, pending]) => !pending.url) ?? all.at(-1)
+      if (found !== undefined) dropGooglePending(found[0])
+    },
+    searchUnread,
     connect,
     async endpoint(name, body) {
       if (disposed) throw new Error('Mail connector is closed')

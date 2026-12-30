@@ -182,11 +182,14 @@ function mountHeaderHarness(teamState: { team: unknown; online: boolean; authErr
     Pressable: 'Pressable',
     Text: 'Text',
     ActivityIndicator: 'ActivityIndicator',
-    SidebarIcon: 'SidebarIcon',
+    MenuIcon: 'MenuIcon',
     SideIcon: 'SideIcon',
-    Pill: 'Pill',
+    IconButton: 'IconButton',
+    Press: 'Press',
+    ChatTitle: 'ChatTitle',
     ComputerControl: 'ComputerControl',
     shadow: () => ({}),
+    radius: {},
     typeScale: { headerTitle: {}, caption: {} },
     t: (s: string) => s,
     pendingCountOf: () => 0,
@@ -327,8 +330,10 @@ test('SecretBody and ComputerAskBody guard against same-frame double-taps with s
   const makeEnv = () => {
     const states: unknown[] = []
     const refs: Array<{ current: unknown }> = []
+    const effectDeps: Array<unknown[] | undefined> = []
     let sc = 0
     let rc = 0
+    let ec = 0
     const palette = { card: '#fff', line: '#ddd', ink: '#111', ink2: '#444', ink3: '#888', hover: '#eee', accent: '#06f', accentInk: '#fff', danger: '#e02135' }
     const cards = runInNewContext(`(() => {\n${js}\nreturn { SecretBody, ComputerAskBody };\n})()`, {
       React: { createElement: createVNode },
@@ -357,8 +362,15 @@ test('SecretBody and ComputerAskBody guard against same-frame double-taps with s
         if (refs.length <= idx) refs.push({ current: init })
         return refs[idx]
       },
+      useEffect(fn: () => void, deps?: unknown[]) {
+        const idx = ec++
+        const prev = effectDeps[idx]
+        const changed = prev === undefined || deps === undefined || prev.length !== deps.length || deps.some((d, i) => !Object.is(d, prev[i]))
+        effectDeps[idx] = deps
+        if (changed) fn()
+      },
     }) as { SecretBody: (p: Record<string, unknown>) => VNode; ComputerAskBody: (p: Record<string, unknown>) => VNode }
-    return { cards, palette, resetCursors: () => { sc = 0; rc = 0 } }
+    return { cards, palette, resetCursors: () => { sc = 0; rc = 0; ec = 0 } }
   }
 
   // SecretBody: rapid double-tap before React re-renders sends only once.
@@ -398,6 +410,38 @@ test('SecretBody and ComputerAskBody guard against same-frame double-taps with s
   assert.equal(askCalls.length, 1, 'same-frame double-tap on ComputerAskBody must fire only one RPC')
   releaseAsk()
   await Promise.resolve()
+
+  // SecretBody: downgrading kind (replace -> fill) clears typed plaintext and stale error.
+  const kindEnv = makeEnv()
+  const callFail = () => Promise.reject(new Error('This card changed; review it and try again.'))
+  let tree = kindEnv.cards.SecretBody({ secret: { id: 'sec-rot', name: 'API_KEY', kind: 'replace' }, call: callFail, p: kindEnv.palette })
+  const input1 = findNodes(tree, v => v.type === 'TextInput')[0].node
+  ;(input1.props.onChangeText as (s: string) => void)('typed-secret-value')
+  kindEnv.resetCursors()
+  tree = kindEnv.cards.SecretBody({ secret: { id: 'sec-rot', name: 'API_KEY', kind: 'replace' }, call: callFail, p: kindEnv.palette })
+  const updateBtn = findNodes(tree, v => v.type === 'DeepViewButton' && v.props.label === 'Update')[0].node
+  ;(updateBtn.props.onPress as () => void)()
+  await new Promise(resolve => setImmediate(resolve))
+  kindEnv.resetCursors()
+  tree = kindEnv.cards.SecretBody({ secret: { id: 'sec-rot', name: 'API_KEY', kind: 'replace' }, call: callFail, p: kindEnv.palette })
+  assert.equal(findNodes(tree, v => v.type === 'Text' && v.props.accessibilityRole === 'alert').length, 1, 'error rendered before kind change')
+  const input2 = findNodes(tree, v => v.type === 'TextInput')[0].node
+  ;(input2.props.onChangeText as (s: string) => void)('unsent-plaintext')
+  // Transition replace -> fill must clear both typed plaintext and stale error.
+  kindEnv.resetCursors()
+  tree = kindEnv.cards.SecretBody({ secret: { id: 'sec-rot', name: 'API_KEY', kind: 'fill' }, call: callFail, p: kindEnv.palette })
+  kindEnv.resetCursors()
+  tree = kindEnv.cards.SecretBody({ secret: { id: 'sec-rot', name: 'API_KEY', kind: 'fill' }, call: callFail, p: kindEnv.palette })
+  const inputAfter = findNodes(tree, v => v.type === 'TextInput')[0].node
+  assert.equal(inputAfter.props.value, '', 'plaintext input must reset on kind transition')
+  assert.equal(findNodes(tree, v => v.type === 'Text' && v.props.accessibilityRole === 'alert').length, 0, 'stale error must clear on kind transition')
+  const saveAfter = findNodes(tree, v => v.type === 'DeepViewButton' && v.props.label === 'Save')[0].node
+  assert.equal(saveAfter.props.disabled, true, 'Save button must stay disabled after kind downgrade resets input')
+
+  // Both entry points key SecretBody by id + kind so React remounts on kind transitions.
+  const needsYouSrc = readFileSync(new URL('../NeedsYou.tsx', import.meta.url), 'utf8')
+  assert.match(src, /<SecretBody\s+key=\{\`\$\{spec\.secret\.id\}:\$\{spec\.secret\.kind \?\? ''\}\`\}/)
+  assert.match(needsYouSrc, /<SecretBody\s+key=\{\`\$\{request\.id\}:\$\{request\.kind \?\? ''\}\`\}/)
 })
 
 function mountStableActivityHarness() {

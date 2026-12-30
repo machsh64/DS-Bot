@@ -1,6 +1,6 @@
 import { createElement as h, useCallback, useEffect, useState } from 'react'
 import { isMainOf } from './sources.js'
-import { PlusIcon, ChevronRightIcon, PencilIcon } from './icons.js'
+import { PlusIcon, ChevronRightIcon, PencilIcon, CheckIcon } from './icons.js'
 import { AdminStar, BotAvatar, BotMark, RoomAvatar } from './mark.js'
 import { AvatarEditor, Card, Row, InlineText, SwitchRow } from './bot-settings.js'
 import { Segmented, useLinger } from './motion.js'
@@ -9,14 +9,8 @@ import { PermissionPicker } from './permission-picker.js'
 import { ChatBackgroundSection } from './appearance-page.js'
 import { t } from './i18n.js'
 import { ApprovalSettings } from './approval-settings.js'
-
-export const ROOM_MODES = [
-  ['admin', 'Admin leads', 'The admin answers plain messages.'],
-  ['everyone', 'Everyone', 'Every member answers in turn, admin first.'],
-]
-
-// Without an admin the host answers as everyone, whatever the stored mode says.
-export const shownMode = (room, roster) => (roster.byId[room.admin] ? room.mode : 'everyone')
+import { ROOM_MODES, shownMode } from './room-modes.js'
+export { ROOM_MODES, shownMode }
 
 export function roomSubtitle(room, roster) {
   const admin = roster.byId[room.admin]
@@ -52,11 +46,13 @@ export function GroupTodos({ room, actions }) {
       ? h('div', { className: 'bt-gt-empty' }, t('No shared to-dos yet. Ask a Bot in this group to add one.'))
       : todos.map(item => h('div', { key: item.id, className: `bt-gt-row${item.done === true ? ' is-done' : ''}` },
         h('label', { className: 'bt-gt-main' },
-          h('input', {
-            type: 'checkbox',
-            checked: item.done === true,
-            onChange: () => { void actions.roomTodoCheck?.(room.id, item.id, item.done !== true).catch(() => {}) },
-          }),
+          h('span', { className: 'bt-gt-check' },
+            h('input', {
+              type: 'checkbox',
+              checked: item.done === true,
+              onChange: () => { void actions.roomTodoCheck?.(room.id, item.id, item.done !== true).catch(() => {}) },
+            }),
+            h('span', { className: 'bt-gt-box', 'aria-hidden': true }, item.done === true ? h(CheckIcon) : null)),
           h('span', { className: 'bt-gt-text' }, item.text)),
         h('button', {
           type: 'button', className: 'bt-x', 'aria-label': t('Delete'), title: t('Delete'),
@@ -228,7 +224,13 @@ export const GROUP_SETTINGS_CSS = `
 .bt-gt-head>.bt-mini{flex:none}
 .bt-gt-row{display:flex;align-items:flex-start;gap:4px;padding:3px 0;font-size:13px;line-height:18px;color:var(--bt-ink)}
 .bt-gt-main{flex:1;display:flex;align-items:flex-start;gap:8px;min-width:0;cursor:pointer}
-.bt-gt-row input{margin:2px 0 0;flex:none;accent-color:var(--bt-accent);cursor:pointer}
+.bt-gt-check{position:relative;flex:none;display:inline-flex}
+.bt-gt-check input{position:absolute;inset:0;width:100%;height:100%;margin:0;opacity:0;cursor:inherit}
+.bt-gt-box{display:inline-grid;place-items:center;width:18px;height:18px;box-sizing:border-box;border:.5px solid var(--bt-line-2);border-radius:6px;background:var(--bt-main);color:var(--bt-accent-ink);transition:background-color .12s ease,border-color .12s ease}
+.bt-gt-box svg{width:12px;height:12px}
+.bt-gt-main:hover input:not(:checked)+.bt-gt-box{border-color:color-mix(in srgb,var(--bt-ink) 32%,transparent);background:var(--bt-hover)}
+.bt-gt-check input:checked+.bt-gt-box{background:var(--bt-accent);border-color:var(--bt-accent)}
+.bt-gt-check input:focus-visible+.bt-gt-box{outline:2px solid var(--bt-accent);outline-offset:2px}
 .bt-gt-text{min-width:0;overflow-wrap:anywhere}
 .bt-gt-row.is-done .bt-gt-text{color:var(--bt-ink-3);text-decoration:line-through}
 .bt-gt-row .bt-x{flex:none;margin-top:-3px}

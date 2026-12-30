@@ -253,7 +253,8 @@ export function createQuestionDrafts({ storage = globalThis.localStorage, storag
     const results = []
     for (const [key, entry] of active) {
       if (entry.kind !== 'blocking') continue
-      const interaction = sessionStatus.get(entry.sessionId)?.pendingInteraction
+      const snapshot = sessionStatus.get(entry.sessionId)
+      const interaction = snapshot?.pendingInteraction ?? (snapshot?.kind ? snapshot : undefined)
       if (interaction?.kind === 'question' && blockingQuestionId(interaction) === entry.id) {
         entry.missing = false
         continue

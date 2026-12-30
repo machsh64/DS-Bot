@@ -1250,4 +1250,525 @@ describe('createMacUpdater (real macOS bundle contract)', { skip: process.platfo
     assert.deepEqual(readdirSync(installDir), ['DS Bot.app'])
     assert.equal(execFileSync(join(targetApp, 'Contents', 'MacOS', 'DS Bot'), [], { encoding: 'utf8' }).trim(), '0.4.0')
   })
+
+  test('mac-updater lists older releases, stages verified rollback without auto-installing on quit, and swaps on explicit quitAndInstall', async (t) => {
+    const root = mkdtempSync(join(tmpdir(), 'ds-bot-mac-rollback-'))
+    const installDir = join(root, 'Applications')
+    const buildDir = join(root, 'build')
+    const stagingRoot = join(root, 'staging')
+    t.after(() => rmSync(root, { recursive: true, force: true }))
+    mkdirSync(installDir, { recursive: true })
+    mkdirSync(buildDir, { recursive: true })
+
+    const targetApp = buildRealSignedApp(installDir, '0.4.15')
+    const oldApp = buildRealSignedApp(buildDir, '0.4.14')
+    const assetName = `DS-Bot-0.4.14-mac-${process.arch}.zip`
+    const zipFile = join(root, assetName)
+    execFileSync('/usr/bin/ditto', ['-c', '-k', '--keepParent', oldApp, zipFile])
+    const zipBytes = readFileSync(zipFile)
+    const sumsText = `${sha256Hex(zipBytes)}  ${assetName}\n`
+
+    let baseUrl = ''
+    const server = createServer((req, res) => {
+      if (req.url === '/releases.json') {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify([
+          makeRelease('0.4.16', { arch: process.arch, baseUrl }),
+          makeRelease('0.4.15', { arch: process.arch, baseUrl }),
+          makeRelease('0.4.14', { arch: process.arch, baseUrl }),
+        ]))
+        return
+      }
+      if (req.url === `/v0.4.14/${assetName}`) {
+        res.writeHead(200, { 'content-type': 'application/zip', 'content-length': String(zipBytes.length) })
+        res.end(zipBytes)
+        return
+      }
+      if (req.url === '/v0.4.14/SHA256SUMS.txt') {
+        res.writeHead(200, { 'content-type': 'text/plain', 'content-length': String(Buffer.byteLength(sumsText)) })
+        res.end(sumsText)
+        return
+      }
+      res.writeHead(404)
+      res.end('not found')
+    })
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+    t.after(() => server.close())
+    baseUrl = `http://127.0.0.1:${String(server.address().port)}`
+
+    let quitHook = null
+    let quitCalled = 0
+    const spawned = []
+    const swapPrefsCommits = []
+    const updater = createMacUpdater({
+      current: '0.4.15',
+      arch: process.arch,
+      appPath: targetApp,
+      stagingRoot,
+      quit: () => { quitCalled += 1 },
+      onWillQuit: (fn) => { quitHook = fn },
+      onBeforeRollbackSwap: (version) => { swapPrefsCommits.push(version) },
+      spawn: (cmd, args, opts) => { spawned.push({ cmd, args, opts }); return { unref() {} } },
+      log: quietLog(),
+    })
+    updater.setFeedURL(`${baseUrl}/releases.json`)
+
+    const listed = await updater.listVersions()
+    assert.equal(listed.supported, true)
+    assert.equal(listed.canInstall, true)
+    assert.deepEqual(listed.versions.map(v => v.version), ['0.4.14'])
+
+    const events = []
+    updater.on('update-downloaded', info => events.push(info))
+    await updater.downloadRollback('0.4.14')
+    assert.equal(updater.getStagedVersion(), null, 'forward staged version stays null')
+    assert.equal(updater.getStagedRollbackVersion(), '0.4.14')
+    assert.equal(events.length, 1)
+    assert.equal(events[0].version, '0.4.14')
+    assert.equal(events[0].isRollback, true)
+    assert.equal(quitHook, null, 'rollback download must not register quit-install hook automatically')
+
+    // Explicit quitAndInstall registers the quit hook; prefs must NOT commit until will-quit runs the swap.
+    updater.quitAndInstall(true, true)
+    assert.equal(quitCalled, 1)
+    assert.equal(typeof quitHook, 'function')
+    assert.deepEqual(swapPrefsCommits, [], 'rollback prefs must wait for irreversible will-quit swap')
+    quitHook()
+    assert.deepEqual(swapPrefsCommits, ['0.4.14'], 'will-quit must commit rollback prefs right before swap')
+    assert.equal(spawned.length, 1)
+    assert.equal(spawned[0].cmd, '/bin/sh')
+  })
+
+  test('mac-updater rollback rejects tampered SHA-256 and cleans staging directory', async (t) => {
+    const root = mkdtempSync(join(tmpdir(), 'ds-bot-mac-rollback-bad-'))
+    const installDir = join(root, 'Applications')
+    const stagingRoot = join(root, 'staging')
+    t.after(() => rmSync(root, { recursive: true, force: true }))
+    mkdirSync(installDir, { recursive: true })
+    const targetApp = buildRealSignedApp(installDir, '0.4.15')
+    const assetName = `DS-Bot-0.4.14-mac-${process.arch}.zip`
+
+    let baseUrl = ''
+    const server = createServer((req, res) => {
+      if (req.url === '/releases.json') {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify([makeRelease('0.4.14', { arch: process.arch, baseUrl })]))
+        return
+      }
+      if (req.url === `/v0.4.14/${assetName}`) {
+        res.writeHead(200, { 'content-type': 'application/zip' })
+        res.end(Buffer.from('corrupted-zip'))
+        return
+      }
+      if (req.url === '/v0.4.14/SHA256SUMS.txt') {
+        res.writeHead(200, { 'content-type': 'text/plain' })
+        res.end(`${'a'.repeat(64)}  ${assetName}\n`)
+        return
+      }
+      res.writeHead(404)
+      res.end('not found')
+    })
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+    t.after(() => server.close())
+    baseUrl = `http://127.0.0.1:${String(server.address().port)}`
+
+    const updater = createMacUpdater({
+      current: '0.4.15',
+      arch: process.arch,
+      appPath: targetApp,
+      stagingRoot,
+      log: quietLog(),
+    })
+    updater.setFeedURL(`${baseUrl}/releases.json`)
+    updater.on('error', () => {})
+    await assert.rejects(() => updater.downloadRollback('0.4.14'), /SHA-256 checksum mismatch/u)
+    assert.equal(updater.getStagedRollbackVersion(), null)
+    assert.deepEqual(readdirSync(stagingRoot), [])
+  })
+
+  test('mac-updater downloadRollback uses its own fetched catalog despite concurrent listVersions and cancels active forward download', async (t) => {
+    const root = mkdtempSync(join(tmpdir(), 'ds-bot-mac-rollback-race-'))
+    const installDir = join(root, 'Applications')
+    const buildDir = join(root, 'build')
+    const stagingRoot = join(root, 'staging')
+    t.after(() => rmSync(root, { recursive: true, force: true }))
+    mkdirSync(installDir, { recursive: true })
+    mkdirSync(buildDir, { recursive: true })
+    const targetApp = buildRealSignedApp(installDir, '0.4.15')
+    const oldApp = buildRealSignedApp(buildDir, '0.4.14')
+    const assetName = `DS-Bot-0.4.14-mac-${process.arch}.zip`
+    const zipFile = join(root, assetName)
+    execFileSync('/usr/bin/ditto', ['-c', '-k', '--keepParent', oldApp, zipFile])
+    const zipBytes = readFileSync(zipFile)
+    const sumsText = `${sha256Hex(zipBytes)}  ${assetName}\n`
+
+    let baseUrl = ''
+    let listReqCount = 0
+    let releaseFirstList
+    let firstListHit
+    const firstListArrived = new Promise(resolve => { firstListHit = resolve })
+    let forwardZipHit
+    const forwardZipStarted = new Promise(resolve => { forwardZipHit = resolve })
+    let forwardAborted = false
+
+    const server = createServer((req, res) => {
+      if (req.url === '/releases.json') {
+        listReqCount += 1
+        const idx = listReqCount
+        const payload = JSON.stringify([
+          makeRelease('0.4.16', { arch: process.arch, baseUrl }),
+          makeRelease('0.4.14', { arch: process.arch, baseUrl }),
+        ])
+        if (idx === 2) {
+          // Hold downloadRollback's fresh catalog fetch until a concurrent listVersions({ fresh: true }) bumps gen.
+          firstListHit()
+          new Promise(resolve => { releaseFirstList = resolve }).then(() => {
+            res.writeHead(200, { 'content-type': 'application/json' })
+            res.end(payload)
+          })
+          return
+        }
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(payload)
+        return
+      }
+      if (req.url === `/v0.4.16/DS-Bot-0.4.16-mac-${process.arch}.zip`) {
+        res.writeHead(200, { 'content-type': 'application/zip' })
+        res.flushHeaders?.()
+        res.on('close', () => { forwardAborted = true })
+        forwardZipHit()
+        return
+      }
+      if (req.url === `/v0.4.16/SHA256SUMS.txt`) {
+        res.writeHead(200, { 'content-type': 'text/plain' })
+        res.end(`${'b'.repeat(64)}  DS-Bot-0.4.16-mac-${process.arch}.zip\n`)
+        return
+      }
+      if (req.url === `/v0.4.14/${assetName}`) {
+        res.writeHead(200, { 'content-type': 'application/zip', 'content-length': String(zipBytes.length) })
+        res.end(zipBytes)
+        return
+      }
+      if (req.url === '/v0.4.14/SHA256SUMS.txt') {
+        res.writeHead(200, { 'content-type': 'text/plain', 'content-length': String(Buffer.byteLength(sumsText)) })
+        res.end(sumsText)
+        return
+      }
+      res.writeHead(404)
+      res.end('not found')
+    })
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+    t.after(() => server.close())
+    baseUrl = `http://127.0.0.1:${String(server.address().port)}`
+
+    const updater = createMacUpdater({
+      current: '0.4.15',
+      arch: process.arch,
+      appPath: targetApp,
+      stagingRoot,
+      log: quietLog(),
+    })
+    updater.setFeedURL(`${baseUrl}/releases.json`)
+    updater.autoDownload = false
+    updater.on('error', () => {})
+
+    // Start a hanging forward download (listReqCount=1) and wait until the zip request is live.
+    await updater.checkForUpdates()
+    let forwardError = null
+    const forwardDl = updater.downloadUpdate().catch((err) => { forwardError = err })
+    await forwardZipStarted
+
+    // Start downloadRollback('0.4.14') while forward download is active (cancels it, then triggers listReqCount=2).
+    const rbPromise = updater.downloadRollback('0.4.14')
+    await firstListArrived
+    await forwardDl
+    assert.ok(forwardError !== null || forwardAborted, 'downloadRollback must cancel active forward download')
+
+    // Concurrent UI listVersions({ fresh: true }) bumps rollbackListGen (listReqCount=3) before listReqCount=2 resolves.
+    const uiRefresh = updater.listVersions({ fresh: true })
+    await uiRefresh
+    releaseFirstList()
+
+    await rbPromise
+    assert.equal(updater.getStagedRollbackVersion(), '0.4.14')
+  })
+
+  test('cancelling downloadRollback while its catalog fetch is in flight does not abort an independent listVersions call', async (t) => {
+    const root = mkdtempSync(join(tmpdir(), 'ds-bot-mac-rb-signal-isolation-'))
+    t.after(() => rmSync(root, { recursive: true, force: true }))
+    let feedCalls = 0
+    let firstAborted = false
+    let releaseFirst
+    const firstStarted = new Promise(resolve => { releaseFirst = resolve })
+    const updater = createMacUpdater({
+      current: '0.4.15',
+      arch: 'arm64',
+      appPath: '/Applications/DS Bot.app',
+      stagingRoot: join(root, 'staging'),
+      log: quietLog(),
+      fetch: async (url, init) => {
+        feedCalls += 1
+        const idx = feedCalls
+        if (idx === 1) {
+          releaseFirst()
+          return await new Promise((_resolve, reject) => {
+            init?.signal?.addEventListener('abort', () => {
+              firstAborted = true
+              reject(Object.assign(new Error('aborted'), { name: 'AbortError' }))
+            })
+          })
+        }
+        return makeResponse([makeRelease('0.4.14', { arch: 'arm64' })], { url })
+      },
+    })
+    updater.on('error', () => {})
+
+    const controller = new AbortController()
+    const token = {
+      cancelled: false,
+      signal: controller.signal,
+      cancel() { this.cancelled = true; controller.abort() },
+    }
+    const rbPromise = updater.downloadRollback('0.4.14', token)
+    await firstStarted
+
+    // Concurrent uncancelled listVersions({ fresh: false }) must NOT share downloadRollback's signal-bound fetch.
+    const listPromise = updater.listVersions({ fresh: false })
+    token.cancel()
+    await assert.rejects(() => rbPromise)
+    assert.equal(firstAborted, true)
+
+    const listed = await listPromise
+    assert.equal(feedCalls, 2, 'independent listVersions must issue its own uncancelled fetch')
+    assert.deepEqual(listed.versions.map(v => v.version), ['0.4.14'])
+  })
+
+  test('aborted downloadRollback catalog fetch during page-2 does not poison rollbackCache', async (t) => {
+    const root = mkdtempSync(join(tmpdir(), 'ds-bot-mac-rb-abort-cache-'))
+    t.after(() => rmSync(root, { recursive: true, force: true }))
+    const page1 = Array.from({ length: 100 }, (_, i) => makeRelease(`0.4.16-alpha.${105 - i}`, { arch: 'arm64', prerelease: true }))
+    const stableOlder = makeRelease('0.4.14', { arch: 'arm64', prerelease: false })
+    let page2StartedResolve
+    const page2Started = new Promise(resolve => { page2StartedResolve = resolve })
+    let attempt = 0
+    const updater = createMacUpdater({
+      current: '0.4.16-alpha.102',
+      arch: 'arm64',
+      appPath: '/Applications/DS Bot.app',
+      stagingRoot: join(root, 'staging'),
+      log: quietLog(),
+      fetch: async (url, init) => {
+        if (url === 'https://api.github.com/repos/Fei-Craft/DS-Bot/releases?per_page=100') {
+          attempt += 1
+          return makeResponse(page1, { url })
+        }
+        if (attempt === 1) {
+          page2StartedResolve()
+          return await new Promise((_resolve, reject) => {
+            init?.signal?.addEventListener('abort', () => reject(Object.assign(new Error('Aborted'), { name: 'AbortError' })))
+          })
+        }
+        if (url.endsWith('/releases/latest')) return makeResponse(stableOlder, { url })
+        return makeResponse([stableOlder], { url })
+      },
+    })
+    updater.on('error', () => {})
+
+    const controller = new AbortController()
+    const token = { cancelled: false, signal: controller.signal, cancel() { this.cancelled = true; controller.abort() } }
+    const rbPromise = updater.downloadRollback('0.4.14', token)
+    await page2Started
+    token.cancel()
+    await assert.rejects(() => rbPromise)
+
+    // Subsequent uncancelled listVersions({ fresh: false }) must NOT get truncated page-1-only cache.
+    const listed = await updater.listVersions({ fresh: false })
+    assert.equal(attempt, 2, 'aborted catalog fetch must not populate rollbackCache')
+    assert.ok(listed.versions.some(v => v.version === '0.4.14'), 'must include stable release from page 2 / latest')
+  })
+
+  test('first forward Mac update after a failed rollback still registers will-quit hook and swaps on normal quit', async (t) => {
+    const root = mkdtempSync(join(tmpdir(), 'ds-bot-mac-post-rb-fail-'))
+    const installDir = join(root, 'Applications')
+    const buildDir = join(root, 'build')
+    const stagingRoot = join(root, 'staging')
+    t.after(() => rmSync(root, { recursive: true, force: true }))
+    mkdirSync(installDir, { recursive: true })
+    mkdirSync(buildDir, { recursive: true })
+    const targetApp = buildRealSignedApp(installDir, '0.4.15')
+    const forwardApp = buildRealSignedApp(buildDir, '0.4.16')
+    const forwardAsset = `DS-Bot-0.4.16-mac-${process.arch}.zip`
+    const forwardZipFile = join(root, forwardAsset)
+    execFileSync('/usr/bin/ditto', ['-c', '-k', '--keepParent', forwardApp, forwardZipFile])
+    const forwardZip = readFileSync(forwardZipFile)
+    const forwardSums = `${sha256Hex(forwardZip)}  ${forwardAsset}\n`
+
+    let baseUrl = ''
+    let offerForward = false
+    const server = createServer((req, res) => {
+      if (req.url === '/releases.json') {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        const list = offerForward ? [makeRelease('0.4.16', { arch: process.arch, baseUrl })] : []
+        res.end(JSON.stringify(list))
+        return
+      }
+      if (req.url === `/v0.4.16/${forwardAsset}`) {
+        res.writeHead(200, { 'content-type': 'application/zip', 'content-length': String(forwardZip.length) })
+        res.end(forwardZip)
+        return
+      }
+      if (req.url === '/v0.4.16/SHA256SUMS.txt') {
+        res.writeHead(200, { 'content-type': 'text/plain', 'content-length': String(Buffer.byteLength(forwardSums)) })
+        res.end(forwardSums)
+        return
+      }
+      res.writeHead(404)
+      res.end('not found')
+    })
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+    t.after(() => server.close())
+    baseUrl = `http://127.0.0.1:${String(server.address().port)}`
+
+    let quitHook = null
+    const spawned = []
+    const updater = createMacUpdater({
+      current: '0.4.15',
+      arch: process.arch,
+      appPath: targetApp,
+      stagingRoot,
+      onWillQuit: (fn) => { quitHook = fn },
+      spawn: (cmd, args, opts) => { spawned.push({ cmd, args, opts }); return { unref() {} } },
+      log: quietLog(),
+    })
+    updater.setFeedURL(`${baseUrl}/releases.json`)
+
+    const updates = watchUpdates({
+      updater,
+      current: '0.4.15',
+      autoUpdate: true,
+      beforeInstall: async () => {},
+      log: quietLog(),
+    })
+    t.after(updates.stop)
+    await updates.latest()
+
+    // 1. Rollback fails when 0.4.14 is unavailable -> rollbackFailed disarms autoInstallOnAppQuit; no quitHook yet.
+    updates.rollback('0.4.14')
+    for (let i = 0; i < 40 && updates.state().phase === 'downloading'; i += 1) {
+      await new Promise(resolve => setTimeout(resolve, 10))
+    }
+    assert.equal(updates.state().phase, 'failed')
+    assert.equal(updates.state().action, 'rollback')
+    assert.equal(updater.autoInstallOnAppQuit, false)
+    assert.equal(quitHook, null)
+
+    // 2. Subsequent forward update downloads -> must re-arm autoInstallOnAppQuit AND register will-quit hook.
+    offerForward = true
+    updates.check()
+    for (let i = 0; i < 100 && updates.state().phase !== 'downloaded'; i += 1) {
+      await new Promise(resolve => setTimeout(resolve, 15))
+    }
+    assert.equal(updates.state().phase, 'downloaded')
+    assert.equal(updates.state().version, '0.4.16')
+    assert.equal(updates.state().autoInstall, true)
+    assert.equal(updater.autoInstallOnAppQuit, true)
+    assert.equal(typeof quitHook, 'function', 'will-quit hook must be registered after update-downloaded re-arms autoInstallOnAppQuit')
+
+    quitHook()
+    assert.equal(spawned.length, 1, 'normal quit must run swap helper for newly downloaded forward update')
+  })
+
+  test('mac-updater catches throwing onBeforeRollbackSwap during will-quit, skips swap, and invokes onRollbackSwapAborted', async (t) => {
+    const root = mkdtempSync(join(tmpdir(), 'ds-bot-mac-rb-prefs-err-'))
+    const installDir = join(root, 'Applications')
+    const buildDir = join(root, 'build')
+    const stagingRoot = join(root, 'staging')
+    t.after(() => rmSync(root, { recursive: true, force: true }))
+    mkdirSync(installDir, { recursive: true })
+    mkdirSync(buildDir, { recursive: true })
+    const targetApp = buildRealSignedApp(installDir, '0.4.15')
+    const oldApp = buildRealSignedApp(buildDir, '0.4.14')
+    const assetName = `DS-Bot-0.4.14-mac-${process.arch}.zip`
+    const zipFile = join(root, assetName)
+    execFileSync('/usr/bin/ditto', ['-c', '-k', '--keepParent', oldApp, zipFile])
+    const zipBytes = readFileSync(zipFile)
+    const sumsText = `${sha256Hex(zipBytes)}  ${assetName}\n`
+
+    let baseUrl = ''
+    const server = createServer((req, res) => {
+      if (req.url === '/releases.json') {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify([makeRelease('0.4.14', { arch: process.arch, baseUrl })]))
+        return
+      }
+      if (req.url === `/v0.4.14/${assetName}`) {
+        res.writeHead(200, { 'content-type': 'application/zip', 'content-length': String(zipBytes.length) })
+        res.end(zipBytes)
+        return
+      }
+      if (req.url === '/v0.4.14/SHA256SUMS.txt') {
+        res.writeHead(200, { 'content-type': 'text/plain', 'content-length': String(Buffer.byteLength(sumsText)) })
+        res.end(sumsText)
+        return
+      }
+      res.writeHead(404)
+      res.end('not found')
+    })
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+    t.after(() => server.close())
+    baseUrl = `http://127.0.0.1:${String(server.address().port)}`
+
+    let quitHook = null
+    const spawned = []
+    const aborted = []
+    const updater = createMacUpdater({
+      current: '0.4.15',
+      arch: process.arch,
+      appPath: targetApp,
+      stagingRoot,
+      quit: () => {},
+      onWillQuit: (fn) => { quitHook = fn },
+      onBeforeRollbackSwap: () => { throw new Error('ENOSPC') },
+      onRollbackSwapAborted: (err) => { aborted.push(err?.message) },
+      spawn: (cmd, args, opts) => { spawned.push({ cmd, args, opts }); return { unref() {} } },
+      log: quietLog(),
+    })
+    updater.setFeedURL(`${baseUrl}/releases.json`)
+
+    await updater.downloadRollback('0.4.14')
+    updater.quitAndInstall(true, true)
+    assert.equal(typeof quitHook, 'function')
+    assert.doesNotThrow(() => quitHook())
+    assert.deepEqual(spawned, [], 'must not spawn swap helper when rollback prefs write fails')
+    assert.deepEqual(aborted, ['ENOSPC'], 'must invoke onRollbackSwapAborted to relaunch current app')
+  })
+
+  test('downloadRollback validates target version before aborting an in-flight checkForUpdates', async (t) => {
+    const root = mkdtempSync(join(tmpdir(), 'ds-bot-mac-rb-invalid-no-abort-'))
+    t.after(() => rmSync(root, { recursive: true, force: true }))
+    let checkSignal = null
+    let resolveCheck
+    const checkStarted = new Promise(resolve => { resolveCheck = resolve })
+    let finishCheck
+    const updater = createMacUpdater({
+      current: '0.4.15',
+      arch: 'arm64',
+      appPath: '/Applications/DS Bot.app',
+      stagingRoot: join(root, 'staging'),
+      log: quietLog(),
+      fetch: async (url, init) => {
+        checkSignal = init?.signal ?? null
+        resolveCheck()
+        return await new Promise(resolve => { finishCheck = () => resolve(makeResponse([], { url })) })
+      },
+    })
+    const checkPromise = updater.checkForUpdates()
+    await checkStarted
+    assert.equal(checkSignal?.aborted, false)
+
+    await assert.rejects(() => updater.downloadRollback('99.0.0'), /older/u)
+    assert.equal(checkSignal?.aborted, false, 'invalid rollback target must not abort an in-flight forward check')
+    finishCheck()
+    await checkPromise
+  })
 })

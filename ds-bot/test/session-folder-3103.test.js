@@ -88,6 +88,20 @@ test('a local Agent Bot in a group works in the group folder (#3103)', async (t)
   assert.equal(rt.sessionFolder({ id: 'gb', header: { cwd: team } }), group)
 })
 
+test('local Workers resolve paths in their pinned workspace, including retired group sessions', async t => {
+  const { rt, team, mine, group, old } = await start(t)
+  const worker = { botId: 'b', roomId: 'r1', model: 'local-antigravity/default', workDir: old }
+  const session = { id: 'cli-worker', header: { cwd: team } }
+  rt.workerOwners.set(session.id, worker)
+  assert.equal(rt.isLocalAgentSession(session.id), true)
+  assert.equal(rt.sessionFolder(session), old)
+  worker.status = 'retired'
+  assert.equal(rt.sessionFolder(session), old)
+  delete worker.workDir
+  assert.equal(rt.sessionFolder(session), group)
+  assert.notEqual(rt.sessionFolder(session), mine)
+})
+
 test('a host model Bot keeps the folder DSH reported (#3103)', async (t) => {
   const { rt, team } = await start(t)
   assert.equal(rt.isLocalAgentSession('c'), false)

@@ -4,7 +4,7 @@
 
 **Website: [dsbot.app](https://dsbot.app)** · English | [中文](README.zh.md) · [Docs](docs/README.md) · [Vision](docs/vision.md) · [Known issues](docs/known-issues.md) · [Contributing](CONTRIBUTING.md)
 
-![version](https://img.shields.io/badge/version-v0.4.15-blue) ![DSH](https://img.shields.io/badge/DSH-0.2.2--rc.5-4D6BFE) ![license](https://img.shields.io/badge/license-Apache_2.0-green)
+![version](https://img.shields.io/badge/version-v0.4.15-blue) ![DSH](https://img.shields.io/badge/DSH-0.4.0--rc.1-4D6BFE) ![license](https://img.shields.io/badge/license-Apache_2.0-green)
 
 DS Bot is an open-source project built on [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (DSH), available as a standalone desktop app or as a DSH plugin. It turns DSH into a team of long-lived bots that you create, talk to and work with.
 
@@ -34,11 +34,11 @@ If your OS warns about an unsigned app: on Windows select **More info** → **Ru
 First install DSH and configure at least one model in it. DS Bot uses the models from DSH.
 
 - **DSH Desktop**: In the sidebar, select **Plugins** → **Add plugin**, enter `ds-bot` (in mainland China, set **Registry** to **Mainland China mirror**), then select **Install** and **Enable now**.
-- **DSH Web** (needs Node.js `22.19` or later, and pnpm):
+- **DSH Web** (needs Node.js 24.22.3+ or 26.13.1+, and pnpm):
 
 ```sh
-npx @deepseek-ai/dsh@0.2.2-rc.5 plugin --profile web add ds-bot
-npx @deepseek-ai/dsh@0.2.2-rc.5 web
+npx @deepseek-ai/dsh@0.4.0-rc.1 plugin --profile web add ds-bot
+npx @deepseek-ai/dsh@0.4.0-rc.1 web
 ```
 
 **Docker (NAS, Linux server)**
@@ -49,7 +49,7 @@ See [`docker/README.md`](docker/README.md).
 
 The easiest way to set up other bots and group chats is to just talk to your Main Bot.
 
-**Settings** opens on an **Overview** console showing items that need attention, your team, last 7 days' usage, and quick cards for every area. Press `⌘K` / `Ctrl+K` (or use the top search bar) to jump straight to any setting, bot, group chat, or model. **General** switches between **General** and **Shortcuts** tabs, while other multi-section domains scroll as one page with top anchors:
+**Settings** opens the full settings view starting on **Overview** (items needing attention, your team, and last 7 days' usage), with an input bar at the top where you can search or say what you want to change in your own words, see every change listed, and apply or undo them together. Prefer a minimal bar? Turn off **Always open full settings** under **Settings → General**, or press `⌘K` / `Ctrl+K` from any page to jump straight to a setting, bot, group chat, or model. **General** switches between **General** and **Shortcuts** tabs, while other multi-section domains scroll as one page with top anchors:
 
 - **Account**: DS Bot Cloud Account and DSH account
 - **General** & **Appearance** (General · Shortcuts; live preview, 8 UI languages, themes, layout and motion)
@@ -68,7 +68,13 @@ In the standalone desktop app, you can sign in to a **ChatGPT** or **SpaceXSI** 
 
 ### Bot
 
-Each bot is a long-lived identity with one continuous conversation—no session lists or manual session switching. When context fills up, DS Bot condenses or rolls to a fresh part automatically while earlier history stays readable and searchable. Each bot keeps its own saved profile (model, thinking level, instructions, working folder and permission preset), separate from the host's DSH profile.
+Each bot is a long-lived identity with one continuous conversation—no session lists or manual session switching. When context fills up, DS Bot condenses or rolls to a fresh part automatically while earlier history stays readable and searchable. Come back after a long break with something new, and the Bot opens a fresh part by itself; go on with earlier work, and it stays where it is (8 hours by default, in **Settings → General → Advanced**). Each bot keeps its own saved profile (model, thinking level, instructions, working folder and permission preset), separate from the host's DSH profile.
+
+**Work mode** defaults to **Work directly**. Select **Router** on a built-in model Bot to keep talking while independent tasks run in separate Worker Sessions. Confirming a mode change starts a fresh part and keeps earlier history. In **Settings → General → Workers**, choose a team default and name profiles for different models or local agents. A Bot can override the default.
+
+Each Worker runs in a separate DSH Session. A local agent profile uses the CLI's own session through the existing adapter; follow-ups continue that task rather than sharing the Router's history. Up to 4 Workers per Bot and 8 per team run at once. Additional work queues until a slot opens. A single batch accepts 2–16 tasks; split larger batches. Starting a new chat part does not cancel work or change who receives the result.
+
+Use the island above the chat or **Details → Workers** to inspect, revise or stop one task. All active tasks and the latest 25 results are available immediately; choose **Load more** for older results. In a private chat, ordinary results appear under the latest turn when they arrive, without another model call. A Worker can ask the Router for a decision, and the Router can summarize a batch once all results arrive. Work started in a group returns to that group. File measurements verify the write, not the Worker's conclusions.
 
 Type `/new-part` when a bot is idle to start a clean context without a handoff note (in a group chat, `/new-part` resets all idle members or `/new-part @Bot` targets specific ones; chat history, group notice, shared to-dos, scheduled tasks, and long-term memory stay intact). `/new-part` is not offered in IM. In the phone app, type `/new-part` in a Bot's own chat, or Start a new part in Bot details; a group's `/new-part` is run from the computer. All other messages to a bot continue its active conversation; assign unrelated work to separate bots or groups.
 
@@ -120,10 +126,10 @@ All bots share your desktop, so only one bot can hold an app or the foreground p
 
 ### Connectors, capabilities and plugins
 
-- **Settings → Connect → Connectors**: Connect GitHub, X, Gmail, QQ Mail, 163 and other mailboxes, and remote MCP servers (OAuth browser sign-in or static headers/keys), or import configs from Claude Desktop, Cursor and VS Code. Credentials stay in encrypted/protected secrets (`Settings → Tools → Secrets`, including optional 1Password CLI integration), and outbound emails require confirmation by default.
+- **Settings → Extensions → Connectors**: Connect GitHub, X, Gmail, QQ Mail, 163 and other mailboxes, and remote MCP servers (OAuth browser sign-in or static headers/keys), or import configs from Claude Desktop, Cursor and VS Code. Credentials stay in encrypted/protected secrets (`Settings → Tools → Secrets`, including optional 1Password CLI integration), and outbound emails require confirmation by default.
 - **Settings → Tools → Capabilities**: Manage shared MCP servers, skills and packs for the team. Each bot can set an item to **Always on** (loaded every turn), **In catalog** (listed in a compact index and loaded on demand via `use_pack` / `drop_pack`), or **Off**. Local commands added by a bot require your approval before they run.
-- **Settings → Plugins**: Manage built-in plugins (such as Bot Browser), browse the plugin catalog, and enable UI or theme extensions. See [`docs/plugin-development.md`](docs/plugin-development.md).
-- **Optional code-mode executor (experimental)**: Opt into `ds-bot/code-mode` by setting `config.codeMode.enabled: true` on the active profile's `bot` row (`cordis.patch.yml`) and restarting. See [`docs/plans/2026-12-09-code-mode-v2.md`](docs/plans/2026-12-09-code-mode-v2.md).
+- **Settings → Extensions → Plugins**: Manage built-in plugins (such as Bot Browser), browse the plugin catalog, and enable UI or theme extensions. See [`docs/plugin-development.md`](docs/plugin-development.md).
+- **Code Mode**: Bots combine tool calls in one script, and tools they rarely need are looked up on demand. It is on by default (**Layered**); each Bot can use another mode or **Off**. To turn it off for every Bot without a mode of its own, set `config.codeMode.enabled: false` on the active profile's `bot` row (`cordis.patch.yml`) and restart. See [`docs/plans/2026-12-21-code-mode-v3.md`](docs/plans/2026-12-21-code-mode-v3.md).
 
 ### Web search & DeepSeek services
 

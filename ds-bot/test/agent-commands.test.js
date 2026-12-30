@@ -21,8 +21,8 @@ function world({ config = {}, onRegister } = {}) {
     for (const [name, definition] of scoped.get(sessionId) ?? []) map.set(name, definition)
     return map
   }
-  const registerGlobal = (name) => {
-    global.set(name, { name, description: `global ${name}`, handler: () => { dshRuns += 1; return { kind: 'success', text: 'DSH ran' } } })
+  const registerGlobal = (name, extra = {}) => {
+    global.set(name, { name, description: `global ${name}`, ...extra, handler: () => { dshRuns += 1; return { kind: 'success', text: 'DSH ran' } } })
     notify()
   }
   const registerScoped = (sessionId, name, handler = () => ({ kind: 'success', text: `scoped ${name}` })) => {
@@ -186,6 +186,7 @@ test('a command registered after the agent is covered by the next commands/chang
   const a = w.agent('a')
   w.emit('agent/created', { agent: a })
   w.registerGlobal('model')
+  await Promise.resolve()
   assert.match(w.service.find(a, 'model').description, /Not available/)
   const { result } = await w.service.execute(a, '/model cheap')
   assert.equal(result.kind, 'error')
@@ -259,7 +260,7 @@ test('same-scope commands keep their own handler without logging rt.warn across 
   assert.equal(w.runs(), 0)
 })
 
-test('unexpected registration failures warn once per session, command, and reason, and reset on recovery or unmount', () => {
+test('unexpected registration failures warn once per session, command, and reason, and reset on recovery or unmount', async () => {
   let failMessage = 'registry temporarily closed'
   const w = world({
     onRegister: (_sessionId, definition) => {
@@ -280,7 +281,9 @@ test('unexpected registration failures warn once per session, command, and reaso
 
   // Repeated commands/change resyncs with the same error do not spam warnings.
   w.emit('commands/change', {})
+  await Promise.resolve()
   w.emit('commands/change', {})
+  await Promise.resolve()
   assert.equal(w.rt.warnings.length, 1)
 
   // A different session hitting the same unexpected error still warns once for that session.
@@ -292,16 +295,20 @@ test('unexpected registration failures warn once per session, command, and reaso
   // A different failure reason for the same command warns once for each affected session.
   failMessage = 'command "plan" is already registered (for a per-agent variant, mount a command-injected plugin under that agent\'s `agent.ctx`)'
   w.emit('commands/change', {})
+  await Promise.resolve()
   assert.equal(w.rt.warnings.length, 4, 'global-layer collision is unexpected and must still warn')
   w.emit('commands/change', {})
+  await Promise.resolve()
   assert.equal(w.rt.warnings.length, 4, 'new reason is also deduplicated across subsequent resyncs')
 
-  // Recovery clears dedupe state, so a future failure warns again.
+  // Recovery clears dedupe state, so a future failure when the command changes warns again.
   failMessage = undefined
   w.emit('commands/change', {})
+  await Promise.resolve()
   assert.match(w.service.find(a, 'plan').description, /Not available/)
   failMessage = 'registry temporarily closed'
-  w.emit('commands/change', {})
+  w.registerGlobal('plan', { input: { hint: 'updated hint' } })
+  await Promise.resolve()
   assert.equal(w.rt.warnings.length, 6, 'failure after a successful registration warns again')
 
   // Unmounting and remounting clears dedupe state for that session.

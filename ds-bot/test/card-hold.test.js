@@ -129,9 +129,10 @@ const deferred = () => {
 const lease = () => {
   const source = createSource({})
   const ui = createSource({})
-  const actions = teamActions({ heldCards: source, ui })
+  const cards = createSource({})
+  const actions = teamActions({ cards, heldCards: source, ui })
   const count = (sessionId, kind, id) => source.getSnapshot()[sessionId]?.[heldCardKey(kind, id)] ?? 0
-  return { source, ui, actions, count }
+  return { source, ui, cards, actions, count }
 }
 const Hold = props => useDockHold(props.sessionId, props.kind, props.id, props.actions, props.inline)
 const question = { id: 'question', question: 'Which draft?', options: ['Short', 'Detailed'], allowCustom: true, multiSelect: true }
@@ -543,7 +544,7 @@ test('Take over opens the browser and keeps the card, which then shows who has i
 })
 
 test('a handoff call draws its card only while the browser is held for that call', () => {
-  const { actions } = lease()
+  const { actions, cards } = lease()
   actions.browserGiveBack = () => Promise.resolve()
   const roster = { byId: { b2: { id: 'b2' } } }
   const draw = (props = {}) => {
@@ -561,6 +562,13 @@ test('a handoff call draws its card only while the browser is held for that call
   }
   // The dock draws it while the user is working in it.
   assert.equal(draw({ hold: handoff(), heldCards: { [JSON.stringify(['handoff', 'call-1'])]: 1 } }).type, CellEmpty)
+  // The dock knows it by the handoff's own id: the id of its call may be on a later call too.
+  const known = { hold: handoff({ id: 'hold-1', callSeq: 9, callTime: 2000 }), callSeq: 9, callTime: 2000 }
+  const before = cards.getSnapshot().b2
+  assert.equal(childOf(draw(known)).type, PendingHandoff)
+  assert.deepEqual(cards.getSnapshot().b2, { ...before, 'hold-1': 1 })
+  assert.equal(draw({ ...known, heldCards: { [JSON.stringify(['handoff', 'hold-1'])]: 1 } }).type, CellEmpty)
+  assert.equal(draw({ ...known, callSeq: 20, callTime: 3000 }).props.className, 'bt-q-gone')
 })
 
 test('the tail draws a handoff the transcript does not, and keeps one the user started on', () => {

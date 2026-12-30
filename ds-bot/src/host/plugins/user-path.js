@@ -50,18 +50,17 @@ const MAX_EXTRA_DIRS = 128
 export const LOGIN_PATH_START = '__DSB_PATH_START__'
 export const LOGIN_PATH_END = '__DSB_PATH_END__'
 
-// The probe command intentionally never interpolates `$PATH` in POSIX shells:
-// fish expands list variables element-wise without separators (`printf %s "$PATH"`
-// concatenates entries into garbage), so a uniform external-printer approach keeps
-// every shell honest. fish gets its own `(string join : -- $PATH)` form because
-// `/usr/bin/printenv` does not understand fish syntax and POSIX shells lack
-// fish's `string` builtin. The trailing `echo` guarantees a newline before the end
-// marker even when the printer omits one (GNU coreutils `printenv PATH` behavior).
+// fish expands list variables element-wise without separators (`printf '%s' "$PATH"`
+// concatenates entries into garbage), so fish uses `(string join : -- $PATH)`.
+// Non-fish POSIX shells use the POSIX builtin `printf '%s' "$PATH"` instead of a
+// hardcoded `/usr/bin/printenv` path, which does not exist on non-FHS Linux
+// distributions (NixOS, Alpine/BusyBox). The trailing `echo` guarantees a newline
+// before the end marker because `printf '%s'` emits none.
 function loginPathCommand(shell) {
   if (typeof shell === 'string' && basename(shell) === 'fish') {
     return `echo ${LOGIN_PATH_START}; string join : -- $PATH; echo; echo ${LOGIN_PATH_END}`
   }
-  return `echo ${LOGIN_PATH_START}; /usr/bin/printenv PATH; echo; echo ${LOGIN_PATH_END}`
+  return `echo ${LOGIN_PATH_START}; printf '%s' "$PATH"; echo; echo ${LOGIN_PATH_END}`
 }
 
 // Well-known install folders checked with existsSync, mirroring the user-facing

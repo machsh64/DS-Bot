@@ -2,7 +2,7 @@
 // Renders verified vector/raster marks from provider-logo-data.js with per-render
 // unique SVG definition ids so multiple instances on one page never collide.
 import { createElement as h } from 'react'
-import { matchProviderId, providerLogoSpec, PROVIDER_LOGO_IDS } from './provider-logo-data.js'
+import { matchProviderId, providerLogoSpec, PROVIDER_LOGO_IDS } from '../shared/provider-logo-data.js'
 
 export { matchProviderId, PROVIDER_LOGO_IDS }
 

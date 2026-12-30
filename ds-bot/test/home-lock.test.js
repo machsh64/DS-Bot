@@ -8,19 +8,45 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 import { createRuntime } from '../index.js'
 import { createWinProcessTimeProbe, homeLock, pidAlive, processStartDefault, procStatStart, psLstart, WIN_NATIVE_UNAVAILABLE } from '../src/host/home-lock.js'
+import { cleanup } from './cleanup.js'
 import { fakeContext } from './fake-ctx.js'
 
 const tempHome = (t) => {
   const home = mkdtempSync(join(tmpdir(), 'ds-bot-lock-'))
-  t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 5 }))
+  cleanup(t, () => rmSync(home, { recursive: true, force: true, maxRetries: 5 }))
   return home
+}
+
+const SELF_STAT_TAIL = ' R 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 987654 19 20'
+const validSelfStat = (pid = process.pid) => `${pid} (node)${SELF_STAT_TAIL}`
+
+const mockProcReads = (t, read) => {
+  const originalRead = fs.readFileSync
+  fs.readFileSync = (file, ...args) => (
+    typeof file === 'string' && /^\/proc\/(?:self|\d+)\/(?:stat|status|comm|cmdline)$/.test(file)
+      ? read(file)
+      : originalRead(file, ...args)
+  )
+  syncBuiltinESMExports()
+  t.after(() => {
+    fs.readFileSync = originalRead
+    syncBuiltinESMExports()
+  })
+}
+
+const mockProcessKill = (t, killFn) => {
+  const originalKill = process.kill
+  process.kill = killFn
+  t.after(() => {
+    process.kill = originalKill
+  })
 }
 
 test('the first host takes the lock and a second live host only reads', (t) => {
   const path = join(tempHome(t), 'state.lock')
   const first = homeLock(path, { pid: 101, isAlive: () => true })
   const second = homeLock(path, { pid: 202, isAlive: () => true })
-  t.after(() => { first.release(); second.release() })
+  cleanup(t, () => { first.release(); second.release() })
   assert.equal(first.claim(), undefined)
   assert.equal(first.owns(), true)
   assert.equal(second.claim().pid, 101)
@@ -35,7 +61,7 @@ test('a lock whose same-host process has exited is taken over', (t) => {
   const path = join(tempHome(t), 'state.lock')
   writeFileSync(path, JSON.stringify({ pid: 101, host: hostname(), token: 'gone' }))
   const dead = homeLock(path, { pid: 202, isAlive: () => false })
-  t.after(() => dead.release())
+  cleanup(t, () => dead.release())
   assert.equal(dead.claim(), undefined)
   assert.equal(dead.owns(), true)
   dead.release()
@@ -49,7 +75,7 @@ test('a same-host lock without a fresh heartbeat is taken over even while its pi
   // A crashed holder's pid may be reused by an unrelated process; the stopped heartbeat,
   // not the pid, says the holder is gone.
   const late = homeLock(path, { pid: 202, isAlive: () => true })
-  t.after(() => late.release())
+  cleanup(t, () => late.release())
   assert.equal(late.claim(), undefined)
   assert.equal(late.owns(), true)
   assert.equal(JSON.parse(readFileSync(path, 'utf8')).pid, 202)
@@ -59,7 +85,7 @@ test('a fresh same-host lock stays live while its process is alive', (t) => {
   const path = join(tempHome(t), 'state.lock')
   writeFileSync(path, JSON.stringify({ pid: 101, host: hostname(), token: 'live' }))
   const late = homeLock(path, { pid: 202, isAlive: () => true })
-  t.after(() => late.release())
+  cleanup(t, () => late.release())
   assert.equal(late.claim().token, 'live')
   assert.equal(late.owns(), false)
 })
@@ -70,7 +96,7 @@ test('an old lock from another host is taken over', (t) => {
   const old = new Date(Date.now() - 120_000)
   utimesSync(path, old, old)
   const near = homeLock(path, { pid: 202, isAlive: () => false })
-  t.after(() => near.release())
+  cleanup(t, () => near.release())
   assert.equal(near.claim(), undefined)
   assert.equal(near.owns(), true)
 })
@@ -86,7 +112,7 @@ test('a foreign-host lock whose heartbeat never advances is taken over after one
   const written = new Date(now)
   utimesSync(path, written, written)
   const near = homeLock(path, { pid: 202, isAlive: () => false, now: () => now, beatMs: 15_000, staleMs: 60_000 })
-  t.after(() => near.release())
+  cleanup(t, () => near.release())
   // First sighting: the heartbeat looks fresh, so the lock reads as live.
   assert.equal(near.claim().token, 'foreign')
   assert.equal(near.owns(), false)
@@ -103,7 +129,7 @@ test('a foreign-host lock whose heartbeat keeps advancing stays live (#1273)', (
   writeFileSync(path, JSON.stringify({ pid: 101, host: 'other-container', token: 'foreign' }))
   utimesSync(path, new Date(now), new Date(now))
   const near = homeLock(path, { pid: 202, isAlive: () => true, now: () => now, beatMs: 15_000, staleMs: 60_000 })
-  t.after(() => near.release())
+  cleanup(t, () => near.release())
   assert.equal(near.claim().token, 'foreign')
   // The holder beats inside the window: the mtime moves and the lock must
   // never be taken from it, no matter how long this watcher waits.
@@ -126,7 +152,7 @@ test('a foreign heartbeat that arrives late inside the window resets the probe (
   writeFileSync(path, JSON.stringify({ pid: 101, host: 'slow-container', token: 'foreign' }))
   utimesSync(path, new Date(now), new Date(now))
   const near = homeLock(path, { pid: 202, isAlive: () => true, now: () => now, beatMs: 15_000, staleMs: 60_000 })
-  t.after(() => near.release())
+  cleanup(t, () => near.release())
   assert.equal(near.claim().token, 'foreign')
   // A stall shorter than the window: the beat lands just in time, so this is
   // a live holder under load, not a dead one.
@@ -143,7 +169,7 @@ test('a foreign lock replaced by a live holder mid-probe is never stolen (#1273)
   writeFileSync(path, JSON.stringify({ pid: 101, host: 'first-container', token: 'first' }))
   utimesSync(path, new Date(now), new Date(now))
   const near = homeLock(path, { pid: 202, isAlive: () => true, now: () => now, beatMs: 15_000, staleMs: 60_000 })
-  t.after(() => near.release())
+  cleanup(t, () => near.release())
   assert.equal(near.claim().token, 'first')
   // The first holder dies but a live successor takes over with a fresh token
   // inside the probe window; the probe must not complete against the new lock.
@@ -172,7 +198,7 @@ test('a stale-lock recheck does not delete a new owner token', (t) => {
   }
   syncBuiltinESMExports()
   const late = homeLock(path, { pid: 202, isAlive: pid => pid === 303 })
-  t.after(() => {
+  cleanup(t, () => {
     late.release()
     fs.readFileSync = originalRead
     syncBuiltinESMExports()
@@ -184,7 +210,7 @@ test('a stale-lock recheck does not delete a new owner token', (t) => {
 test('a holder that finds another token in the file knows it lost the lock', (t) => {
   const path = join(tempHome(t), 'state.lock')
   const lock = homeLock(path, { pid: 101 })
-  t.after(() => lock.release())
+  cleanup(t, () => lock.release())
   assert.equal(lock.claim(), undefined)
   writeFileSync(path, JSON.stringify({ pid: 303, host: hostname(), token: 'other' }))
   assert.equal(lock.owns(), false)
@@ -213,7 +239,7 @@ function start(t, home) {
     return register(options)
   }
   rt = createRuntime(ctx, { home })
-  t.after(() => ctx.dispose())
+  cleanup(t, () => ctx.dispose())
   const call = async (endpoint, payload) => (await route.fetch(new Request('http://localhost/api/bot', { method: 'POST', body: JSON.stringify({ endpoint, payload }) }))).json()
   call.ctx = ctx
   return call
@@ -284,7 +310,7 @@ test('a claimed lock records the kernel identity of its process', (t) => {
   const home = tempHome(t)
   const path = join(home, 'state.lock')
   const lock = homeLock(path, { pid: 202, processStart: (platform, target) => target === 202 ? 'start-of-202' : undefined })
-  t.after(() => lock.release())
+  cleanup(t, () => lock.release())
   assert.equal(lock.claim(), undefined)
   const written = JSON.parse(readFileSync(path, 'utf8'))
   assert.equal(written.pidStart, 'start-of-202')
@@ -296,11 +322,205 @@ test('a stalled same-host holder keeps its lock when the process identity matche
   const old = new Date(Date.now() - 120_000)
   utimesSync(path, old, old)
   const probe = homeLock(path, { pid: 202, isAlive: () => true, processStart: (platform, target) => target === 101 ? 'start-of-101' : undefined })
-  t.after(() => probe.release())
+  cleanup(t, () => probe.release())
   const holder = probe.claim()
   assert.equal(holder?.token, 'stalled', 'the stalled but alive holder must keep the lock')
   assert.equal(probe.owns(), false)
   assert.equal(JSON.parse(readFileSync(path, 'utf8')).token, 'stalled')
+})
+
+test('Linux hidepid=2 / non-dumpable live holder keeps its stale lock and live reclaim guard safe on ENOENT/ESRCH', async (t) => {
+  for (const [label, killMode] of [
+    ['same-UID non-dumpable (kill returns 0)', 'ok'],
+    ['foreign-UID hidepid=2 (kill throws EPERM)', 'EPERM'],
+    ['injected isAlive=true', 'injected'],
+  ]) {
+    for (const pidError of ['ENOENT', 'ESRCH']) {
+      await t.test(`linux ${pidError} with ${label}`, (t) => {
+        const home = tempHome(t)
+        const path = join(home, 'state.lock')
+        const old = new Date(Date.now() - 120_000)
+        writeFileSync(path, JSON.stringify({ pid: 101, host: hostname(), token: 'live-hidden', pidStart: '424242' }))
+        utimesSync(path, old, old)
+        mockProcReads(t, (file) => {
+          if (file === '/proc/self/stat') return validSelfStat()
+          if (file === '/proc/self/status') return 'Name:\tnode\nTracerPid:\t0\n'
+          throw Object.assign(new Error('stat missing'), { code: pidError })
+        })
+        if (killMode !== 'injected') {
+          mockProcessKill(t, (target, sig) => {
+            if (target === 101 && sig === 0) {
+              if (killMode === 'EPERM') throw Object.assign(new Error('EPERM'), { code: 'EPERM' })
+              return true
+            }
+            throw Object.assign(new Error('ESRCH'), { code: 'ESRCH' })
+          })
+        }
+        const opts = killMode === 'injected'
+          ? { platform: 'linux', pid: 202, isAlive: () => true }
+          : { platform: 'linux', pid: 202 }
+        const probe = homeLock(path, opts)
+        t.after(() => probe.release())
+        assert.equal(probe.claim()?.token, 'live-hidden', `linux ${pidError} (${label}) must NEVER steal live lock`)
+        assert.equal(probe.owns(), false)
+        assert.equal(JSON.parse(readFileSync(path, 'utf8')).token, 'live-hidden')
+
+        // Stale same-host reclaim guard whose holder stat is hidden by hidepid=2 must also stay protected.
+        const guardHome = tempHome(t)
+        const targetPath = join(guardHome, 'state.lock')
+        const guardPath = `${targetPath}.reclaim.t-dead-target`
+        writeFileSync(targetPath, JSON.stringify({ pid: 99999999, host: hostname(), token: 'dead-target', since: Date.now() - 120_000 }))
+        writeFileSync(guardPath, JSON.stringify({ pid: 101, host: hostname(), token: 'live-guard', targetToken: 'dead-target', at: Date.now() - 120_000 }))
+        utimesSync(targetPath, old, old)
+        utimesSync(guardPath, old, old)
+        const contender = homeLock(targetPath, killMode === 'injected'
+          ? { platform: 'linux', pid: 202, isAlive: pid => pid === 101 || pid === 202 }
+          : { platform: 'linux', pid: 202 })
+        t.after(() => contender.release())
+        assert.equal(contender.claim()?.pid, 101, `linux ${pidError} (${label}) must not break live reclaim guard`)
+        assert.equal(contender.owns(), false)
+        assert.equal(JSON.parse(readFileSync(targetPath, 'utf8')).token, 'dead-target')
+        assert.equal(existsSync(guardPath), true)
+      })
+    }
+  }
+})
+
+test('Linux hidepid=2 still reclaims immediately when kill(pid, 0) transitions to ESRCH or retry sees a reused PID', async (t) => {
+  await t.test('exit-during-probe race (ESRCH on recheck)', (t) => {
+    const path = join(tempHome(t), 'state.lock')
+    const old = new Date(Date.now() - 120_000)
+    writeFileSync(path, JSON.stringify({ pid: 101, host: hostname(), token: 'exiting', pidStart: '424242' }))
+    utimesSync(path, old, old)
+    mockProcReads(t, (file) => {
+      if (file === '/proc/self/stat') return validSelfStat()
+      if (file === '/proc/self/status') return 'Name:\tnode\nTracerPid:\t0\n'
+      throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' })
+    })
+    let checks = 0
+    const probe = homeLock(path, { platform: 'linux', pid: 202, isAlive: () => ++checks === 1 })
+    t.after(() => probe.release())
+    assert.equal(probe.claim(), undefined)
+    assert.equal(probe.owns(), true)
+    assert.equal(JSON.parse(readFileSync(path, 'utf8')).pid, 202)
+  })
+
+  await t.test('exit-then-instant-reuse race (retry reads new starttime)', (t) => {
+    const path = join(tempHome(t), 'state.lock')
+    const old = new Date(Date.now() - 120_000)
+    writeFileSync(path, JSON.stringify({ pid: 101, host: hostname(), token: 'reused-race', pidStart: '424242' }))
+    utimesSync(path, old, old)
+    let pidReads = 0
+    mockProcReads(t, (file) => {
+      if (file === '/proc/101/stat') {
+        pidReads += 1
+        if (pidReads === 1) throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' })
+        return `101 (other)${SELF_STAT_TAIL.replace('987654', '555555')}`
+      }
+      if (file === '/proc/self/stat') return validSelfStat()
+      if (file === '/proc/self/status') return 'Name:\tnode\nTracerPid:\t0\n'
+      throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' })
+    })
+    const probe = homeLock(path, { platform: 'linux', pid: 202, isAlive: () => true })
+    t.after(() => probe.release())
+    assert.equal(processStartDefault('linux', 101, { isAlive: () => true }), '555555')
+    assert.equal(pidReads, 2, 'single processStartDefault call retries /proc/<pid>/stat once after ENOENT')
+    pidReads = 0
+    assert.equal(probe.claim(), undefined)
+    assert.equal(probe.owns(), true)
+    assert.equal(pidReads, 3, 'claim retries once on initial live check (2 reads) and rechecks once inside reclaim critical section (1 read)')
+    assert.equal(JSON.parse(readFileSync(path, 'utf8')).pid, 202)
+  })
+})
+
+test('Android and proot-traced Linux reclaim an expired lock on ENOENT/ESRCH only with PID-namespace-matching self stat (#4600)', async (t) => {
+  const environments = [
+    { label: 'android', platform: 'android', tracer: null },
+    { label: 'linux proot (comm=proot)', platform: 'linux', tracer: { pid: 888, comm: 'proot\n' } },
+    { label: 'linux dsh-go proot (comm=libproot.so)', platform: 'linux', tracer: { pid: 888, comm: 'libproot.so\n' } },
+    { label: 'linux proot via linker64 cmdline', platform: 'linux', tracer: { pid: 888, comm: 'linker64\n', cmdline: '/system/bin/linker64\0/data/app/lib/arm64/libproot.so\0-0\0' } },
+    { label: 'linux proot via ld-linux cmdline', platform: 'linux', tracer: { pid: 888, comm: 'ld-linux-aarch64.so.1\n', cmdline: '/lib/ld-linux-aarch64.so.1\0--library-path\0/usr/lib\0/usr/bin/proot\0-0\0' } },
+  ]
+  for (const env of environments) {
+    for (const pidError of ['ENOENT', 'ESRCH']) {
+      for (const selfState of ['matching', 'unreadable', 'mismatched-pid-ns']) {
+        await t.test(`${env.label} ${pidError} self=${selfState}`, (t) => {
+          const path = join(tempHome(t), 'state.lock')
+          writeFileSync(path, JSON.stringify({ pid: 3049, host: hostname(), token: 'stalled', pidStart: '339012568' }))
+          const old = new Date(Date.now() - 120_000)
+          utimesSync(path, old, old)
+          mockProcReads(t, (file) => {
+            if (file === '/proc/self/stat') {
+              if (selfState === 'matching') return validSelfStat()
+              if (selfState === 'mismatched-pid-ns') return validSelfStat(process.pid + 10_000)
+              throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' })
+            }
+            if (file === '/proc/self/status') {
+              return env.tracer ? `Name:\tnode\nTracerPid:\t${env.tracer.pid}\n` : 'Name:\tnode\nTracerPid:\t0\n'
+            }
+            if (env.tracer && file === `/proc/${env.tracer.pid}/comm`) return env.tracer.comm
+            if (env.tracer && file === `/proc/${env.tracer.pid}/cmdline`) return env.tracer.cmdline ?? ''
+            throw Object.assign(new Error('stat read failed'), { code: pidError })
+          })
+          const probe = homeLock(path, { platform: env.platform, pid: 202, isAlive: () => true })
+          t.after(() => probe.release())
+          if (selfState === 'matching') {
+            assert.equal(probe.claim(), undefined)
+            assert.equal(probe.owns(), true)
+            assert.equal(JSON.parse(readFileSync(path, 'utf8')).pid, 202)
+          } else {
+            assert.equal(probe.claim()?.token, 'stalled')
+            assert.equal(probe.owns(), false)
+            assert.equal(JSON.parse(readFileSync(path, 'utf8')).token, 'stalled')
+          }
+        })
+      }
+    }
+  }
+})
+
+test('Linux (regular and proot) and Android keep a stale lock and live reclaim guard safe on EACCES/EPERM even when self stat is readable', async (t) => {
+  for (const [label, platform, proot] of [
+    ['linux', 'linux', false],
+    ['linux proot', 'linux', true],
+    ['android', 'android', false],
+  ]) {
+    for (const pidError of ['EACCES', 'EPERM']) {
+      await t.test(`${label} ${pidError} stays conservative`, (t) => {
+        const home = tempHome(t)
+        const path = join(home, 'state.lock')
+        const old = new Date(Date.now() - 120_000)
+        writeFileSync(path, JSON.stringify({ pid: 101, host: hostname(), token: 'stalled', pidStart: '424242' }))
+        utimesSync(path, old, old)
+        mockProcReads(t, (file) => {
+          if (file === '/proc/self/stat') return validSelfStat()
+          if (file === '/proc/self/status') return proot ? 'TracerPid:\t888\n' : 'TracerPid:\t0\n'
+          if (proot && file === '/proc/888/comm') return 'libproot.so\n'
+          throw Object.assign(new Error('permission denied'), { code: pidError })
+        })
+        const probe = homeLock(path, { platform, pid: 202, isAlive: () => true })
+        t.after(() => probe.release())
+        assert.equal(probe.claim()?.token, 'stalled', `${label} ${pidError} must not steal active lock`)
+        assert.equal(probe.owns(), false)
+        assert.equal(JSON.parse(readFileSync(path, 'utf8')).token, 'stalled')
+
+        // Stale same-host reclaim guard whose holder stat returns EACCES/EPERM must also stay protected.
+        const guardHome = tempHome(t)
+        const targetPath = join(guardHome, 'state.lock')
+        const guardPath = `${targetPath}.reclaim.t-dead-target`
+        writeFileSync(targetPath, JSON.stringify({ pid: 99999999, host: hostname(), token: 'dead-target', since: Date.now() - 120_000 }))
+        writeFileSync(guardPath, JSON.stringify({ pid: 101, host: hostname(), token: 'live-guard', targetToken: 'dead-target', at: Date.now() - 120_000 }))
+        utimesSync(targetPath, old, old)
+        utimesSync(guardPath, old, old)
+        const contender = homeLock(targetPath, { platform, pid: 202, isAlive: pid => pid === 101 || pid === 202 })
+        t.after(() => contender.release())
+        assert.equal(contender.claim()?.pid, 101, `${label} ${pidError} must not break live reclaim guard`)
+        assert.equal(contender.owns(), false)
+        assert.equal(JSON.parse(readFileSync(targetPath, 'utf8')).token, 'dead-target')
+        assert.equal(existsSync(guardPath), true)
+      })
+    }
+  }
 })
 
 test('a same-host lock whose pid was reused is taken over when the identity differs', (t) => {
@@ -309,7 +529,7 @@ test('a same-host lock whose pid was reused is taken over when the identity diff
   const old = new Date(Date.now() - 120_000)
   utimesSync(path, old, old)
   const probe = homeLock(path, { pid: 202, isAlive: () => true, processStart: (platform, target) => target === 101 ? 'start-of-the-reuser' : undefined })
-  t.after(() => probe.release())
+  cleanup(t, () => probe.release())
   assert.equal(probe.claim(), undefined, 'pid reuse means the original holder is dead')
   assert.equal(probe.owns(), true)
   assert.equal(JSON.parse(readFileSync(path, 'utf8')).pid, 202)
@@ -325,7 +545,7 @@ test('a stale same-host lock whose identity cannot be read keeps its live pid sa
   // of death, so the probe stays conservative and never takes the lock from a live pid;
   // once the pid truly dies, the aliveness check frees the lock without deadlock.
   const probe = homeLock(path, { pid: 202, isAlive: () => true, processStart: () => undefined })
-  t.after(() => probe.release())
+  cleanup(t, () => probe.release())
   assert.equal(probe.claim()?.token, 'opaque')
   assert.equal(probe.owns(), false)
 })
@@ -338,7 +558,7 @@ test('a stale same-host lock held by a confirmed exited zombie is taken over imm
   // kill(pid, 0) still succeeds on an unreaped zombie, so isAlive returns true, but the
   // OS probe returns null (confirmed exited) rather than undefined (unreadable).
   const probe = homeLock(path, { pid: 202, isAlive: () => true, processStart: (platform, target) => target === 101 ? null : 'start-of-202' })
-  t.after(() => probe.release())
+  cleanup(t, () => probe.release())
   assert.equal(probe.claim(), undefined, 'an exited zombie must not block takeover')
   assert.equal(probe.owns(), true)
   assert.equal(JSON.parse(readFileSync(path, 'utf8')).pid, 202)
@@ -358,7 +578,7 @@ test('non-positive pids are never treated as live and a holder exiting mid-probe
   const old = new Date(Date.now() - 120_000)
   utimesSync(malformed, old, old)
   const recovery = homeLock(malformed, { pid: 202, processStart: () => undefined })
-  t.after(() => recovery.release())
+  cleanup(t, () => recovery.release())
   assert.equal(recovery.claim(), undefined)
   assert.equal(recovery.owns(), true)
 
@@ -373,7 +593,7 @@ test('non-positive pids are never treated as live and a holder exiting mid-probe
     isAlive: () => ++checks === 1,
     processStart: () => undefined,
   })
-  t.after(() => racer.release())
+  cleanup(t, () => racer.release())
   assert.equal(racer.claim(), undefined)
   assert.equal(racer.owns(), true)
 })
@@ -383,7 +603,7 @@ test('the holder identity is probed only for stale locks, never on the fresh pat
   writeFileSync(path, JSON.stringify({ pid: 101, host: hostname(), token: 'fresh', pidStart: 'start-of-101' }))
   const probes = []
   const probe = homeLock(path, { pid: 202, isAlive: () => true, processStart: (platform, target) => { probes.push(target) } })
-  t.after(() => probe.release())
+  cleanup(t, () => probe.release())
   assert.equal(probe.claim().token, 'fresh')
   assert.deepEqual(probes.filter(target => target === 101), [], 'a fresh heartbeat must not pay for a process probe')
 })
@@ -404,6 +624,81 @@ test('procStatStart reads the start time around any command in parentheses and f
   const missing = ' S 1 2 3'
   assert.equal(procStatStart(`101 (node)${missing}`, 101), undefined, 'a truncated stat')
   assert.equal(procStatStart(`101 (node) Z 1 2 3`, 101), undefined, 'a truncated zombie stat stays malformed')
+})
+
+test('Linux and Android process identity keeps hidepid=2 / non-dumpable live PIDs conservative while handling ESRCH, Android, and proot', (t) => {
+  let pidError = 'ENOENT'
+  let selfStat = validSelfStat()
+  let statusText = 'Name:\tnode\nTracerPid:\t0\n'
+  let tracerComm = ''
+  let tracerCmdline = ''
+  const reads = []
+  mockProcReads(t, (file) => {
+    reads.push(file)
+    if (file === '/proc/self/stat') {
+      if (selfStat instanceof Error) throw selfStat
+      return selfStat
+    }
+    if (file === '/proc/self/status') return statusText
+    if (file === '/proc/888/comm') return tracerComm
+    if (file === '/proc/888/cmdline') return tracerCmdline
+    throw Object.assign(new Error('stat read failed'), { code: pidError })
+  })
+
+  // 1. Permission denials and I/O errors stay undefined everywhere without extra probes.
+  for (const platform of ['linux', 'android']) {
+    for (pidError of ['EACCES', 'EPERM', 'EIO']) {
+      selfStat = validSelfStat()
+      statusText = 'Name:\tnode\nTracerPid:\t888\n'
+      tracerComm = 'libproot.so\n'
+      assert.equal(processStartDefault(platform, 101, { isAlive: () => true }), undefined, `${platform}: ${pidError} must stay conservative`)
+      assert.deepEqual(reads.splice(0), ['/proc/101/stat'])
+    }
+  }
+
+  // 2. Regular Linux (TracerPid 0) and non-proot debuggers (gdb/strace, even with 'proot' in args)
+  //    MUST return undefined on ENOENT/ESRCH while isAlive(pid) is true (hidepid=2 / PR_SET_DUMPABLE=0).
+  for (const [label, status, comm, cmdline] of [
+    ['untraced linux', 'Name:\tnode\nTracerPid:\t0\n', '', ''],
+    ['gdb with proot in args', 'Name:\tnode\nTracerPid:\t888\n', 'gdb\n', 'gdb\0--args\0node\0libproot.so\0'],
+    ['strace with proot in args', 'Name:\tnode\nTracerPid:\t888\n', 'strace\n', '/usr/bin/strace\0-f\0node\0proot.js\0'],
+    ['prootkit unrelated binary', 'Name:\tnode\nTracerPid:\t888\n', 'prootkit\n', '/usr/bin/prootkit\0'],
+  ]) {
+    statusText = status
+    tracerComm = comm
+    tracerCmdline = cmdline
+    selfStat = validSelfStat()
+    for (pidError of ['ENOENT', 'ESRCH']) {
+      assert.equal(processStartDefault('linux', 101, { isAlive: () => true }), undefined, `${label} ${pidError} with live PID must stay undefined`)
+      reads.length = 0
+      assert.equal(processStartDefault('linux', 101, { isAlive: () => false }), null, `${label} ${pidError} with ESRCH kill confirms exited`)
+      assert.deepEqual(reads.splice(0), ['/proc/101/stat'])
+    }
+  }
+
+  // 3. proot-traced Linux and native Android return null on ENOENT/ESRCH only when /proc/self/stat
+  //    is readable and matches process.pid (same PID namespace).
+  for (const [label, platform, status, comm, cmdline] of [
+    ['android', 'android', 'Name:\tnode\nTracerPid:\t0\n', '', ''],
+    ['linux proot', 'linux', 'Name:\tnode\nTracerPid:\t888\n', 'proot\n', ''],
+    ['linux libproot.so', 'linux', 'Name:\tnode\nTracerPid:\t888\n', 'libproot.so\n', ''],
+    ['linux linker64 libproot.so', 'linux', 'Name:\tnode\nTracerPid:\t888\n', 'linker64\n', '/system/bin/linker64\0/data/app/lib/arm64/libproot.so\0-0\0'],
+  ]) {
+    statusText = status
+    tracerComm = comm
+    tracerCmdline = cmdline
+    for (pidError of ['ENOENT', 'ESRCH']) {
+      selfStat = validSelfStat()
+      assert.equal(processStartDefault(platform, 101, { isAlive: () => true }), null, `${label} ${pidError} matching self stat confirms exited`)
+      reads.length = 0
+      selfStat = validSelfStat(process.pid + 10_000)
+      assert.equal(processStartDefault(platform, 101, { isAlive: () => true }), undefined, `${label} ${pidError} mismatched PID namespace stays conservative`)
+      reads.length = 0
+      selfStat = Object.assign(new Error('EACCES'), { code: 'EACCES' })
+      assert.equal(processStartDefault(platform, 101, { isAlive: () => true }), undefined, `${label} ${pidError} unreadable self stat stays conservative`)
+      reads.length = 0
+    }
+  }
 })
 
 test('psLstart keeps the start time of a live process, flags zombies as exited, and drops empty answers', () => {
@@ -439,7 +734,7 @@ function fakeExecFile(steps) {
 test('the Windows probe runs PowerShell without a profile or logo and with a cold-start timeout budget', (t) => {
   const saved = process.env.SystemRoot
   process.env.SystemRoot = 'C:\\Windows'
-  t.after(() => {
+  cleanup(t, () => {
     if (saved === undefined) delete process.env.SystemRoot
     else process.env.SystemRoot = saved
   })
@@ -458,7 +753,7 @@ test('the Windows probe runs PowerShell without a profile or logo and with a col
 test('the Windows probe maps the shell answer onto the process identity tri-state', (t) => {
   const saved = process.env.SystemRoot
   delete process.env.SystemRoot
-  t.after(() => {
+  cleanup(t, () => {
     if (saved === undefined) delete process.env.SystemRoot
     else process.env.SystemRoot = saved
   })
@@ -482,7 +777,7 @@ test('the Windows probe maps the shell answer onto the process identity tri-stat
 test('a timed-out or killed Windows probe fails closed and never retries the bare shell', (t) => {
   const saved = process.env.SystemRoot
   process.env.SystemRoot = 'C:\\Windows'
-  t.after(() => {
+  cleanup(t, () => {
     if (saved === undefined) delete process.env.SystemRoot
     else process.env.SystemRoot = saved
   })
@@ -503,7 +798,7 @@ test('a timed-out or killed Windows probe fails closed and never retries the bar
 test('a missing absolute PowerShell falls back to the bare shell exactly once', (t) => {
   const saved = process.env.SystemRoot
   process.env.SystemRoot = 'C:\\Windows'
-  t.after(() => {
+  cleanup(t, () => {
     if (saved === undefined) delete process.env.SystemRoot
     else process.env.SystemRoot = saved
   })
@@ -643,7 +938,7 @@ test('a process identity reads the same whatever timezone the machine is in', (t
     else process.env.TZ = zone
     return processStartDefault(process.platform, process.pid)
   }
-  t.after(() => {
+  cleanup(t, () => {
     if (saved === undefined) delete process.env.TZ
     else process.env.TZ = saved
   })
@@ -692,7 +987,7 @@ test('a live but stalled holder keeps the lock against a real probe, and its dea
     // heartbeat timer never fires again, but the process is alive.
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0)
   `], { stdio: ['ignore', 'pipe', 'pipe'] })
-  t.after(() => { child.kill('SIGKILL') })
+  cleanup(t, () => { child.kill('SIGKILL') })
   let stderr = ''
   child.stderr.on('data', chunk => { stderr += chunk })
   await awaitOutput(child, () => stderr)
@@ -704,7 +999,7 @@ test('a live but stalled holder keeps the lock against a real probe, and its dea
   const old = new Date(Date.now() - 120_000)
   utimesSync(path, old, old)
   const probe = homeLock(path)
-  t.after(() => probe.release())
+  cleanup(t, () => probe.release())
   const holder = probe.claim()
   assert.equal(holder?.pid, child.pid, 'a stalled but alive holder must keep the lock')
   assert.equal(probe.owns(), false)
@@ -729,7 +1024,7 @@ test('a killed holder frees the lock at once, without waiting out the stale wind
     process.stdout.write('held')
     setInterval(() => {}, 1000)
   `], { stdio: ['ignore', 'pipe', 'pipe'] })
-  t.after(() => { child.kill('SIGKILL') })
+  cleanup(t, () => { child.kill('SIGKILL') })
   let stderr = ''
   child.stderr.on('data', chunk => { stderr += chunk })
   await awaitOutput(child, () => stderr)
@@ -738,7 +1033,7 @@ test('a killed holder frees the lock at once, without waiting out the stale wind
   child.kill('SIGKILL')
   await new Promise(resolve => child.once('exit', resolve))
   const probe = homeLock(path)
-  t.after(() => probe.release())
+  cleanup(t, () => probe.release())
   assert.equal(probe.claim(), undefined, 'a dead pid must not hold the lock for the whole stale window')
   assert.equal(probe.owns(), true)
 })
@@ -770,7 +1065,7 @@ test('an exited holder that remains unreaped as a zombie frees its stale lock', 
     })
   `], { stdio: ['ignore', 'pipe', 'pipe'] })
   let zombiePid
-  t.after(async () => {
+  cleanup(t, async () => {
     parent.kill('SIGKILL')
     if (zombiePid !== undefined) {
       try { process.kill(zombiePid, 'SIGKILL') } catch {}
@@ -804,7 +1099,7 @@ test('an exited holder that remains unreaped as a zombie frees its stale lock', 
   utimesSync(path, old, old)
 
   const probe = homeLock(path)
-  t.after(() => probe.release())
+  cleanup(t, () => probe.release())
   assert.equal(probe.claim(), undefined, 'an unreaped zombie must not block stale-lock takeover')
   assert.equal(probe.owns(), true)
   assert.equal(JSON.parse(readFileSync(path, 'utf8')).pid, process.pid)
@@ -844,7 +1139,7 @@ test('atomic stale-lock reclaim guard blocks concurrent unlinks, respects live g
     const guardPath = `${path}.reclaim.t-dead-T1`
     writeFileSync(guardPath, JSON.stringify({ pid: 303, host: hostname(), token: 'live-guard-G1', targetToken: 'dead-T1', at: Date.now() }))
     const contender = homeLock(path, { pid: 202, isAlive: pid => pid === 303 })
-    t.after(() => contender.release())
+    cleanup(t, () => contender.release())
     const conflict = contender.claim()
     assert.notEqual(conflict, undefined, 'live reclaim guard must block concurrent reclaimer')
     assert.equal(conflict.pid, 303)
@@ -864,7 +1159,7 @@ test('atomic stale-lock reclaim guard blocks concurrent unlinks, respects live g
     utimesSync(path, old, old)
     utimesSync(guardPath, old, old)
     const reclaimer = homeLock(path, { pid: 202, isAlive: () => false })
-    t.after(() => reclaimer.release())
+    cleanup(t, () => reclaimer.release())
     assert.equal(reclaimer.claim(), undefined)
     assert.equal(reclaimer.owns(), true)
     assert.equal(JSON.parse(readFileSync(path, 'utf8')).pid, 202)
@@ -882,7 +1177,7 @@ test('atomic stale-lock reclaim guard blocks concurrent unlinks, respects live g
     writeFileSync(path, JSON.stringify({ pid: 99999999, host: hostname(), token: 'dead-T3', since: Date.now() - 120_000 }))
     const winner = homeLock(path, { pid: 303, isAlive: pid => pid === 303 })
     const loser = homeLock(path, { pid: 202, isAlive: pid => pid === 303 })
-    t.after(() => { winner.release(); loser.release() })
+    cleanup(t, () => { winner.release(); loser.release() })
     const originalLink = fs.linkSync
     let winnerClaimed = false
     fs.linkSync = (existingPath, newPath, ...args) => {
@@ -895,7 +1190,7 @@ test('atomic stale-lock reclaim guard blocks concurrent unlinks, respects live g
       return originalLink(existingPath, newPath, ...args)
     }
     syncBuiltinESMExports()
-    t.after(() => {
+    cleanup(t, () => {
       fs.linkSync = originalLink
       syncBuiltinESMExports()
     })
@@ -1039,7 +1334,7 @@ test('release() marks lock released and warns when unlink fails so a live PID ne
     processStart: (_platform, target) => `start-${target}`,
     onWarn: (...args) => warnings.push(args),
   })
-  t.after(() => {
+  cleanup(t, () => {
     second.release()
     first.release()
   })
@@ -1097,7 +1392,7 @@ test('R3 P1-1: two reclaimers racing over a dead gen-0 guard use generation-stam
 
   const winner = homeLock(path, { pid: 303, isAlive: pid => pid === 303 || pid === 202 })
   const loser = homeLock(path, { pid: 202, isAlive: pid => pid === 303 || pid === 202 })
-  t.after(() => { winner.release(); loser.release() })
+  cleanup(t, () => { winner.release(); loser.release() })
 
   // Intercept loser right as it tries to publish gen-1 guard via atomic linkSync: let
   // winner claim completely (acquiring gen-1, replacing dead-gen-T with live pid 303,
@@ -1115,7 +1410,7 @@ test('R3 P1-1: two reclaimers racing over a dead gen-0 guard use generation-stam
     return originalLink(existingPath, newPath, ...args)
   }
   syncBuiltinESMExports()
-  t.after(() => {
+  cleanup(t, () => {
     fs.linkSync = originalLink
     syncBuiltinESMExports()
   })
@@ -1140,7 +1435,7 @@ test('R4 P2: recovery succeeds in one pass even after >16 crashed reclaim guards
     utimesSync(gp, old, old)
   }
   const reclaimer = homeLock(path, { pid: 404, isAlive: pid => pid === 404 })
-  t.after(() => reclaimer.release())
+  cleanup(t, () => reclaimer.release())
   assert.equal(reclaimer.claim(), undefined, 'claim() must automatically recover past >16 dead guards')
   assert.equal(reclaimer.owns(), true)
   assert.equal(JSON.parse(readFileSync(path, 'utf8')).pid, 404)
@@ -1159,7 +1454,7 @@ test('R5 regressions: relative ./state.lock reclaim, stalled same-host guard wit
     const home = mkdtempSync(join(tmpdir(), 'ds-bot-lock-rel-'))
     const prevCwd = process.cwd()
     let reclaimer
-    t.after(() => {
+    cleanup(t, () => {
       try { reclaimer?.release() } catch {}
       process.chdir(prevCwd)
       rmSync(home, { recursive: true, force: true })
@@ -1192,7 +1487,7 @@ test('R5 regressions: relative ./state.lock reclaim, stalled same-host guard wit
       isAlive: pid => pid === 606 || pid === 707,
       processStart: () => undefined,
     })
-    t.after(() => contender.release())
+    cleanup(t, () => contender.release())
     const conflict = contender.claim()
     assert.equal(conflict?.pid, 606, 'live same-host reclaimer guard without pidStart must not be declared dead past staleMs')
     assert.equal(contender.owns(), false)
@@ -1223,7 +1518,7 @@ test('R5 regressions: relative ./state.lock reclaim, stalled same-host guard wit
       return origWrite(fd, buf, ...rest)
     }
     syncBuiltinESMExports()
-    t.after(() => {
+    cleanup(t, () => {
       fs.linkSync = origLink
       fs.writeSync = origWrite
       syncBuiltinESMExports()
@@ -1231,5 +1526,83 @@ test('R5 regressions: relative ./state.lock reclaim, stalled same-host guard wit
     const contender = homeLock(path, { pid: 808, isAlive: pid => pid === 808 || pid === 909 })
     assert.throws(() => contender.claim(), /EIO/)
     assert.equal(JSON.parse(readFileSync(path, 'utf8')).token, 'new-owner-token', 'wx fallback error cleanup must never unlink a replacement inode')
+  }
+})
+
+test('Windows FAT32/exFAT/SMB/WinFsp volumes with linkSync ENOSYS and ino === 0 claim, own, and reclaim cleanly without leaking guards', (t) => {
+  const zeroInoStat = (st) => {
+    if (!st) return st
+    const copy = Object.create(Object.getPrototypeOf(st))
+    Object.assign(copy, st)
+    copy.ino = typeof st.ino === 'bigint' ? 0n : 0
+    return copy
+  }
+  const origLink = fs.linkSync
+  const origStat = fs.statSync
+  const origFstat = fs.fstatSync
+  fs.linkSync = () => {
+    throw Object.assign(new Error('ENOSYS: hard links unsupported'), { code: 'ENOSYS' })
+  }
+  fs.statSync = (...args) => zeroInoStat(origStat(...args))
+  fs.fstatSync = (...args) => zeroInoStat(origFstat(...args))
+  syncBuiltinESMExports()
+  t.after(() => {
+    fs.linkSync = origLink
+    fs.statSync = origStat
+    fs.fstatSync = origFstat
+    syncBuiltinESMExports()
+  })
+
+  // 1. Fresh claim succeeds instead of falsely locking Host read-only.
+  const home = tempHome(t)
+  const lockPath = join(home, 'state.lock')
+  const first = homeLock(lockPath, { pid: 101, isAlive: pid => pid === 101 })
+  t.after(() => first.release())
+  assert.equal(first.claim(), undefined, 'claim() must succeed on ino === 0 volume after linkSync fallback')
+  assert.equal(first.owns(), true, 'owns() must report true on ino === 0 volume')
+  assert.equal(JSON.parse(readFileSync(lockPath, 'utf8')).pid, 101)
+  first.release()
+  assert.equal(existsSync(lockPath), false)
+
+  // 2. Dead-lock reclaim on ino === 0 volume succeeds and cleans up every .reclaim.* guard.
+  const reclaimHome = tempHome(t)
+  const reclaimPath = join(reclaimHome, 'state.lock')
+  writeFileSync(reclaimPath, JSON.stringify({ pid: 99999999, host: hostname(), token: 'dead-zero-ino', since: Date.now() - 120_000 }))
+  const old = new Date(Date.now() - 120_000)
+  utimesSync(reclaimPath, old, old)
+  const reclaimer = homeLock(reclaimPath, { pid: 202, isAlive: pid => pid === 202 })
+  t.after(() => reclaimer.release())
+  assert.equal(reclaimer.claim(), undefined, 'stale lock reclaim must succeed on ino === 0 volume')
+  assert.equal(reclaimer.owns(), true)
+  assert.equal(JSON.parse(readFileSync(reclaimPath, 'utf8')).pid, 202)
+  assert.deepEqual(
+    readdirSync(reclaimHome).filter(name => name.includes('.reclaim')),
+    [],
+    'no orphan .reclaim.* guard files may remain on ino === 0 volume',
+  )
+
+  // 3. Token verification on ino === 0 still rejects a file overwritten by a competing winner.
+  const raceHome = tempHome(t)
+  const racePath = join(raceHome, 'state.lock')
+  const origWrite = fs.writeSync
+  let hijacked = false
+  fs.writeSync = (fd, buf, ...rest) => {
+    const out = origWrite(fd, buf, ...rest)
+    if (!hijacked && typeof buf === 'string' && buf.includes('"pid":303')) {
+      hijacked = true
+      writeFileSync(racePath, JSON.stringify({ pid: 404, host: hostname(), token: 'mock-competing-winner', since: Date.now() }))
+    }
+    return out
+  }
+  syncBuiltinESMExports()
+  try {
+    const loser = homeLock(racePath, { pid: 303, isAlive: pid => pid === 303 || pid === 404 })
+    t.after(() => loser.release())
+    const conflict = loser.claim()
+    assert.equal(conflict?.token, 'mock-competing-winner', 'token mismatch on ino === 0 must reject ownership')
+    assert.equal(loser.owns(), false)
+  } finally {
+    fs.writeSync = origWrite
+    syncBuiltinESMExports()
   }
 })

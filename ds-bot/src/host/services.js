@@ -63,6 +63,37 @@ export function markSessionInboxDirty(session) {
   return true
 }
 
+// DSH removed the deprecated `sessionController.page()` alias in favour of the
+// identical `events()`. Read a history page through whichever API the running host
+// provides: prefer `events()` (DSH 0.4+ and newer hosts), fall back to `page()`
+// for older DSH releases and test doubles. Calling as a method keeps the receiver,
+// which Cordis service Proxies need.
+export function hasSessionEventsReader(controller) {
+  return typeof controller?.events === 'function' || typeof controller?.page === 'function'
+}
+
+export function readSessionEventsPage(controller, request, signal) {
+  if (typeof controller?.events === 'function') return controller.events(request, signal)
+  if (typeof controller?.page === 'function') return controller.page(request, signal)
+  return Promise.reject(new TypeError('sessionController.events is not a function'))
+}
+
+// DSH 0.4.0 replaced `Workspace.path` with `Workspace.defaultEnvironmentId` resolved
+// through `workspaceRegistry.environments.mainDirectory(id)`. Support both 0.4.0 and
+// legacy / test-double workspaces exposing `.path`.
+export function workspacePathOf(registry, workspace) {
+  if (workspace === null || workspace === undefined) return undefined
+  if (typeof workspace.path === 'string' && workspace.path !== '') return workspace.path
+  if (workspace.defaultEnvironmentId !== undefined && typeof registry?.environments?.mainDirectory === 'function') {
+    try {
+      return registry.environments.mainDirectory(workspace.defaultEnvironmentId)
+    } catch {
+      return undefined
+    }
+  }
+  return undefined
+}
+
 // Per-session durability barrier for in-memory inbox mutations (e.g., removing
 // cancelled relays or tool-job notices, or `agent.cancel` clearing the inbox,
 // before acknowledging stop). Tracks a monotonic dirty generation vs. durably
@@ -106,4 +137,57 @@ export async function ensureSessionInboxFlushed(ctx, session, { markDirty = fals
     await run
   }
   return true
+}
+
+// Subscribe to model-request failures across DSH versions:
+// - DSH <= 0.3.x emits `agent/request-error` with `{ agent, turn, step, provider, failure, retryPolicy, signal }`.
+// - DSH 0.4.0+ replaced it with `agent/request-finish`, which fires on every finished attempt and
+//   carries `{ agent, turn, step, config: { provider, ... }, reason, retryPolicy, signal }` where
+//   failures have `reason.kind === 'error' || reason.kind === 'aborted'` and `reason.failure`.
+// Non-failure `agent/request-finish` completions pass straight through to `next()`.
+export function onAgentRequestFailure(ctx, handler, options) {
+  if (typeof ctx?.on !== 'function') return () => {}
+  const register = (event, listener) => (options === undefined ? ctx.on(event, listener) : ctx.on(event, listener, options))
+  const offError = register('agent/request-error', (payload, next) => {
+    const failure = payload?.failure
+    const withFailure = async (nextFailure, run) => {
+      const prev = payload.failure
+      payload.failure = nextFailure
+      try {
+        return await run()
+      } finally {
+        payload.failure = prev
+      }
+    }
+    return handler(payload, next, {
+      failure,
+      provider: payload?.provider,
+      withFailure,
+    })
+  })
+  const offFinish = register('agent/request-finish', (payload, next) => {
+    const reason = payload?.reason
+    if ((reason?.kind !== 'error' && reason?.kind !== 'aborted') || reason.failure === undefined) {
+      return next()
+    }
+    const failure = reason.failure
+    const withFailure = async (nextFailure, run) => {
+      const prevReason = payload.reason
+      payload.reason = { ...prevReason, failure: nextFailure }
+      try {
+        return await run()
+      } finally {
+        payload.reason = prevReason
+      }
+    }
+    return handler(payload, next, {
+      failure,
+      provider: payload?.config?.provider ?? payload?.provider,
+      withFailure,
+    })
+  })
+  return () => {
+    offError?.()
+    offFinish?.()
+  }
 }

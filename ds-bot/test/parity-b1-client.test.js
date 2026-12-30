@@ -129,7 +129,7 @@ test('CommandPalette uses ESCAPE_PRIORITY.PALETTE and ReleaseNotesDialog uses re
   assert.match(dialogSrc, /palette:\s*mask\([^)]*ESCAPE_PRIORITY\.PALETTE\)/)
   assert.match(dialogSrc, /useModalFocusTrap\(/)
 
-  const hooksSrc = readFileSync(new URL('../src/client/overlay-hooks.js', import.meta.url), 'utf8')
+  const hooksSrc = readFileSync(new URL('../src/client/focus-trap.js', import.meta.url), 'utf8')
   assert.match(hooksSrc, /acquireInert\(el\)/)
   assert.match(hooksSrc, /releaseInert\(el\)/)
 

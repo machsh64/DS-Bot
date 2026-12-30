@@ -1,3 +1,4 @@
+import { clearRelayCapacityProbeCache, extractHttpCapacityCode, probeRelayCapacity, relayErrorCodeFromText, relayErrorMessage } from './errors.ts'
 import {
   PROTOCOL_VERSION,
   RELAY_BINARY_CAPABILITY,
@@ -41,6 +42,10 @@ export interface RelayTransportOptions {
   /** Silence after a probe that declares the link dead; default 10 s. */
   probeTimeoutMs?: number
   createSocket?: (url: string) => WebSocket
+  /** Optional fetch implementation for throttled capacity probing after pre-open upgrade failures. */
+  fetch?: typeof fetch
+  /** Whether to run a throttled `/v1/auth-info` capacity probe after pre-open upgrade failures (default true). */
+  probeCapacity?: boolean
 }
 
 /** Client side of the Server's Relay: the Server only forwards ciphertext. */
@@ -123,131 +128,180 @@ export class RelayTransport extends BaseTransport implements SecureHandshakeTran
     this.connectionIdHex = undefined
     this.closeReason = undefined
     this.socket.binaryType = 'arraybuffer'
-    await new Promise<void>((resolve, reject) => {
-      this.readyResolve = resolve
-      this.readyReject = reject
-      this.handshakeTimer = setTimeout(
-        () => this.failConnection(Object.assign(new Error('Relay control handshake timed out'), { code: 'SERVER_UNREACHABLE' })),
-        this.options.handshakeTimeoutMs ?? 10_000,
-      )
-      const socket = this.socket!
-      // Every event from this socket counts only while it is still the current
-      // one: a timed-out or replaced socket may still deliver late events, and
-      // a stale close must never clear the live connection.
-      const stale = () => this.socket !== socket
-      // Giving up on this socket reports its close at once — on a half-open
-      // link the socket's own close event can take minutes to arrive.
-      let ended = false
-      let suspendGraceUsed = false
-      let watchdog: ReturnType<typeof setInterval> | undefined
-      const detachHandlers = () => {
-        socket.onopen = null
-        socket.onmessage = null
-        socket.onerror = null
-        socket.onclose = null
-      }
-      const endSocket = (reason?: Error, emit = true) => {
-        if (ended) return
-        ended = true
-        detachHandlers()
-        if (reason !== undefined) this.closeReason = reason
-        socket.close()
-        if (this.socket === socket) {
+    let opened = false
+    let upgradeError = false
+    try {
+      await new Promise<void>((resolve, reject) => {
+        this.readyResolve = resolve
+        this.readyReject = reject
+        this.handshakeTimer = setTimeout(
+          () => this.failConnection(Object.assign(new Error('Relay control handshake timed out'), { code: 'SERVER_UNREACHABLE' })),
+          this.options.handshakeTimeoutMs ?? 10_000,
+        )
+        ;(this.handshakeTimer as { unref?: () => void }).unref?.()
+        const socket = this.socket!
+        // Every event from this socket counts only while it is still the current
+        // one: a timed-out or replaced socket may still deliver late events, and
+        // a stale close must never clear the live connection.
+        const stale = () => this.socket !== socket
+        // Giving up on this socket reports its close at once — on a half-open
+        // link the socket's own close event can take minutes to arrive.
+        let ended = false
+        let suspendGraceUsed = false
+        let watchdog: ReturnType<typeof setInterval> | undefined
+        const detachHandlers = () => {
+          socket.onopen = null
+          socket.onmessage = null
+          socket.onerror = null
+          socket.onclose = null
+        }
+        const endSocket = (reason?: Error, emit = true) => {
+          if (ended) return
+          ended = true
+          detachHandlers()
+          if (reason !== undefined) this.closeReason = reason
+          socket.close()
+          if (this.socket === socket) {
+            this.socket = undefined
+            this.connectionId = undefined
+            this.connectionIdBytes = undefined
+            this.connectionIdHex = undefined
+            this.binaryRelay = false
+            this.endCurrent = undefined
+          }
+          if (watchdog !== undefined) clearInterval(watchdog)
+          this.clearProbe()
+          if (emit) this.emitClose()
+        }
+        this.endCurrent = endSocket
+        this.lastHeard = Date.now()
+        this.clearProbe()
+        socket.onmessage = event => {
+          if (!stale()) {
+            this.lastHeard = Date.now()
+            suspendGraceUsed = false
+            this.clearProbe()
+            this.handleSocketMessage(event.data)
+          }
+        }
+        socket.onopen = () => {
+          if (stale() || socket.readyState !== 1) return
+          opened = true
+          try {
+            this.sendControl('hello', {
+              role: 'client',
+              deviceId: this.options.deviceId,
+              identityKey: this.options.identityKey,
+              accessToken: this.options.accessToken,
+              ...(prefetchedToken ? { accountToken: prefetchedToken } : {}),
+              protocols: [PROTOCOL_VERSION],
+              capabilities: this.offeredCapabilities(),
+            } satisfies HelloPayload)
+          } catch (error) {
+            this.failConnection(error instanceof Error ? error : new Error('Failed to send hello frame'))
+          }
+        }
+        socket.onerror = event => {
+          if (stale()) return
+          const httpCode = extractHttpCapacityCode(event)
+          if (httpCode !== undefined) {
+            this.failConnection(Object.assign(new Error(relayErrorMessage(httpCode)), { code: httpCode }))
+            return
+          }
+          if (!opened) upgradeError = true
+          this.failConnection(Object.assign(new Error(`RelayTransport failed to connect to ${this.url}`), { code: 'SERVER_UNREACHABLE' }))
+        }
+        socket.onclose = event => {
+          if (ended) return
+          // Only a newer socket makes this close stale: a socket that
+          // failConnection or close() cleared still has to report the close.
+          if (this.socket !== undefined && stale()) return
+          ended = true
+          detachHandlers()
+          if (watchdog !== undefined) clearInterval(watchdog)
+          this.clearProbe()
+          const reasonCode = relayErrorCodeFromText((event as { reason?: unknown } | undefined)?.reason)
+          const closeErr = reasonCode !== undefined
+            ? Object.assign(new Error(relayErrorMessage(reasonCode)), { code: reasonCode })
+            : undefined
+          if (this.readyReject !== undefined) {
+            if (closeErr === undefined && !opened) upgradeError = true
+            this.failConnection(closeErr ?? Object.assign(new Error('Relay control channel closed before it was ready'), { code: 'SERVER_UNREACHABLE' }))
+          } else if (closeErr !== undefined && this.closeReason === undefined) {
+            this.closeReason = closeErr
+          }
           this.socket = undefined
           this.connectionId = undefined
           this.connectionIdBytes = undefined
           this.connectionIdHex = undefined
           this.binaryRelay = false
-          this.endCurrent = undefined
+          this.emitClose()
         }
-        if (watchdog !== undefined) clearInterval(watchdog)
-        this.clearProbe()
-        if (emit) this.emitClose()
-      }
-      this.endCurrent = endSocket
-      this.lastHeard = Date.now()
-      this.clearProbe()
-      socket.onmessage = event => {
-        if (!stale()) {
-          this.lastHeard = Date.now()
-          suspendGraceUsed = false
-          this.clearProbe()
-          this.handleSocketMessage(event.data)
-        }
-      }
-      socket.onopen = () => {
-        if (stale() || socket.readyState !== 1) return
+        const watchdogIntervalMs = this.options.watchdogIntervalMs ?? 5_000
+        const probeTimeoutMs = this.options.probeTimeoutMs ?? 10_000
+        const silenceMs = this.options.watchdogSilenceMs ?? 15_000
+        const wakeGapMs = watchdogIntervalMs * 2
+        const suspendJumpMs = Math.max(wakeGapMs, probeTimeoutMs)
+        let lastTick = Date.now()
+        watchdog = setInterval(() => {
+          if (ended || this.socket !== socket) return
+          const now = Date.now()
+          const tickGap = now - lastTick
+          lastTick = now
+          if (this.connectionId === undefined) return
+          // On mobile OSes (Android Doze / App Standby), timers freeze while the JS
+          // thread is suspended and may fire before queued socket.onmessage frames.
+          // Grant at most one wake grace probe per silence stretch so a repeatedly
+          // throttled timer still declares a genuinely dead socket closed.
+          // Mid-probe checks `wakeGapMs` (2 * interval) independently of `probeTimeoutMs`
+          // so longer mobile probe windows (e.g. 5s interval / 15s probe) still detect
+          // a 10s–14.9s stall instead of killing the socket immediately on wake.
+          const stalledWhileProbing = this.probeAt > 0 && tickGap >= wakeGapMs
+          if ((tickGap >= suspendJumpMs || stalledWhileProbing) && !suspendGraceUsed) {
+            suspendGraceUsed = true
+            if (this.probeTimer === undefined || now >= this.probeDeadline || stalledWhileProbing) {
+              this.clearProbe()
+              this.probe(probeTimeoutMs)
+            }
+            return
+          }
+          if (this.probeAt > 0) {
+            if (now - Math.max(this.lastHeard, this.probeAt) >= probeTimeoutMs) {
+              endSocket(Object.assign(new Error('The Server stopped answering'), { code: 'SERVER_UNREACHABLE' }))
+            } else if (now - this.pingSentAt >= Math.max(1_000, Math.floor(probeTimeoutMs / 2))) {
+              this.probeNow(now)
+            }
+            return
+          }
+          if (now - this.lastHeard >= silenceMs) this.probeNow(now)
+        }, watchdogIntervalMs)
+        ;(watchdog as { unref?: () => void }).unref?.()
+      })
+    } catch (error) {
+      if (upgradeError
+        && this.connectGen === gen
+        && (error as { code?: unknown })?.code === 'SERVER_UNREACHABLE'
+        && this.options.probeCapacity !== false) {
+        const probeController = new AbortController()
+        const onAbort = () => probeController.abort()
+        this.connecting = true
+        this.abortPreConnect = onAbort
         try {
-          this.sendControl('hello', {
-            role: 'client',
-            deviceId: this.options.deviceId,
-            identityKey: this.options.identityKey,
-            accessToken: this.options.accessToken,
-            ...(prefetchedToken ? { accountToken: prefetchedToken } : {}),
-            protocols: [PROTOCOL_VERSION],
-            capabilities: this.offeredCapabilities(),
-          } satisfies HelloPayload)
-        } catch (error) {
-          this.failConnection(error instanceof Error ? error : new Error('Failed to send hello frame'))
+          const probed = await probeRelayCapacity(this.url, {
+            fetchFn: this.options.fetch,
+            signal: probeController.signal,
+            timeoutMs: Math.min(1_500, this.options.handshakeTimeoutMs ?? 10_000),
+          })
+          if (probed !== undefined && this.connectGen === gen) {
+            throw Object.assign(new Error(relayErrorMessage(probed)), { code: probed })
+          }
+        } finally {
+          if (this.abortPreConnect === onAbort) this.abortPreConnect = undefined
+          if (this.connectGen === gen) this.connecting = false
         }
       }
-      socket.onerror = () => { if (!stale()) this.failConnection(Object.assign(new Error(`RelayTransport failed to connect to ${this.url}`), { code: 'SERVER_UNREACHABLE' })) }
-      socket.onclose = () => {
-        if (ended) return
-        // Only a newer socket makes this close stale: a socket that
-        // failConnection or close() cleared still has to report the close.
-        if (this.socket !== undefined && stale()) return
-        ended = true
-        detachHandlers()
-        if (watchdog !== undefined) clearInterval(watchdog)
-        this.clearProbe()
-        if (this.readyReject !== undefined) this.failConnection(Object.assign(new Error('Relay control channel closed before it was ready'), { code: 'SERVER_UNREACHABLE' }))
-        this.socket = undefined
-        this.connectionId = undefined
-        this.connectionIdBytes = undefined
-        this.connectionIdHex = undefined
-        this.binaryRelay = false
-        this.emitClose()
-      }
-      const watchdogIntervalMs = this.options.watchdogIntervalMs ?? 5_000
-      const probeTimeoutMs = this.options.probeTimeoutMs ?? 10_000
-      const silenceMs = this.options.watchdogSilenceMs ?? 15_000
-      const wakeGapMs = watchdogIntervalMs * 2
-      const suspendJumpMs = Math.max(wakeGapMs, probeTimeoutMs)
-      let lastTick = Date.now()
-      watchdog = setInterval(() => {
-        if (ended || this.socket !== socket) return
-        const now = Date.now()
-        const tickGap = now - lastTick
-        lastTick = now
-        if (this.connectionId === undefined) return
-        // On mobile OSes (Android Doze / App Standby), timers freeze while the JS
-        // thread is suspended and may fire before queued socket.onmessage frames.
-        // Grant at most one wake grace probe per silence stretch so a repeatedly
-        // throttled timer still declares a genuinely dead socket closed.
-        // Mid-probe checks `wakeGapMs` (2 * interval) independently of `probeTimeoutMs`
-        // so longer mobile probe windows (e.g. 5s interval / 15s probe) still detect
-        // a 10s–14.9s stall instead of killing the socket immediately on wake.
-        const stalledWhileProbing = this.probeAt > 0 && tickGap >= wakeGapMs
-        if ((tickGap >= suspendJumpMs || stalledWhileProbing) && !suspendGraceUsed) {
-          suspendGraceUsed = true
-          if (this.probeTimer === undefined || now >= this.probeDeadline || stalledWhileProbing) {
-            this.clearProbe()
-            this.probe(probeTimeoutMs)
-          }
-          return
-        }
-        if (this.probeAt > 0) {
-          if (now - Math.max(this.lastHeard, this.probeAt) >= probeTimeoutMs) {
-            endSocket(Object.assign(new Error('The Server stopped answering'), { code: 'SERVER_UNREACHABLE' }))
-          } else if (now - this.pingSentAt >= Math.max(1_000, Math.floor(probeTimeoutMs / 2))) {
-            this.probeNow(now)
-          }
-          return
-        }
-        if (now - this.lastHeard >= silenceMs) this.probeNow(now)
-      }, watchdogIntervalMs)
-    })
+      throw error
+    }
   }
 
   async send(data: Uint8Array): Promise<void> {
@@ -324,6 +378,7 @@ export class RelayTransport extends BaseTransport implements SecureHandshakeTran
       // deadline means zero bytes arrived since the first unanswered probe.
       this.endCurrent?.(Object.assign(new Error('The Server stopped answering'), { code: 'SERVER_UNREACHABLE' }))
     }, Math.max(0, limit))
+    ;(this.probeTimer as { unref?: () => void }).unref?.()
   }
 
   private clearProbe(): void {
@@ -392,6 +447,7 @@ export class RelayTransport extends BaseTransport implements SecureHandshakeTran
       if (frame.type === 'hello.ack') {
         const payload = frame.payload as Partial<HelloAckPayload>
         if (payload.protocol !== PROTOCOL_VERSION) throw new Error('Server selected an unsupported protocol version')
+        clearRelayCapacityProbeCache(this.url)
         const negotiated = acceptNegotiatedCapabilities(this.offeredCapabilities(), payload.capabilities)
         this.controlFrameLimits = {
           maxControlFrameBytes: payload.maxControlFrameBytes,
@@ -417,8 +473,12 @@ export class RelayTransport extends BaseTransport implements SecureHandshakeTran
       }
       if (frame.type === 'connect.rejected' || frame.type === 'error') {
         const payload = frame.payload as { message?: unknown; code?: unknown }
-        const message = typeof payload.message === 'string' ? payload.message : 'Server rejected the relay connection'
-        throw Object.assign(new Error(message), { code: payload.code })
+        const code = typeof payload.code === 'string' && payload.code !== '' ? payload.code : undefined
+        const rawMessage = typeof payload.message === 'string' && payload.message !== '' ? payload.message : undefined
+        const message = code !== undefined
+          ? relayErrorMessage(code, rawMessage ?? 'Server rejected the relay connection')
+          : (rawMessage ?? 'Server rejected the relay connection')
+        throw Object.assign(new Error(message), { code })
       }
       if (frame.type === 'relay') {
         const payload = frame.payload as Partial<RelayPayload>

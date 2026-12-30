@@ -8,16 +8,17 @@ import { ArrowUpRightIcon, BoltIcon, CheckIcon, ChevronRightIcon, CloseIcon, Eye
 import { KeyIcon, MaskedInput } from './secret-card.js'
 import { SPRING_SHAPE, SPRING_TAP, Segmented } from './motion.js'
 import { reducedMotion } from './effects.js'
-import { isLocalRoute } from './agent-routes.js'
+import { isLocalRoute } from '../shared/agent-routes.js'
 import { PROVIDER_LOGO_CSS, ProviderLogo, matchProviderId } from './provider-logos.js'
 import { SelectMenu } from './select-menu.js'
+import { AddRow } from './ui/controls.js'
 import { Dialog } from './ui/dialog.js'
 import { hostText, t } from './i18n.js'
 import { ChatGPTSettings } from './chatgpt-settings.js'
 import { XaiPlanSettings } from './xai-plan-settings.js'
 import { MODEL_EDITOR_CSS, ModelsEditor, formatLatency, modelRows } from './model-editor.js'
 import { RETRY_EDITOR_CSS, RetryEditor } from './retry-editor.js'
-import { lruGet, lruSet } from './lru.js'
+import { lruGet, lruSet } from '../shared/lru.js'
 
 const PROTOCOL_NAMES = {
   'openai-completions': 'OpenAI Chat Completions',
@@ -291,11 +292,11 @@ export function ProvidersPage({ actions, roster, Section }) {
   if (view === null) return h(Skeleton, { rows: 3 })
   if (!view.available) return h('p', { className: 'bt-set-hint' }, t('This DSH cannot set up model providers.'))
   const open = id => actions.openSettings('models', `provider:${id}`)
-  const addBtn = view.addable.length > 0 || view.protocols?.length > 0
-    ? h('button', { type: 'button', className: 'bt-soft bt-soft-sm bt-with-icon', 'data-tour': 'provider-add', onClick: () => actions.openSettings('models', 'add') }, h(PlusIcon), t('Add a provider'))
-    : null
-  return h(Section, { title: t('Model providers · {count}', { count: view.providers.length }), action: addBtn, tour: 'provider-list', className: 'bt-pv-list' },
-    view.providers.map(provider => h(ProviderRow, { key: provider.id, provider, roster, onOpen: () => open(provider.id) })))
+  return h(Section, { tour: 'provider-list', className: 'bt-pv-list' },
+    view.providers.map(provider => h(ProviderRow, { key: provider.id, provider, roster, onOpen: () => open(provider.id) })),
+    view.addable.length > 0 || view.protocols?.length > 0
+      ? h(AddRow, { key: 'add', label: t('Add a provider'), tour: 'provider-add', onClick: () => actions.openSettings('models', 'add') })
+      : null)
 }
 
 function SponsoredTag() {
@@ -304,10 +305,10 @@ function SponsoredTag() {
 
 export function ProviderRow({ provider, roster, onOpen }) {
   const isPlan = provider.auth === 'chatgpt' || provider.auth === 'xai-plan'
-  const state = isPlan ? null : keyState(provider.key)
   const count = provider.models.length
-  // A provider waiting for its key serves nothing yet; its state says so.
-  const hint = provider.error ?? (count > 0 ? t('{count} models', { count }) : state?.[0] === 'missing' ? '' : t('No models'))
+  // Only a key that is missing is worth a word here; the provider's page tells the rest.
+  const problem = provider.error ?? (!isPlan && keyState(provider.key)?.[0] === 'missing' ? t('Needs an API key') : null)
+  const hint = problem ?? (count > 0 ? t('{count} models', { count }) : t('No models'))
   return h('button', { type: 'button', className: 'bt-set-row bt-pv-row', onClick: onOpen },
     h(Logo, { id: provider.id, name: provider.name, model: provider.models?.[0] }),
     h('span', { className: 'bt-set-copy' },
@@ -315,10 +316,9 @@ export function ProviderRow({ provider, roster, onOpen }) {
         h('span', { className: 'bt-pv-row-name' }, providerLabel(provider.id, provider.name)),
         provider.sponsored ? h(SponsoredTag) : null,
         provider.custom && !provider.preset && provider.name !== provider.id ? h('code', { className: 'bt-pv-row-id' }, provider.id) : null),
-      hint ? h('span', { className: 'bt-set-hint', 'data-error': provider.error ? '' : undefined }, hint) : null),
+      h('span', { className: 'bt-set-hint', 'data-error': problem ? '' : undefined }, hint)),
     h('span', { className: 'bt-set-control' },
       h(UsedBy, { bots: usersOf(provider, roster) }),
-      state ? h('span', { className: 'bt-pv-state', 'data-state': state[0], title: state[1] }, h('span', { className: 'bt-pv-state-text' }, state[1])) : null,
       h('span', { className: 'bt-pv-chevron', 'aria-hidden': true }, h(ChevronRightIcon))))
 }
 
@@ -757,7 +757,8 @@ function ProviderEditor({ kind, id, actions, roster }) {
     }
   }
   const testConnection = () => {
-    const firstModel = modelRows(detail, draft).rows[0]?.id ?? ''
+    const keyEdited = draft.key === null || (typeof draft.key === 'string' && draft.key.trim() !== '')
+    const firstModel = detail.family === null && keyEdited ? '' : (modelRows(detail, draft).rows[0]?.id ?? '')
     void runTest(firstModel, { asConnection: true })
   }
   const remove = () => {
@@ -795,10 +796,15 @@ function ProviderEditor({ kind, id, actions, roster }) {
         : '')
 
   const safeKeyUrl = typeof detail.keyUrl === 'string' && /^https:\/\//i.test(detail.keyUrl) ? detail.keyUrl : ''
+  // Existing providers with a named credential reference write directly to DSH's credential
+  // store even when their adapter owns a non-generic settings namespace (`detail.writable === false`).
+  const keyWritable = customFields
+    ? writable
+    : detail.key !== null && detail.key !== undefined && detail.key.writable !== false && (kind === 'provider' || writable)
   const keyField = !isPlan && (detail.key !== null || customFields) ? h(KeyField, {
     key: 'key',
-    info: detail.key, env: detail.env ?? [], value: draft.key, disabled: !writable && !customFields, autoFocus: kind === 'new',
-    removable: kind === 'provider',
+    info: detail.key, env: detail.env ?? [], value: draft.key, disabled: !keyWritable, autoFocus: kind === 'new',
+    removable: kind === 'provider' && detail.key?.removable !== false,
     required: needsKey,
     onChange: value => setDraft({ key: value }),
     onEnter: () => { if (dirty) void save() },
@@ -942,7 +948,7 @@ function Field({ label, hint = '', error = '', children }) {
 // until Save. A stored key shows only the store's masked preview, never the key.
 function KeyField({ info, env, value, disabled, autoFocus, required, removable = true, onChange, onEnter }) {
   const [shown, setShown] = useState(false)
-  const outside = info !== null && info !== undefined && info.configured && !info.writable
+  const outside = info !== null && info !== undefined && info.configured && !info.writable && info.source !== 'file'
   // A key DS Bot stored can be removed; one the environment supplies is only used, and
   // a typed key saves over it.
   const fromEnv = info?.configured === true && !outside && info.source !== undefined && info.source !== 'file'
@@ -951,6 +957,7 @@ function KeyField({ info, env, value, disabled, autoFocus, required, removable =
   const typed = typeof value === 'string' ? value : ''
   const detected = env.find(entry => entry.configured)
   const masked = !shown && typed !== ''
+  const locked = disabled || outside
   const placeholder = outside ? (info.masked ?? t('Set outside DS Bot'))
     : removing ? t('Removed when you save')
       : saved ? (info.masked ?? '••••••••••••')
@@ -964,20 +971,20 @@ function KeyField({ info, env, value, disabled, autoFocus, required, removable =
           : detected && !saved && typed === '' ? t('Found {name} in the environment', { name: detected.name })
           : ''
   return h(Field, { label: t('API key'), hint },
-    h('div', { className: 'bt-pv-key', 'data-saved': saved && typed === '' && !removing ? '' : undefined, 'data-removing': removing || undefined },
+    h('div', { className: 'bt-pv-key', 'data-saved': saved && typed === '' && !removing ? '' : undefined, 'data-removing': removing || undefined, 'data-disabled': locked ? '' : undefined },
       h(KeyIcon),
       h('input', {
         className: 'bt-secret-input bt-pv-key-input',
         type: masked && !MASK_BY_CSS ? 'password' : 'text',
         'data-masked': masked && MASK_BY_CSS ? '' : undefined,
-        value: typed, placeholder, autoFocus, disabled: disabled || outside || removing,
+        value: typed, placeholder, autoFocus, disabled: locked || removing,
         autoComplete: 'new-password', autoCorrect: 'off', autoCapitalize: 'off', spellCheck: false,
         'data-1p-ignore': '', 'data-lpignore': 'true', 'data-bwignore': '', 'data-form-type': 'other',
         'aria-label': t('API key'),
         onChange: (event) => { setShown(false); onChange(event.target.value) },
         onKeyDown: (event) => {
           if (event.key === 'Enter' && !event.nativeEvent?.isComposing) { event.preventDefault(); onEnter?.() }
-          if ((event.key === 'Backspace' || event.key === 'Delete') && typed === '' && saved && removable) { event.preventDefault(); onChange(null) }
+          if ((event.key === 'Backspace' || event.key === 'Delete') && typed === '' && saved && removable && !locked) { event.preventDefault(); onChange(null) }
         },
         onCopy: (event) => { if (masked) event.preventDefault() },
         onCut: (event) => { if (masked) event.preventDefault() },
@@ -1033,8 +1040,8 @@ export const PROVIDERS_CSS = `${PROVIDER_LOGO_CSS}
 .bt-pv-logo[data-size="44"]{width:44px;height:44px;border-radius:12px;font-size:17px}
 .bt-pv-logo-plus{background:color-mix(in srgb,var(--bt-accent) 12%,transparent);color:var(--bt-accent)}
 .bt-pv-list .bt-set-card{padding:0}
+.bt-pv-list .bt-set-card>*+*,.bt-pv-skeleton-row+.bt-pv-skeleton-row{border-top:.5px solid var(--bt-line)}
 .bt-pv-row{width:100%;gap:12px;border:0;background:none;color:inherit;font:inherit;text-align:left;cursor:pointer;transition:background .12s ease}
-.bt-pv-row+.bt-pv-row{border-top:1px solid var(--bt-line)}
 .bt-pv-row:hover{background:var(--bt-hover)}
 .bt-pv-row:focus-visible{outline:2px solid var(--bt-accent);outline-offset:-2px}
 .bt-pv-row .bt-set-copy{min-width:0;flex:1}
@@ -1050,9 +1057,8 @@ export const PROVIDERS_CSS = `${PROVIDER_LOGO_CSS}
 .bt-pv-state[data-state=set]::before{background:var(--bt-green)}
 .bt-pv-state[data-state=missing]{color:var(--bt-danger)}
 .bt-pv-state[data-state=missing]::before{background:var(--bt-danger)}
-.bt-pv-skeleton{display:flex;flex-direction:column;gap:2px;border:1px solid var(--bt-line);border-radius:12px;overflow:hidden}
-.bt-pv-skeleton-row{display:flex;align-items:center;gap:12px;height:56px;padding:0 12px}
-.bt-pv-skeleton-row+.bt-pv-skeleton-row{border-top:1px solid var(--bt-line)}
+.bt-pv-skeleton{display:flex;flex-direction:column}
+.bt-pv-skeleton-row{display:flex;align-items:center;gap:12px;height:62px}
 .bt-pv-skeleton-row span{display:block;height:10px;border-radius:4px;background:var(--bt-hover)}
 .bt-pv-skeleton-row span:first-child{width:32px;height:32px;border-radius:8px}
 .bt-pv-skeleton-row span:last-child{width:38%}
@@ -1090,6 +1096,8 @@ export const PROVIDERS_CSS = `${PROVIDER_LOGO_CSS}
 .bt-pv-key-input{font-size:13px;line-height:18px}
 .bt-pv-key[data-saved] .bt-pv-key-input::placeholder{color:var(--bt-ink-2);font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;letter-spacing:.04em}
 .bt-pv-key[data-removing] .bt-pv-key-input::placeholder{color:var(--bt-danger)}
+.bt-pv-key[data-disabled]{background:var(--bt-hover);cursor:not-allowed}
+.bt-pv-key[data-disabled] .bt-pv-key-input{color:var(--bt-ink-3);cursor:not-allowed}
 .bt-pv-key-eye{flex:none;width:28px;height:28px}
 .bt-pv-key-tag{flex:none;display:inline-flex;align-items:center;gap:3px;font-size:12px;color:var(--bt-green)}
 .bt-pv-key-tag svg{width:13px;height:13px}
@@ -1140,7 +1148,6 @@ export const PROVIDERS_CSS = `${PROVIDER_LOGO_CSS}
 ${MODEL_EDITOR_CSS}
 ${RETRY_EDITOR_CSS}
 @container (max-width:520px){.bt-pv-field{grid-template-columns:minmax(0,1fr);gap:6px}.bt-pv-field-top>.bt-pv-label{padding-top:0}.bt-pv-row .bt-used-by{display:none}}
-@container (max-width:440px){.bt-pv-row .bt-pv-state-text{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}}
 @media (max-width:768px){.bt-pv-field{grid-template-columns:minmax(0,1fr);gap:6px}.bt-pv-field-top>.bt-pv-label{padding-top:0}.bt-pv-row .bt-used-by{display:none}.bt-pv-savebar{border-radius:16px}}
 @media (prefers-reduced-motion:reduce){.bt-pv-page,.bt-pv-add-page,.bt-pv-confirm{animation:none}.bt-pv-savebar,.bt-pv-savebar[data-leaving]{animation:none}.bt-pv-tile,.bt-pv-chevron{transition:none}}
 `

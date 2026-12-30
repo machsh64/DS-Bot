@@ -370,6 +370,11 @@ test('a goal draft opens as the user\'s line and calls only the admin', async (t
   assert.match(prompt, /the user wants to set a goal for this group/)
   assert.match(prompt, /<group_goal status="drafting">/)
   assert.match(prompt, /goal-grill/)
+  const goalGrill = (await goalProvider().list()).find(skill => skill.name === 'goal-grill')
+  const fallback = `If you have no skill loader, use your read tool to open ${JSON.stringify(goalGrill.locator)}.`
+  const [adminNote, draft] = prompt.split('<group_goal status="drafting">')
+  assert.ok(adminNote.includes(fallback), 'the group admin guidance links directly to goal-grill')
+  assert.ok(draft.includes(fallback), 'the goal draft guidance links directly to goal-grill')
   assert.match(prompt, /use delegate_work for a specific question/)
   host.finish('ga', 'Aligned, starting it.')
   await settle(() => result() !== undefined)

@@ -573,7 +573,7 @@ describe('updater-channel-provider', () => {
     assert.equal(client.__dsbChannelPatched, true)
     uninstall()
     assert.equal(updater.getUpdateInfoAndProvider, origMethod)
-    assert.equal(Object.prototype.hasOwnProperty.call(updater, 'getUpdateInfoAndProvider'), false, 'uninstall must restore prototype method via delete')
+    assert.equal(Object.hasOwn(updater, 'getUpdateInfoAndProvider'), false, 'uninstall must restore prototype method via delete')
     assert.equal(client.__dsbChannelPatched, undefined)
   })
 
@@ -1112,9 +1112,9 @@ describe('updater-channel-provider', () => {
 
     watcher.stop()
     assert.equal(updater.isUpdateAvailable, origIsUpdateAvailable)
-    assert.equal(Object.prototype.hasOwnProperty.call(updater, 'isUpdateAvailable'), false)
+    assert.equal(Object.hasOwn(updater, 'isUpdateAvailable'), false)
     assert.equal(updater.getUpdateInfoAndProvider, origGetUpdateInfoAndProvider)
-    assert.equal(Object.prototype.hasOwnProperty.call(updater, 'getUpdateInfoAndProvider'), false)
+    assert.equal(Object.hasOwn(updater, 'getUpdateInfoAndProvider'), false)
     assert.equal(updater.__dsbEligibilityWrapped, undefined)
     assert.equal(updater.__dsbRawIsUpdateAvailable, undefined)
     assert.equal(updater.__dsbChannelProviderWrapped, undefined)
@@ -1171,7 +1171,7 @@ describe('updater-channel-provider', () => {
 
       const client = await updater.clientPromise
       assert.equal(client.__dsbChannelPatched, undefined, 'stopped Alpha wrapper must not patch provider after whenReady() settles')
-      assert.equal(Object.prototype.hasOwnProperty.call(client, 'getLatestVersion'), false, 'stopped Alpha wrapper must not overwrite provider.getLatestVersion')
+      assert.equal(Object.hasOwn(client, 'getLatestVersion'), false, 'stopped Alpha wrapper must not overwrite provider.getLatestVersion')
       assert.equal(updater.__dsbChannelProviderWrapped, undefined)
 
       const beforeStable = requests.length
@@ -1196,7 +1196,7 @@ describe('updater-channel-provider', () => {
 
       stableWatcher.stop()
       assert.equal(client.__dsbChannelPatched, undefined, 'Stable watcher stop() must cleanly unpatch provider')
-      assert.equal(Object.prototype.hasOwnProperty.call(client, 'getLatestVersion'), false)
+      assert.equal(Object.hasOwn(client, 'getLatestVersion'), false)
       assert.equal(updater.__dsbChannelProviderWrapped, undefined)
     }
 
@@ -1257,7 +1257,7 @@ describe('updater-channel-provider', () => {
       const client = await updater.clientPromise
       stableWatcher.stop()
       assert.equal(client.__dsbChannelPatched, undefined)
-      assert.equal(Object.prototype.hasOwnProperty.call(client, 'getLatestVersion'), false)
+      assert.equal(Object.hasOwn(client, 'getLatestVersion'), false)
       assert.equal(updater.__dsbChannelProviderWrapped, undefined)
     }
 
@@ -1296,7 +1296,7 @@ describe('updater-channel-provider', () => {
       assert.equal(setFeedCalls, 0, 'disposed wrapper must not mutate updater via setFeedURL after stop()')
       const client = await updater.clientPromise
       assert.equal(client.__dsbChannelPatched, undefined)
-      assert.equal(Object.prototype.hasOwnProperty.call(client, 'getLatestVersion'), false)
+      assert.equal(Object.hasOwn(client, 'getLatestVersion'), false)
     }
   })
 
@@ -1616,5 +1616,155 @@ describe('updater-channel-provider', () => {
         )
       }
     }
+  })
+
+  test('GitHub provider lists rollback versions across pagination and resolves pinned older tag while keeping background checks monotonic', async (t) => {
+    const { port } = await startFixtureServer(t, (url, _req, res) => {
+      if (url.pathname === '/repos/Fei-Craft/DS-Bot/releases' && url.searchParams.get('page') === '2') {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify([
+          { tag_name: 'v0.4.14', draft: false, prerelease: false, published_at: '2026-12-19T00:00:00Z', html_url: 'https://github.com/Fei-Craft/DS-Bot/releases/tag/v0.4.14', assets: [{ name: 'latest.yml' }] },
+        ]))
+        return
+      }
+      if (url.pathname === '/repos/Fei-Craft/DS-Bot/releases') {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify(Array.from({ length: 100 }, (_, i) => ({
+          tag_name: `v0.4.16-alpha.${102 - i}`,
+          draft: false,
+          prerelease: true,
+          published_at: '2026-12-25T00:00:00Z',
+          html_url: `https://github.com/Fei-Craft/DS-Bot/releases/tag/v0.4.16-alpha.${102 - i}`,
+          assets: [{ name: 'alpha.yml' }],
+        }))))
+        return
+      }
+      if (url.pathname === '/repos/Fei-Craft/DS-Bot/releases/latest') {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({
+          tag_name: 'v0.4.15',
+          draft: false,
+          prerelease: false,
+          published_at: '2026-12-20T00:00:00Z',
+          html_url: 'https://github.com/Fei-Craft/DS-Bot/releases/tag/v0.4.15',
+          assets: [{ name: 'latest.yml' }],
+        }))
+        return
+      }
+      if (url.pathname === '/Fei-Craft/DS-Bot/releases/download/v0.4.15/latest.yml') {
+        res.writeHead(200, { 'content-type': 'text/yaml' })
+        res.end(makeYml({ version: '0.4.15', file: 'DS-Bot-0.4.15-win-x64.exe' }))
+        return
+      }
+      res.writeHead(404)
+      res.end('not found')
+    })
+
+    const updater = createGitHubConfigUpdater(t, { version: '0.4.16-alpha.102', port })
+    let downloadedTag = null
+    updater.downloadUpdate = async () => {
+      downloadedTag = updater.updateInfoAndProvider?.info?.tag ?? null
+      updater.emit('update-downloaded', { version: updater.updateInfoAndProvider?.info?.version })
+      return ['C:\\fake\\DS-Bot-0.4.15-win-x64.exe']
+    }
+    const watcher = watchUpdates({
+      updater,
+      current: '0.4.16-alpha.102',
+      channel: 'stable',
+      autoUpdate: false,
+      beforeInstall: async () => {},
+      log: quietLog(),
+    })
+    t.after(watcher.stop)
+
+    const listed = await watcher.listVersions()
+    assert.equal(listed.supported, true)
+    assert.equal(listed.canInstall, true)
+    assert.ok(listed.versions.some(v => v.version === '0.4.15' && v.prerelease === false))
+    assert.ok(listed.versions.some(v => v.version === '0.4.14' && v.prerelease === false))
+    assert.equal(listed.versions.some(v => v.version === '0.4.16-alpha.102'), false)
+
+    watcher.rollback('0.4.15')
+    for (let i = 0; i < 60 && watcher.state().phase === 'downloading'; i += 1) {
+      await new Promise(resolve => setTimeout(resolve, 10))
+    }
+    assert.equal(watcher.state().phase, 'downloaded')
+    assert.equal(watcher.state().action, 'rollback')
+    assert.equal(watcher.state().version, '0.4.15')
+    assert.equal(watcher.state().autoInstall, false)
+    assert.equal(downloadedTag, 'v0.4.15')
+    assert.equal(updater.allowDowngrade, false, 'allowDowngrade must reset to false after pinned rollback check')
+    assert.equal(updater.autoInstallOnAppQuit, false, 'rollback must never arm quit-install')
+  })
+
+  test('pinned rollback succeeds despite stagingPercentage=0 and listVersions invalidates cache on locale or feed change', async (t) => {
+    let releaseCalls = 0
+    const { port } = await startFixtureServer(t, (url, _req, res) => {
+      if (url.pathname === '/repos/Fei-Craft/DS-Bot/releases') {
+        releaseCalls += 1
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify([
+          {
+            tag_name: 'v0.4.14',
+            draft: false,
+            prerelease: false,
+            published_at: '2026-12-19T00:00:00Z',
+            html_url: 'https://github.com/Fei-Craft/DS-Bot/releases/tag/v0.4.14',
+            body: '## Highlights\n- English summary line\n\n## 更新亮点\n- 中文摘要行',
+            assets: [{ name: 'latest.yml' }],
+          },
+        ]))
+        return
+      }
+      if (url.pathname === '/Fei-Craft/DS-Bot/releases/download/v0.4.14/latest.yml') {
+        res.writeHead(200, { 'content-type': 'text/yaml' })
+        res.end(makeYml({ version: '0.4.14', file: 'DS-Bot-0.4.14-win-x64.exe', stagingPercentage: 0 }))
+        return
+      }
+      res.writeHead(404)
+      res.end('not found')
+    })
+
+    const updater = createGitHubConfigUpdater(t, { version: '0.4.15', port })
+    updater.downloadUpdate = async () => {
+      updater.emit('update-downloaded', { version: updater.updateInfoAndProvider?.info?.version })
+      return ['C:\\fake\\DS-Bot-0.4.14-win-x64.exe']
+    }
+    const watcher = watchUpdates({
+      updater,
+      current: '0.4.15',
+      channel: 'stable',
+      autoUpdate: false,
+      beforeInstall: async () => {},
+      log: quietLog(),
+    })
+    t.after(watcher.stop)
+
+    // Locale change must invalidate cached rollback summaries rather than serving stale language.
+    const enList = await watcher.listVersions({ locale: 'en' })
+    assert.equal(releaseCalls, 1)
+    assert.match(enList.versions[0]?.summary ?? '', /English summary/u)
+
+    const enCached = await watcher.listVersions({ locale: 'en' })
+    assert.equal(releaseCalls, 1, 'same locale within TTL reuses cache')
+    assert.equal(enCached.versions.length, 1)
+
+    const zhList = await watcher.listVersions({ locale: 'zh-CN' })
+    assert.equal(releaseCalls, 2, 'locale change must invalidate rollback cache')
+    assert.match(zhList.versions[0]?.summary ?? '', /中文摘要/u)
+
+    // Explicit rollback to a release with stagingPercentage: 0 must succeed (not blocked by rollout).
+    watcher.rollback('0.4.14')
+    for (let i = 0; i < 60 && watcher.state().phase === 'downloading'; i += 1) {
+      await new Promise(resolve => setTimeout(resolve, 10))
+    }
+    assert.equal(watcher.state().phase, 'downloaded')
+    assert.equal(watcher.state().action, 'rollback')
+    assert.equal(watcher.state().version, '0.4.14')
+
+    // Replacing feed with a GenericProvider must invalidate cached GitHub rollback versions.
+    updater.setFeedURL({ provider: 'generic', url: `http://127.0.0.1:${port}` })
+    const afterGeneric = await watcher.listVersions({ locale: 'zh-CN' })
+    assert.deepEqual(afterGeneric, { supported: false, canInstall: false, versions: [] })
   })
 })

@@ -124,101 +124,112 @@ export async function retractSessionFeedbackRpc(sessionId, messageId, current) {
   }
 }
 
+export function createSessionFeedbackController(sessionId, onUpdate) {
+  let disposed = false
+  let available = false
+  let items = new Map()
+  let pendingIds = new Set()
+  const queues = new Map()
+  const emit = () => {
+    if (!disposed) onUpdate({ available, items, pendingIds })
+  }
+  const enqueue = (messageId, fn) => {
+    const prev = queues.get(messageId) ?? Promise.resolve()
+    const run = prev.catch(() => {}).then(async () => {
+      if (disposed) return { ok: false, stale: true }
+      pendingIds = new Set(pendingIds).add(messageId)
+      emit()
+      try {
+        return await fn()
+      } finally {
+        if (!disposed) {
+          const next = new Set(pendingIds)
+          next.delete(messageId)
+          pendingIds = next
+          emit()
+        }
+      }
+    })
+    queues.set(messageId, run)
+    return run
+  }
+  const applyConflict = (current) => {
+    const next = new Map(items)
+    return (messageId) => {
+      if (current) next.set(messageId, current)
+      else next.delete(messageId)
+      items = next
+    }
+  }
+  void listSessionFeedbackRpc(sessionId).then((res) => {
+    if (disposed) return
+    available = res.available
+    items = res.items
+    emit()
+  })
+  return {
+    submit: (messageId, payload) => enqueue(messageId, async () => {
+      const outcome = await submitSessionFeedbackRpc(sessionId, messageId, payload, items.get(messageId) ?? null)
+      if (disposed) return { ok: false, stale: true }
+      if (outcome.ok && outcome.item) {
+        const next = new Map(items)
+        next.set(messageId, outcome.item)
+        items = next
+        emit()
+      } else if (outcome.code === 'version-conflict') {
+        applyConflict(outcome.current)(messageId)
+        emit()
+      }
+      return outcome
+    }),
+    retract: messageId => enqueue(messageId, async () => {
+      const outcome = await retractSessionFeedbackRpc(sessionId, messageId, items.get(messageId) ?? null)
+      if (disposed) return { ok: false, stale: true }
+      if (outcome.ok && outcome.absent) {
+        const next = new Map(items)
+        next.delete(messageId)
+        items = next
+        emit()
+      } else if (outcome.code === 'version-conflict') {
+        applyConflict(outcome.current)(messageId)
+        emit()
+      }
+      return outcome
+    }),
+    dispose: () => {
+      disposed = true
+      queues.clear()
+    },
+  }
+}
+
 /**
  * Manages per-session classic reply feedback state, serialized CAS mutations, and
  * version-conflict reconciliation for a single Classic Agent session.
  */
 export function useSessionFeedback(sessionId, enabled) {
-  const [available, setAvailable] = useState(false)
-  const [items, setItems] = useState(() => new Map())
-  const [pendingIds, setPendingIds] = useState(() => new Set())
-  const itemsRef = useRef(items)
-  itemsRef.current = items
-  const queuesRef = useRef(new Map())
-  const sessionRef = useRef(sessionId)
-  sessionRef.current = sessionId
-
+  const [state, setState] = useState(() => ({ available: false, items: new Map(), pendingIds: new Set() }))
+  const ctrlRef = useRef(null)
   useEffect(() => {
-    setItems(new Map())
-    setPendingIds(new Set())
-    queuesRef.current.clear()
+    setState({ available: false, items: new Map(), pendingIds: new Set() })
     if (!enabled || !sessionId) {
-      setAvailable(false)
+      ctrlRef.current = null
       return undefined
     }
-    let alive = true
-    void listSessionFeedbackRpc(sessionId).then((res) => {
-      if (!alive) return
-      setAvailable(res.available)
-      setItems(res.items)
-    })
-    return () => { alive = false }
+    const ctrl = createSessionFeedbackController(sessionId, setState)
+    ctrlRef.current = ctrl
+    return () => {
+      ctrl.dispose()
+      if (ctrlRef.current === ctrl) ctrlRef.current = null
+    }
   }, [sessionId, enabled])
-
-  const enqueue = useCallback((messageId, fn) => {
-    const prev = queuesRef.current.get(messageId) ?? Promise.resolve()
-    const run = prev.catch(() => {}).then(async () => {
-      setPendingIds(set => new Set(set).add(messageId))
-      try {
-        return await fn()
-      } finally {
-        if (sessionRef.current === sessionId) {
-          setPendingIds((set) => {
-            const next = new Set(set)
-            next.delete(messageId)
-            return next
-          })
-        }
-      }
-    })
-    queuesRef.current.set(messageId, run)
-    return run
-  }, [sessionId])
-
-  const submit = useCallback((messageId, payload) => enqueue(messageId, async () => {
-    const current = itemsRef.current.get(messageId) ?? null
-    const outcome = await submitSessionFeedbackRpc(sessionId, messageId, payload, current)
-    if (sessionRef.current !== sessionId) return { ok: false, stale: true }
-    if (outcome.ok && outcome.item) {
-      setItems((prev) => {
-        const next = new Map(prev)
-        next.set(messageId, outcome.item)
-        return next
-      })
-    } else if (outcome.code === 'version-conflict') {
-      setItems((prev) => {
-        const next = new Map(prev)
-        if (outcome.current) next.set(messageId, outcome.current)
-        else next.delete(messageId)
-        return next
-      })
-    }
-    return outcome
-  }), [sessionId, enqueue])
-
-  const retract = useCallback((messageId) => enqueue(messageId, async () => {
-    const current = itemsRef.current.get(messageId) ?? null
-    const outcome = await retractSessionFeedbackRpc(sessionId, messageId, current)
-    if (sessionRef.current !== sessionId) return { ok: false, stale: true }
-    if (outcome.ok && outcome.absent) {
-      setItems((prev) => {
-        const next = new Map(prev)
-        next.delete(messageId)
-        return next
-      })
-    } else if (outcome.code === 'version-conflict') {
-      setItems((prev) => {
-        const next = new Map(prev)
-        if (outcome.current) next.set(messageId, outcome.current)
-        else next.delete(messageId)
-        return next
-      })
-    }
-    return outcome
-  }), [sessionId, enqueue])
-
-  return useMemo(
-    () => ({ available, items, pendingIds, submit, retract }),
-    [available, items, pendingIds, submit, retract],
+  const submit = useCallback(
+    (messageId, payload) => ctrlRef.current?.submit(messageId, payload) ?? Promise.resolve({ ok: false, stale: true }),
+    [],
   )
+  const retract = useCallback(
+    messageId => ctrlRef.current?.retract(messageId) ?? Promise.resolve({ ok: false, stale: true }),
+    [],
+  )
+  return useMemo(() => ({ ...state, submit, retract }), [state, submit, retract])
 }

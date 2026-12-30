@@ -1,0 +1,134 @@
+name: Docker publish
+
+on:
+  push:
+    branches: [main]
+  schedule:
+    # Daily full cross-platform verification at 19:00 UTC (03:00 +08:00) targeting dev
+    # so Windows, Node 22, browser tests and Docker (:dev) stay verified. Caches remain
+    # read-only on schedule so dev code never writes into main's release cache scope.
+    - cron: '0 19 * * *'
+
+permissions:
+  contents: read
+
+# Hold the lane until publish finishes. test.yml uses a private group for these events
+# so the two workflows do not deadlock on the same concurrency group.
+concurrency:
+  group: >-
+    ${{ github.event_name == 'schedule' && 'test-nightly-dev'
+        || format('test-{0}', github.ref) }}
+  cancel-in-progress: false
+
+jobs:
+  test:
+    uses: ./.github/workflows/test.yml
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+    secrets:
+      SCAN_EXTRA_PATTERNS: ${{ secrets.SCAN_EXTRA_PATTERNS }}
+  publish-docker:
+    name: Publish Docker image
+    needs: [test]
+    # needs.test.result is the called workflow's result. The result job always runs
+    # and fails the workflow when a required job fails, so this does not read
+    # jobs.<id>.result through workflow_call outputs (those stay empty).
+    if: ${{ !cancelled() && needs.test.result == 'success' && needs.test.outputs.image_uploaded == 'true' && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'schedule') && github.repository == 'Fei-Craft/DS-Bot' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download the tested image
+        uses: actions/download-artifact@v4
+        with:
+          name: ds-bot-image
+          path: ${{ runner.temp }}
+      - run: docker load --input "$RUNNER_TEMP/ds-bot-image.tar"
+      - name: Publish the tested image
+        id: publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GHCR_ACTOR: ${{ github.actor }}
+          GHCR_REPOSITORY: ${{ github.repository }}
+          GHCR_BRANCH: ${{ needs.test.outputs.image_branch }}
+          GHCR_SHA: ${{ needs.test.outputs.image_sha }}
+        run: |
+          set -euo pipefail
+          repo_lc="$(printf '%s' "$GHCR_REPOSITORY" | tr '[:upper:]' '[:lower:]')"
+          image="ghcr.io/$repo_lc"
+          case "$GHCR_BRANCH" in
+            main) tag=latest ;;
+            dev) tag=dev ;;
+            *) exit 0 ;;
+          esac
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GHCR_ACTOR" --password-stdin
+          docker tag ds-bot:test "$image:sha-$GHCR_SHA"
+          docker push "$image:sha-$GHCR_SHA"
+          digest="$(docker inspect --format='{{range .RepoDigests}}{{println .}}{{end}}' "$image:sha-$GHCR_SHA" | awk -F'@' -v img="$image" '$1 == img { print $2; exit }')"
+          if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::Failed to resolve pushed image digest for $image:sha-$GHCR_SHA (got: ${digest:-<empty>})"
+            exit 1
+          fi
+          {
+            echo "image=$image"
+            echo "digest=$digest"
+          } >> "$GITHUB_OUTPUT"
+          if [ "$GHCR_BRANCH" = "main" ]; then
+            branch_sha="$(gh api "repos/$GHCR_REPOSITORY/git/ref/heads/$GHCR_BRANCH" --jq .object.sha)"
+            if [ "$GHCR_SHA" != "$branch_sha" ]; then
+              echo "Skipping :$tag because $GHCR_BRANCH now points to $branch_sha instead of $GHCR_SHA"
+              exit 0
+            fi
+          else
+            # For nightly :dev publishes, dev pushes do not publish replacement images; advance
+            # :dev for the latest passing nightly ancestor while preventing older reruns from
+            # rolling :dev backwards.
+            cmp_dev="$(gh api "repos/$GHCR_REPOSITORY/compare/$GHCR_SHA...dev" --jq .status)"
+            if [ "$cmp_dev" != "identical" ] && [ "$cmp_dev" != "ahead" ]; then
+              echo "Skipping :$tag because $GHCR_SHA is not an ancestor of dev (compare status: $cmp_dev)"
+              exit 0
+            fi
+            reg_token="$(curl -fsSL -u "$GHCR_ACTOR:$GH_TOKEN" "https://ghcr.io/token?service=ghcr.io&scope=repository:$repo_lc:pull" | jq -er '.token | strings | select(length > 0)')"
+            manifest="$(mktemp)"
+            trap 'rm -f "$manifest"' EXIT
+            status="$(curl -sSL -o "$manifest" -w '%{http_code}' \
+              -H "Authorization: Bearer $reg_token" \
+              -H "Accept: application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json" \
+              "https://ghcr.io/v2/$repo_lc/manifests/$tag")"
+            current_sha=""
+            if [ "$status" = "200" ]; then
+              cfg_digest="$(jq -er '.config.digest | strings | select(test("^sha256:[0-9a-f]{64}$"))' "$manifest")"
+              current_sha="$(curl -fsSL \
+                -H "Authorization: Bearer $reg_token" \
+                "https://ghcr.io/v2/$repo_lc/blobs/$cfg_digest" \
+                | jq -er '.config.Labels["org.opencontainers.image.revision"] | strings | select(test("^[0-9a-f]{40}$"))')"
+            elif [ "$status" != "404" ] || ! jq -e 'any(.errors[]?; .code == "MANIFEST_UNKNOWN")' "$manifest" >/dev/null; then
+              echo "::error::Cannot verify current :$tag manifest (HTTP $status); refusing to replace it."
+              exit 1
+            fi
+            if [ -n "$current_sha" ] && [ "$current_sha" != "$GHCR_SHA" ]; then
+              cmp_prev="$(gh api "repos/$GHCR_REPOSITORY/compare/$current_sha...$GHCR_SHA" --jq .status 2>/dev/null || echo unknown)"
+              if [ "$cmp_prev" != "ahead" ] && [ "$cmp_prev" != "identical" ]; then
+                echo "Skipping :$tag because current :$tag ($current_sha) is not behind $GHCR_SHA (compare status: $cmp_prev)"
+                exit 0
+              fi
+            fi
+          fi
+          docker tag ds-bot:test "$image:$tag"
+          docker push "$image:$tag"
+      - name: Attest Docker image provenance
+        # Only attest when the built image's source commit matches the workflow OIDC
+        # subject (github.sha). Scheduled :dev builds run from default branch (main)
+        # while checking out dev, so attesting them would bind :dev images to main's SHA.
+        if: github.event_name == 'push' && needs.test.outputs.image_sha == github.sha && steps.publish.outputs.digest != ''
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-name: ${{ steps.publish.outputs.image }}
+          subject-digest: ${{ steps.publish.outputs.digest }}
+          push-to-registry: true

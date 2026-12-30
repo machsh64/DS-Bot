@@ -7,10 +7,16 @@ import { LlmRuntime, createUserMessage } from '@deepseek-ai/dsh-llm'
 import * as PiAiPlugin from '@deepseek-ai/dsh-llm-pi-ai'
 import { Config as PiAiConfig } from '@deepseek-ai/dsh-llm-pi-ai'
 import { TokenMeter } from '@deepseek-ai/dsh-token-meter'
+import { stableCacheKey } from '../src/host/cache-key.js'
+import SessionStore from '@deepseek-ai/dsh-session-store'
+import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted'
+import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import { install as installModels } from '../src/host/models.js'
+import { probeStreamModel } from '../src/host/provider-probe.js'
 import { builtinPresets } from '../src/host/provider-presets.js'
 import * as providersHost from '../src/host/providers.js'
 import { checkKey, install, keyRefFor } from '../src/host/providers.js'
+import { fakePiAiImageRequestTarget } from './fake-ctx.js'
 
 // A DSH with the official DeepSeek route, an account route, and the pi-ai adapter: its
 // directory offers catalog providers, and its settings take path writes the way DSH's
@@ -95,6 +101,7 @@ function dsh({ keys = {}, readOnly = [], user = {}, base = {}, deepseekUser = {}
         ...Object.keys(catalog).map(id => ({ provider: id, displayName: id, settingsNs: 'llm-pi-ai', settingsPath: ['providers', id], declared: false })),
         ...routes().filter(id => !(id in catalog)).map(id => ({ provider: id, displayName: piValue().providers[id].displayName ?? id, settingsNs: 'llm-pi-ai', settingsPath: ['providers', id], declared: true })),
       ],
+      imageRequestTarget: fakePiAiImageRequestTarget(() => routes()),
       discoverModels: async (ns, request) => { discovered.push([ns, request]); return request?.provider && catalog[request.provider] ? catalog[request.provider].map(id => ({ id, name: id, contextWindow: 200000, inputModalities: ['text', 'image'] })) : [{ id: 'relay-1', name: 'Relay One', contextWindow: 128000, inputModalities: ['text'] }, { id: 'relay-2' }] },
       ...(resolveModelInfo ? { resolveModelInfo } : {}),
     },
@@ -297,7 +304,9 @@ test('local OpenAI-compatible routes keep images inline in PNG/JPEG instead of W
   const validated = PiAiConfig(section.value).providers.get()
   assert.equal(validated['mini-local'].requestImageMaxBytes, 4 * 1024 * 1024)
   assert.equal(validated['lan-box'].requestImageMaxBytes, 2 * 1024 * 1024)
-  assert.equal(validated['relay'].requestImageMaxBytes, 1024 * 1024)
+  // DSH 0.3's schema no longer injects the historical 1 MiB field default; the
+  // pi-ai runtime keeps the same 1 MiB inline default when the field is unset.
+  assert.equal(validated['relay'].requestImageMaxBytes, undefined)
 })
 
 test('a local custom route saved without a protocol still keeps images inline (#3964)', async () => {
@@ -581,7 +590,16 @@ test('schema-expanded inherited defaults never masquerade as explicit image budg
       models: [{ id: 'qwen-vl' }],
     },
   }
-  const expandedBase = PiAiConfig({ providers: structuredClone(rawInheritedProviders) }).providers.get()
+  const parsedBase = PiAiConfig({ providers: structuredClone(rawInheritedProviders) }).providers.get()
+  // DSH 0.2's schema expanded the 1 MiB default into `base`; DSH 0.3 leaves the
+  // field unset. Model the historical expanded shape so provenance stays covered.
+  const expandedBase = {
+    ...parsedBase,
+    'mini-local': {
+      ...parsedBase['mini-local'],
+      ...(parsedBase['mini-local']?.requestImageMaxBytes === undefined ? { requestImageMaxBytes: 1024 * 1024 } : {}),
+    },
+  }
   assert.equal(expandedBase['mini-local'].requestImageMaxBytes, 1024 * 1024)
   const build = () => {
     const stack = dsh({
@@ -1943,6 +1961,159 @@ test('built-in preset routes satisfy real dsh-llm-pi-ai resolution and emit expe
   assert.deepEqual(afterReset.models.find(m => m.id === 'glm-4.7')?.compat, { supportsReasoningEffort: false })
 })
 
+test('testProvider passes synthetic sessionId on OpenCode stream probes (#3732)', async () => {
+  const user = {
+    providers: {
+      'opencode-go': { apiKeyEnv: 'OPENCODE_API_KEY' },
+      opencode: { apiKeyEnv: 'OPENCODE_API_KEY' },
+    },
+  }
+  const { rt } = dsh({
+    user,
+    keys: { OPENCODE_API_KEY: 'sk-oc-saved-test' },
+    catalog: { 'opencode-go': ['claude-haiku-5-5'], opencode: ['claude-sonnet-4-5'] },
+  })
+  rt.ctx.get('credentials').resolve = async ref => (ref === 'OPENCODE_API_KEY' ? { value: 'sk-oc-saved-test', source: 'file' } : undefined)
+  const calls = []
+  rt.ctx.llm.stream = async function* openCodeStream(opts) {
+    calls.push(opts)
+    if (typeof opts.sessionId !== 'string' || opts.sessionId.trim() === '') {
+      yield {
+        type: 'finish',
+        reason: {
+          kind: 'error',
+          failure: {
+            status: 400,
+            message: '400: {"type":"MissingSessionID","message":"Request is missing x-opencode-session"}',
+          },
+        },
+      }
+      return
+    }
+    yield { type: 'text-delta', text: 'OK' }
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  }
+
+  for (const [provider, model] of [['opencode-go', 'claude-haiku-5-5'], ['opencode', 'claude-sonnet-4-5']]) {
+    const res = await rt.testProvider({ provider, model })
+    assert.equal(res.ok, true, `${provider}/${model} stream probe should succeed instead of failing with ${res.error}`)
+    const seen = calls.at(-1)
+    assert.equal(seen.purpose, 'provider-test')
+    assert.equal(typeof seen.sessionId, 'string')
+    assert.ok(seen.sessionId.length > 0, `${provider} stream probe must pass a non-empty synthetic sessionId`)
+    assert.ok(seen.sessionId.startsWith('h:provider-test:'), `${provider} synthetic sessionId must be a one-way digest from stableCacheKey`)
+    assert.equal(seen.sessionId.includes('sk-oc-saved-test'), false)
+  }
+})
+
+test('testProvider sends x-opencode-session on OpenCode HTTP probes while respecting custom headers and non-OpenCode routes (#3732)', async () => {
+  const user = {
+    providers: {
+      'opencode-go': {
+        api: 'anthropic-messages',
+        baseURL: 'https://opencode.ai/zen/go/v1',
+        apiKeyEnv: 'OPENCODE_API_KEY',
+      },
+      opencode: {
+        api: 'openai-completions',
+        baseURL: 'https://opencode.ai/zen/v1',
+        apiKeyEnv: 'OPENCODE_API_KEY',
+      },
+      'opencode-custom-header': {
+        api: 'anthropic-messages',
+        baseURL: 'https://opencode.ai/zen/go/v1',
+        apiKeyEnv: 'OPENCODE_API_KEY',
+        headers: { 'X-OpenCode-Session': 'mine' },
+        models: [{ id: 'claude-haiku-5-5' }],
+      },
+      relay: {
+        api: 'openai-completions',
+        baseURL: 'https://gw.example/v1',
+        apiKeyEnv: 'RELAY_API_KEY',
+        models: [{ id: 'saved-m' }],
+      },
+    },
+  }
+  const { rt } = dsh({
+    user,
+    keys: { OPENCODE_API_KEY: 'sk-oc-saved-test', RELAY_API_KEY: 'sk-relay-test' },
+    catalog: { 'opencode-go': ['claude-haiku-5-5'], opencode: ['claude-sonnet-4-5'] },
+  })
+  rt.ctx.get('credentials').resolve = async ref => (ref === 'OPENCODE_API_KEY' ? { value: 'sk-oc-saved-test', source: 'file' } : (ref === 'RELAY_API_KEY' ? { value: 'sk-relay-test', source: 'file' } : undefined))
+
+  const seenHeaders = []
+  const openCodeGatewayFetch = async (url, init) => {
+    const headerValue = init.headers.get('x-opencode-session')
+    seenHeaders.push([url, headerValue])
+    if (!headerValue) {
+      return new Response(JSON.stringify({
+        type: 'MissingSessionID',
+        message: 'Request is missing x-opencode-session and cannot be routed efficiently.',
+      }), { status: 400, headers: { 'content-type': 'application/json' } })
+    }
+    return new Response(JSON.stringify({ id: 'msg_1', content: [{ type: 'text', text: 'hi' }] }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    })
+  }
+
+  // 1) Draft key on opencode-go and opencode official endpoints sends non-empty x-opencode-session.
+  const goRes = await rt.testProvider(
+    { provider: 'opencode-go', key: 'sk-oc-draft', model: 'claude-haiku-5-5' },
+    { fetchImpl: openCodeGatewayFetch },
+  )
+  assert.equal(goRes.ok, true, `opencode-go HTTP probe should succeed instead of failing with ${goRes.error}`)
+  assert.ok(typeof seenHeaders.at(-1)[1] === 'string' && seenHeaders.at(-1)[1].length > 0)
+
+  const ocRes = await rt.testProvider(
+    { provider: 'opencode', key: 'sk-oc-draft', model: 'claude-sonnet-4-5' },
+    { fetchImpl: openCodeGatewayFetch },
+  )
+  assert.equal(ocRes.ok, true, `opencode HTTP probe should succeed instead of failing with ${ocRes.error}`)
+  assert.ok(typeof seenHeaders.at(-1)[1] === 'string' && seenHeaders.at(-1)[1].length > 0)
+
+  // 2) Provider id 'opencode-go' pointing at a custom proxy URL still receives x-opencode-session.
+  const proxyRes = await rt.testProvider(
+    { provider: 'opencode-go', baseURL: 'https://proxy.example/v1', api: 'openai-completions', key: 'sk-oc-draft', model: 'claude-haiku-5-5' },
+    { fetchImpl: openCodeGatewayFetch },
+  )
+  assert.equal(proxyRes.ok, true, `opencode-go proxy HTTP probe should succeed instead of failing with ${proxyRes.error}`)
+  assert.ok(typeof seenHeaders.at(-1)[1] === 'string' && seenHeaders.at(-1)[1].length > 0)
+
+  // 3) Custom/unnamed provider targeting opencode.ai host also receives x-opencode-session (aligned with pi-ai isOpenCode).
+  const hostRes = await rt.testProvider(
+    { baseURL: 'https://opencode.ai/zen/go/v1', api: 'anthropic-messages', key: 'sk-oc-draft', model: 'claude-haiku-5-5' },
+    { fetchImpl: openCodeGatewayFetch },
+  )
+  assert.equal(hostRes.ok, true, `opencode.ai host HTTP probe should succeed instead of failing with ${hostRes.error}`)
+  assert.ok(typeof seenHeaders.at(-1)[1] === 'string' && seenHeaders.at(-1)[1].length > 0)
+
+  // 4) Explicit user header (any casing, e.g. X-OpenCode-Session: 'mine') is preserved and never overwritten.
+  const customRes = await rt.testProvider(
+    { provider: 'opencode-custom-header', model: 'unsaved-haiku' },
+    { fetchImpl: openCodeGatewayFetch },
+  )
+  assert.equal(customRes.ok, true, `custom header HTTP probe should succeed instead of failing with ${customRes.error}`)
+  assert.equal(seenHeaders.at(-1)[1], 'mine')
+
+  // 5) Non-OpenCode routes must NOT receive an unexpected x-opencode-session header.
+  let nonOpenCodeHeader = 'UNSET'
+  const normalRes = await rt.testProvider(
+    { provider: 'relay', key: 'sk-relay-draft', model: 'saved-m' },
+    {
+      fetchImpl: async (_url, init) => {
+        nonOpenCodeHeader = init.headers.get('x-opencode-session')
+        return new Response(JSON.stringify({ id: 'c1', choices: [{ message: { content: 'hi' } }] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      },
+    },
+  )
+  assert.equal(normalRes.ok, true)
+  assert.equal(nonOpenCodeHeader, null)
+})
+
 test('#4057: enableAdaptiveCompat writes the flag only onto the one model entry, leaf-faithful per shape', async () => {
   // Writes that carry the adaptive switch, whether as a leaf path or inside a rewritten models array.
   const touchesAdaptive = ([, ops]) => ops.some(op => op.path?.includes('forceAdaptiveThinking') || JSON.stringify(op.value ?? {}).includes('forceAdaptiveThinking'))
@@ -2017,8 +2188,10 @@ test('every built-in preset model satisfies real dsh-compaction-basic budget on 
     measure: () => ({ totalTokens: 100, nodes: [] }),
     estimateMessage: message => TokenMeter.prototype.estimateMessage(message),
   })
-  root.provide('sessions', { flush: async () => {} })
   await root.plugin(LlmRuntime)
+  await root.plugin(SessionStore)
+  await root.plugin(PersistedSessionDataService)
+  await root.plugin(SessionProjectionRegistry)
   await root.plugin(PiAiPlugin, { providers: builtProfiles })
   await root.plugin(BasicCompactionEngine)
   await new Promise(resolve => root.inject(['llm', 'compaction'], resolve))
@@ -2038,7 +2211,7 @@ test('every built-in preset model satisfies real dsh-compaction-basic budget on 
   for (const [provider, profile] of Object.entries(builtProfiles)) {
     for (const model of profile.models) {
       try {
-        await root.waterfall('agent/request', { agent, signal }, () => ({ provider, model: model.id }))
+        await root.waterfall('agent/pre-step', { agent, signal, modelSelection: { provider, model: model.id } }, () => ({ provider, model: model.id }))
       } catch (error) {
         failures.push(`${provider}/${model.id} (W=${model.contextWindow}, maxTokens=${model.maxTokens}): ${error?.code ?? ''} ${error?.message ?? error}`)
       }
@@ -2371,4 +2544,342 @@ test('boot-time repairRoutes self-heals oversized maxTokens idempotently across 
   await rt.providersView()
   assert.deepEqual(writes, [])
   assert.equal(clearedWindows, beforeSecond)
+})
+
+test('#3876: custom-namespace adapter providers keep API keys writable, save without mutating settings, and test via their own discovery namespace', async () => {
+  const { rt, store, writes } = dsh()
+  const origDescribe = rt.ctx.get('settings').describe
+  rt.ctx.get('settings').describe = opts => [
+    ...origDescribe(opts),
+    {
+      ns: 'modelgo',
+      revision: 3,
+      value: { sites: { modelgo: { apiKeyEnv: 'MODELGO_API_KEY' } } },
+      base: { sites: { modelgo: { apiKeyEnv: 'MODELGO_API_KEY' } } },
+      user: {},
+    },
+  ]
+  const origList = rt.ctx.llm.listConfigurableProviders
+  rt.ctx.llm.listConfigurableProviders = () => [
+    ...origList(),
+    {
+      provider: 'modelgo',
+      displayName: 'ModelGo',
+      settingsNs: 'modelgo',
+      settingsPath: ['sites', 'modelgo'],
+      declared: false,
+      defaultBaseURL: 'https://api.modelgo.ai',
+    },
+  ]
+  const discoveryCalls = []
+  rt.ctx.llm.discoverModels = async (ns, req) => {
+    discoveryCalls.push([ns, req])
+    if (req?.apiKey === 'mgk_bad_secret') {
+      throw Object.assign(new Error('401 Unauthorized for key mgk_bad_secret'), { status: 401 })
+    }
+    return [
+      { id: 'claude-sonnet-4-5', name: 'Claude Sonnet 4.5', contextWindow: 200000 },
+      { id: 'gpt-5', name: 'GPT-5', contextWindow: 128000 },
+    ]
+  }
+
+  const detail = await rt.providerDetail('modelgo')
+  assert.equal(detail.family, null)
+  assert.deepEqual(detail.fields, [])
+  assert.equal(detail.writable, false)
+  assert.deepEqual(detail.key, { ref: 'MODELGO_API_KEY', configured: false, writable: true })
+
+  // Testing with a typed key delegates to the adapter's own `settingsNs` instead of failing on missing baseURL.
+  const okProbe = await rt.testProvider({ provider: 'modelgo', key: 'mgk_probe_ok' })
+  assert.equal(okProbe.ok, true)
+  assert.equal(okProbe.mode, 'models')
+  assert.equal(okProbe.count, 2)
+  assert.deepEqual(discoveryCalls.at(-1), ['modelgo', { provider: 'modelgo', apiKey: 'mgk_probe_ok' }])
+
+  // Failed discovery sanitizes both typed and stored keys (even with custom prefixes) from errors.
+  const badProbe = await rt.testProvider({ provider: 'modelgo', key: 'mgk_bad_secret' })
+  assert.equal(badProbe.ok, false)
+  assert.equal(badProbe.status, 401)
+  assert.doesNotMatch(badProbe.error, /mgk_bad_secret/)
+
+  store.MODELGO_API_KEY = 'custom_prefix_stored_key_xyz'
+  rt.ctx.get('credentials').resolve = async ref => (ref in store ? { value: store[ref] } : undefined)
+  const prevDiscover = rt.ctx.llm.discoverModels
+  rt.ctx.llm.discoverModels = async () => {
+    throw Object.assign(new Error('401 Unauthorized for custom_prefix_stored_key_xyz'), { status: 401 })
+  }
+  const storedBadProbe = await rt.testProvider({ provider: 'modelgo' })
+  assert.equal(storedBadProbe.ok, false)
+  assert.equal(storedBadProbe.status, 401)
+  assert.doesNotMatch(storedBadProbe.error, /custom_prefix_stored_key_xyz/)
+  rt.ctx.llm.discoverModels = prevDiscover
+  delete rt.ctx.get('credentials').resolve
+  delete store.MODELGO_API_KEY
+
+  // Staging key removal must not fall back to the stored key during connection test.
+  const countBeforeRemoved = discoveryCalls.length
+  const removedProbe = await rt.testProvider({ provider: 'modelgo', key: null })
+  assert.equal(removedProbe.ok, false)
+  assert.equal(removedProbe.code, 'MISSING_CREDENTIAL')
+  assert.equal(discoveryCalls.length, countBeforeRemoved)
+
+  // Saving and removing the key writes directly to credentials without calling settings.mutate.
+  writes.length = 0
+  const afterSave = await rt.saveProvider({ provider: 'modelgo', revision: 3, patch: {}, key: 'mgk_saved_123' })
+  assert.equal(store.MODELGO_API_KEY, 'mgk_saved_123')
+  assert.deepEqual(writes, [['set', 'MODELGO_API_KEY']])
+  assert.equal(afterSave.key.configured, true)
+  assert.equal(afterSave.key.writable, true)
+
+  writes.length = 0
+  const afterRemove = await rt.saveProvider({ provider: 'modelgo', revision: 3, patch: {}, key: null })
+  assert.equal('MODELGO_API_KEY' in store, false)
+  assert.deepEqual(writes, [['unset', 'MODELGO_API_KEY']])
+  assert.equal(afterRemove.key.configured, false)
+
+  // A pi-ai provider without a named apiKeyEnv requires settings.mutate to attach one, so
+  // read-only settings must report its key as non-writable.
+  const ro = dsh({ catalog: { anthropic: ['claude-sonnet-4-5'] }, user: { providers: { anthropic: {} } } })
+  ro.rt.ctx.get('settings').writable = false
+  const roDetail = await ro.rt.providerDetail('anthropic')
+  assert.equal(roDetail.writable, false)
+  assert.equal(roDetail.key.writable, false)
+})
+
+test('#4683: read-only settings rejects removing a page-derived nativeAuth key before touching credentials, while preserving rotation and credential-only removal', async () => {
+  const withFileCreds = (env) => {
+    env.rt.ctx.get('credentials').describe = async ref => (ref in env.store
+      ? { configured: true, writable: true, source: 'file', masked: 'sk-a••••aved' }
+      : { configured: false, writable: true })
+    return env
+  }
+  const withNativeAuth = (env, id = 'anthropic') => {
+    const orig = env.rt.ctx.llm.listConfigurableProviders
+    env.rt.ctx.llm.listConfigurableProviders = () => orig().map(entry => (entry.provider === id
+      ? { ...entry, nativeAuth: { env: [keyRefFor(id)], oauth: false } }
+      : entry))
+    return env
+  }
+
+  // 1) Read-only settings on a catalog pi-ai provider with nativeAuth and a page-derived apiKeyEnv:
+  //    removing the key would require unsetting apiKeyEnv, so reject before touching credentials.
+  const derived = withNativeAuth(withFileCreds(dsh({
+    catalog: { anthropic: ['claude-sonnet-4-5'] },
+    user: { providers: { anthropic: { apiKeyEnv: 'ANTHROPIC_API_KEY' } } },
+    keys: { ANTHROPIC_API_KEY: 'sk-ant-saved' },
+  })))
+  derived.rt.ctx.get('settings').writable = false
+
+  const detail = await derived.rt.providerDetail('anthropic')
+  assert.equal(detail.writable, false)
+  assert.equal(detail.key.writable, true)
+  assert.equal(detail.key.removable, false)
+
+  derived.writes.length = 0
+  await assert.rejects(
+    derived.rt.saveProvider({ provider: 'anthropic', revision: detail.revision, patch: {}, key: null }),
+    err => err?.code === 'bot/invalid' && /cannot be removed while settings are read-only/.test(err.message),
+  )
+  assert.equal(derived.store.ANTHROPIC_API_KEY, 'sk-ant-saved')
+  assert.deepEqual(derived.writes, [])
+
+  // Rotating the key still writes directly to credentials without mutating settings.
+  const rotated = await derived.rt.saveProvider({ provider: 'anthropic', revision: detail.revision, patch: {}, key: 'sk-ant-rotated' })
+  assert.equal(derived.store.ANTHROPIC_API_KEY, 'sk-ant-rotated')
+  assert.deepEqual(derived.writes, [['set', 'ANTHROPIC_API_KEY']])
+  assert.equal(rotated.key.writable, true)
+  assert.equal(rotated.key.removable, false)
+
+  // 2) Even when settings reports writable, a failed settings.mutate must abort before credentials.unset.
+  const atomic = withNativeAuth(withFileCreds(dsh({
+    catalog: { anthropic: ['claude-sonnet-4-5'] },
+    user: { providers: { anthropic: { apiKeyEnv: 'ANTHROPIC_API_KEY' } } },
+    keys: { ANTHROPIC_API_KEY: 'sk-ant-saved' },
+  })))
+  atomic.rt.ctx.get('settings').mutate = async () => { throw new Error('settings file locked') }
+  atomic.writes.length = 0
+  await assert.rejects(
+    atomic.rt.saveProvider({ provider: 'anthropic', revision: 0, patch: {}, key: null }),
+    /settings file locked/,
+  )
+  assert.equal(atomic.store.ANTHROPIC_API_KEY, 'sk-ant-saved')
+  assert.deepEqual(atomic.writes, [])
+
+  // 3) Read-only settings still allows credential-only removal when no apiKeyEnv cleanup is needed:
+  //    (a) custom-namespace adapter (ModelGo)
+  const customNs = withFileCreds(dsh({ keys: { MODELGO_API_KEY: 'mgk_saved_ro' } }))
+  const origDescribe = customNs.rt.ctx.get('settings').describe
+  customNs.rt.ctx.get('settings').describe = opts => [
+    ...origDescribe(opts),
+    {
+      ns: 'modelgo',
+      revision: 3,
+      value: { sites: { modelgo: { apiKeyEnv: 'MODELGO_API_KEY' } } },
+      base: { sites: { modelgo: { apiKeyEnv: 'MODELGO_API_KEY' } } },
+      user: {},
+    },
+  ]
+  const origList = customNs.rt.ctx.llm.listConfigurableProviders
+  customNs.rt.ctx.llm.listConfigurableProviders = () => [
+    ...origList(),
+    { provider: 'modelgo', displayName: 'ModelGo', settingsNs: 'modelgo', settingsPath: ['sites', 'modelgo'], declared: false },
+  ]
+  customNs.rt.ctx.get('settings').writable = false
+  const modelgoDetail = await customNs.rt.providerDetail('modelgo')
+  assert.equal(modelgoDetail.key.writable, true)
+  assert.equal(modelgoDetail.key.removable, undefined)
+  customNs.writes.length = 0
+  const afterModelgoRemove = await customNs.rt.saveProvider({ provider: 'modelgo', revision: 3, patch: {}, key: null })
+  assert.equal('MODELGO_API_KEY' in customNs.store, false)
+  assert.deepEqual(customNs.writes, [['unset', 'MODELGO_API_KEY']])
+  assert.equal(afterModelgoRemove.key.configured, false)
+
+  //    (b) nativeAuth catalog provider whose apiKeyEnv comes from base (unsetting user layer would not drop it)
+  const baseNamed = withNativeAuth(withFileCreds(dsh({
+    catalog: { anthropic: ['claude-sonnet-4-5'] },
+    base: { providers: { anthropic: { apiKeyEnv: 'ANTHROPIC_API_KEY' } } },
+    keys: { ANTHROPIC_API_KEY: 'sk-ant-base' },
+  })))
+  baseNamed.rt.ctx.get('settings').writable = false
+  const baseDetail = await baseNamed.rt.providerDetail('anthropic')
+  assert.equal(baseDetail.key.removable, undefined)
+  baseNamed.writes.length = 0
+  await baseNamed.rt.saveProvider({ provider: 'anthropic', revision: baseDetail.revision, patch: {}, key: null })
+  assert.equal('ANTHROPIC_API_KEY' in baseNamed.store, false)
+  assert.deepEqual(baseNamed.writes, [['unset', 'ANTHROPIC_API_KEY']])
+
+  // 4) Read-only settings also rejects attaching a new derived apiKeyEnv on a pi-ai route without one.
+  const unnamed = withNativeAuth(withFileCreds(dsh({
+    catalog: { anthropic: ['claude-sonnet-4-5'] },
+    user: { providers: { anthropic: {} } },
+  })))
+  unnamed.rt.ctx.get('settings').writable = false
+  unnamed.writes.length = 0
+  await assert.rejects(
+    unnamed.rt.saveProvider({ provider: 'anthropic', revision: 0, patch: {}, key: 'sk-ant-new' }),
+    err => err?.code === 'bot/invalid' && /cannot be set while settings are read-only/.test(err.message),
+  )
+  assert.equal('ANTHROPIC_API_KEY' in unnamed.store, false)
+  assert.deepEqual(unnamed.writes, [])
+})
+
+test('probeStreamModel attaches synthetic provider-test sessionId only when isPiAi is true', async () => {
+  const seen = []
+  const llm = {
+    stream: async function* (options) {
+      seen.push({ hasSessionId: Object.hasOwn(options, 'sessionId'), sessionId: options.sessionId, purpose: options.purpose })
+      yield { type: 'text-delta', text: 'OK' }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    },
+  }
+
+  // Default (omitted isPiAi) fails closed and omits sessionId.
+  const defaultRes = await probeStreamModel({ llm, provider: 'neartoken', model: 'nt-1' })
+  assert.equal(defaultRes.ok, true)
+  assert.deepEqual(seen.at(-1), { hasSessionId: false, sessionId: undefined, purpose: 'provider-test' })
+
+  // Explicit isPiAi: false omits sessionId.
+  const nonPiAiRes = await probeStreamModel({ llm, provider: 'deepseek-official', model: 'deepseek-flash', isPiAi: false })
+  assert.equal(nonPiAiRes.ok, true)
+  assert.deepEqual(seen.at(-1), { hasSessionId: false, sessionId: undefined, purpose: 'provider-test' })
+
+  // Explicit isPiAi: true sends the deterministic one-way digest for cache/session affinity.
+  const piAiRes = await probeStreamModel({ llm, provider: 'opencode-go', model: 'claude-haiku-5-5', isPiAi: true })
+  assert.equal(piAiRes.ok, true)
+  assert.deepEqual(seen.at(-1), {
+    hasSessionId: true,
+    sessionId: stableCacheKey('provider-test', 'opencode-go', 'claude-haiku-5-5'),
+    purpose: 'provider-test',
+  })
+})
+
+test('testProvider scopes synthetic probe sessionId to active llm-pi-ai routes and omits it for DeepSeek and third-party adapters', async () => {
+  const { rt } = dsh({
+    keys: { DEEPSEEK_API_KEY: 'sk-ds-test', NEARTOKEN_API_KEY: 'sk-nt-test', ANTHROPIC_API_KEY: 'sk-ant-test' },
+    user: { providers: { anthropic: { apiKeyEnv: 'ANTHROPIC_API_KEY' } } },
+    catalog: { anthropic: ['claude-a'] },
+  })
+  const origDescribe = rt.ctx.get('settings').describe
+  rt.ctx.get('settings').describe = opts => [
+    ...origDescribe(opts),
+    {
+      ns: 'ui-neartoken-provider',
+      revision: 1,
+      value: { apiKeyEnv: 'NEARTOKEN_API_KEY' },
+      base: { apiKeyEnv: 'NEARTOKEN_API_KEY' },
+      user: {},
+    },
+  ]
+  const origListProviders = rt.ctx.llm.listProviders
+  rt.ctx.llm.listProviders = () => [...origListProviders(), { id: 'neartoken', name: 'NearToken' }]
+  const origListModels = rt.ctx.llm.listModels
+  rt.ctx.llm.listModels = async id => (id === 'neartoken' ? [{ id: 'nt-chat', name: 'NearToken Chat' }] : origListModels(id))
+  const origListConfigurable = rt.ctx.llm.listConfigurableProviders
+  rt.ctx.llm.listConfigurableProviders = () => [
+    ...origListConfigurable(),
+    { provider: 'neartoken', displayName: 'NearToken', settingsNs: 'ui-neartoken-provider', settingsPath: [] },
+  ]
+  rt.ctx.get('credentials').resolve = async ref => ({
+    DEEPSEEK_API_KEY: { value: 'sk-ds-test', source: 'file' },
+    NEARTOKEN_API_KEY: { value: 'sk-nt-test', source: 'file' },
+    ANTHROPIC_API_KEY: { value: 'sk-ant-test', source: 'file' },
+  }[ref])
+
+  const calls = []
+  rt.ctx.llm.stream = async function* (options) {
+    calls.push({
+      provider: options.provider,
+      model: options.model,
+      purpose: options.purpose,
+      hasSessionId: Object.hasOwn(options, 'sessionId'),
+      sessionId: options.sessionId,
+    })
+    yield { type: 'text-delta', text: 'OK' }
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  }
+
+  // 1) Active llm-pi-ai route gets the synthetic provider-test cache key (both via fallback and rt.isPiAiProvider).
+  const piAiRes = await rt.testProvider({ provider: 'anthropic', model: 'claude-a' })
+  assert.equal(piAiRes.ok, true)
+  assert.deepEqual(calls.at(-1), {
+    provider: 'anthropic',
+    model: 'claude-a',
+    purpose: 'provider-test',
+    hasSessionId: true,
+    sessionId: stableCacheKey('provider-test', 'anthropic', 'claude-a'),
+  })
+
+  // 2) Saved native DeepSeek route omits sessionId.
+  const dsRes = await rt.testProvider({ provider: 'deepseek-official', model: 'deepseek-flash' })
+  assert.equal(dsRes.ok, true)
+  assert.deepEqual(calls.at(-1), {
+    provider: 'deepseek-official',
+    model: 'deepseek-flash',
+    purpose: 'provider-test',
+    hasSessionId: false,
+    sessionId: undefined,
+  })
+
+  // 3) Saved third-party custom-namespace adapter (dsh-neartoken) omits sessionId.
+  const ntRes = await rt.testProvider({ provider: 'neartoken', model: 'nt-chat' })
+  assert.equal(ntRes.ok, true)
+  assert.deepEqual(calls.at(-1), {
+    provider: 'neartoken',
+    model: 'nt-chat',
+    purpose: 'provider-test',
+    hasSessionId: false,
+    sessionId: undefined,
+  })
+
+  // 4) When rt.isPiAiProvider returns false (e.g. third-party adapter shadows a route), sessionId is omitted.
+  rt.isPiAiProvider = () => false
+  const shadowedRes = await rt.testProvider({ provider: 'anthropic', model: 'claude-a' })
+  assert.equal(shadowedRes.ok, true)
+  assert.deepEqual(calls.at(-1), {
+    provider: 'anthropic',
+    model: 'claude-a',
+    purpose: 'provider-test',
+    hasSessionId: false,
+    sessionId: undefined,
+  })
 })

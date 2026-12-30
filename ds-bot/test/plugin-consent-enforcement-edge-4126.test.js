@@ -37,6 +37,7 @@ function startRuntime({ state, config = {}, services = {} } = {}) {
   }
   const rt = createRuntime(ctx, {
     home,
+    ownWindow: true,
     pluginFetch: config.pluginFetch ?? (async () => { throw new Error('offline in test') }),
     ...config,
   })

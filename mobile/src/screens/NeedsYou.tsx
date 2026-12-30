@@ -42,6 +42,7 @@ import { DraftProvider, keepDrafts, type Drafts } from './chat/draft-state.ts'
 import { createSensitiveWipeRegistry, SensitiveWipeProvider } from './chat/sensitive-wipe.ts'
 import { cleanPreview } from './chat/settled.ts'
 import { ViewBlueprintBody } from './chat/view.tsx'
+import { useForegroundActive } from './use-foreground-active.ts'
 
 type Tab = 'wait' | 'replies'
 type Call = (endpoint: string, payload?: unknown) => Promise<unknown>
@@ -107,15 +108,16 @@ function useLeaving(items: PendingItem[]): Map<string, PendingItem> {
 }
 
 function useClock(timestamps: number[]): number {
+  const active = useForegroundActive()
   const [now, setNow] = useState(Date.now)
   const hasRecent = timestamps.some(at => at > 0 && now - at < 60_000)
   const hasAny = timestamps.some(at => at > 0)
   useEffect(() => {
-    if (!hasAny) return undefined
+    if (!active || !hasAny) return undefined
     setNow(Date.now())
     const interval = setInterval(() => setNow(Date.now()), hasRecent ? 1_000 : 15_000)
     return () => clearInterval(interval)
-  }, [hasAny, hasRecent])
+  }, [active, hasAny, hasRecent])
   return now
 }
 
@@ -285,7 +287,7 @@ function ItemBody({ row, bot, team, call, onOpen, onOpenConnector, onSettled, p 
       return (
         <View style={styles.bodyStack}>
           <Text style={[styles.cardTitle, { color: p.ink }]}>{secretTitle(request, bot.name)}</Text>
-          <SecretBody secret={request} botName={bot.name} call={call} p={p} />
+          <SecretBody key={`${request.id}:${request.kind ?? ''}`} secret={request} botName={bot.name} call={call} p={p} />
         </View>
       )
     }
@@ -497,7 +499,7 @@ export function NeedsYou({ onOpen, onOpenConnector }: {
     <SensitiveWipeProvider value={wipeRegistry}>
     <KeyboardAvoidingView
       behavior={Platform.OS === 'ios' ? 'padding' : undefined}
-      style={[styles.root, { backgroundColor: p.main }]}
+      style={[styles.root, { backgroundColor: dark ? p.main : p.sidebar }]}
     >
       <View style={[styles.topBar, { borderBottomColor: p.line }]}>
         <View style={[styles.segmented, { backgroundColor: p.hover }]}>
@@ -577,6 +579,7 @@ export function NeedsYou({ onOpen, onOpenConnector }: {
           sections={sections}
           stickySectionHeadersEnabled={false}
           keyboardShouldPersistTaps="handled"
+          automaticallyAdjustKeyboardInsets
           keyExtractor={row => row.key}
           renderSectionHeader={({ section }) => (
             <View style={styles.sectionHead}>
@@ -705,27 +708,27 @@ export function NeedsYou({ onOpen, onOpenConnector }: {
 
 const styles = StyleSheet.create({
   root: { flex: 1 },
-  topBar: { paddingHorizontal: 14, paddingTop: 4, paddingBottom: 10, gap: 10, borderBottomWidth: StyleSheet.hairlineWidth },
-  segmented: { flexDirection: 'row', borderRadius: 10, padding: 3, gap: 2 },
-  segBtn: { flex: 1, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6, minHeight: 32, paddingHorizontal: 10, borderRadius: 8 },
+  topBar: { paddingHorizontal: 16, paddingTop: 4, paddingBottom: 10, gap: 10, borderBottomWidth: StyleSheet.hairlineWidth },
+  segmented: { flexDirection: 'row', borderRadius: radius.card, padding: 3, gap: 2 },
+  segBtn: { flex: 1, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6, minHeight: 38, paddingHorizontal: 10, borderRadius: radius.card - 3 },
   segActive: { borderWidth: StyleSheet.hairlineWidth },
   tabCount: { fontSize: 11, lineHeight: 16, fontWeight: '600', fontVariant: ['tabular-nums'] },
   pills: { flexDirection: 'row', alignItems: 'center', gap: 6, paddingRight: 4 },
-  pill: { flexDirection: 'row', alignItems: 'center', gap: 6, height: 28, paddingHorizontal: 10, borderRadius: radius.pill },
+  pill: { flexDirection: 'row', alignItems: 'center', gap: 6, height: 32, paddingHorizontal: 12, borderRadius: radius.pill },
   list: { flex: 1 },
-  listContent: { paddingHorizontal: 14, paddingTop: 6 },
+  listContent: { paddingHorizontal: 16, paddingTop: 6 },
   sectionHead: { flexDirection: 'row', alignItems: 'center', gap: 7, paddingHorizontal: 2, paddingTop: 14, paddingBottom: 8 },
   sectionDot: { width: 6, height: 6, borderRadius: 3 },
   card: { borderRadius: radius.card, borderWidth: StyleSheet.hairlineWidth, marginBottom: 10, overflow: 'hidden' },
-  cardBar: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8, minHeight: 38, paddingHorizontal: 12, paddingVertical: 7, borderBottomWidth: StyleSheet.hairlineWidth },
+  cardBar: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8, minHeight: 44, paddingLeft: 16, paddingRight: 8, paddingVertical: 7, borderBottomWidth: StyleSheet.hairlineWidth },
   cardWho: { flexDirection: 'row', alignItems: 'center', gap: 6, flex: 1, minWidth: 0 },
   elapsed: { fontSize: 11, lineHeight: 16, fontVariant: ['tabular-nums'], flexShrink: 0 },
   openLink: { flexDirection: 'row', alignItems: 'center', gap: 2, paddingHorizontal: 6, paddingVertical: 4, borderRadius: radius.item, flexShrink: 0 },
   handledPill: { flexDirection: 'row', alignItems: 'center', gap: 4, flexShrink: 0 },
-  cardBody: { paddingHorizontal: 14, paddingVertical: 12 },
+  cardBody: { paddingHorizontal: 16, paddingVertical: 14 },
   bodyStack: { gap: 4 },
   cardTitle: { fontSize: 15, lineHeight: 21, fontWeight: '600' },
-  goneSummary: { paddingHorizontal: 14, paddingVertical: 10 },
+  goneSummary: { paddingHorizontal: 16, paddingVertical: 10 },
   compactRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 12 },
   compactBtn: { minHeight: 34, paddingHorizontal: 14, borderRadius: radius.pill, alignItems: 'center', justifyContent: 'center', flexShrink: 0 },
   repliesContent: { paddingHorizontal: 8, paddingTop: 8, gap: 2 },

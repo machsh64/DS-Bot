@@ -11,11 +11,25 @@ import { createHash, timingSafeEqual } from 'node:crypto'
 import { EventEmitter } from 'node:events'
 import { accessSync, constants, createWriteStream, mkdirSync, readdirSync, renameSync, rmSync, statSync } from 'node:fs'
 import { basename, dirname, join, posix } from 'node:path'
-import { defaultUpdateChannel, isEligibleUpdate, isNewer, LATEST_RELEASE_API_URL, normalizeUpdateChannel, parseVersion, RELEASES_URL } from './updates.mjs'
+import {
+  cleanReleaseVersion,
+  compareVersionDesc,
+  defaultUpdateChannel,
+  fetchGitHubReleasesPages,
+  isEligibleUpdate,
+  isNewer,
+  isRollbackEligible,
+  LATEST_RELEASE_API_URL,
+  normalizeUpdateChannel,
+  parseVersion,
+  RELEASES_URL,
+  summarizeReleaseNotes,
+} from './updates.mjs'
 
 const DEFAULT_BUNDLE_ID = 'io.github.fei2411.dsbot'
 const SUMS_ASSET = 'SHA256SUMS.txt'
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]', '::1'])
+const ROLLBACK_CACHE_TTL_MS = 10 * 60_000
 
 // Detached helper script: waits for the Electron process to exit, stages the verified new bundle
 // beside the target on the same filesystem, atomically exchanges it with NSFileManager's
@@ -166,6 +180,15 @@ function isAllowedFeedUrl(url) {
   }
 }
 
+function isHttpsPageUrl(url) {
+  if (typeof url !== 'string') return false
+  try {
+    return new URL(url).protocol === 'https:'
+  } catch {
+    return false
+  }
+}
+
 function isAllowedAssetUrl(url, allowLocalHttp) {
   if (typeof url !== 'string' || url.trim() === '') return false
   try {
@@ -308,6 +331,8 @@ export function createMacUpdater({
   spawn = defaultSpawn,
   quit,
   onWillQuit,
+  onBeforeRollbackSwap,
+  onRollbackSwapAborted,
   shouldInstallOnQuit = () => true,
   log = console,
   pid = process.pid,
@@ -327,6 +352,10 @@ export function createMacUpdater({
   let quitHookRegistered = false
   let pendingExplicitRelaunch = null
   let installTriggered = false
+  let rollbackCache = { at: 0, locale: '', versions: [], releases: new Map() }
+  let rollbackListInFlight = null
+  let rollbackListGen = 0
+  let lastRollbackLocale = ''
 
   const abortInFlightCheck = () => {
     checkGen += 1
@@ -339,8 +368,24 @@ export function createMacUpdater({
 
   const allowLocalHttp = () => isLoopbackHttp(feedUrl)
 
+  const isStagedValid = (entry = staged) => {
+    if (!entry) return false
+    return entry.isRollback === true
+      ? isRollbackEligible(entry.version, current)
+      : isEligibleUpdate(entry.version, current, activeChannel)
+  }
+
   const discardStagedIfIneligible = () => {
-    if (staged && !isEligibleUpdate(staged.version, current, activeChannel)) {
+    if (staged && !isStagedValid(staged)) {
+      const dir = staged.stageDir
+      staged = null
+      pendingExplicitRelaunch = null
+      safeRm(dir)
+    }
+  }
+
+  const discardRollback = () => {
+    if (staged?.isRollback === true) {
       const dir = staged.stageDir
       staged = null
       pendingExplicitRelaunch = null
@@ -372,16 +417,26 @@ export function createMacUpdater({
     quitHookRegistered = true
     onWillQuit(() => {
       if (installTriggered || !staged) return
-      if (!isEligibleUpdate(staged.version, current, activeChannel)) {
+      if (!isStagedValid(staged)) {
         discardStagedIfIneligible()
         return
       }
       if (pendingExplicitRelaunch !== null) {
+        if (staged.isRollback === true && typeof onBeforeRollbackSwap === 'function') {
+          try {
+            onBeforeRollbackSwap(staged.version)
+          } catch (error) {
+            log.error(`DS Bot: failed to save rollback preferences before swap: ${error instanceof Error ? error.message : String(error)}`)
+            pendingExplicitRelaunch = null
+            onRollbackSwapAborted?.(error)
+            return
+          }
+        }
         installTriggered = true
         spawnSwap({ relaunch: pendingExplicitRelaunch })
         return
       }
-      if (updater.autoInstallOnAppQuit === true && shouldInstallOnQuit()) {
+      if (staged.isRollback !== true && updater.autoInstallOnAppQuit === true && shouldInstallOnQuit()) {
         installTriggered = true
         spawnSwap({ relaunch: false })
       }
@@ -426,10 +481,8 @@ export function createMacUpdater({
     return stagedApp
   }
 
-  const downloadUpdate = (cancellationToken) => {
+  const downloadAndStageRelease = (release, cancellationToken, { isRollback = false } = {}) => {
     if (activeDownload !== null) return activeDownload
-    if (pendingRelease === null) return Promise.reject(new Error('No pending update to download'))
-    const release = pendingRelease
     const internalController = new AbortController()
     const abortDownload = () => { internalController.abort() }
     if (cancellationToken?.cancelled || cancellationToken?.signal?.aborted) {
@@ -497,19 +550,31 @@ export function createMacUpdater({
 
         if (signal?.aborted) throw makeCancelledError()
         const stagedApp = await verifyExtractedBundle(extractDir, release.version, signal)
-        if (signal?.aborted || !isEligibleUpdate(release.version, current, activeChannel)) throw makeCancelledError()
+        const stillAllowed = isRollback
+          ? isRollbackEligible(release.version, current)
+          : isEligibleUpdate(release.version, current, activeChannel)
+        if (signal?.aborted || !stillAllowed) throw makeCancelledError()
 
         const previousStageDir = staged?.stageDir
-        staged = { version: release.version, appPath: stagedApp, stageDir, releaseNotes: release.releaseNotes }
+        staged = {
+          version: release.version,
+          appPath: stagedApp,
+          stageDir,
+          releaseNotes: release.releaseNotes,
+          isRollback,
+        }
+        pendingExplicitRelaunch = null
         if (previousStageDir && previousStageDir !== stageDir) safeRm(previousStageDir)
-
-        if (updater.autoInstallOnAppQuit === true) ensureQuitHook()
 
         const downloadedInfo = {
           version: release.version,
+          ...(isRollback ? { isRollback: true } : {}),
           ...(release.releaseNotes ? { releaseNotes: release.releaseNotes } : {}),
         }
         emitter.emit('update-downloaded', downloadedInfo)
+        // Register the quit-install hook AFTER emitting update-downloaded so listeners
+        // (e.g. watchUpdates clearing a prior rollbackFailed guard) can re-arm autoInstallOnAppQuit first.
+        if (!isRollback && updater.autoInstallOnAppQuit === true) ensureQuitHook()
         return [stagedApp]
       } catch (error) {
         safeRm(stageDir)
@@ -526,6 +591,143 @@ export function createMacUpdater({
 
     activeDownload = run
     return run
+  }
+
+  const downloadUpdate = (cancellationToken) => {
+    if (activeDownload !== null) return activeDownload
+    if (pendingRelease === null) return Promise.reject(new Error('No pending update to download'))
+    return downloadAndStageRelease(pendingRelease, cancellationToken, { isRollback: false })
+  }
+
+  const fetchRollbackCatalog = async ({ fresh = false, locale, signal } = {}) => {
+    const localeKey = typeof locale === 'string' ? locale : ''
+    if (localeKey !== '') lastRollbackLocale = localeKey
+    if (!fresh && rollbackCache.at > 0 && (rollbackCache.locale ?? '') === localeKey
+      && Date.now() - rollbackCache.at < ROLLBACK_CACHE_TTL_MS) {
+      return { supported: true, canInstall: true, versions: rollbackCache.versions, releases: rollbackCache.releases }
+    }
+    if (!fresh && rollbackListInFlight !== null && !signal && rollbackListInFlight.locale === localeKey) {
+      return rollbackListInFlight.promise
+    }
+    const gen = ++rollbackListGen
+    const entry = signal ? null : { locale: localeKey, promise: null }
+    const task = (async () => {
+      const localHttp = allowLocalHttp()
+      const releases = await fetchGitHubReleasesPages({
+        current,
+        feed: feedUrl,
+        fetch,
+        signal,
+        validateUrl: isAllowedFeedUrl,
+        isEligibleRelease: (release, ver) => {
+          if (!Array.isArray(release.assets)) return false
+          const assetName = `DS-Bot-${ver}-mac-${arch}.zip`
+          if (!isSafeSingleName(assetName)) return false
+          const zipAsset = release.assets.find(entry => entry?.name === assetName)
+          const sumsAsset = release.assets.find(entry => entry?.name === SUMS_ASSET)
+          return Boolean(zipAsset && sumsAsset
+            && isAllowedAssetUrl(zipAsset.browser_download_url, localHttp)
+            && isAllowedAssetUrl(sumsAsset.browser_download_url, localHttp))
+        },
+      })
+      const byVersion = new Map()
+      const releaseMap = new Map()
+      for (const release of releases) {
+        if (release === null || typeof release !== 'object' || release.draft === true) continue
+        const tag = typeof release.tag_name === 'string' ? release.tag_name.trim() : ''
+        const version = cleanReleaseVersion(tag)
+        if (!version || !isRollbackEligible(version, current)) continue
+        if (!Array.isArray(release.assets)) continue
+        const assetName = `DS-Bot-${version}-mac-${arch}.zip`
+        if (!isSafeSingleName(assetName)) continue
+        const zipAsset = release.assets.find(entry => entry?.name === assetName)
+        const sumsAsset = release.assets.find(entry => entry?.name === SUMS_ASSET)
+        if (!zipAsset || !sumsAsset) continue
+        if (!isAllowedAssetUrl(zipAsset.browser_download_url, localHttp)
+          || !isAllowedAssetUrl(sumsAsset.browser_download_url, localHttp)) {
+          continue
+        }
+        if (byVersion.has(version)) continue
+        const releaseNotes = typeof release.body === 'string' ? release.body : ''
+        const summary = summarizeReleaseNotes(releaseNotes, { maxItems: 1, maxChars: 140, locale })
+        const page = isHttpsPageUrl(release.html_url) ? release.html_url : null
+        releaseMap.set(version, {
+          version,
+          assetName,
+          zipUrl: zipAsset.browser_download_url,
+          sumsUrl: sumsAsset.browser_download_url,
+          releaseNotes,
+        })
+        byVersion.set(version, {
+          version,
+          tag,
+          prerelease: release.prerelease === true || parseVersion(version)?.pre !== null,
+          publishedAt: typeof release.published_at === 'string' ? release.published_at : null,
+          page,
+          ...(summary ? { summary } : {}),
+          canInstall: true,
+        })
+      }
+      const versions = [...byVersion.values()].sort((a, b) => compareVersionDesc(a.version, b.version))
+      if (gen === rollbackListGen && !signal?.aborted) {
+        rollbackCache = { at: Date.now(), locale: localeKey, versions, releases: releaseMap }
+      }
+      return { supported: true, canInstall: true, versions, releases: releaseMap }
+    })().finally(() => {
+      if (entry !== null && rollbackListInFlight === entry) rollbackListInFlight = null
+    })
+    if (entry !== null) {
+      entry.promise = task
+      rollbackListInFlight = entry
+    }
+    return task
+  }
+
+  const listVersions = async (options = {}) => {
+    const res = await fetchRollbackCatalog(options)
+    return { supported: res.supported, canInstall: res.canInstall, versions: res.versions }
+  }
+
+  const downloadRollback = async (targetVersion, cancellationToken) => {
+    const clean = cleanReleaseVersion(targetVersion)
+    if (!clean || !isRollbackEligible(clean, current)) {
+      throw new Error(`Rollback target must be older than ${current}`)
+    }
+    if (cancellationToken?.cancelled || cancellationToken?.signal?.aborted) {
+      throw makeCancelledError()
+    }
+    abortInFlightCheck()
+    if (activeDownload !== null) {
+      const prevCancel = activeCancel
+      const prevDownload = activeDownload
+      try { prevCancel?.cancel?.() } catch { /* ignore */ }
+      await prevDownload.catch(() => {})
+      if (cancellationToken?.cancelled || cancellationToken?.signal?.aborted) {
+        throw makeCancelledError()
+      }
+      if (activeDownload !== null) {
+        throw new Error('Another update download is already in progress')
+      }
+    }
+    let release = rollbackCache.releases.get(clean) ?? null
+    if (!release) {
+      const fetched = await fetchRollbackCatalog({
+        fresh: true,
+        locale: lastRollbackLocale || undefined,
+        signal: cancellationToken?.signal,
+      })
+      if (cancellationToken?.cancelled || cancellationToken?.signal?.aborted) {
+        throw makeCancelledError()
+      }
+      release = fetched.releases.get(clean) ?? rollbackCache.releases.get(clean) ?? null
+    }
+    if (!release) {
+      throw new Error(`Version ${clean} is not available for macOS (${arch})`)
+    }
+    if (activeDownload !== null) {
+      throw new Error('Another update download is already in progress')
+    }
+    return await downloadAndStageRelease(release, cancellationToken, { isRollback: true })
   }
 
   const checkForUpdates = async () => {
@@ -674,12 +876,15 @@ export function createMacUpdater({
     allowPrerelease: activeChannel === 'alpha',
     allowDowngrade: false,
     getStagedVersion() {
-      return staged !== null && isEligibleUpdate(staged.version, current, activeChannel) ? staged.version : null
+      return staged !== null && staged.isRollback !== true && isEligibleUpdate(staged.version, current, activeChannel) ? staged.version : null
+    },
+    getStagedRollbackVersion() {
+      return staged !== null && staged.isRollback === true && isRollbackEligible(staged.version, current) ? staged.version : null
     },
     async isUpdateAvailable(updateInfo) {
       const version = updateInfo?.version
       if (!isEligibleUpdate(version, current, activeChannel)) return false
-      if (staged !== null && isEligibleUpdate(staged.version, current, activeChannel) && !isNewer(version, staged.version)) {
+      if (staged !== null && staged.isRollback !== true && isEligibleUpdate(staged.version, current, activeChannel) && !isNewer(version, staged.version)) {
         return false
       }
       return true
@@ -708,13 +913,21 @@ export function createMacUpdater({
     },
     setFeedURL(options) {
       const next = typeof options === 'string' ? options : options?.url
-      if (typeof next === 'string' && next.trim() !== '') feedUrl = next.trim()
+      if (typeof next === 'string' && next.trim() !== '') {
+        feedUrl = next.trim()
+        rollbackListGen += 1
+        rollbackCache = { at: 0, locale: '', versions: [], releases: new Map() }
+        rollbackListInFlight = null
+      }
     },
     checkForUpdates,
     downloadUpdate,
+    listVersions,
+    downloadRollback,
+    discardRollback,
     quitAndInstall(_isSilent = true, isForceRunAfter = true) {
       if (!staged || installTriggered) return
-      if (!isEligibleUpdate(staged.version, current, activeChannel)) {
+      if (!isStagedValid(staged)) {
         discardStagedIfIneligible()
         return
       }
@@ -724,6 +937,15 @@ export function createMacUpdater({
         ensureQuitHook()
         quit?.()
         return
+      }
+      if (staged.isRollback === true && typeof onBeforeRollbackSwap === 'function') {
+        try {
+          onBeforeRollbackSwap(staged.version)
+        } catch (error) {
+          log.error(`DS Bot: failed to save rollback preferences before swap: ${error instanceof Error ? error.message : String(error)}`)
+          onRollbackSwapAborted?.(error)
+          return
+        }
       }
       installTriggered = true
       spawnSwap({ relaunch })

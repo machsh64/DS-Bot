@@ -248,7 +248,7 @@ export function transcriptOf(log) {
   return out
 }
 
-export { compactSessionRows } from './transcript-compaction.js'
+export { compactSessionRows, visibleTurnTailSet } from './transcript-compaction.js'
 
 /**
  * @typedef {{ header: object | null, cursor: number, events: object[], hasMore: boolean, projections: object | null,

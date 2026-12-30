@@ -4,14 +4,15 @@ import { CheckIcon } from './icons.js'
 import { Caret, useAnchoredMenu } from './model-menu.js'
 import { t } from './i18n.js'
 
-const VALID_MODES = new Set(['off', 'hybrid', 'script', 'code-only'])
+const VALID_MODES = new Set(['off', 'layered', 'hybrid', 'script', 'code-only'])
 
 export const CODE_MODE_OPTIONS = Object.freeze([
-  Object.freeze({ id: null, label: 'Default', desc: 'Follow the profile setting (off unless enabled).' }),
-  Object.freeze({ id: 'off', label: 'Off', desc: 'Call each tool directly.' }),
+  Object.freeze({ id: null, label: 'Default', desc: 'Follow the profile setting (Layered by default).' }),
+  Object.freeze({ id: 'layered', label: 'Layered', desc: 'Batch core tools in run_code; discover MCP on demand.' }),
   Object.freeze({ id: 'hybrid', label: 'Hybrid', desc: 'Direct tools plus run_code; MCP tools run inside scripts.' }),
   Object.freeze({ id: 'script', label: 'Script', desc: 'Orchestrate tools via run_code; interactive tools stay direct.' }),
   Object.freeze({ id: 'code-only', label: 'Code only', desc: 'Run all visible tools inside run_code.' }),
+  Object.freeze({ id: 'off', label: 'Off', desc: 'Call each tool directly.' }),
 ])
 
 const normalizeCodeMode = value => (VALID_MODES.has(value) ? value : null)

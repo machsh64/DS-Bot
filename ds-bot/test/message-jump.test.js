@@ -159,36 +159,54 @@ test('jumpToMountedMessage cancels a prior jump and its cancel stops later DOM q
   second()
 })
 
-function createOutcomeWaiter(timeoutMs = 5_000) {
-  const outcomes = []
-  let settled = false
-  let resolveWait
-  let rejectWait
-  const promise = new Promise((resolve, reject) => {
-    resolveWait = resolve
-    rejectWait = reject
+function installFakeClock(t, startMs = 1_000_000) {
+  const origSetTimeout = globalThis.setTimeout
+  const origClearTimeout = globalThis.clearTimeout
+  const origDateNow = Date.now
+  let now = startMs
+  let nextId = 0
+  const timers = new Map()
+
+  globalThis.setTimeout = (fn, ms = 0, ...args) => {
+    const id = ++nextId
+    const delay = Number.isFinite(ms) ? Math.max(0, ms) : 0
+    timers.set(id, { at: now + delay, fn, args })
+    return id
+  }
+  globalThis.clearTimeout = (id) => { timers.delete(id) }
+  Date.now = () => now
+
+  t.after(() => {
+    globalThis.setTimeout = origSetTimeout
+    globalThis.clearTimeout = origClearTimeout
+    Date.now = origDateNow
   })
-  const timer = setTimeout(() => {
-    if (settled) return
-    settled = true
-    rejectWait(new Error(`jumpToMessageThroughHistory did not finish within ${timeoutMs}ms`))
-  }, timeoutMs)
-  const onFinished = (outcome) => {
-    outcomes.push(outcome)
-    if (settled) return
-    settled = true
-    clearTimeout(timer)
-    resolveWait(outcome)
+
+  const tick = (ms) => {
+    const target = now + ms
+    for (;;) {
+      let dueId
+      let dueAt = Infinity
+      for (const [id, entry] of timers) {
+        if (entry.at <= target && entry.at < dueAt) {
+          dueAt = entry.at
+          dueId = id
+        }
+      }
+      if (dueId === undefined) break
+      const entry = timers.get(dueId)
+      timers.delete(dueId)
+      now = Math.max(now, entry.at)
+      entry.fn(...entry.args)
+    }
+    now = target
   }
-  return {
-    outcomes,
-    onFinished,
-    wait: () => promise,
-    cleanup: () => clearTimeout(timer),
-  }
+
+  return { tick, timers, now: () => now }
 }
 
-test('jumpToMessageThroughHistory pages older history until the row mounts', async () => {
+test('jumpToMessageThroughHistory pages older history until the row mounts', (t) => {
+  const clock = installFakeClock(t)
   const attrs = messageAnchor('room-1', undefined, 'response', 'line:12')
   const mounted = []
   const row = { getAttribute: name => attrs[name], scrollIntoView() {}, classList: { add() {}, remove() {} } }
@@ -196,7 +214,7 @@ test('jumpToMessageThroughHistory pages older history until the row mounts', asy
   const target = messageJumpTarget('room-1', { group: true, role: 'response', messageId: 'line:12' })
   let pages = 0
   let more = true
-  const waiter = createOutcomeWaiter()
+  const outcomes = []
   const paging = {
     ready: () => true,
     hasMore: () => more,
@@ -208,22 +226,22 @@ test('jumpToMessageThroughHistory pages older history until the row mounts', asy
   }
   const cancel = jumpToMessageThroughHistory(root, target, () => 'room-1', () => true, paging, {
     settleMs: 0,
-    onFinished: waiter.onFinished,
+    onFinished: outcome => outcomes.push(outcome),
   })
   try {
-    await waiter.wait()
+    clock.tick(2000)
   } finally {
     cancel()
-    waiter.cleanup()
   }
-  assert.equal(waiter.outcomes[0], 'found')
+  assert.equal(outcomes[0], 'found')
   assert.ok(pages >= 1 && pages <= 3, `pages ${pages} between 1 and 3`)
 })
 
-test('jumpToMessageThroughHistory reports exhaustion when history ends without the row', async () => {
+test('jumpToMessageThroughHistory reports exhaustion when history ends without the row', (t) => {
+  const clock = installFakeClock(t)
   const root = { querySelectorAll: () => [] }
   const target = messageJumpTarget('room-1', { group: true, role: 'response', messageId: 'line:12' })
-  const waiter = createOutcomeWaiter()
+  const outcomes = []
   const paging = {
     ready: () => true,
     hasMore: () => false,
@@ -232,21 +250,21 @@ test('jumpToMessageThroughHistory reports exhaustion when history ends without t
   }
   const cancel = jumpToMessageThroughHistory(root, target, () => 'room-1', () => true, paging, {
     settleMs: 0,
-    onFinished: waiter.onFinished,
+    onFinished: outcome => outcomes.push(outcome),
   })
   try {
-    await waiter.wait()
+    clock.tick(100)
   } finally {
     cancel()
-    waiter.cleanup()
   }
-  assert.deepEqual(waiter.outcomes, ['exhausted'])
+  assert.deepEqual(outcomes, ['exhausted'])
 })
 
-test('jumpToMessageThroughHistory caps automatic paging and reports limited', async () => {
+test('jumpToMessageThroughHistory caps automatic paging and reports limited', (t) => {
+  const clock = installFakeClock(t)
   const root = { querySelectorAll: () => [] }
   const target = messageJumpTarget('room-1', { group: true, role: 'response', messageId: 'line:12' })
-  const waiter = createOutcomeWaiter()
+  const outcomes = []
   let pages = 0
   const paging = {
     ready: () => true,
@@ -257,36 +275,38 @@ test('jumpToMessageThroughHistory caps automatic paging and reports limited', as
   const cancel = jumpToMessageThroughHistory(root, target, () => 'room-1', () => true, paging, {
     settleMs: 0,
     maxPages: 3,
-    onFinished: waiter.onFinished,
+    onFinished: outcome => outcomes.push(outcome),
   })
   try {
-    await waiter.wait()
+    clock.tick(2000)
   } finally {
     cancel()
-    waiter.cleanup()
   }
-  assert.deepEqual(waiter.outcomes, ['limited'])
+  assert.deepEqual(outcomes, ['limited'])
   assert.equal(pages, 3)
 })
 
-test('jumpToMessageThroughHistory without paging support ends unavailable after the settle window', async () => {
+test('jumpToMessageThroughHistory without paging support ends unavailable after the settle window', (t) => {
+  const clock = installFakeClock(t)
   const root = { querySelectorAll: () => [] }
   const target = messageJumpTarget('room-1', { group: true, role: 'response', messageId: 'line:12' })
-  const waiter = createOutcomeWaiter()
+  const outcomes = []
   const cancel = jumpToMessageThroughHistory(root, target, () => 'room-1', () => true, null, {
     settleMs: 100,
-    onFinished: waiter.onFinished,
+    onFinished: outcome => outcomes.push(outcome),
   })
   try {
-    await waiter.wait()
+    clock.tick(99)
+    assert.deepEqual(outcomes, [])
+    clock.tick(100)
   } finally {
     cancel()
-    waiter.cleanup()
   }
-  assert.deepEqual(waiter.outcomes, ['unavailable'])
+  assert.deepEqual(outcomes, ['unavailable'])
 })
 
-test('jumpToMessageThroughHistory never reports after cancel or supersede', async () => {
+test('jumpToMessageThroughHistory never reports after cancel or supersede', (t) => {
+  const clock = installFakeClock(t)
   const root = { querySelectorAll: () => [] }
   const target = messageJumpTarget('room-1', { group: true, role: 'response', messageId: 'line:12' })
   const outcomes = []
@@ -301,7 +321,7 @@ test('jumpToMessageThroughHistory never reports after cancel or supersede', asyn
     onFinished: outcome => outcomes.push(['second', outcome]),
   })
   cancel()
-  await new Promise(resolve => setTimeout(resolve, 1200))
+  clock.tick(1200)
   assert.equal(outcomes.filter(([which]) => which === 'first').length, 0)
   assert.equal(outcomes.filter(([which]) => which === 'second').length, 1)
   assert.equal(outcomes.find(([which]) => which === 'second')[1], 'limited')
@@ -331,10 +351,11 @@ test('sessionHistoryPaging adapts the session-controller object shape', () => {
   assert.equal(sessionHistoryPaging(undefined), null)
 })
 
-test('jumpToMessageThroughHistory stops retrying a failing page instead of burning the budget', async () => {
+test('jumpToMessageThroughHistory stops retrying a failing page instead of burning the budget', (t) => {
+  const clock = installFakeClock(t)
   const root = { querySelectorAll: () => [] }
   const target = messageJumpTarget('room-1', { group: true, role: 'response', messageId: 'line:12' })
-  const waiter = createOutcomeWaiter()
+  const outcomes = []
   let pages = 0
   const paging = {
     ready: () => true,
@@ -345,19 +366,19 @@ test('jumpToMessageThroughHistory stops retrying a failing page instead of burni
   }
   const cancel = jumpToMessageThroughHistory(root, target, () => 'room-1', () => true, paging, {
     settleMs: 0, maxPages: 20,
-    onFinished: waiter.onFinished,
+    onFinished: outcome => outcomes.push(outcome),
   })
   try {
-    await waiter.wait()
+    clock.tick(2000)
   } finally {
     cancel()
-    waiter.cleanup()
   }
-  assert.deepEqual(waiter.outcomes, ['unavailable'])
+  assert.deepEqual(outcomes, ['unavailable'])
   assert.ok(pages <= 3, `failing pages retried at most a couple of times, got ${pages}`)
 })
 
-test('jumpToMessageThroughHistory resolves a stream lost mid-paging instead of polling forever', async () => {
+test('jumpToMessageThroughHistory resolves a stream lost mid-paging instead of polling forever', (t) => {
+  const clock = installFakeClock(t)
   const root = { querySelectorAll: () => [] }
   const target = messageJumpTarget('room-1', { group: true, role: 'response', messageId: 'line:12' })
   const outcomes = []
@@ -376,11 +397,12 @@ test('jumpToMessageThroughHistory resolves a stream lost mid-paging instead of p
     settleMs: 0, maxPages: 20,
     onFinished: outcome => outcomes.push(outcome),
   })
-  await new Promise(resolve => setTimeout(resolve, 6500))
+  clock.tick(6500)
   assert.deepEqual(outcomes, ['unavailable'])
 })
 
-test('jumpToMessageThroughHistory starts the earlier-parts continuation when the session stream runs out', async () => {
+test('jumpToMessageThroughHistory starts the earlier-parts continuation when the session stream runs out', (t) => {
+  const clock = installFakeClock(t)
   const attrs = messageAnchor('room-part-1', undefined, 'response', 'line:42')
   const mounted = []
   const row = { getAttribute: name => attrs[name], scrollIntoView() {}, classList: { add() {}, remove() {} } }
@@ -405,15 +427,16 @@ test('jumpToMessageThroughHistory starts the earlier-parts continuation when the
     continuation,
     onFinished: outcome => outcomes.push(outcome),
   })
-  await new Promise(resolve => setTimeout(resolve, 150))
+  clock.tick(150)
   assert.ok(started >= 1, `continuation started, got ${started}`)
   assert.equal(outcomes.length, 0, 'no verdict while earlier parts still load')
   mounted.push(row)
-  await new Promise(resolve => setTimeout(resolve, 300))
+  clock.tick(300)
   assert.deepEqual(outcomes, ['found'])
 })
 
-test('jumpToMessageThroughHistory reports exhausted only once the continuation is done too', async () => {
+test('jumpToMessageThroughHistory reports exhausted only once the continuation is done too', (t) => {
+  const clock = installFakeClock(t)
   const root = { querySelectorAll: () => [] }
   const target = messageJumpTarget('room-part-2', { group: true, role: 'response', messageId: 'line:42' })
   const outcomes = []
@@ -429,13 +452,14 @@ test('jumpToMessageThroughHistory reports exhausted only once the continuation i
     continuation,
     onFinished: outcome => outcomes.push(outcome),
   })
-  await new Promise(resolve => setTimeout(resolve, 80))
+  clock.tick(80)
   assert.equal(outcomes.length, 0, 'not exhausted while the earlier parts still walk')
-  await new Promise(resolve => setTimeout(resolve, 500))
+  clock.tick(500)
   assert.deepEqual(outcomes, ['exhausted'])
 })
 
-test('jumpToMessageThroughHistory reports a failed continuation as unavailable', async () => {
+test('jumpToMessageThroughHistory reports a failed continuation as unavailable', (t) => {
+  const clock = installFakeClock(t)
   const root = { querySelectorAll: () => [] }
   const target = messageJumpTarget('room-part-2', { group: true, role: 'response', messageId: 'line:42' })
   const outcomes = []
@@ -446,7 +470,7 @@ test('jumpToMessageThroughHistory reports a failed continuation as unavailable',
     continuation,
     onFinished: outcome => outcomes.push(outcome),
   })
-  await new Promise(resolve => setTimeout(resolve, 400))
+  clock.tick(400)
   assert.deepEqual(outcomes, ['unavailable'])
 })
 
@@ -467,7 +491,8 @@ function makeUiStore(initial = {}) {
   }
 }
 
-test('P1 #1: single-part and clean-part groups skip earlierContinuation, unmounted handoff ends unavailable quickly, and capped reports limited immediately', async () => {
+test('P1 #1: single-part and clean-part groups skip earlierContinuation, unmounted handoff ends unavailable quickly, and capped reports limited immediately', (t) => {
+  const clock = installFakeClock(t)
   const ui = makeUiStore({})
   const singlePartRoom = { id: 'r1', sessionId: 'r1', ownParts: [] }
   const cleanPartRoom = { id: 'r2', sessionId: 'r2-p2', ownParts: ['r2'], cleanParts: ['r2'] }
@@ -492,7 +517,7 @@ test('P1 #1: single-part and clean-part groups skip earlierContinuation, unmount
     continuation: createEarlierContinuation({ sessionId: 'r1', messageId: 'line:1', room: singlePartRoom, ui }),
     onFinished: outcome => singleOutcomes.push(outcome),
   })
-  await new Promise(resolve => setTimeout(resolve, 120))
+  clock.tick(120)
   assert.deepEqual(singleOutcomes, ['exhausted'])
   assert.equal(ui.getSnapshot().jumpEarlier, undefined)
 
@@ -514,7 +539,7 @@ test('P1 #1: single-part and clean-part groups skip earlierContinuation, unmount
     continuation: unmountedCont,
     onFinished: outcome => unmountedOutcomes.push(outcome),
   })
-  await new Promise(resolve => setTimeout(resolve, 350))
+  clock.tick(350)
   assert.deepEqual(unmountedOutcomes, ['unavailable'])
   assert.equal(ui.getSnapshot().jumpEarlier, null, 'unmounted fallback cleans up ui.jumpEarlier')
 
@@ -533,16 +558,17 @@ test('P1 #1: single-part and clean-part groups skip earlierContinuation, unmount
     continuation: cappedCont,
     onFinished: outcome => cappedOutcomes.push(outcome),
   })
-  await new Promise(resolve => setTimeout(resolve, 80))
+  clock.tick(80)
   assert.equal(ui.getSnapshot().jumpEarlier?.status, 'loading')
   const { finishEarlierJump } = teamActions({ call: async () => {}, after: p => p, partFor: id => id, roster: { getSnapshot: () => ({}) }, ui })
   finishEarlierJump('limited', ui.getSnapshot().jumpEarlier.id)
-  await new Promise(resolve => setTimeout(resolve, 200))
+  clock.tick(200)
   assert.deepEqual(cappedOutcomes, ['limited'])
   assert.equal(ui.getSnapshot().jumpEarlier, null)
 })
 
-test('P2: a delayed-mount earlier-parts surface is not falsely reported unavailable', async () => {
+test('P2: a delayed-mount earlier-parts surface is not falsely reported unavailable', (t) => {
+  const clock = installFakeClock(t)
   const ui = makeUiStore({})
   const room = { id: 'r3', sessionId: 'r3-p2', ownParts: ['r3'], cleanParts: [] }
   const pagingDone = { ready: () => true, hasMore: () => false, loading: () => false, loadOlder: () => {} }
@@ -568,10 +594,10 @@ test('P2: a delayed-mount earlier-parts surface is not falsely reported unavaila
   })
   setTimeout(() => { mounted = true }, 100)
   setTimeout(() => finishEarlierJump('done', ui.getSnapshot().jumpEarlier?.id), 350)
-  await new Promise(resolve => setTimeout(resolve, 150))
+  clock.tick(150)
   assert.deepEqual(outcomes, [], 'no verdict while the surface is still mounting within the grace window')
   assert.equal(ui.getSnapshot().jumpEarlier?.status, 'loading')
-  await new Promise(resolve => setTimeout(resolve, 450))
+  clock.tick(450)
   assert.deepEqual(outcomes, ['exhausted'], 'grace-mounted walk that completes reports exhausted, not unavailable')
 })
 
@@ -593,7 +619,8 @@ test('P2: finishEarlierJump with a stale id must not pollute a newer jump', asyn
   assert.equal(ui.getSnapshot().jumpEarlier?.status, 'limited')
 })
 
-test('P1 #2: cancel(), !isCurrent(), openAgentSession, and plugin dispose never leave ui.jumpEarlier stuck on loading', async () => {
+test('P1 #2: cancel(), !isCurrent(), openAgentSession, and plugin dispose never leave ui.jumpEarlier stuck on loading', (t) => {
+  const clock = installFakeClock(t)
   const ui = makeUiStore({})
   const room = { id: 'r1', sessionId: 'r1-p2', ownParts: ['r1'], cleanParts: [] }
   const pagingDone = { ready: () => true, hasMore: () => false, loading: () => false, loadOlder: () => {} }
@@ -607,7 +634,7 @@ test('P1 #2: cancel(), !isCurrent(), openAgentSession, and plugin dispose never 
     continuation: cont1,
     onFinished: outcome => outcomes1.push(outcome),
   })
-  await new Promise(resolve => setTimeout(resolve, 80))
+  clock.tick(80)
   assert.equal(ui.getSnapshot().jumpEarlier?.status, 'loading')
   cancel1()
   assert.equal(ui.getSnapshot().jumpEarlier, null, 'cancel() must clear ui.jumpEarlier')
@@ -622,10 +649,10 @@ test('P1 #2: cancel(), !isCurrent(), openAgentSession, and plugin dispose never 
     continuation: cont2,
     onFinished: outcome => outcomes2.push(outcome),
   })
-  await new Promise(resolve => setTimeout(resolve, 80))
+  clock.tick(80)
   assert.equal(ui.getSnapshot().jumpEarlier?.status, 'loading')
   current = false
-  await new Promise(resolve => setTimeout(resolve, 200))
+  clock.tick(200)
   assert.equal(ui.getSnapshot().jumpEarlier, null, '!isCurrent() finish must clear ui.jumpEarlier')
   assert.deepEqual(outcomes2, [], 'stale jump must not fire onFinished after navigation moved away')
 
@@ -645,7 +672,8 @@ test('P1 #2: cancel(), !isCurrent(), openAgentSession, and plugin dispose never 
   assert.match(indexSrc, /openAgentSession: \(sessionId\) => \{\s*nav\.bumpNavSeq\(\)\s*cancelMessageJump\?\.\(\)\s*cancelMessageJump = null\s*clearEarlierJump\(\)/)
 })
 
-test('P1 #4: sessionHistoryPaging uses SessionFace.getSnapshot() and lazy binding resolution waits for async session binding', async () => {
+test('P1 #4: sessionHistoryPaging uses SessionFace.getSnapshot() and lazy binding resolution waits for async session binding', (t) => {
+  const clock = installFakeClock(t)
   // Strict SessionFace contract: lifecycle fields live ONLY in private fields exposed via getSnapshot()
   class StrictSessionFace {
     #openState = 'cold'
@@ -715,7 +743,7 @@ test('P1 #4: sessionHistoryPaging uses SessionFace.getSnapshot() and lazy bindin
     notReadyTimeoutMs: 1000,
     onFinished: outcome => outcomes.push(outcome),
   })
-  await new Promise(resolve => setTimeout(resolve, 450))
+  clock.tick(450)
   assert.deepEqual(outcomes, ['found'])
   assert.equal(face.loadOlderCalls, 1)
 
@@ -724,7 +752,8 @@ test('P1 #4: sessionHistoryPaging uses SessionFace.getSnapshot() and lazy bindin
   assert.match(indexSrc, /const historyPaging = \(sessionId\) => \{\s*if \(typeof ctx\.sessions\?\.binding !== 'function'\) return null\s*return sessionHistoryPaging\(\(\) => \{/)
 })
 
-test('P2 #1: a fast failure (< PAGE_GAP_MS) still gets one real retry instead of double-counting failure across the gap', async () => {
+test('P2 #1: a fast failure (< PAGE_GAP_MS) still gets one real retry instead of double-counting failure across the gap', (t) => {
+  const clock = installFakeClock(t)
   const attrs = messageAnchor('room-fast', undefined, 'response', 'line:55')
   const mounted = []
   const row = { getAttribute: name => attrs[name], scrollIntoView() {}, classList: { add() {}, remove() {} } }
@@ -754,7 +783,7 @@ test('P2 #1: a fast failure (< PAGE_GAP_MS) still gets one real retry instead of
     settleMs: 0,
     onFinished: outcome => recoverOutcomes.push(outcome),
   })
-  await new Promise(resolve => setTimeout(resolve, 450))
+  clock.tick(450)
   assert.equal(calls, 2, 'fast failure must wait PAGE_GAP_MS and perform 1 real retry')
   assert.deepEqual(recoverOutcomes, ['found'])
 
@@ -772,13 +801,14 @@ test('P2 #1: a fast failure (< PAGE_GAP_MS) still gets one real retry instead of
     settleMs: 0,
     onFinished: outcome => failOutcomes.push(outcome),
   })
-  await new Promise(resolve => setTimeout(resolve, 450))
+  clock.tick(450)
   assert.equal(failCalls, 2, 'two consecutive fast failures must perform 1 initial + 1 retry before giving up')
   assert.deepEqual(failOutcomes, ['unavailable'])
 })
 
-test('P1 #1 + #3 linkage: EarlierParts ignores stale previous-session view on switch/rollover, drives hit to found, and reports capped as limited immediately', async () => {
+test('P1 #1 + #3 linkage: EarlierParts ignores stale previous-session view on switch/rollover, drives hit to found, and reports capped as limited immediately', async (t) => {
   const code = await loadClientBundle("export { EarlierParts } from './src/client/cells.js'")
+  const clock = installFakeClock(t)
   const { React, render, unmount } = makeStatefulReact()
   const mod = { exports: {} }
   runInNewContext(code, {
@@ -787,8 +817,8 @@ test('P1 #1 + #3 linkage: EarlierParts ignores stale previous-session view on sw
     require: name => (name === 'react' ? React : name === 'react-dom' ? { createPortal: node => node } : {}),
     window: { innerWidth: 1280, innerHeight: 800, addEventListener() {}, removeEventListener() {} },
     document: { body: {}, documentElement: { hasAttribute: () => false }, addEventListener() {}, removeEventListener() {} },
-    setTimeout,
-    clearTimeout,
+    setTimeout: globalThis.setTimeout,
+    clearTimeout: globalThis.clearTimeout,
     queueMicrotask,
   })
   const { EarlierParts } = mod.exports
@@ -890,7 +920,7 @@ test('P1 #1 + #3 linkage: EarlierParts ignores stale previous-session view on sw
       continuation: contB,
       onFinished: outcome => jumpOutcomes.push(outcome),
     })
-    await new Promise(resolve => setTimeout(resolve, 30))
+    clock.tick(30)
     assert.equal(ui.getSnapshot().jumpEarlier?.status, 'loading')
 
     // First render after switching sessionId from room-a-p2 -> room-b-p2 still has stale room-a-p2 view (cursor: null, loading: false).
@@ -912,7 +942,7 @@ test('P1 #1 + #3 linkage: EarlierParts ignores stale previous-session view on sw
     assert.deepEqual(finishedCalls, [], 'hit stops steering without falsely reporting exhausted/error')
 
     // Wait for jumpToMessageThroughHistory DOM poll to find line:99 and finish 'found'
-    await new Promise(resolve => setTimeout(resolve, 200))
+    clock.tick(200)
     assert.deepEqual(jumpOutcomes, ['found'])
     assert.equal(ui.getSnapshot().jumpEarlier, null, 'found jump clears ui.jumpEarlier')
 
@@ -956,8 +986,8 @@ test('P1 #1 + #3 linkage: EarlierParts ignores stale previous-session view on sw
     require: name => (name === 'react' ? ReactCap : name === 'react-dom' ? { createPortal: node => node } : {}),
     window: { innerWidth: 1280, innerHeight: 800, addEventListener() {}, removeEventListener() {} },
     document: { body: {}, documentElement: { hasAttribute: () => false }, addEventListener() {}, removeEventListener() {} },
-    setTimeout,
-    clearTimeout,
+    setTimeout: globalThis.setTimeout,
+    clearTimeout: globalThis.clearTimeout,
     queueMicrotask,
   })
   const drawCap = () => renderCap(ReactCap.createElement(modCap.exports.EarlierParts, { sessionId: 'room-b-p2', roster, actions: capActions, useUi: uiCap.useUi }))
@@ -980,14 +1010,14 @@ test('P1 #1 + #3 linkage: EarlierParts ignores stale previous-session view on sw
       continuation: contCap,
       onFinished: outcome => capOutcomes.push(outcome),
     })
-    await new Promise(resolve => setTimeout(resolve, 40))
+    clock.tick(40)
     // Pump 21 React render/resolve cycles so EarlierParts hits EARLIER_JUMP_MAX_PAGES (20) and calls finishEarlierJump('limited')
     for (let i = 0; i < 22 && capFinished.length === 0; i += 1) {
       drawCap()
       await new Promise(resolve => setImmediate(resolve))
     }
     assert.deepEqual(capFinished, ['limited'], 'EarlierParts must call finishEarlierJump("limited") at 20-page cap')
-    await new Promise(resolve => setTimeout(resolve, 180))
+    clock.tick(180)
     assert.deepEqual(capOutcomes, ['limited'], 'jumpToMessageThroughHistory must resolve limited immediately instead of waiting 45s')
     assert.equal(uiCap.getSnapshot().jumpEarlier, null)
   } finally {

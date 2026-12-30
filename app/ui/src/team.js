@@ -73,6 +73,9 @@ function useSelect(source, selector) {
 
 const setChanged = (source, value) => { if (!deepEqual(source.getSnapshot(), value)) source.set(value) }
 
+// Every way the right panel closes leaves the same state behind.
+const CLOSED_PANEL = { details: null, view: 'details', renaming: false, tab: null, side: null, task: null, panelYield: false, rightPanel: null }
+
 export function createTeam({ onPluginsChange } = {}) {
   const store = createTeamStore({ extraUi: { rightPanel: null }, initialViewport: 1280 })
   const {
@@ -174,7 +177,7 @@ export function createTeam({ onPluginsChange } = {}) {
         const hasSide = Boolean(subjectBot && state.side && (snap.sideChats?.[subjectBot.id] ?? []).some(entry => entry?.id === state.side))
         if (hasSide) return { ...state, view: 'side', renaming: false, tab: null }
         if (subjectBot || snap.roomsById?.[state.details]) return { ...state, view: 'details', renaming: false, tab: null }
-        return { ...state, details: null, view: 'details', renaming: false, tab: null, side: null, task: null, panelYield: false, rightPanel: null }
+        return { ...state, ...CLOSED_PANEL }
       })
     },
     reconcileUi: (snapshot, on) => {
@@ -190,10 +193,10 @@ export function createTeam({ onPluginsChange } = {}) {
           if (on && (hasBot || isClassicBrowser)) return state
           if (hasWorkspace) return { ...state, view: 'workspace' }
           if (hasBot || hasRoom) return { ...state, view: 'details' }
-          return { ...state, details: null, view: 'details', renaming: false, tab: null, side: null, task: null, panelYield: false, rightPanel: null }
+          return { ...state, ...CLOSED_PANEL }
         }
         if (!hasBot && !hasRoom && !hasWorkspace) {
-          return { ...state, details: null, view: 'details', renaming: false, tab: null, side: null, task: null, panelYield: false, rightPanel: null }
+          return { ...state, ...CLOSED_PANEL }
         }
         return state
       })
@@ -424,7 +427,7 @@ export function createTeam({ onPluginsChange } = {}) {
   // chats, and tasks inside one shared `BotPanel` strip.
   const WORKSPACE_TABS_STORAGE_KEY = 'dsb.workspace.tabs.v1'
   const MAX_SAVED_WORKSPACE_SESSIONS = 30
-  const EMPTY_RIGHT_PANEL = { tabs: [], tab: 'files', previews: {}, collapsedPreviewTabs: [], file: null, fileLine: null, fileEndLine: null, fileSessionId: null, fileRoot: null, fileFallback: null, revealDir: null, revealNonce: 0, changes: null, terminalNonce: 0 }
+  const EMPTY_RIGHT_PANEL = { tabs: [], tab: 'files', previews: {}, collapsedPreviewTabs: [], peek: null, peekFrom: null, file: null, fileLine: null, fileEndLine: null, fileSessionId: null, fileBotId: null, fileRoot: null, fileResolvedRoot: null, fileFallback: null, revealDir: null, revealNonce: 0, changes: null, terminalNonce: 0 }
   const isPreviewTabId = id => id === 'preview' || (typeof id === 'string' && id.startsWith('preview:'))
   const loadSavedWorkspaceMap = () => {
     const out = new Map()
@@ -447,6 +450,7 @@ export function createTeam({ onPluginsChange } = {}) {
             sessionId: typeof meta.sessionId === 'string' && meta.sessionId !== '' ? meta.sessionId : null,
             botId: typeof meta.botId === 'string' && meta.botId !== '' ? meta.botId : null,
             root: typeof meta.root === 'string' && meta.root !== '' ? meta.root : null,
+            resolvedRoot: typeof meta.resolvedRoot === 'string' && meta.resolvedRoot !== '' ? meta.resolvedRoot : null,
             fallback: null,
           }
         }
@@ -498,6 +502,7 @@ export function createTeam({ onPluginsChange } = {}) {
         sessionId: typeof entry.sessionId === 'string' && entry.sessionId !== '' ? entry.sessionId : null,
         botId: typeof entry.botId === 'string' && entry.botId !== '' ? entry.botId : null,
         root: typeof entry.root === 'string' && entry.root !== '' ? entry.root : null,
+        resolvedRoot: typeof entry.resolvedRoot === 'string' && entry.resolvedRoot !== '' ? entry.resolvedRoot : null,
         fallback: null,
       }
     }
@@ -543,6 +548,8 @@ export function createTeam({ onPluginsChange } = {}) {
       tab: activeTab,
       previews: restoredPreviews,
       collapsedPreviewTabs: [],
+      peek: null,
+      peekFrom: null,
       revealDir: null,
       changes: null,
     })
@@ -582,9 +589,9 @@ export function createTeam({ onPluginsChange } = {}) {
     if (!normRoot) return normTarget
     return normalizePreviewPosix(`${normRoot}/${normTarget}`)
   }
-  const previewTabIdFor = (path, sessionId, root) => {
+  const previewTabIdFor = (path, sessionId, root, { forceScope = false } = {}) => {
     const canon = canonicalPreviewPath(path, root)
-    if (canon.startsWith('/') || /^[a-z]:\//.test(canon)) return `preview:${canon}`
+    if (!forceScope && (canon.startsWith('/') || /^[a-z]:\//.test(canon))) return `preview:${canon}`
     return `preview:${sessionId ?? ''}:${root ?? ''}:${canon || path}`
   }
   const syncActivePreviewFields = (panel) => {
@@ -596,7 +603,9 @@ export function createTeam({ onPluginsChange } = {}) {
         fileLine: activePreview.line ?? null,
         fileEndLine: activePreview.endLine ?? null,
         fileSessionId: activePreview.sessionId ?? null,
+        fileBotId: activePreview.botId ?? null,
         fileRoot: activePreview.root ?? null,
+        fileResolvedRoot: activePreview.resolvedRoot ?? null,
         fileFallback: activePreview.fallback ?? null,
       }
     }
@@ -608,7 +617,9 @@ export function createTeam({ onPluginsChange } = {}) {
       fileLine: fallbackPreview?.line ?? null,
       fileEndLine: fallbackPreview?.endLine ?? null,
       fileSessionId: fallbackPreview?.sessionId ?? null,
+      fileBotId: fallbackPreview?.botId ?? null,
       fileRoot: fallbackPreview?.root ?? null,
+      fileResolvedRoot: fallbackPreview?.resolvedRoot ?? null,
       fileFallback: fallbackPreview?.fallback ?? null,
     }
   }
@@ -625,7 +636,9 @@ export function createTeam({ onPluginsChange } = {}) {
         line: prev.fileLine ?? null,
         endLine: prev.fileEndLine ?? null,
         sessionId: prev.fileSessionId ?? null,
+        botId: prev.fileBotId ?? null,
         root: prev.fileRoot ?? null,
+        resolvedRoot: prev.fileResolvedRoot ?? null,
         fallback: prev.fileFallback ?? null,
       }
     }
@@ -645,9 +658,13 @@ export function createTeam({ onPluginsChange } = {}) {
       || prev.fileLine !== null
       || prev.fileEndLine !== null
       || prev.fileSessionId !== null
+      || prev.fileBotId !== null
       || prev.fileRoot !== null
+      || prev.fileResolvedRoot !== null
       || prev.revealDir !== null
       || prev.changes !== null
+      || prev.peek !== null
+      || prev.peekFrom !== null
     if (!changed) return prev
     return {
       ...normalized,
@@ -655,11 +672,15 @@ export function createTeam({ onPluginsChange } = {}) {
       tab: nextTab,
       previews: {},
       collapsedPreviewTabs: [],
+      peek: null,
+      peekFrom: null,
       file: null,
       fileLine: null,
       fileEndLine: null,
       fileSessionId: null,
+      fileBotId: null,
       fileRoot: null,
+      fileResolvedRoot: null,
       fileFallback: null,
       revealDir: null,
       changes: null,
@@ -670,17 +691,33 @@ export function createTeam({ onPluginsChange } = {}) {
     const snap = roster.getSnapshot()
     const fallbackId = shown.getSnapshot() ?? fallbackSubject ?? snap.mainBotId ?? snap.bots?.[0]?.id ?? null
     ui.set((state) => {
-      const prev = normalizeRightPanel(state.rightPanel)
+      const closed = state.details === null ? store.closedPanel(fallbackId) ?? {} : null
+      const prev = normalizeRightPanel(state.rightPanel ?? closed?.rightPanel)
       const isNewTab = !prev.tabs.includes(tabId)
       const nextTabs = isNewTab ? [...prev.tabs, tabId] : prev.tabs
       const base = { ...prev, tabs: nextTabs, tab: tabId }
       const nextPanel = typeof updateFn === 'function' ? updateFn(base) : base
-      const fromCollapsed = (state.details === null && prev.tabs.length === 0)
+      const fromCollapsed = state.details === null
         || (state.view === 'workspace' && prev.collapsedPreviewTabs.includes(prev.tab))
       const inheritsCollapse = isNewTab && isPreviewTabId(tabId) && fromCollapsed
       const collapsedPreviewTabs = nextPanel.tabs.filter(id => prev.collapsedPreviewTabs.includes(id) || (inheritsCollapse && id === tabId))
       const details = state.details ?? fallbackId
-      const nextRightPanel = { ...nextPanel, collapsedPreviewTabs }
+      // Opened over a closed panel: closing it closes the panel again, and the tabs the
+      // panel held stay for the next time it opens, on the page it was left on.
+      // Once another workspace tab (e.g. Files/Terminal) clears `prev.peek`, opening a new
+      // preview must not re-arm `peek` and collapse the panel while that tab is still open.
+      const peek = isPreviewTabId(tabId)
+        && ((state.details === null && isNewTab) || prev.peek === tabId || (prev.peek !== null && inheritsCollapse))
+        ? tabId
+        : null
+      const peekFrom = peek && closed
+        ? { view: closed.view, side: closed.side, worker: closed.worker, fileTab: closed.fileTab, tab: closed.rightPanel?.tab }
+        : ((peek || collapsedPreviewTabs.length > 0) ? prev.peekFrom : null)
+      const nextRightPanel = {
+        ...nextPanel, collapsedPreviewTabs, peek, peekFrom,
+        // Closing it goes back to the Worker Session it was opened from.
+        ...(state.view === 'worker' ? { openedFrom: { ...prev.openedFrom, [tabId]: state.worker } } : {}),
+      }
       saveSessionWorkspace(shown.getSnapshot() ?? fallbackSubject, nextRightPanel)
       return {
         ...state,
@@ -793,6 +830,70 @@ export function createTeam({ onPluginsChange } = {}) {
       closingReply: (sessionId, turn) => sessionStore.closingReply(sessionId, turn),
       turnFacts: sessionId => sessionStore.turnFacts(sessionId),
       watchTurns: (sessionId, listener) => sessionStore.watchTurns(sessionId, listener),
+      watchStream: (sessionId, listener) => {
+        if (!sessionId || typeof listener !== 'function') return () => {}
+        // Track accumulated stream text per attemptId so interleaved deltas during a mid-work
+        // steer (late chunk from Turn A arriving after Turn B started) never clobber Turn B's buffer.
+        const attemptBuffers = new Map()
+        const skippedAttempts = new Set()
+        const keyOf = id => (id === undefined || id === null ? '__default__' : String(id))
+        return chat.on((event, data) => {
+          if (!data || data.sessionId !== sessionId) return
+          if (event === 'stream') {
+            const key = keyOf(data.attemptId)
+            if (data.phase === 'start') {
+              // On SSE reconnect, host replays phase:'start' + full accumulated text for an
+              // in-flight attempt; reset that attempt's local accumulator for the replayed
+              // snapshot but suppress the duplicate 'start' so Live does not reset its splitter.
+              const isReplay = attemptBuffers.has(key)
+              attemptBuffers.set(key, '')
+              if (attemptBuffers.size > 16) {
+                const oldest = attemptBuffers.keys().next().value
+                if (oldest !== undefined && oldest !== key) attemptBuffers.delete(oldest)
+              }
+              skippedAttempts.delete(key)
+              if (!isReplay) {
+                listener('stream', {
+                  sessionId,
+                  attemptId: data.attemptId,
+                  phase: 'start',
+                  ...(Number.isInteger(data.turn) ? { turn: data.turn } : {}),
+                  ...(Number.isInteger(data.step) ? { step: data.step } : {}),
+                })
+              }
+              return
+            }
+            if (data.phase === 'end') {
+              if (skippedAttempts.delete(key)) return
+              if (!attemptBuffers.has(key)) return
+              attemptBuffers.delete(key)
+              listener('stream', {
+                sessionId,
+                attemptId: data.attemptId,
+                phase: 'end',
+                ...(Number.isInteger(data.turn) ? { turn: data.turn } : {}),
+                ...(Number.isInteger(data.step) ? { step: data.step } : {}),
+              })
+              return
+            }
+            if (typeof data.text === 'string' && data.text !== '') {
+              // If Live subscribed mid-stream (after phase:'start'), skip this in-flight
+              // attempt's partial deltas so Live speaks the complete settled message once.
+              if (!attemptBuffers.has(key)) {
+                skippedAttempts.add(key)
+                return
+              }
+              const next = attemptBuffers.get(key) + data.text
+              attemptBuffers.set(key, next)
+              listener('stream', { ...data, text: next, cumulative: true })
+            }
+            return
+          }
+          if (event === 'message') {
+            listener('message', data)
+          }
+        })
+      },
       drafts: draftFilesCtrl,
       account: accountBridge,
     },
@@ -816,8 +917,21 @@ export function createTeam({ onPluginsChange } = {}) {
       openFile: (path) => {
         const target = typeof path === 'string' ? path : (typeof path?.path === 'string' ? path.path : '')
         if (target === '') return
-        const fileSessionId = typeof path?.sessionId === 'string' && path.sessionId !== '' ? path.sessionId : null
-        const fileBotId = typeof path?.botId === 'string' && path.botId !== '' ? path.botId : null
+        const explicitSessionId = typeof path?.sessionId === 'string' && path.sessionId !== '' ? path.sessionId : null
+        const explicitBotId = typeof path?.botId === 'string' && path.botId !== '' ? path.botId : null
+        const uiSnap = ui.getSnapshot()
+        const shownSid = shown.getSnapshot?.()
+        const detailsSid = typeof uiSnap?.details === 'string' && uiSnap.details !== '' ? uiSnap.details : null
+        const fileSessionId = explicitSessionId ?? (typeof shownSid === 'string' && shownSid !== '' ? shownSid : detailsSid)
+        const rosterSnap = roster.getSnapshot?.() ?? null
+        const resolveOwningBotId = (sid) => {
+          if (!sid || !rosterSnap) return null
+          const direct = rosterSnap.byId?.[sid]
+          if (direct?.id) return direct.id
+          const found = (rosterSnap.bots ?? []).find(item => item?.id === sid || item?.sessionId === sid || (Array.isArray(item?.parts) && item.parts.includes(sid)))
+          return found?.id ?? null
+        }
+        const fileBotId = explicitBotId ?? resolveOwningBotId(fileSessionId)
         const isDir = path?.isDir === true || (/[\\/]$/.test(target) && target !== '/' && !/^[A-Za-z]:[\\/]$/.test(target))
         if (isDir) {
           actions.revealFolder({ path: target, sessionId: fileSessionId })
@@ -827,12 +941,12 @@ export function createTeam({ onPluginsChange } = {}) {
         const fileLine = Number.isInteger(path?.line) && path.line > 0 ? path.line : null
         const fileEndLine = Number.isInteger(path?.endLine) && path.endLine > 0 ? path.endLine : null
         const fileFallback = typeof path?.onUnavailable === 'function' ? path.onUnavailable : null
-        const currentPanel = ui.getSnapshot().rightPanel
+        const fallbackOwnerId = uiSnap?.details ?? shown.getSnapshot?.() ?? fileSessionId ?? rosterSnap?.mainBotId ?? rosterSnap?.bots?.[0]?.id ?? null
+        const currentPanel = uiSnap?.rightPanel ?? (uiSnap?.details === null && fallbackOwnerId ? store.closedPanel(fallbackOwnerId)?.rightPanel ?? null : null)
         const existingEntries = Object.values(currentPanel?.previews ?? {})
         const normTarget = normalizePreviewPosix(target)
         const targetIsAbs = normTarget.startsWith('/') || /^[a-z]:\//.test(normTarget)
-        const activeSid = fileSessionId ?? currentPanel?.sessionId ?? ui.getSnapshot().subject ?? null
-        const rosterSnap = roster.getSnapshot?.() ?? null
+        const activeSid = fileSessionId ?? currentPanel?.sessionId ?? uiSnap?.subject ?? null
         const resolvePrimaryRootFor = (sid, botId) => {
           if (!sid || !rosterSnap) return null
           const room = rosterSnap.roomsById?.[sid]
@@ -855,18 +969,34 @@ export function createTeam({ onPluginsChange } = {}) {
         const targetCanon = canonicalPreviewPath(target, effectiveRoot)
         const matchedExisting = existingEntries.find((entry) => {
           if (!entry) return false
+          if ((entry.sessionId ?? null) !== fileSessionId) return false
+          if ((entry.botId ?? null) !== fileBotId) return false
           const entryNorm = normalizePreviewPosix(entry.path)
           const entryIsAbs = entryNorm.startsWith('/') || /^[a-z]:\//.test(entryNorm)
           const entryPrimaryRoot = resolvePrimaryRootFor(entry.sessionId ?? activeSid, entry.botId ?? null)
           const entryRoot = entry.root ?? (entryIsAbs ? null : entryPrimaryRoot)
           if (!targetIsAbs && effectiveRoot === null && entryRoot !== null) return false
-          if (!targetIsAbs && effectiveRoot === null && entryRoot === null && (entry.botId ?? null) !== fileBotId) return false
           const entryCanon = canonicalPreviewPath(entry.path, entryRoot)
           return entryCanon !== '' && entryCanon === targetCanon
         })
-        const tabId = matchedExisting?.id ?? previewTabIdFor(target, fileBotId ? `${fileSessionId ?? activeSid ?? ''}:${fileBotId}` : fileSessionId, effectiveRoot)
+        const baseTabId = previewTabIdFor(target, explicitBotId ? `${explicitSessionId ?? activeSid ?? ''}:${explicitBotId}` : explicitSessionId, effectiveRoot)
+        const occupying = currentPanel?.previews?.[baseTabId] ?? null
+        const occupiedByOther = occupying !== null && (
+          (occupying.sessionId ?? null) !== fileSessionId
+          || (occupying.botId ?? null) !== fileBotId
+        )
+        const tabId = matchedExisting?.id ?? (
+          occupiedByOther
+            ? previewTabIdFor(target, `${fileSessionId ?? ''}|${fileBotId ?? ''}`, effectiveRoot, { forceScope: true })
+            : baseTabId
+        )
         openWorkspaceTab(tabId, (prev) => {
-          const prevEntry = prev.previews?.[tabId] ?? null
+          const rawPrev = prev.previews?.[tabId] ?? null
+          const prevEntry = rawPrev !== null
+            && (rawPrev.sessionId ?? null) === fileSessionId
+            && (rawPrev.botId ?? null) === fileBotId
+            ? rawPrev
+            : null
           const nextLineNonce = fileLine !== null ? ((prevEntry?.lineNonce ?? 0) + 1) : (prevEntry?.lineNonce ?? 0)
           const nextPreviews = {
             ...prev.previews,
@@ -879,6 +1009,7 @@ export function createTeam({ onPluginsChange } = {}) {
               sessionId: fileSessionId ?? prevEntry?.sessionId ?? null,
               botId: fileBotId ?? prevEntry?.botId ?? null,
               root: fileRoot ?? (matchedExisting ? (prevEntry?.root ?? null) : null),
+              resolvedRoot: effectiveRoot ?? (matchedExisting ? (prevEntry?.resolvedRoot ?? null) : null),
               fallback: fileFallback ?? prevEntry?.fallback ?? null,
             },
           }
@@ -889,7 +1020,27 @@ export function createTeam({ onPluginsChange } = {}) {
         if (typeof content !== 'string' || content.trim() === '') return
         const label = typeof title === 'string' && title.trim() !== '' ? title.trim() : t('Plan')
         const rawId = typeof id === 'string' && id.trim() !== '' ? id.trim() : label
-        const tabId = `preview:doc:${rawId}`
+        const baseTabId = `preview:doc:${rawId}`
+        const uiSnap = ui.getSnapshot()
+        const shownSid = shown.getSnapshot?.()
+        const detailsSid = typeof uiSnap?.details === 'string' && uiSnap.details !== '' ? uiSnap.details : null
+        const ownerSessionId = (typeof docSessionId === 'string' && docSessionId !== '' ? docSessionId : null)
+          ?? (typeof shownSid === 'string' && shownSid !== '' ? shownSid : detailsSid)
+        const rosterSnap = roster.getSnapshot?.() ?? null
+        const ownerBot = ownerSessionId && rosterSnap
+          ? (rosterSnap.byId?.[ownerSessionId] ?? (rosterSnap.bots ?? []).find(item => item?.id === ownerSessionId || item?.sessionId === ownerSessionId || (Array.isArray(item?.parts) && item.parts.includes(ownerSessionId))))
+          : null
+        const ownerBotId = ownerBot?.id ?? null
+        const fallbackOwnerId = uiSnap?.details ?? shown.getSnapshot?.() ?? ownerSessionId ?? rosterSnap?.mainBotId ?? rosterSnap?.bots?.[0]?.id ?? null
+        const currentPanel = uiSnap?.rightPanel ?? (uiSnap?.details === null && fallbackOwnerId ? store.closedPanel(fallbackOwnerId)?.rightPanel ?? null : null)
+        const occupying = currentPanel?.previews?.[baseTabId] ?? null
+        const occupiedByOther = occupying !== null && (
+          (occupying.sessionId ?? null) !== ownerSessionId
+          || (occupying.botId ?? null) !== ownerBotId
+        )
+        const tabId = occupiedByOther
+          ? `preview:doc:${ownerSessionId ?? ''}|${ownerBotId ?? ''}:${rawId}`
+          : baseTabId
         openWorkspaceTab(tabId, (prev) => {
           const nextPreviews = {
             ...prev.previews,
@@ -899,11 +1050,12 @@ export function createTeam({ onPluginsChange } = {}) {
               virtual: true,
               kind: 'markdown',
               text: content,
-              sessionId: docSessionId ?? prev.sessionId ?? null,
+              sessionId: ownerSessionId ?? prev.sessionId ?? null,
+              botId: ownerBotId,
             },
           }
           return syncActivePreviewFields({ ...prev, previews: nextPreviews })
-        }, docSessionId)
+        }, ownerSessionId)
       },
       consumeTerminalNonce: (nonce) => {
         if (!nonce) return
@@ -928,6 +1080,7 @@ export function createTeam({ onPluginsChange } = {}) {
       closeWorkspaceTab: (tabId) => {
         if (typeof tabId !== 'string' || tabId === '') return
         const snap = roster.getSnapshot()
+        let held
         ui.set((state) => {
           if (!state.rightPanel) return state
           const prev = normalizeRightPanel(state.rightPanel)
@@ -938,23 +1091,44 @@ export function createTeam({ onPluginsChange } = {}) {
           const remaining = prev.tabs.filter(id => id !== targetId)
           const nextPreviews = { ...prev.previews }
           if (isPreviewTabId(targetId)) delete nextPreviews[targetId]
+          const { [targetId]: from, ...openedFrom } = prev.openedFrom ?? {}
+          const owner = snap.byId?.[state.details]?.id ?? snap.roomsById?.[state.details]?.id
+          const back = state.view === 'workspace' && prev.tab === targetId && (state.workerTabs?.[owner] ?? []).some(tab => tab.id === from)
+            ? { view: 'worker', worker: from } : null
           if (remaining.length > 0) {
+            const peeked = prev.peek === targetId ? remaining.findLast(id => prev.collapsedPreviewTabs.includes(id)) ?? null : null
+            const nextPeek = prev.peek === targetId ? peeked : prev.peek
+            const nextCollapsed = prev.collapsedPreviewTabs.filter(id => id !== targetId)
             const nextRightPanel = syncActivePreviewFields({
               ...prev,
               tabs: remaining,
-              tab: prev.tab === targetId ? remaining[remaining.length - 1] : prev.tab,
+              tab: prev.tab === targetId ? peeked ?? remaining[remaining.length - 1] : prev.tab,
+              peek: nextPeek,
+              peekFrom: (nextPeek || nextCollapsed.length > 0) ? prev.peekFrom : null,
               previews: nextPreviews,
-              collapsedPreviewTabs: prev.collapsedPreviewTabs.filter(id => id !== targetId),
+              openedFrom,
+              collapsedPreviewTabs: nextCollapsed,
               ...(targetId === 'changes' ? { changes: null } : {}),
               ...(targetId === 'terminal' ? { terminalNonce: 0 } : {}),
             })
+            if (prev.peek === targetId && peeked === null && state.view === 'workspace' && prev.tab === targetId) {
+              const from = prev.peekFrom ?? {}
+              const panel = remaining.includes(from.tab)
+                ? syncActivePreviewFields({ ...nextRightPanel, tab: from.tab, peek: null, peekFrom: null })
+                : { ...nextRightPanel, peek: null, peekFrom: null }
+              saveSessionWorkspace(shown.getSnapshot(), panel)
+              held = { id: state.details, panel, from }
+              return { ...state, ...CLOSED_PANEL }
+            }
             saveSessionWorkspace(shown.getSnapshot(), nextRightPanel)
             return {
               ...state,
               rightPanel: nextRightPanel,
+              ...back,
             }
           }
           saveSessionWorkspace(shown.getSnapshot(), null)
+          if (back) return { ...state, rightPanel: null, ...back }
           if (state.view !== 'workspace') return { ...state, rightPanel: null }
           const subjectId = state.details
           const bot = subjectId ? snap.byId?.[subjectId] : undefined
@@ -990,71 +1164,22 @@ export function createTeam({ onPluginsChange } = {}) {
               task: null,
             }
           }
-          return {
-            ...state,
-            details: null,
-            view: 'details',
-            renaming: false,
-            tab: null,
-            side: null,
-            task: null,
-            panelYield: false,
-            rightPanel: null,
-          }
+          held = { id: state.details, panel: null, from: (prev.peek === targetId || restoreCollapsed) ? prev.peekFrom : null }
+          return { ...state, ...CLOSED_PANEL }
         })
-      },
-      closeOtherWorkspaceTabs: (keepTabId) => {
-        if (typeof keepTabId !== 'string' || keepTabId === '') return
-        ui.set((state) => {
-          if (!state.rightPanel) return state
-          const prev = normalizeRightPanel(state.rightPanel)
-          if (!prev.tabs.includes(keepTabId)) return state
-          const remaining = [keepTabId]
-          const nextPreviews = {}
-          if (isPreviewTabId(keepTabId) && prev.previews?.[keepTabId]) nextPreviews[keepTabId] = prev.previews[keepTabId]
-          const nextRightPanel = syncActivePreviewFields({
-            ...prev,
-            tabs: remaining,
-            tab: keepTabId,
-            previews: nextPreviews,
-            collapsedPreviewTabs: prev.collapsedPreviewTabs.filter(id => id === keepTabId),
-            ...(keepTabId !== 'changes' ? { changes: null } : {}),
-            ...(keepTabId !== 'terminal' ? { terminalNonce: 0 } : {}),
-          })
-          saveSessionWorkspace(shown.getSnapshot(), nextRightPanel)
-          return { ...state, rightPanel: nextRightPanel }
-        })
-      },
-      closeWorkspaceTabsToRight: (anchorTabId) => {
-        if (typeof anchorTabId !== 'string' || anchorTabId === '') return
-        ui.set((state) => {
-          if (!state.rightPanel) return state
-          const prev = normalizeRightPanel(state.rightPanel)
-          const idx = prev.tabs.indexOf(anchorTabId)
-          if (idx < 0 || idx === prev.tabs.length - 1) return state
-          const remaining = prev.tabs.slice(0, idx + 1)
-          const keepSet = new Set(remaining)
-          const nextPreviews = {}
-          for (const [id, entry] of Object.entries(prev.previews ?? {})) {
-            if (keepSet.has(id)) nextPreviews[id] = entry
-          }
-          const nextRightPanel = syncActivePreviewFields({
-            ...prev,
-            tabs: remaining,
-            tab: keepSet.has(prev.tab) ? prev.tab : anchorTabId,
-            previews: nextPreviews,
-            collapsedPreviewTabs: prev.collapsedPreviewTabs.filter(id => keepSet.has(id)),
-            ...(!keepSet.has('changes') ? { changes: null } : {}),
-            ...(!keepSet.has('terminal') ? { terminalNonce: 0 } : {}),
-          })
-          saveSessionWorkspace(shown.getSnapshot(), nextRightPanel)
-          return { ...state, rightPanel: nextRightPanel }
-        })
+        if (held?.id) store.keepClosedPanel(held.id, held.panel, held.from)
       },
       closeRightPanel: () => actions.closePanel(),
-      toggleRightPanel: () => {
+      // The shortcut closes any page (`anyPage`); Classic Agent's header button goes from the browser to Files.
+      toggleRightPanel: ({ anyPage = false } = {}) => {
         const state = ui.getSnapshot()
-        if (state.details && state.view === 'workspace') actions.closePanel()
+        const id = shown.getSnapshot()
+        const snap = roster.getSnapshot()
+        const inTeam = Boolean(id && (snap.byId?.[id] || snap.roomsById?.[id]))
+        // A narrow window folds the open panel away: the toggle then brings it back.
+        if (state.details && panelFolded(state.view)) ui.set(value => ({ ...value, panelYield: true }))
+        else if (state.details && (anyPage || inTeam || state.view === 'workspace')) actions.closePanel()
+        else if (inTeam || (!state.details && id && store.closedPanel(id)?.rightPanel)) actions.openPanel(id)
         else actions.openFiles()
       },
       mentionWorkspaceFile: (sessionId, relPath) => {
@@ -1101,14 +1226,7 @@ export function createTeam({ onPluginsChange } = {}) {
   const resetModeChrome = () => {
     ui.set(state => ({
       ...state,
-      details: null,
-      view: 'details',
-      renaming: false,
-      tab: null,
-      side: null,
-      task: null,
-      panelYield: false,
-      rightPanel: null,
+      ...CLOSED_PANEL,
       newChat: null,
       inbox: false,
       exchange: null,
@@ -1118,6 +1236,7 @@ export function createTeam({ onPluginsChange } = {}) {
       groupActivity: null,
       settings: null,
       releaseNotes: null,
+      announcements: null,
       shortcuts: false,
     }))
   }
@@ -1354,37 +1473,37 @@ export function createTeam({ onPluginsChange } = {}) {
     }
   }
 
-  const use = source => selector => useSelect(source, selector)
+  const bindSelect = source => selector => useSelect(source, selector)
   const hooks = {
-    useRoster: use(roster),
-    useUi: use(ui),
-    useActivity: use(activity),
-    useWork: use(work),
-    useUserQuestions: use(userQuestions),
-    useSessionQueues: use(sessionQueues),
-    useMemoryNews: use(memoryNews),
-    useLive: use(live),
-    useCards: use(cards),
-    useHeldCards: use(heldCards),
-    useRescuedDrafts: use(questionDrafts.rescued),
-    useTurnClock: use(turnClock),
-    useUpdate: use(update),
-    useConnection: use(connection),
-    useRegistry: use(registry),
-    useComputer: use(computer),
-    useBrowserHolds: use(browserHolds),
-    useBrowserPages: use(browserPages),
-    useBrowserTabs: use(browserTabs),
-    useBotCompletions: use(botCompletions),
-    useSessions: use(sessions),
-    useSessionStatus: use(status),
-    usePendingInteractions: use(status),
+    useRoster: bindSelect(roster),
+    useUi: bindSelect(ui),
+    useActivity: bindSelect(activity),
+    useWork: bindSelect(work),
+    useUserQuestions: bindSelect(userQuestions),
+    useSessionQueues: bindSelect(sessionQueues),
+    useMemoryNews: bindSelect(memoryNews),
+    useLive: bindSelect(live),
+    useCards: bindSelect(cards),
+    useHeldCards: bindSelect(heldCards),
+    useRescuedDrafts: bindSelect(questionDrafts.rescued),
+    useTurnClock: bindSelect(turnClock),
+    useUpdate: bindSelect(update),
+    useConnection: bindSelect(connection),
+    useRegistry: bindSelect(registry),
+    useComputer: bindSelect(computer),
+    useBrowserHolds: bindSelect(browserHolds),
+    useBrowserPages: bindSelect(browserPages),
+    useBrowserTabs: bindSelect(browserTabs),
+    useBotCompletions: bindSelect(botCompletions),
+    useSessions: bindSelect(sessions),
+    useSessionStatus: bindSelect(status),
+    usePendingInteractions: bindSelect(status),
     useSessionRetainInfo: (id, selector) => useSelect(sessions, list => selector(list.byId[id])),
-    useFrame: use(withResizeTracking(frame)),
-    useSidebarPref: use(withResizeTracking(effectiveSidebarPref)),
-    useLayout: use(layout),
-    useSurface: use(surface),
-    useShown: use(shown),
+    useFrame: bindSelect(withResizeTracking(frame)),
+    useSidebarPref: bindSelect(withResizeTracking(effectiveSidebarPref)),
+    useLayout: bindSelect(layout),
+    useSurface: bindSelect(surface),
+    useShown: bindSelect(shown),
   }
   // The Session one view shows, as DSH hands it to a view: what was just sent there.
   const sessionHook = (sessionId) => {
@@ -1392,7 +1511,7 @@ export function createTeam({ onPluginsChange } = {}) {
     if (hook === undefined) {
       let lastPending = EMPTY_PENDING
       let lastSlice = { pendingSubmissions: EMPTY_PENDING }
-      hook = selector => useSelect(sent, (state) => {
+      const useSessionSlice = selector => useSelect(sent, (state) => {
         const pending = state[sessionId] ?? EMPTY_PENDING
         if (pending !== lastPending) {
           lastPending = pending
@@ -1400,6 +1519,7 @@ export function createTeam({ onPluginsChange } = {}) {
         }
         return selector(lastSlice)
       })
+      hook = useSessionSlice
       sessionHooks.set(sessionId, hook)
     }
     return hook

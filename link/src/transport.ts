@@ -5,6 +5,8 @@ export interface RemoteTransport {
   send(data: Uint8Array): Promise<void>
   onMessage(cb: (data: Uint8Array) => void): () => void
   onClose?(cb: () => void): () => void
+  /** Why the far end or Server closed the transport, when known. */
+  readonly closeReason?: Error
   /** Whether the peer negotiated binary sidecar payloads inside the encrypted channel. */
   supportsBinary?(): boolean
   /** Ask the far end for a liveness reply now, when the transport supports it. */

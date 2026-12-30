@@ -12,15 +12,10 @@ import {
   RELAY_CAPABILITY,
   SecureMessageCodec,
   createControlFrame,
-  createMessage,
   decodeBinaryRelayFrame,
   decodeControlFrame,
   decodeMessageWithBinary,
-  encodeBinaryRelayFrame,
   encodeControlFrame,
-  encodeMessage,
-  isBinaryReply,
-  utf8ByteLength,
   uuidBytesToHex,
   uuidToBytes,
   type ConnectRequestPayload,
@@ -30,16 +25,20 @@ import {
   type HelloAckPayload,
   type HelloPayload,
   type RelayPayload,
-  type RemoteMessage,
-  type RpcRequestPayload,
   type SecureHandshakePayload,
 } from './frames.ts'
-import type { HostLinkStatus, HostRequest } from './host.ts'
+import {
+  HostTunnelController,
+  positiveLimit,
+  transitionHostStatus,
+  type HostLinkStatus,
+  type HostRequest,
+  type HostTunnel,
+} from './host-tunnels.ts'
 import { deviceIdFor, fromBase64Url, toBase64Url } from './keys.ts'
 import { NoiseIkSession, createNoisePrologue } from './noise.ts'
 import { BINARY_RPC_FEATURE, decodeHandshakeHello, encodeHandshakeHello, type HandshakeHello } from './pairing.ts'
 import type { DeviceIdentity } from './secure-transport.ts'
-import { waitForRelayCapacity } from './transport.ts'
 import { closeSocketWithHardDeadline } from './socket-close.ts'
 import { createUpgradeRejector, type UpgradeRejector } from './upgrade-reject.ts'
 
@@ -69,26 +68,8 @@ export interface DirectHostLinkOptions {
   onReadyCount?: (count: number) => void
 }
 
-interface DirectTunnel {
-  connectionId: string
-  connectionIdBytes?: Uint8Array
-  connectionIdHex?: string
-  binaryRelay: boolean
-  binaryRpc: boolean
+interface DirectTunnel extends HostTunnel {
   ws: WebSocket
-  deviceId: string
-  identityKey: string
-  noise: NoiseIkSession
-  stage: 'accepted' | 'handshake' | 'ready'
-  incoming: SecureMessageCodec
-  outgoing: SecureMessageCodec
-  counter: number
-  lastCounter: number
-  sendTail: Promise<void>
-  calls: Map<string, AbortController>
-  handshakeTimer?: ReturnType<typeof setTimeout>
-  readyReserved?: boolean
-  emitPending?: number
 }
 
 interface ClientPeer {
@@ -116,15 +97,11 @@ interface PhysicalSocket {
   generation: number
 }
 const SERVER_VERSION = 'ds-bot-direct/0.1.0'
-const MAX_CALLS_PER_TUNNEL = 32
-const MAX_EMIT_PENDING = 256
 const HEARTBEAT_MS = 25_000
 const HELLO_TIMEOUT_MS = 10_000
 const CONNECT_TIMEOUT_MS = 15_000
 const HANDSHAKE_TIMEOUT_MS = 15_000
 const SOCKET_CLOSE_DEADLINE_MS = 250
-const DEFAULT_MAX_PENDING_TUNNELS = 32
-const DEFAULT_MAX_PENDING_TUNNELS_PER_DEVICE = 4
 const LIMITS: ControlFrameByteLimits = {
   maxControlFrameBytes: MAX_CONTROL_FRAME_BYTES,
   maxRelayFrameBytes: MAX_RELAY_FRAME_BYTES,
@@ -145,13 +122,12 @@ class DirectError extends Error {
  */
 export class DirectHostLink {
   private readonly options: DirectHostLinkOptions
+  private readonly tunnels: HostTunnelController<DirectTunnel, WebSocket>
   private upgradeRejector: UpgradeRejector
   private server?: Server
   private wss?: WebSocketServer
   private heartbeat?: ReturnType<typeof setInterval>
   private readonly peers = new Set<ClientPeer>()
-  private readonly pendingTunnels = new Map<string, DirectTunnel>()
-  private readonly readyTunnels = new Map<string, DirectTunnel>()
   private readonly socketsByAddr = new Map<string, number>()
   private readonly physicalSockets = new Set<PhysicalSocket>()
   private admissionOverdrafts = 0
@@ -173,6 +149,18 @@ export class DirectHostLink {
       throw new Error('The computer\'s device id does not match its identity key.')
     }
     this.options = { ...options, host: options.host.trim() }
+    this.tunnels = new HostTunnelController({
+      maxTunnels: options.maxTunnels,
+      maxPendingTunnels: options.maxPendingTunnels,
+      maxPendingTunnelsPerDevice: options.maxPendingTunnelsPerDevice,
+      dropTunnel: (tunnel, code) => this.dropTunnel(tunnel, code),
+      getSocket: tunnel => (tunnel.ws.readyState === WebSocket.OPEN ? tunnel.ws : undefined),
+      sendBinary: (socket, frame) => socket.send(frame, { binary: true }),
+      sendText: (socket, frame) => socket.send(frame),
+      getLimits: () => LIMITS,
+      handle: (method, params, request) => this.options.handle(method, params, request),
+      onReadyCount: options.onReadyCount,
+    })
     this.upgradeRejector = createUpgradeRejector(options.upgradeRejectTimeoutMs)
   }
 
@@ -320,90 +308,23 @@ export class DirectHostLink {
   }
 
   connectedDevices(): string[] {
-    return [...new Set([...this.readyTunnels.values()].map(tunnel => tunnel.deviceId))]
+    return this.tunnels.connectedDevices()
   }
 
   disconnect(deviceId: string): void {
-    for (const tunnel of [...this.pendingTunnels.values(), ...this.readyTunnels.values()]) {
-      if (tunnel.deviceId === deviceId) this.dropTunnel(tunnel, 'DEVICE_REVOKED')
-    }
+    this.tunnels.disconnect(deviceId)
   }
 
   emit(event: string, data: unknown, forDevice?: (deviceId: string) => unknown): void {
-    let shared: Uint8Array | undefined
-    for (const tunnel of this.readyTunnels.values()) {
-      if ((tunnel.emitPending ?? 0) >= MAX_EMIT_PENDING) {
-        this.dropTunnel(tunnel, 'SEND_FAILED')
-        continue
-      }
-      const message = forDevice === undefined
-        ? (shared ??= encodeMessage(createMessage('event', { event, data })))
-        : encodeMessage(createMessage('event', { event, data: forDevice(tunnel.deviceId) }))
-      tunnel.emitPending = (tunnel.emitPending ?? 0) + 1
-      void this.sendSecure(tunnel, message)
-        .catch(() => this.dropTunnel(tunnel, 'SEND_FAILED'))
-        .finally(() => { if (tunnel.emitPending !== undefined) tunnel.emitPending -= 1 })
-    }
-  }
-
-  private tunnelFor(connectionId: string): DirectTunnel | undefined {
-    return this.pendingTunnels.get(connectionId) ?? this.readyTunnels.get(connectionId)
-  }
-
-  private readyLimit(): number {
-    return positiveLimit(this.options.maxTunnels, 16)
-  }
-
-  private readyReservationUnion(): Set<string> {
-    const devices = new Set([...this.readyTunnels.values()].map(tunnel => tunnel.deviceId))
-    for (const tunnel of this.pendingTunnels.values()) {
-      if (tunnel.readyReserved === true) devices.add(tunnel.deviceId)
-    }
-    return devices
-  }
-
-  private reserveReadySlot(tunnel: DirectTunnel): boolean {
-    // A replacement reservation follows the device even if its old ready tunnel is
-    // dropped while authorization is still unresolved; otherwise another device could
-    // take that slot and the proven reconnect would commit above the ready quota.
-    const devices = this.readyReservationUnion()
-    if (!devices.has(tunnel.deviceId) && devices.size >= this.readyLimit()) return false
-    tunnel.readyReserved = true
-    return true
-  }
-
-  private releaseReadySlot(tunnel: DirectTunnel): void {
-    tunnel.readyReserved = undefined
-  }
-
-  private notifyReadyCount(): void {
-    try { this.options.onReadyCount?.(this.connectedDevices().length) } catch {}
-  }
-
-  private makePendingRoom(deviceId: string): void {
-    const perDevice = positiveLimit(this.options.maxPendingTunnelsPerDevice, DEFAULT_MAX_PENDING_TUNNELS_PER_DEVICE)
-    const sameDevice = [...this.pendingTunnels.values()].filter(tunnel => tunnel.deviceId === deviceId)
-    for (let index = 0; index <= sameDevice.length - perDevice; index += 1) {
-      this.dropTunnel(sameDevice[index]!, 'PENDING_EVICTED')
-    }
-    const maxPending = positiveLimit(this.options.maxPendingTunnels, DEFAULT_MAX_PENDING_TUNNELS)
-    while (this.pendingTunnels.size >= maxPending) {
-      const oldest = this.pendingTunnels.values().next().value
-      if (oldest === undefined) break
-      this.dropTunnel(oldest, 'PENDING_EVICTED')
-    }
+    this.tunnels.emit(event, data, forDevice)
   }
 
   private setStatus(status: HostLinkStatus): void {
-    if (status === this.currentStatus) return
-    this.currentStatus = status
-    for (const waiter of [...this.statusWaiters]) waiter()
-    this.statusWaiters.clear()
-    this.options.onStatus?.(status)
+    transitionHostStatus(this.currentStatus, status, next => { this.currentStatus = next }, this.statusWaiters, this.options.onStatus)
   }
 
   private maxPhysicalSockets(): number {
-    return this.readyLimit() * 4
+    return this.tunnels.readyLimit() * 4
   }
 
   private maxAdmissionOverdrafts(): number {
@@ -445,7 +366,7 @@ export class DirectHostLink {
     for (const peer of this.peers) {
       if (peer.retired || (address !== undefined && peer.address !== address)) continue
       const tunnel = peer.tunnel
-      const pending = tunnel !== undefined && this.pendingTunnels.get(tunnel.connectionId) === tunnel
+      const pending = tunnel !== undefined && this.tunnels.pendingTunnels.get(tunnel.connectionId) === tunnel
       if (tunnel !== undefined && !pending) continue
       const weight = tunnel === undefined ? 0 : 1
       if (best === undefined || weight < bestWeight || (weight === bestWeight && peer.acceptedAt < best.acceptedAt)) {
@@ -762,7 +683,7 @@ export class DirectHostLink {
       clearTimeout(peer.connectTimer)
       peer.connectTimer = undefined
     }
-    this.makePendingRoom(clientDeviceId)
+    this.tunnels.makePendingRoom(clientDeviceId)
     const { identity } = this.options
     const idBytes = peer.binaryRelay ? uuidToBytes(connectionId) : undefined
     const idHex = idBytes === undefined ? undefined : uuidBytesToHex(idBytes)
@@ -799,7 +720,7 @@ export class DirectHostLink {
       tunnel.handshakeTimer.unref()
     }
     peer.tunnel = tunnel
-    this.pendingTunnels.set(connectionId, tunnel)
+    this.tunnels.pendingTunnels.set(connectionId, tunnel)
     this.sendControl(peer.ws, 'connect.accepted', { connectionId, ...(tunnel.binaryRelay ? { binary: true } : {}) })
   }
 
@@ -810,16 +731,16 @@ export class DirectHostLink {
       }
       tunnel.stage = 'handshake'
       const hello = decodeHandshakeHello(tunnel.noise.readHandshake(fromBase64Url(payload.data)))
-      if (!this.reserveReadySlot(tunnel)) throw new DirectError('HOST_BUSY', 'The computer has no free phone slot.')
+      if (!this.tunnels.reserveReadySlot(tunnel)) throw new DirectError('HOST_BUSY', 'The computer has no free phone slot.')
       let allowed: boolean
       try {
-        if (this.pendingTunnels.get(tunnel.connectionId) !== tunnel) return
+        if (this.tunnels.pendingTunnels.get(tunnel.connectionId) !== tunnel) return
         allowed = await this.options.authorize(tunnel.deviceId, tunnel.identityKey, hello)
       } catch (error) {
         this.dropTunnel(tunnel, 'HANDSHAKE_FAILED')
         throw error
       }
-      if (this.pendingTunnels.get(tunnel.connectionId) !== tunnel) return
+      if (this.tunnels.pendingTunnels.get(tunnel.connectionId) !== tunnel) return
       if (!allowed) throw new DirectError('NOT_PAIRED', 'The phone is not paired.')
       tunnel.binaryRpc = hello.features?.includes(BINARY_RPC_FEATURE) === true
       const replyHello: HandshakeHello = {
@@ -833,12 +754,12 @@ export class DirectHostLink {
       }
       // Only a device that proved its private key may occupy a ready slot. Put the
       // replacement into the ready map first so observers never see a vanished device.
-      const replacing = [...this.readyTunnels.values()].filter(existing => existing.deviceId === tunnel.deviceId)
-      this.pendingTunnels.delete(tunnel.connectionId)
-      this.releaseReadySlot(tunnel)
+      const replacing = [...this.tunnels.readyTunnels.values()].filter(existing => existing.deviceId === tunnel.deviceId)
+      this.tunnels.pendingTunnels.delete(tunnel.connectionId)
+      this.tunnels.releaseReadySlot(tunnel)
       tunnel.stage = 'ready'
-      this.readyTunnels.set(tunnel.connectionId, tunnel)
-      this.notifyReadyCount()
+      this.tunnels.readyTunnels.set(tunnel.connectionId, tunnel)
+      this.tunnels.notifyReadyCount()
       this.sendControl(tunnel.ws, 'secure.handshake', {
         connectionId: tunnel.connectionId,
         targetDeviceId: tunnel.deviceId,
@@ -863,7 +784,7 @@ export class DirectHostLink {
     const plain = tunnel.incoming.decode(tunnel.noise.decrypt(decoded.ciphertext))
     if (plain === undefined) return
     const { message, binary } = decodeMessageWithBinary(plain)
-    void this.serve(tunnel, message, binary)
+    void this.tunnels.serve(tunnel, message, binary)
   }
 
   private handleRelay(tunnel: DirectTunnel, payload: Partial<RelayPayload>): void {
@@ -875,96 +796,24 @@ export class DirectHostLink {
     const plain = tunnel.incoming.decode(tunnel.noise.decrypt(fromBase64Url(payload.ciphertext)))
     if (plain === undefined) return
     const { message, binary } = decodeMessageWithBinary(plain)
-    void this.serve(tunnel, message, binary)
-  }
-
-  private async serve(tunnel: DirectTunnel, message: RemoteMessage, binary?: Uint8Array): Promise<void> {
-    if (message.type !== 'rpc.request' || tunnel.calls.has(message.id)) return
-    const { method, params } = message.payload as Partial<RpcRequestPayload>
-    const requestId = message.id
-    let reply: RemoteMessage
-    let replyBinary: Uint8Array | undefined
-    if (typeof method !== 'string' || method.length === 0) {
-      reply = createMessage('rpc.error', { requestId, code: 'INVALID_REQUEST', message: 'The call has no method.' })
-    } else if (tunnel.calls.size >= MAX_CALLS_PER_TUNNEL) {
-      reply = createMessage('rpc.error', { requestId, code: 'RATE_LIMITED', message: 'Too many calls at once.', retryable: true })
-    } else {
-      const controller = new AbortController()
-      tunnel.calls.set(requestId, controller)
-      try {
-        const rawResult = await this.options.handle(method, params, {
-          deviceId: tunnel.deviceId,
-          signal: controller.signal,
-          ...(binary !== undefined ? { binary } : {}),
-          supportsBinary: tunnel.binaryRpc,
-        })
-        if (isBinaryReply(rawResult) && tunnel.binaryRpc) {
-          reply = createMessage('rpc.response', { requestId, result: rawResult.value ?? null })
-          replyBinary = rawResult.binary
-        } else {
-          reply = createMessage('rpc.response', { requestId, result: (isBinaryReply(rawResult) ? rawResult.value : rawResult) ?? null })
-        }
-      } catch (error) {
-        const code = typeof (error as { code?: unknown })?.code === 'string' ? (error as { code: string }).code : 'HOST_ERROR'
-        reply = createMessage('rpc.error', { requestId, code, message: error instanceof Error ? error.message : String(error) })
-      } finally {
-        tunnel.calls.delete(requestId)
-      }
-      if (controller.signal.aborted) return
-    }
-    if (this.tunnelFor(tunnel.connectionId) !== tunnel) return
-    await this.sendSecure(tunnel, encodeMessage(reply, replyBinary)).catch(() => this.dropTunnel(tunnel, 'SEND_FAILED'))
-  }
-
-  private sendSecure(tunnel: DirectTunnel, data: Uint8Array): Promise<void> {
-    const run = tunnel.sendTail.then(async () => {
-      for (const plaintext of tunnel.outgoing.encode(data)) {
-        if (this.tunnelFor(tunnel.connectionId) !== tunnel || tunnel.ws.readyState !== WebSocket.OPEN) {
-          throw new Error('The tunnel closed.')
-        }
-        const ciphertext = tunnel.noise.encrypt(plaintext)
-        if (tunnel.binaryRelay && tunnel.connectionIdBytes !== undefined) {
-          const frame = encodeBinaryRelayFrame(tunnel.connectionIdBytes, tunnel.counter, ciphertext, LIMITS)
-          await waitForRelayCapacity(tunnel.ws, frame.byteLength)
-          if (this.tunnelFor(tunnel.connectionId) !== tunnel || tunnel.ws.readyState !== WebSocket.OPEN) {
-            throw new Error('The tunnel closed.')
-          }
-          tunnel.ws.send(frame, { binary: true })
-        } else {
-          const frame = encodeControlFrame(createControlFrame('relay', {
-            connectionId: tunnel.connectionId,
-            targetDeviceId: tunnel.deviceId,
-            counter: tunnel.counter,
-            ciphertext: toBase64Url(ciphertext),
-          } satisfies RelayPayload), LIMITS)
-          await waitForRelayCapacity(tunnel.ws, utf8ByteLength(frame))
-          if (this.tunnelFor(tunnel.connectionId) !== tunnel || tunnel.ws.readyState !== WebSocket.OPEN) {
-            throw new Error('The tunnel closed.')
-          }
-          tunnel.ws.send(frame)
-        }
-        tunnel.counter += 1
-      }
-    })
-    tunnel.sendTail = run.catch(() => undefined)
-    return run
+    void this.tunnels.serve(tunnel, message, binary)
   }
 
   private dropTunnel(tunnel: DirectTunnel, code: string | undefined): void {
-    const wasPending = this.pendingTunnels.get(tunnel.connectionId) === tunnel
-    const wasReady = this.readyTunnels.get(tunnel.connectionId) === tunnel
+    const wasPending = this.tunnels.pendingTunnels.get(tunnel.connectionId) === tunnel
+    const wasReady = this.tunnels.readyTunnels.get(tunnel.connectionId) === tunnel
     if (!wasPending && !wasReady) return
     if (tunnel.handshakeTimer !== undefined) {
       clearTimeout(tunnel.handshakeTimer)
       tunnel.handshakeTimer = undefined
     }
-    this.releaseReadySlot(tunnel)
-    if (wasPending) this.pendingTunnels.delete(tunnel.connectionId)
-    if (wasReady) this.readyTunnels.delete(tunnel.connectionId)
+    this.tunnels.releaseReadySlot(tunnel)
+    if (wasPending) this.tunnels.pendingTunnels.delete(tunnel.connectionId)
+    if (wasReady) this.tunnels.readyTunnels.delete(tunnel.connectionId)
     for (const peer of this.peers) {
       if (peer.tunnel === tunnel) peer.tunnel = undefined
     }
-    if (wasReady) this.notifyReadyCount()
+    if (wasReady) this.tunnels.notifyReadyCount()
     for (const controller of tunnel.calls.values()) controller.abort(new Error('The phone link closed.'))
     tunnel.calls.clear()
     tunnel.noise.destroy()
@@ -1018,8 +867,4 @@ function rawToUint8Array(raw: RawData): Uint8Array {
   if (raw instanceof Uint8Array) return raw
   if (raw instanceof ArrayBuffer) return new Uint8Array(raw)
   return Buffer.concat(raw)
-}
-
-function positiveLimit(value: number | undefined, fallback: number): number {
-  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : fallback
 }

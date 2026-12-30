@@ -10,6 +10,7 @@ const loadMod = createChunkLoader(
 
 const LazyGenericToolCard = createRetryableLazy(loadMod, m => m.GenericToolCard)
 const LazyToolCallCard = createRetryableLazy(loadMod, m => m.ToolCallCard)
+const LazyClassicToolRow = createRetryableLazy(loadMod, m => m.ClassicToolRow)
 
 export function GenericToolCard(props) {
   return h(Suspense, { fallback: null }, h(LazyGenericToolCard, props))
@@ -17,4 +18,8 @@ export function GenericToolCard(props) {
 
 export function ToolCallCard(props) {
   return h(Suspense, { fallback: null }, h(LazyToolCallCard, props))
+}
+
+export function ClassicToolRow(props) {
+  return h(Suspense, { fallback: null }, h(LazyClassicToolRow, props))
 }

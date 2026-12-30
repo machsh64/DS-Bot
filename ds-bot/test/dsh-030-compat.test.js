@@ -23,7 +23,7 @@ import { install as installResume } from '../src/host/resume.js'
 import { geminiLevelsOf } from '../src/host/provider-schema.js'
 import { DEFAULT_PROGRAM_TOOLS, isProgramTool } from '../src/host/code-mode/sdk-gen.js'
 import { preparationStep, selectedSpeechProvider, speechCatalog, transcribeWave } from '../src/client/speech.js'
-import { DSH_CONVERSATION_CSS, DSH_SHELL_CSS } from '../src/client/styles-dsh.js'
+import { DSH_CONVERSATION_CSS, DSH_RETURN_CSS, DSH_SHELL_CSS } from '../src/client/styles-dsh.js'
 import { createSessionStatusSource } from '../src/client/host-service.js'
 import { makeTailContext } from '../src/client/request-registry.js'
 import { fakeContext } from './fake-ctx.js'
@@ -480,7 +480,7 @@ test('host channel speech-transcribe fails closed on empty/whitespace/null/auto/
 // --- 3. Plugin-mode CSS & pendingInteractions bridge ---
 
 test('styles-dsh selectors match BOTH DSH 0.2.2 flat DOM and DSH 0.3.0 [data-slot-item] DOM without nested :has', () => {
-  const css = `${DSH_SHELL_CSS}\n${DSH_CONVERSATION_CSS}`
+  const css = `${DSH_SHELL_CSS}\n${DSH_CONVERSATION_CSS}\n${DSH_RETURN_CSS}`
   assert.doesNotMatch(css, /:has\([^)]*:has\(/, 'CSS Level 4 forbids nested :has()')
   assert.doesNotMatch(css, />:is\([^)]*\[data-slot-item\]>/, 'must not combine child combinator with :is([data-slot-item]>...)')
 
@@ -1180,7 +1180,9 @@ test('ds_bot_connector_scope filters DSH 0.3.0 toolStep / getAll assemblies whil
   delete ctx.tools.definitions
   ctx.tools.getAll = () => [listBotsTool, notionTool]
 
-  const rt = createRuntime(ctx, { home })
+  // Keep this connector-scope regression test in eager mode so re-enabling Notion
+  // leaves `context.toolStep` unset (lazy MCP folding is verified separately below).
+  const rt = createRuntime(ctx, { home, mcpToolLoading: 'eager' })
   t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) })
   await rt.load()
   const connectorVar = vars.get('ds_bot_connector_scope')
@@ -1272,5 +1274,29 @@ test('ds_bot_connector_scope filters DSH 0.3.0 toolStep / getAll assemblies whil
   await new Promise(resolve => setImmediate(resolve))
   assert.equal(nullStepCtx.toolSet, origToolSet, 'restores original toolSet cleanly after null toolStep assembly')
   assert.equal(nullStepCtx.toolStep, null, 'restores original null toolStep cleanly')
+
+  // With eager connectors and no connector denies, the work role alone
+  // still has to filter both DSH generations before schema assembly.
+  rt.connectorOffFor = () => []
+  rt.botOf('w1').workMode = 'router'
+  const workerAgent = { id: 'ws', session: { id: 'ws' } }
+  rt.workerOwners.set('ws', { id: 'job', botId: 'w1', sessionId: 'ws', status: 'running' })
+  for (const [agent, allowed, denied] of [
+    [botAgent, 'worker_start', 'bash'],
+    [workerAgent, 'bash', 'worker_start'],
+  ]) {
+    const declarations = [{ name: allowed }, { name: denied }]
+    ctx.tools.definitions = () => declarations
+    const step = { agent, declarations, declares: def => declarations.includes(def) }
+    const set = { dispose() {}, view: () => new Map(declarations.map(d => [d.name, d])) }
+    const assembly = { agent, scope: agent, toolStep: step, toolSet: set }
+    connectorVar(assembly)
+    assert.deepEqual([...assembly.toolSet.view(agent).keys()], [allowed])
+    assert.deepEqual(assembly.toolStep.declarations.map(d => d.name), [allowed])
+    assert.equal(assembly.toolStep.declares(declarations[1]), false)
+    await Promise.resolve()
+    assert.equal(assembly.toolStep, step)
+    assert.equal(assembly.toolSet, set)
+  }
   delete ctx.tools.definitions
 })

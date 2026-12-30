@@ -37,21 +37,35 @@ on:
         type: string
 
 permissions:
-  contents: write
-  pull-requests: write
-  issues: read
+  contents: read
 
 concurrency:
   group: cut-release
   cancel-in-progress: false
 
 jobs:
-  cut-release:
-    name: Cut release v${{ inputs.version }} (${{ inputs.mode }})
+  prepare-release:
+    name: Prepare release v${{ inputs.version }} (${{ inputs.mode }})
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 35
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      base_ref: ${{ steps.meta.outputs.base_ref }}
+      base_sha: ${{ steps.meta.outputs.base_sha }}
+      branch: ${{ steps.meta.outputs.branch }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+      checked_sha: ${{ steps.milestone.outputs.checked_sha }}
+      checked_date: ${{ steps.milestone.outputs.checked_date }}
+      remote_branch_sha: ${{ steps.milestone.outputs.remote_branch_sha }}
+      milestone_issues: ${{ steps.milestone.outputs.milestone_issues }}
+      resolved_issues: ${{ steps.milestone.outputs.resolved_issues }}
     env:
-      GH_TOKEN: ${{ secrets.RELEASE_BOT_TOKEN || github.token }}
+      GH_TOKEN: ${{ github.token }}
       HAS_RELEASE_BOT_TOKEN: ${{ secrets.RELEASE_BOT_TOKEN != '' }}
       INPUT_VERSION: ${{ inputs.version }}
       MODE: ${{ inputs.mode }}
@@ -61,7 +75,6 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-          token: ${{ secrets.RELEASE_BOT_TOKEN || github.token }}
       - uses: actions/setup-node@v4
         with:
           node-version: 24
@@ -143,7 +156,7 @@ jobs:
           # source_ref or release branch so subsequent steps never hit MODULE_NOT_FOUND.
           release_tools_dir="$RUNNER_TEMP/release-tools"
           mkdir -p "$release_tools_dir"
-          cp scripts/check-release-milestone.mjs scripts/release-auto-fixes.mjs "$release_tools_dir/"
+          cp scripts/check-release-milestone.mjs scripts/release-auto-fixes.mjs scripts/scan.mjs "$release_tools_dir/"
 
           {
             echo "version=$version"
@@ -195,15 +208,15 @@ jobs:
               fi
             fi
             git checkout -B "$TARGET_BRANCH" "origin/$TARGET_BRANCH"
-            if ! git merge-base --is-ancestor "$BASE_REF" HEAD; then
+            if ! git merge-base --is-ancestor "$BASE_SHA" HEAD; then
               if [ "$MODE" = "hotfix" ]; then
-                git merge --no-edit "$BASE_REF" -m "$(printf 'Merge %s into %s\n\nHotfix-Source: %s\nHotfix-Source-Sha: %s' "$BASE_REF" "$TARGET_BRANCH" "$GITHUB_REF_NAME" "$BASE_SHA")"
+                git merge --no-edit "$BASE_SHA" -m "$(printf 'Merge %s into %s\n\nHotfix-Source: %s\nHotfix-Source-Sha: %s' "$BASE_REF" "$TARGET_BRANCH" "$GITHUB_REF_NAME" "$BASE_SHA")"
               else
-                git merge --no-edit "$BASE_REF"
+                git merge --no-edit "$BASE_SHA" -m "Merge $BASE_REF into $TARGET_BRANCH"
               fi
             fi
           else
-            git checkout -B "$TARGET_BRANCH" "$BASE_REF"
+            git checkout -B "$TARGET_BRANCH" "$BASE_SHA"
           fi
 
           VERSION="$TARGET_VERSION" node -e '
@@ -312,7 +325,11 @@ jobs:
           if [ "$status" -eq 0 ] && [ "$MODE" != "hotfix" ] && [ "$milestone_skipped" = "true" ]; then
             resolved_issues="$(node "$RELEASE_TOOLS_DIR/release-auto-fixes.mjs" --mode collect --base-ref origin/main --head-ref "$checked_sha" --repo "$GITHUB_REPOSITORY")"
           fi
+          checked_date="$(git show -s --format='%cd' --date=raw "$checked_sha")"
+          remote_branch_sha="$(git rev-parse --verify "refs/remotes/origin/$TARGET_BRANCH" 2>/dev/null || true)"
           echo "checked_sha=$checked_sha" >> "$GITHUB_OUTPUT"
+          echo "checked_date=$checked_date" >> "$GITHUB_OUTPUT"
+          echo "remote_branch_sha=$remote_branch_sha" >> "$GITHUB_OUTPUT"
           echo "milestone_issues=$milestone_issues" >> "$GITHUB_OUTPUT"
           echo "resolved_issues=$resolved_issues" >> "$GITHUB_OUTPUT"
           exit "$status"
@@ -339,16 +356,73 @@ jobs:
           (cd app && ELECTRON_SKIP_BINARY_DOWNLOAD=1 npm ci --no-fund --no-audit && node --import ./test/reset-env.mjs --test test/release-notes.test.mjs)
           git status --short
 
+      - name: Upload allowlisted release files artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cut-release-files
+          path: |
+            ds-bot/package.json
+            ds-bot/package-lock.json
+            app/package.json
+            app/package-lock.json
+            README.md
+            README.zh.md
+            CHANGELOG.md
+            ds-bot/client.js
+            ds-bot/src/shared/release-notes-generated.js
+          retention-days: 1
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish release v${{ inputs.version }} (${{ inputs.mode }})
+    needs: prepare-release
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: read
+    env:
+      GH_TOKEN: ${{ secrets.RELEASE_BOT_TOKEN || github.token }}
+      MODE: ${{ inputs.mode }}
+      AUTO_PUBLISH: ${{ inputs.auto_publish }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.RELEASE_BOT_TOKEN || github.token }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Download allowlisted release files artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: cut-release-files
+          path: ${{ runner.temp }}/release-files
+      - name: Stage release tools
+        id: tools
+        run: |
+          set -euo pipefail
+          # Stage release helper scripts outside the working tree BEFORE checking out an older
+          # source_ref or release branch so subsequent steps never hit MODULE_NOT_FOUND.
+          release_tools_dir="$RUNNER_TEMP/release-tools"
+          mkdir -p "$release_tools_dir"
+          cp scripts/check-release-milestone.mjs scripts/release-auto-fixes.mjs scripts/scan.mjs "$release_tools_dir/"
+          echo "release_tools_dir=$release_tools_dir" >> "$GITHUB_OUTPUT"
+
       - name: Commit, push, and open release PR to main
         id: pr
         env:
-          TARGET_TAG: ${{ steps.meta.outputs.tag }}
-          TARGET_BRANCH: ${{ steps.meta.outputs.branch }}
-          BASE_SHA: ${{ steps.meta.outputs.base_sha }}
-          MILESTONE_ISSUES: ${{ steps.milestone.outputs.milestone_issues }}
-          RESOLVED_ISSUES: ${{ steps.milestone.outputs.resolved_issues }}
-          CHECKED_SHA: ${{ steps.milestone.outputs.checked_sha }}
-          RELEASE_TOOLS_DIR: ${{ steps.meta.outputs.release_tools_dir }}
+          TARGET_TAG: ${{ needs.prepare-release.outputs.tag }}
+          TARGET_BRANCH: ${{ needs.prepare-release.outputs.branch }}
+          BASE_REF: ${{ needs.prepare-release.outputs.base_ref }}
+          BASE_SHA: ${{ needs.prepare-release.outputs.base_sha }}
+          REMOTE_BRANCH_SHA: ${{ needs.prepare-release.outputs.remote_branch_sha }}
+          CHECKED_SHA: ${{ needs.prepare-release.outputs.checked_sha }}
+          CHECKED_DATE: ${{ needs.prepare-release.outputs.checked_date }}
+          MILESTONE_ISSUES: ${{ needs.prepare-release.outputs.milestone_issues }}
+          RESOLVED_ISSUES: ${{ needs.prepare-release.outputs.resolved_issues }}
+          RELEASE_TOOLS_DIR: ${{ steps.tools.outputs.release_tools_dir }}
         run: |
           set -euo pipefail
           git config user.name "${GITHUB_ACTOR}"
@@ -358,11 +432,64 @@ jobs:
             exit 1
           fi
 
+          git fetch origin main dev --tags --force
+          if [ "$MODE" = "hotfix" ] && [[ "$GITHUB_REF_NAME" == hotfix/* || "$GITHUB_REF_NAME" == fix/hot-* ]]; then
+            git fetch origin "refs/heads/$GITHUB_REF_NAME:refs/remotes/origin/$GITHUB_REF_NAME"
+          fi
+
+          if [ -n "$REMOTE_BRANCH_SHA" ]; then
+            git fetch origin "$TARGET_BRANCH"
+            current_remote_sha="$(git rev-parse "origin/$TARGET_BRANCH")"
+            if [ "$current_remote_sha" != "$REMOTE_BRANCH_SHA" ]; then
+              echo "::error::Remote branch '$TARGET_BRANCH' moved from $REMOTE_BRANCH_SHA to $current_remote_sha during prepare-release; re-run cut-release."
+              exit 1
+            fi
+            git checkout -B "$TARGET_BRANCH" "origin/$TARGET_BRANCH"
+            if ! git merge-base --is-ancestor "$BASE_SHA" HEAD; then
+              if [ "$MODE" = "hotfix" ]; then
+                GIT_AUTHOR_DATE="$CHECKED_DATE" GIT_COMMITTER_DATE="$CHECKED_DATE" \
+                  git merge --no-edit "$BASE_SHA" -m "$(printf 'Merge %s into %s\n\nHotfix-Source: %s\nHotfix-Source-Sha: %s' "$BASE_REF" "$TARGET_BRANCH" "$GITHUB_REF_NAME" "$BASE_SHA")"
+              else
+                GIT_AUTHOR_DATE="$CHECKED_DATE" GIT_COMMITTER_DATE="$CHECKED_DATE" \
+                  git merge --no-edit "$BASE_SHA" -m "Merge $BASE_REF into $TARGET_BRANCH"
+              fi
+            fi
+          else
+            if git ls-remote --exit-code --heads origin "$TARGET_BRANCH" >/dev/null 2>&1; then
+              echo "::error::Remote branch '$TARGET_BRANCH' was created concurrently during prepare-release; re-run cut-release."
+              exit 1
+            fi
+            git checkout -B "$TARGET_BRANCH" "$BASE_SHA"
+          fi
+
+          reconstructed_sha="$(git rev-parse HEAD)"
+          if [ "$reconstructed_sha" != "$CHECKED_SHA" ]; then
+            echo "::error::Reconstructed release branch HEAD $reconstructed_sha does not match verified HEAD $CHECKED_SHA; re-run cut-release."
+            exit 1
+          fi
+
+          allowlisted_files=(
+            ds-bot/package.json
+            ds-bot/package-lock.json
+            app/package.json
+            app/package-lock.json
+            README.md
+            README.zh.md
+            CHANGELOG.md
+            ds-bot/client.js
+            ds-bot/src/shared/release-notes-generated.js
+          )
+          for rel in "${allowlisted_files[@]}"; do
+            src="$RUNNER_TEMP/release-files/$rel"
+            if [ ! -f "$src" ] || [ -L "$src" ]; then
+              echo "::error::Missing or invalid allowlisted release artifact file: $rel"
+              exit 1
+            fi
+            cp "$src" "$rel"
+          done
+
           if ! git diff --quiet; then
-            git add ds-bot/package.json ds-bot/package-lock.json \
-              app/package.json app/package-lock.json \
-              README.md README.zh.md CHANGELOG.md \
-              ds-bot/client.js ds-bot/src/shared/release-notes-generated.js
+            git add "${allowlisted_files[@]}"
             if [ "$MODE" = "hotfix" ]; then
               git commit -m "release: $TARGET_TAG" -m "$(printf 'Hotfix-Release: true\nHotfix-Source: %s\nHotfix-Source-Sha: %s' "$GITHUB_REF_NAME" "$BASE_SHA")"
             elif [ "$MODE" = "daily" ]; then
@@ -388,7 +515,7 @@ jobs:
           # Scan the tracked tree as it will be published.
           mkdir -p "$RUNNER_TEMP/tree"
           git archive HEAD | tar -x -C "$RUNNER_TEMP/tree"
-          node scripts/scan.mjs "$RUNNER_TEMP/tree"
+          node "$RELEASE_TOOLS_DIR/scan.mjs" "$RUNNER_TEMP/tree"
 
           git push -u origin "$TARGET_BRANCH"
 
@@ -517,11 +644,11 @@ jobs:
       - name: Auto-merge, publish GitHub Release (not Latest), and open main->dev merge-back PR
         if: inputs.auto_publish
         env:
-          TARGET_VERSION: ${{ steps.meta.outputs.version }}
-          TARGET_TAG: ${{ steps.meta.outputs.tag }}
+          TARGET_VERSION: ${{ needs.prepare-release.outputs.version }}
+          TARGET_TAG: ${{ needs.prepare-release.outputs.tag }}
           PR_NUMBER: ${{ steps.pr.outputs.number }}
           HEAD_SHA: ${{ steps.pr.outputs.head_sha }}
-          IS_PRERELEASE: ${{ steps.meta.outputs.prerelease }}
+          IS_PRERELEASE: ${{ needs.prepare-release.outputs.prerelease }}
         run: |
           set -euo pipefail
           # Wait briefly for GitHub Actions check runs to register on the newly created PR

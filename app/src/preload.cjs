@@ -72,6 +72,12 @@ if (startPage !== undefined) {
     updates: updatesBridge(),
     // The app's own network proxy setting (system / custom / direct), applied live.
     proxy: proxyBridge(),
+    // Native OS microphone permission status, request prompt, and privacy settings link.
+    microphone: {
+      status: () => ipcRenderer.invoke('ds-bot:microphone-status'),
+      request: () => ipcRenderer.invoke('ds-bot:microphone-request'),
+      openSettings: () => ipcRenderer.invoke('ds-bot:microphone-open-settings'),
+    },
     // Computer use: the OS idle time behind the foreground gate, and the floating
     // indicator's entries; the window answers its buttons.
     idleSeconds: () => ipcRenderer.invoke('ds-bot:idle-seconds'),
@@ -189,6 +195,7 @@ if (startPage !== undefined) {
       const req = workspaceTargetOf(target)
       if (req.path || req.sessionId) ipcRenderer.send('ds-bot:start-drag', req)
     },
+    copyText: (text) => ipcRenderer.invoke('ds-bot:copy-text', String(text ?? '')),
     copyImage: (base64, mime) => ipcRenderer.invoke('ds-bot:copy-image', String(base64 ?? ''), typeof mime === 'string' ? mime : ''),
     saveImage: (base64, name) => ipcRenderer.invoke('ds-bot:save-image', String(base64 ?? ''), typeof name === 'string' ? name : 'image.png'),
     systemLanguage: () => ipcRenderer.invoke('ds-bot:system-language'),
@@ -323,6 +330,8 @@ if (startPage !== undefined) {
     else run()
   }
   loaded(reportLook)
+  // The frameless titlebar marker is shared with macOS. Only the Windows team view needs this guard.
+  if (process.platform === 'win32') loaded(() => { document.documentElement.dataset.dsbWindows = '' })
   // The app's own questions (the tray notice, an update, a data move), on a card over the page.
   ipcRenderer.on('ds-bot:app-card', (_event, card) => { loaded(() => { showCard(card) }) })
   ipcRenderer.on('ds-bot:app-picker', (_event, request) => { loaded(() => { showPicker(request) }) })
@@ -882,6 +891,9 @@ function updatesBridge() {
     download: () => ipcRenderer.invoke('ds-bot:app-update-download'),
     setAutoUpdate: enabled => ipcRenderer.invoke('ds-bot:app-update-auto', enabled === true),
     setChannel: channel => ipcRenderer.invoke('ds-bot:app-update-channel', channel),
+    listVersions: options => ipcRenderer.invoke('ds-bot:app-update-versions', options?.fresh === true ? { fresh: true } : undefined),
+    rollback: version => ipcRenderer.invoke('ds-bot:app-update-rollback', typeof version === 'string' ? version : ''),
+    cancelRollback: () => ipcRenderer.invoke('ds-bot:app-update-cancel-rollback'),
     subscribe(listener) {
       listeners.add(listener)
       return () => { listeners.delete(listener) }
@@ -1007,6 +1019,314 @@ function captionColors() {
     observedFrames.add(node)
     observer.observe(node, { attributes: true, attributeFilter: FRAME_ATTRS, childList: true })
   }
+  const blendOver = (base, layer) => {
+    const alpha = layer[3]
+    if (alpha <= 0) return base
+    if (alpha >= 1 || base === undefined) return [layer[0], layer[1], layer[2]]
+    const inverse = 1 - alpha
+    return [
+      layer[0] * alpha + base[0] * inverse,
+      layer[1] * alpha + base[1] * inverse,
+      layer[2] * alpha + base[2] * inverse,
+    ]
+  }
+  const ANGLE_RE = /^(-?[\d.]+)(deg|rad|grad|turn)$/iu
+  const STOP_POS_RE = /\s+(-?[\d.]+)%\s*$/u
+  const URL_RE = /^url\(\s*(?:"([^"]*)"|'([^']*)'|([^)\s]*))\s*\)$/iu
+  const BLUR_RE = /blur\(\s*([\d.]+)px\s*\)/iu
+  const viewportSize = () => [
+    typeof innerWidth === 'number' && innerWidth > 0 ? innerWidth : (typeof window?.innerWidth === 'number' && window.innerWidth > 0 ? window.innerWidth : 1200),
+    typeof innerHeight === 'number' && innerHeight > 0 ? innerHeight : (typeof window?.innerHeight === 'number' && window.innerHeight > 0 ? window.innerHeight : 800),
+  ]
+  const captionHeight = () => {
+    const raw = Number.parseFloat(document.documentElement?.style?.getPropertyValue?.('--bt-titlebar-h') ?? '')
+    return Number.isFinite(raw) && raw > 0 ? raw : 52
+  }
+  const splitTopLevel = (value) => {
+    const parts = []
+    let depth = 0
+    let quote = ''
+    let start = 0
+    for (let i = 0; i < value.length; i += 1) {
+      const ch = value[i]
+      if (quote !== '') {
+        if (ch === '\\') i += 1
+        else if (ch === quote) quote = ''
+        continue
+      }
+      if (ch === '"' || ch === "'") quote = ch
+      else if (ch === '(') depth += 1
+      else if (ch === ')') depth = Math.max(0, depth - 1)
+      else if (ch === ',' && depth === 0) {
+        const item = value.slice(start, i).trim()
+        if (item !== '') parts.push(item)
+        start = i + 1
+      }
+    }
+    const tail = value.slice(start).trim()
+    if (tail !== '') parts.push(tail)
+    return parts
+  }
+  const gradientAngle = (token, width, height) => {
+    const angle = ANGLE_RE.exec(token)
+    if (angle !== null) {
+      const n = Number(angle[1])
+      if (!Number.isFinite(n)) return undefined
+      const unit = angle[2].toLowerCase()
+      if (unit === 'deg') return n * Math.PI / 180
+      if (unit === 'rad') return n
+      if (unit === 'grad') return n * Math.PI / 200
+      return n * Math.PI * 2
+    }
+    if (!/^to\s+/iu.test(token)) return undefined
+    const words = token.toLowerCase().split(/\s+/u).slice(1)
+    let dx = 0
+    let dy = 0
+    for (const word of words) {
+      if (word === 'left') dx = -1
+      else if (word === 'right') dx = 1
+      else if (word === 'top') dy = -1
+      else if (word === 'bottom') dy = 1
+      else return undefined
+    }
+    if (dx === 0 && dy === 0) return undefined
+    if (dx === 0) return dy < 0 ? 0 : Math.PI
+    if (dy === 0) return dx > 0 ? Math.PI / 2 : -Math.PI / 2
+    return Math.atan2(dx * height, -dy * width)
+  }
+  const parseGradientStop = (raw) => {
+    let text = raw.trim()
+    let pos
+    const match = STOP_POS_RE.exec(text)
+    if (match !== null) {
+      pos = Number(match[1]) / 100
+      text = text.slice(0, match.index).trim()
+    } else if (/\s+0\s*$/u.test(text)) {
+      pos = 0
+      text = text.replace(/\s+0\s*$/u, '').trim()
+    }
+    const color = parseColor(text)
+    return color === undefined ? undefined : { color, pos }
+  }
+  const lerpPremul = (a, b, t) => {
+    const alpha = a[3] + (b[3] - a[3]) * t
+    if (alpha <= 0) return [0, 0, 0, 0]
+    return [
+      (a[0] * a[3] + (b[0] * b[3] - a[0] * a[3]) * t) / alpha,
+      (a[1] * a[3] + (b[1] * b[3] - a[1] * a[3]) * t) / alpha,
+      (a[2] * a[3] + (b[2] * b[3] - a[2] * a[3]) * t) / alpha,
+      alpha,
+    ]
+  }
+  const evalLinearGradient = (layer, width, height) => {
+    const open = layer.indexOf('(')
+    if (open === -1 || !layer.endsWith(')')) return undefined
+    const args = splitTopLevel(layer.slice(open + 1, -1))
+    if (args.length < 2) return undefined
+    let angle = gradientAngle(args[0], width, height)
+    let stopStart = 1
+    if (angle === undefined) {
+      angle = Math.PI
+      stopStart = 0
+    }
+    const stops = []
+    for (let i = stopStart; i < args.length; i += 1) {
+      const stop = parseGradientStop(args[i])
+      if (stop === undefined) return undefined
+      stops.push(stop)
+    }
+    if (stops.length < 2) return undefined
+    const first = stops[0].color
+    if (stops.every(s => s.color[0] === first[0] && s.color[1] === first[1] && s.color[2] === first[2] && s.color[3] === first[3])) {
+      return first
+    }
+    if (stops[0].pos === undefined) stops[0].pos = 0
+    if (stops[stops.length - 1].pos === undefined) stops[stops.length - 1].pos = 1
+    let maxPos = stops[0].pos
+    for (let i = 1; i < stops.length; i += 1) {
+      if (stops[i].pos === undefined) continue
+      if (stops[i].pos < maxPos) stops[i].pos = maxPos
+      else maxPos = stops[i].pos
+    }
+    let runStart = 0
+    for (let i = 1; i < stops.length; i += 1) {
+      if (stops[i].pos === undefined) continue
+      const gap = i - runStart
+      if (gap > 1) {
+        const p0 = stops[runStart].pos
+        const p1 = stops[i].pos
+        for (let j = 1; j < gap; j += 1) stops[runStart + j].pos = p0 + (p1 - p0) * (j / gap)
+      }
+      runStart = i
+    }
+    const dx = Math.sin(angle)
+    const dy = -Math.cos(angle)
+    const halfLen = (Math.abs(width * dx) + Math.abs(height * dy)) / 2
+    const t = halfLen <= 0 ? 0 : Math.max(0, Math.min(1, 0.5 + (width * dx - height * dy) / (4 * halfLen)))
+    if (t <= stops[0].pos) return stops[0].color
+    if (t >= stops[stops.length - 1].pos) return stops[stops.length - 1].color
+    for (let i = 1; i < stops.length; i += 1) {
+      const a = stops[i - 1]
+      const b = stops[i]
+      if (t <= b.pos) {
+        const span = b.pos - a.pos
+        return span <= 0 ? b.color : lerpPremul(a.color, b.color, (t - a.pos) / span)
+      }
+    }
+    return stops[stops.length - 1].color
+  }
+  let bgImageCanvas
+  let bgImageContext
+  let bgImageCache = { url: '', state: 'idle', img: undefined, sampleKey: '', sampleColor: undefined }
+  const resetBgImage = () => {
+    if (bgImageCache.img) {
+      bgImageCache.img.onload = null
+      bgImageCache.img.onerror = null
+    }
+    bgImageCache = { url: '', state: 'idle', img: undefined, sampleKey: '', sampleColor: undefined }
+  }
+  const sampleBgImage = (layer, style, width, height) => {
+    const match = URL_RE.exec(layer)
+    if (match === null) return undefined
+    const url = match[1] ?? match[2] ?? match[3] ?? ''
+    if (!url.startsWith('blob:') && !url.startsWith('data:image/')) {
+      if (bgImageCache.url !== '') resetBgImage()
+      return undefined
+    }
+    if (bgImageCache.url !== url) {
+      resetBgImage()
+      if (typeof Image !== 'function') {
+        bgImageCache = { url, state: 'failed', img: undefined, sampleKey: '', sampleColor: undefined }
+        return undefined
+      }
+      const img = new Image()
+      const entry = { url, state: 'loading', img, sampleKey: '', sampleColor: undefined }
+      bgImageCache = entry
+      img.onload = () => {
+        if (bgImageCache !== entry) return
+        entry.state = 'ready'
+        entry.sampleKey = ''
+        entry.sampleColor = undefined
+        send()
+      }
+      img.onerror = () => {
+        if (bgImageCache !== entry) return
+        entry.state = 'failed'
+        send()
+      }
+      img.src = url
+      if (img.complete && img.naturalWidth > 0 && entry.state === 'loading') {
+        entry.state = 'ready'
+      }
+    }
+    const entry = bgImageCache
+    if (entry.state !== 'ready' || !entry.img || !(entry.img.naturalWidth > 0 && entry.img.naturalHeight > 0)) {
+      return undefined
+    }
+    const size = String(style.backgroundSize ?? 'auto').trim().toLowerCase()
+    const repeat = String(style.backgroundRepeat ?? 'repeat').trim().toLowerCase()
+    const blurMatch = BLUR_RE.exec(String(style.filter ?? ''))
+    const blurPx = blurMatch === null ? 0 : Math.max(0, Number(blurMatch[1]) || 0)
+    const capH = Math.min(height, captionHeight())
+    const key = `${url}|${size}|${repeat}|${blurPx}|${width}x${height}|${capH}`
+    if (entry.sampleKey === key) return entry.sampleColor
+    entry.sampleKey = key
+    entry.sampleColor = undefined
+    const capW = Math.min(width, 138)
+    const sw = Math.max(1, Math.min(35, Math.round(capW / 4)))
+    const sh = Math.max(1, Math.min(13, Math.round(capH / 4)))
+    if (bgImageContext === undefined) {
+      bgImageCanvas = document.createElement('canvas')
+      bgImageCanvas.width = sw
+      bgImageCanvas.height = sh
+      bgImageContext = bgImageCanvas.getContext('2d', { willReadFrequently: true })
+    }
+    if (!bgImageContext) return undefined
+    bgImageCanvas.width = sw
+    bgImageCanvas.height = sh
+    const iw = entry.img.naturalWidth
+    const ih = entry.img.naturalHeight
+    const inset = blurPx * 2
+    const bx = -inset
+    const by = -inset
+    const bw = width + inset * 2
+    const bh = height + inset * 2
+    const rx = width - capW
+    bgImageContext.clearRect(0, 0, sw, sh)
+    try {
+      if (repeat.includes('repeat') && !repeat.includes('no-repeat') && (iw < 16 || ih < 16)) {
+        bgImageContext.drawImage(entry.img, 0, 0, sw, sh)
+      } else {
+        bgImageContext.save()
+        bgImageContext.scale(sw / capW, sh / capH)
+        bgImageContext.translate(-rx, 0)
+        if (size === 'cover' || size === 'contain') {
+          const scale = size === 'cover' ? Math.max(bw / iw, bh / ih) : Math.min(bw / iw, bh / ih)
+          const dw = iw * scale
+          const dh = ih * scale
+          const dx = bx + (bw - dw) / 2
+          const dy = by + (bh - dh) / 2
+          bgImageContext.drawImage(entry.img, dx, dy, dw, dh)
+        } else if (repeat.includes('repeat') && !repeat.includes('no-repeat')) {
+          const startX = bx + Math.floor((rx - bx) / iw) * iw
+          const startY = by + Math.floor((0 - by) / ih) * ih
+          for (let y = startY; y < capH; y += ih) {
+            for (let x = startX; x < width; x += iw) {
+              bgImageContext.drawImage(entry.img, x, y, iw, ih)
+            }
+          }
+        } else {
+          bgImageContext.drawImage(entry.img, bx + (bw - iw) / 2, by + (bh - ih) / 2, iw, ih)
+        }
+        bgImageContext.restore()
+      }
+      const data = bgImageContext.getImageData(0, 0, sw, sh).data
+      let sumA = 0
+      let sumR = 0
+      let sumG = 0
+      let sumB = 0
+      const pixels = data.length / 4
+      for (let i = 0; i < data.length; i += 4) {
+        const a = data[i + 3] / 255
+        sumA += a
+        sumR += data[i] * a
+        sumG += data[i + 1] * a
+        sumB += data[i + 2] * a
+      }
+      entry.sampleColor = pixels <= 0 || sumA <= 0
+        ? [0, 0, 0, 0]
+        : [sumR / sumA, sumG / sumA, sumB / sumA, sumA / pixels]
+    } catch {
+      entry.sampleColor = undefined
+    }
+    return entry.sampleColor
+  }
+  const isRenderedPseudo = (style) => {
+    if (!style) return false
+    return style.content !== 'none' && style.content !== 'normal' && style.display !== 'none' && style.visibility !== 'hidden'
+  }
+  const paintStyle = (base, style, width, height, allowImage) => {
+    if (!style) return { rgb: base, usedImage: false }
+    let rgb = base
+    let usedImage = false
+    const bg = parseColor(style.backgroundColor)
+    if (bg !== undefined && bg[3] > 0) rgb = blendOver(rgb, bg)
+    const bgImage = typeof style.backgroundImage === 'string' ? style.backgroundImage.trim() : ''
+    if (bgImage !== '' && bgImage !== 'none') {
+      const layers = splitTopLevel(bgImage)
+      for (let i = layers.length - 1; i >= 0; i -= 1) {
+        const layer = layers[i]
+        let painted
+        if (/^linear-gradient\(/iu.test(layer)) painted = evalLinearGradient(layer, width, height)
+        else if (allowImage && /^url\(/iu.test(layer)) {
+          usedImage = true
+          painted = sampleBgImage(layer, style, width, height)
+        }
+        if (painted !== undefined && painted[3] > 0) rgb = blendOver(rgb, painted)
+      }
+    }
+    return { rgb, usedImage }
+  }
   let frame
   const surface = () => {
     const start = column()
@@ -1018,11 +1338,51 @@ function captionColors() {
       frame = nextFrame
       watchFrame(frame)
     }
+    const overlays = []
+    let fg
     for (let element = start; element !== null; element = element.parentElement) {
-      const bg = opaqueRgb(getComputedStyle(element).backgroundColor)
-      if (bg !== undefined) {
-        const fg = opaqueRgb(getComputedStyle(element).color)
-        return [covered(bg, frame ?? null), fg === undefined ? undefined : `rgb(${fg[0]}, ${fg[1]}, ${fg[2]})`]
+      const style = getComputedStyle(element)
+      const bg = parseColor(style.backgroundColor)
+      if (element === document.body) {
+        const [width, height] = viewportSize()
+        const hasCustomBg = Boolean(element.hasAttribute?.('data-bt-bg'))
+        const before = getComputedStyle(element, '::before')
+        const after = getComputedStyle(element, '::after')
+        const paintPseudo = hasCustomBg || isRenderedPseudo(before) || isRenderedPseudo(after)
+        let rgb = bg !== undefined && bg[3] > 0 ? [bg[0], bg[1], bg[2]] : undefined
+        let usedImage = false
+        rgb = paintStyle(rgb, { backgroundColor: 'transparent', backgroundImage: style.backgroundImage }, width, height, false).rgb
+        if (paintPseudo && isRenderedPseudo(before)) {
+          const res = paintStyle(rgb, before, width, height, true)
+          rgb = res.rgb
+          usedImage = usedImage || res.usedImage
+        }
+        if (paintPseudo && isRenderedPseudo(after)) {
+          rgb = paintStyle(rgb, after, width, height, false).rgb
+        }
+        if (!usedImage && bgImageCache.url !== '') resetBgImage()
+        if (rgb !== undefined) {
+          for (let i = overlays.length - 1; i >= 0; i -= 1) rgb = blendOver(rgb, overlays[i])
+          const fgRgb = fg ?? opaqueRgb(style.color)
+          return [
+            covered([clampByte(rgb[0]), clampByte(rgb[1]), clampByte(rgb[2])], frame ?? null),
+            fgRgb === undefined ? undefined : `rgb(${fgRgb[0]}, ${fgRgb[1]}, ${fgRgb[2]})`,
+          ]
+        }
+        continue
+      }
+      if (bg !== undefined && bg[3] > 0) {
+        if (fg === undefined) fg = opaqueRgb(style.color)
+        if (bg[3] >= 1) {
+          if (bgImageCache.url !== '') resetBgImage()
+          let rgb = [bg[0], bg[1], bg[2]]
+          for (let i = overlays.length - 1; i >= 0; i -= 1) rgb = blendOver(rgb, overlays[i])
+          return [
+            covered([clampByte(rgb[0]), clampByte(rgb[1]), clampByte(rgb[2])], frame ?? null),
+            fg === undefined ? undefined : `rgb(${fg[0]}, ${fg[1]}, ${fg[2]})`,
+          ]
+        }
+        overlays.push(bg)
       }
     }
     return undefined
@@ -1103,6 +1463,7 @@ function captionColors() {
   // A stylesheet link is added before it loads; its rules apply without another mutation.
   document.head.addEventListener('load', () => queue(true), true)
   window.addEventListener('resize', () => queue(false))
+  document.addEventListener('ds-bot:user-stylesheet', () => queue(true))
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) cancelPending()
     else { cancelPending(); send() }

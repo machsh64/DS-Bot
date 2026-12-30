@@ -150,29 +150,19 @@ export function install(rt) {
     }
   }
 
-  const originalLoad = rt.load?.bind(rt)
-  if (typeof originalLoad === 'function') {
-    let ready
-    rt.load = () => (ready ??= (async () => {
-      await originalLoad()
-      for (const botId of Object.keys(state.bots)) await readBot(botId)
-    })())
-  }
+  const offLoad = rt.onLoad?.(async () => {
+    for (const botId of Object.keys(state.bots)) await readBot(botId)
+  })
 
-  const originalRefresh = rt.refresh?.bind(rt)
-  if (typeof originalRefresh === 'function') {
-    rt.refresh = async () => {
-      const wasWriting = writes()
-      await originalRefresh()
-      // Taking over a team the other host closed makes this one the writer:
-      // re-read the loaded Bots so a leftover 'answering' is recorded now.
-      if (wasWriting || !writes()) return
-      for (const botId of [...chats.keys()]) {
-        chats.delete(botId)
-        await readBot(botId)
-      }
+  const offRefresh = rt.onRefresh?.(async ({ tookOver } = {}) => {
+    // Taking over a team the other host closed makes this one the writer:
+    // re-read the loaded Bots so a leftover 'answering' is recorded now.
+    if (!tookOver) return
+    for (const botId of [...chats.keys()]) {
+      chats.delete(botId)
+      await readBot(botId)
     }
-  }
+  })
 
   // The team view carries every Bot's chats, sorted by creation.
   const sideView = () => {
@@ -382,6 +372,9 @@ export function install(rt) {
   // Plugin unload. The entry stays 'answering'; the next owning host records the restart.
   async function sideDispose() {
     disposing = true
+    offLoad?.()
+    offRefresh?.()
+    offBotDelete?.()
     for (const flight of flights.values()) flight.controller.abort()
     await drain()
     await writing
@@ -400,7 +393,7 @@ export function install(rt) {
   }
 
   // Channel can be installed without the roster (the thinking route test).
-  rt.onBotDelete?.(dropBot)
+  const offBotDelete = rt.onBotDelete?.(dropBot)
 
   const sideJoin = id => flights.get(id)?.done ?? Promise.resolve()
 

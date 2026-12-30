@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { runStatsOf } from '../src/client/text.js'
+import { runStatsOf } from '../src/client/bot-figures.js'
 import { runStatsValues } from '../src/host/channel.js'
 
 const texts = values => runStatsOf(values).map(entry => entry.text)

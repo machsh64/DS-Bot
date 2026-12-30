@@ -2950,15 +2950,17 @@ test('Issue #3442 / PR #3554 R2 P1: flush resolving after absolute deadline befo
       return origFlush(session)
     }
     holdFlushTimers = true
-    host.rt.sendConfirmWaitMs = 150
+    // Windows CI can spend longer than 150ms between claiming the prompt and logging its receipt.
+    const sendBudgetMs = 2_000
+    host.rt.sendConfirmWaitMs = sendBudgetMs
     const pending1 = host.postBot('send', { sessionId: chief.id, requestId: rid1, text: body1 })
     await flush1Entered.promise
     await settle(() => heldTimers.length === 1, 2000, 'flush timer was not armed')
-    assert.ok(heldTimers[0].ms > 0 && heldTimers[0].ms <= 150, `expected timer delay <= 150ms, got ${heldTimers[0].ms}ms`)
+    assert.ok(heldTimers[0].ms > 0 && heldTimers[0].ms <= sendBudgetMs, `expected timer delay <= ${sendBudgetMs}ms, got ${heldTimers[0].ms}ms`)
     assert.equal(heldTimers[0].cleared, false)
 
-    // Advance past the 150ms absolute deadline without firing the held timer callback, then resolve flush.
-    await delay(200)
+    // Advance past the absolute deadline without firing the held timer callback, then resolve flush.
+    await delay(sendBudgetMs + 50)
     flush1Deferred.resolve(true)
     const res1 = await pending1
     delete host.rt.sendConfirmWaitMs
@@ -2970,7 +2972,7 @@ test('Issue #3442 / PR #3554 R2 P1: flush resolving after absolute deadline befo
     assert.equal(heldTimers[0].cleared, true, 'flush timer must be cleared on post-deadline settlement')
     const entry1 = (await sendUnconfirmedEntries(host)).at(-1)
     assert.match(entry1.text, /reason=flush-timeout/)
-    assert.match(entry1.text, /limit=150ms/)
+    assert.match(entry1.text, new RegExp(`limit=${sendBudgetMs}ms`))
     const admitted1 = await host.rt.findAdmittedForSend({ ref: chief.id, sessionId: sid, requestId: rid1 })
     assert.equal(admitted1.admitted, true)
     assert.equal(admitted1.durable, false, 'expired flush settlement must not mark message durable')

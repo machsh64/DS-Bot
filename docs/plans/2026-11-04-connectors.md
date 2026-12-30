@@ -10,6 +10,12 @@
 
 OAuth 登录的顺序是定的：目录里写的客户端 → CIMD → DCR → 让用户填 client。CIMD（client metadata document，`https://dsbot.app/oauth/client.json`）只在回环监听拿到固定端口 38517 时用，因为文档里登记的回调是 `http://127.0.0.1:38517/callback`；拿不到就落到 DCR：按本次的回调地址注册，地址变了或 client secret 过期就重新注册。都不行的（Asana、Box、HubSpot、Slack 这类要先在服务商注册的）显示 client 表单。发现元数据走三段：未认证请求拿 `WWW-Authenticate` → 受保护资源元数据（含 well-known 回退）→ AS 元数据；老服务器（如 Atlassian）没有资源文档时退回 MCP 源站查 AS 元数据。授权请求带 PKCE（S256）、`state` 和 `resource`；贴回的地址校验 `state`，贴裸 code 时用本次的 state。GitHub 走设备码（`client_id` + scope 换 `device_code`，轮询时遵守 `slow_down`）；`DS_BOT_GITHUB_OAUTH_CLIENT_ID` 为空时只显示令牌表单，和现在一样。
 
+## 连接弹窗
+
+连接只有一个入口形态：`useConnect`（`connectors.js`）持有流程并画唯一的 `ConnectDialog`，设置里的磁贴、应用详情页和聊天里的请求卡片都调它的 `start(app)`。步骤由连接器状态推出，不另存一份：`busy` → `browser` / `device`（或先填 `token` / `client` / `mail` / `cli`）→ `done`，成功后显示 1.4 秒自动关。登录页从不自己打开：弹窗给「复制链接」和「在浏览器中打开」，验证码一出现就自动复制（自动开页会抢走焦点，浏览器就拒绝写剪贴板）。等待登录时关掉弹窗不取消登录，磁贴显示「Continue」可以再打开；登录页还没拿到就关则取消。失败时整句原因留在弹窗里；已保存过密钥的先用原密钥重试，还不行才要新的。例外：设置输入框搜到单个应用时仍在原位显示表单（见 `2026-12-18-settings-intent.md`）。
+
+连接器状态一变就走 `rt.notifyLive('connectors')` 推给打开的窗口：用户从浏览器回来正看着它，不能等下一次轮询。连接、重试或添加一个连接器只启动它自己（`startOne`），不重挂其余的。启动失败的原因由 `plainReason` 换成用户能照做的一句话，协议细节只进日志。
+
 ## 网关
 
 凭据永远不进 mcp-client 的配置，因为 `@deepseek-ai/dsh-mcp-client` 只接受静态 headers，没有 OAuth 也没有刷新。所以每个远程连接器在插件进程里挂的是 `http://127.0.0.1:<port>/c/<id>` 加一次性的随机 nonce；网关在转发时才注入真凭据（Bearer、key header 或 key query、目录里的静态 headers），转发 `Mcp-Session-Id`、`MCP-Protocol-Version`、`Accept` 等头，回传 `Mcp-Session-Id`，SSE 原样透传，下游断开就销毁上游。上游 401 且还没回字节时：刷新一次、重试一次；并发 401 共享一次刷新；刷新轮换时写新 refresh token，写失败留旧的；`invalid_grant` 转「需要重新登录」；只读窗口不刷新、只重读密钥。非 https 的上游一律拒绝（本机回环 http 除外，给本地自定义服务器）。每个远程连接器有「Read-only」开关：打开后网关把 `tools/list` 过滤到 `readOnlyHint` 工具，写 `tools/call` 在本地拒绝（批请求整体拒掉），stdio 连接器不显示这个开关。
@@ -34,7 +40,7 @@ OAuth 登录的顺序是定的：目录里写的客户端 → CIMD → DCR → �
 
 ## 导入与自定义
 
-自己加的远程服务器可以在添加时打开「Sign in」（`connector-add` 带 `oauth: true`，存成 `custom.oauth`）：`entryFor` 把它当成带 `remote.url` 的 `oauth` 条目，凭据、挂载、401 刷新和行内状态直接复用目录 OAuth 的那一套；没打开的、以及这个开关之前的自定义条目仍是 `custom`，照旧带固定 header 连。命令型自定义服务器没有可以授权的地址，不能打开。服务器不发布 OAuth 元数据时不走浏览器（显示 client 表单，或干脆用固定 header / 密钥）。`custom` 条目过去总被算作「已连接」，现在和目录条目一样按 auth 种类判断（`none` 看有没有保存过，其余看有没有令牌），「只读」开关和连接状态由此才准。
+自己加的远程服务器只要填地址，名字从域名猜。界面传 `oauth: 'auto'`，宿主用一次匿名请求问服务器（`wantsSignIn`：回 401/403 且公布了登录元数据，或地址自己的资源文档指明登录处），需要登录就存成 `custom.oauth` 并直接进入登录；添加时服务器没响应、没认出来的，出错后点「Try again」会再问一次；接口仍接受 `oauth: true`。这样的条目：`entryFor` 把它当成带 `remote.url` 的 `oauth` 条目，凭据、挂载、401 刷新和行内状态直接复用目录 OAuth 的那一套；不需要登录的、以及以前加的自定义条目仍是 `custom`，照旧带固定 header 连。命令型自定义服务器没有可以授权的地址，不登录。服务器不发布 OAuth 元数据时不走浏览器（显示 client 表单，或干脆用固定 header / 密钥）。`custom` 条目过去总被算作「已连接」，现在和目录条目一样按 auth 种类判断（`none` 看有没有保存过，其余看有没有令牌），「只读」开关和连接状态由此才准。
 
 `connector-import-scan` 只读扫 Claude Desktop、Cursor、VS Code 的 MCP 配置（不改源文件），返回名称和 env 名；`connector-import` 把 env 值移进 DS Bot 密钥（`CONNECTOR_<ID>_<ENV>`），配置里留 `$DSH_SECRET_` 引用。自定义 id 从名字派生，唯一、≤32 字符、不占目录 id；能力名校验同样拒绝连接器 id。
 
@@ -55,3 +61,4 @@ OAuth 登录的顺序是定的：目录里写的客户端 → CIMD → DCR → �
 - 2026-11-08 自定义远程连接器可选 OAuth：`custom.oauth` 存进状态，`entryFor` 回报 `oauth` 并暴露 `remote.url`，凭据/刷新/只读开关复用目录流程；旧的自定义连接器不变。
 - 2026-11-04 重写：修正网关把连接器路径和 query 丢到源站根的问题；下游断开销毁上游；只读模式拒批请求；CIMD 存储客户端只在固定端口复用；邮箱附件路径收紧并显示大小；卡片回话与密钥卡同一机制。
 - 2026-11-22：纠正「除 GitHub 外都用自绘首字母」的图标描述（#1006），对照 dev 代码校正。
+- 2026-12-27 连接过程改成一个弹窗，磁贴、详情页和聊天卡片共用；自己加的服务器自动识别要不要登录；状态变化即时推送；连接一个不再重挂全部；失败原因改成人话。

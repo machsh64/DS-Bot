@@ -1,360 +1,40 @@
 # DS Bot UI 设计标准
 
-适用于 `ds-bot/src/client/` 与 `app/ui/src/` 中的全部桌面与插件界面（作为活标准随实现持续维护）。
-
-## 0. 使用方式与自动化门禁
-
-- **等级**：「必须」不能违反；「应该」默认照做，有理由可以例外并在代码注释说明；「可以」是推荐做法。
-- **标杆界面**：顶部胶囊（灵动岛）与设置页用量视图。新表面的变形与动效手感以这两处为准。
-- **自动化检查**：`npm test` 会同时运行三道架构门禁：
-  1. **样式门禁**（`scripts/style-debt.mjs` / `test/style-debt.json`）：校验 `ds-bot/src/client/` 与 `app/ui/src/**/*.css` 中的颜色变量（`--bt-*`）、圆角档位、弹簧常量、曲线与 `!important`，只减不增（清掉后运行 `node scripts/style-debt.mjs --write`）。
-  2. **统一载体门禁**（`scripts/ui-architecture-guard.mjs` / `test/ui-architecture-debt.json`）：跨 `ds-bot/src/client/` 与 `app/ui/src/` 强制要求开关、滑块、下拉、卡片、顶部弹窗、图层（`ui/layers.js`）与对话框全部复用 `ds-bot/src/client/ui/` 中的唯一交互载体，禁止新造裸控件或平行组件（清掉历史债后运行 `node scripts/ui-architecture-guard.mjs --write`）。
-  3. **输入框上方封闭白名单门禁**（`scripts/composer-slot-guard.mjs` / `test/composer-slot-allowlist.json`）：严禁在输入框上方新增状态条、业务卡或 Dock（由 `.github/workflows/pr-merge-guard.yml` 保护，修改门禁或扩大白名单须维护者 `ui-slot-approved` 签字）。
-  `npm run lint` 在 `src/client/**/*.js` 强制执行 `react/rules-of-hooks` 规则，防止浮层与设置页出现 Hook 顺序崩溃。
-- **浮层隔离**：全局弹层与设置对话框由可复位的 `OverlayBoundary` 包裹，捕获异常后安全关闭出问题的浮层并弹出 toast，在下次打开或目标切换时复位，避免拖垮主聊天页。
-- **原创与多语言**：只用原创图形与自绘图标；界面源文案写英文，多语言翻译在 `i18n.js` 与 `locales/`（共 8 种语言：英、简中、繁中、日、韩、西、法、德）。
+适用于 `ds-bot/src/client/` 与 `app/ui/src/` 中的全部桌面与插件界面。具体色值、字号、圆角、图层、弹簧数值与组件导出均以代码为唯一真相（`themes.js`、`inks.js`、`motion.js`、`ui/layers.js`、`ui/index.js`），静态门禁由 `npm test` 与 `npm run lint` 自动执行（`style-debt`、`ui-architecture-guard`、`composer-slot-guard`、`ui-standard-guards`、`i18n`、`oxlint`）。本文件只保留静态检查无法替代的设计判断。
 
 ## 1. 设计原则
 
-1. **一个表面在变形。** 状态切换时让同一个表面改变尺寸和内容，而不是一个元素突然消失、另一个突然出现。
-2. **形状只用弹簧。** 尺寸、位置、圆角的变化必须使用第 9 节的弹簧常量；只有颜色与透明度使用固定时长。
-3. **有进就有出。** 弹出层、对话框、菜单关闭时必须播放退场动画（`useLinger`），不直接卸载。
-4. **没事就安静。** 头像和界面只在状态变化或用户交互时动；空闲时的眨眼、扫视和小动作只在头像「活泼」档出现。
-5. **内容等表面到位。** 表面变形期间内部内容不重排，大块内容在到位后再渲染。
-6. **文案只写用户需要的信息。** 不写开发讨论、实现过程或未落地计划（见第 11 节）。
-7. **颜色全部来自主题。** 组件不硬编码色值（见第 2 节）。
-
-## 2. 颜色
-
-### 2.1 主题
-
-每个主题为浅色和深色各定义 8 个基础色，所有 `--bt-*` 变量由 `themes.js` 的 `themeVars()` 推导：
-
-| 基础色 | 含义 |
-|---|---|
-| `bg` | 主区背景 |
-| `sidebar` | 侧栏、设置导航背景 |
-| `bubble` | Bot 消息气泡 |
-| `card` | 卡片、输入框、弹出卡 |
-| `text` | 正文 |
-| `user` / `userText` | 用户气泡和它的文字 |
-| `accent` | 强调色 |
-
-内置主题：
-
-| 主题 | 浅色 bg / text / accent | 深色 bg / text / accent |
-|---|---|---|
-| DeepSeek（默认） | `#fcfcfc` / `#141414` / `#4d6bfe` | `#141414` / `#f2f2f2` / `#5b7bff` |
-| Mono | `#ffffff` / `#0d0d0d` / `#0d0d0d` | `#0f0f0f` / `#f4f4f4` / `#f4f4f4` |
-| Paper | `#faf9f5` / `#1f1e1b` / `#d97757` | `#1f1e1b` / `#f3f0e8` / `#e08a6d` |
-| Moonlight | `#f7f9fc` / `#121826` / `#1e86ff` | `#0b1020` / `#e8edf7` / `#4f9dff` |
-| Fei | `#faf6ee` / `#211f1b` / `#1e8294` | `#1d1c19` / `#f2ede3` / `#3fa9ba` |
-
-用户可在 **设置 → 外观** 覆盖强调色（7 种预设或自选色）。预设色在浅色用 `INKS[ink][0]`、深色用 `INKS[ink][1]`；自选色在深浅模式同值。深色模式由宿主在 `body` 上标 `data-ds-dark-theme`。
-
-### 2.2 语义变量
-
-组件必须只使用以下变量：
-
-| 变量 | 推导 | 用途 |
-|---|---|---|
-| `--bt-ink` | `text` | 正文、图标 |
-| `--bt-ink-2` | `text` 60% | 次要文字、说明、默认图标 |
-| `--bt-ink-3` | `text` 36% | 弱文字、占位、空状态 |
-| `--bt-main` | `bg` | 主区、菜单、对话框背景 |
-| `--bt-sidebar` | `sidebar` | 侧栏、设置导航；徽标描边 |
-| `--bt-card` | `card` | 卡片、输入框 |
-| `--bt-bubble` | `bubble` | Bot 气泡 |
-| `--bt-line` | `text` 8% | 卡片、输入框边框（1px），分隔线 |
-| `--bt-line-2` | `text` 15% | 浮起表面的发丝边（.5px） |
-| `--bt-hover` | 浅色 `rgba(119,119,119,.09)`，深色 `rgba(160,160,160,.12)` | 悬停底色；次按钮底色 |
-| `--bt-active` | 浅色 `.17`，深色 `.2` | 选中、按下底色 |
-| `--bt-accent` / `--bt-accent-ink` | `accent`；字色在 `#141414` 与白色中取对比度更高者 | 主按钮、开关、焦点环、未读点、「New」分隔线、新消息胶囊 |
-| `--bt-user` / `--bt-user-ink` | `user` / `userText` | 用户气泡 |
-| `--bt-tag-bg` / `--bt-tag-ink` | `text` 6%（深色 9%） / 58% | 标签 |
-
-### 2.3 状态色
-
-| 状态 | 变量 | 用途 |
-|---|---|---|
-| 强调 | `--bt-accent` | 主操作、选中、焦点 |
-| 成功 / 工作中 | `--bt-green`（`#00c972`） | 工作中徽标、完成对勾 |
-| 主 Bot / 待处理 | `--bt-star`（`#ff9800`） | 主 Bot 星标、等你回答 / 待审批提示点 |
-| 危险 | `--bt-danger`（`#e02135`） | 删除、错误文字、确认态底色（`color-mix` 10%） |
-| 警告 | `--bt-warn`（浅色 `#8a5a00`，深色 `#f0b84a`） | 需要注意的警告提示 |
-
-状态徽标底色与侧栏底色混合约 80%（`color-mix(in srgb, <色> 80%, var(--bt-sidebar))`）。
-
-### 2.4 角色色
-
-Bot 形象色定义在 `inks.js`（均含浅色、深色双值）：
-- 形象可选 12 色：`black`、`brown`、`red`、`orange`、`yellow`、`green`、`cyan`、`blue`、`violet`、`magenta`、`gray`，外加渐变 `aurora`。
-- 强调色预设 7 色：`deepseek`、`charcoal`、`graphite`、`rose`、`sky`、`tangerine`、`cobalt`。
-- 未选颜色的新 Bot 从去掉 `black`、`gray`、`brown` 和渐变后的颜色中按 Bot id 确定性地选取；首个 Main Bot 默认为 `deepseek` 蓝鲸鱼。
-
-### 2.5 颜色规则
-
-- 必须：新增语义色先加进 `themeVars()`，再在组件中引用变量，不新增硬编码色值。
-- 应该：一屏内大面积强调色不超过两处；浮起表面用 `.5px var(--bt-line-2)` 发丝边，平面卡片和输入框用 `1px var(--bt-line)`。
-
-## 3. 字体
-
-### 3.1 字族
-
-- 界面：`var(--bt-font)`（跟随 `--dsw-font-family`，回退 `-apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif`）。
-- 代码、密钥、路径：`ui-monospace, SFMono-Regular, Menlo, Consolas, monospace`。
-- 对话正文跟随 `--dsh-content-font-size`（默认 14px）。
-- 桌面应用通过 `app/src/fonts.css` 移除硬编码中文字体名，中文交由操作系统原生回退。
-- 主题可用 `css` 给 Bot 回复换字族：Fei 的回复正文与标题用随插件分发的衬线字族 `DS Bot Serif`（由 Source Serif 4 与思源宋体 Noto Serif SC 精简改名而来，中文为 GB2312 汉字加 Big5 常用字，中文以 500 字重显示为常规），字体文件在 `ds-bot/assets/fonts/`，由 `api/bot/fonts/` 提供，离线可用。它只在回复范围（Markdown 根、标题与表格单元格）上设字族，不改写 DSH 的 `--dsw-font-family`：代码仍用代码字族，用户在设置里填了文字字体时以用户的为准，子集外的字回退到系统宋体再到界面字体。界面、用户气泡与输入框保持界面字族。
-
-### 3.2 字号档
-
-| 档 | 字号 / 行高 | 字重 | 用途 |
-|---|---|---|---|
-| 图表 | 10 / 12 | 400 | 用量热力图等图表刻度 |
-| 注释 | 11 / 16 | 400–500 | 计数、时间、小芯片（`.bt-chip`） |
-| 小 | 12 / 16 | 400–500 | 标签、说明、小按钮、报错（`.bt-tag`、`.bt-note`、`.bt-soft-sm`） |
-| 正文 | 13 / 18 | 400 | 设置行、菜单项、面板正文、列表 |
-| 内容 | 14 / 22 | 400 | 输入框、主按钮（`.bt-soft`） |
-| 气泡 | 14 / 24 | 400 | 对话正文（行高随 `--dsh-content-font-size` 联动） |
-| 胶囊 | 14 / 20 | 400 | 顶部胶囊（`.bt-pill`） |
-| 小标题 | 15 / 20 | 600 | 对话框标题、卡片标题 |
-| 标题 | 17 / 24 | 500 | 详情面板 Bot 名 |
-| 数字 | 22 / 34 | 600 | 用量页大数字（搭配 `font-variant-numeric: tabular-nums`） |
-
-字重只用 `400`、`500`、`600`；分区标题 `13 / 600`。
-
-### 3.3 排版细节、溢出与布局稳定
-
-- **多语言与中英文混排**：标题与空状态引导文案使用 `text-wrap: balance`；对话正文、卡片说明与提示文字使用 `text-wrap: pretty`、`text-autospace: normal` 与 `text-spacing-trim: trim-start`（渐进增强）；代码块与行内代码（`pre`、`code`、`kbd`、`samp`）必须显式豁免 `text-autospace: no-autospace; text-spacing-trim: space-all`，不干扰代码间距。
-- **按钮与 Flex 截断**：按钮文字统一 `white-space: nowrap`；所有参与单行省略的 Flex 子项必须声明 `min-width: 0`。
-- **智能省略**：路径、带版本号的文件名、长密钥与同前缀编号优先使用 `MiddleEllipsis`（`ui/controls.js`）省略中间重复段、保留末尾差异；视觉省略不得破坏复制、页内搜索与读屏读取原始全文。
-- **滚动边缘渐隐**：限高可滚动菜单（`PopoverMenu`、`SelectMenu`）、额度浮层（`.bt-la-q-body`）与横向可滚动锚点条（`.bt-settings-anchors`）通过 `useScrollFade`（`ui/scroll-fade.js`）按实际溢出方向挂载 `data-fade` / `data-fade-x` 渐隐遮罩；遮罩只作用在内层滚动容器，外框边框、分隔线与圆角由外层承载，不被淡化或裁切。
-- **消除中间态布局偏移（Layout Shift）**：① 先占位再出现（图片/附件/头像预设固定尺寸或比例）；② 同位同尺寸（状态切换保持区域体积稳定）；③ 少变化、晚变化（异步操作按钮使用 `useStableBusyWidth` 以 `min-width` 锁定进入 `busy` 时的最小宽度，防止长文案切短文案时回缩挤压相邻控件，同时允许较长的多语言过渡文案完整展示不截断；空闲态释放保持自然宽度）；④ 结构确需变化时用弹簧过渡替代瞬间跳变。
-
-## 4. 间距与尺寸
-
-### 4.1 间距
-
-以 4px 为基数，允许 2 和 6 作为半步：
-
-| 值 | 用途 |
-|---|---|
-| 2 | 同组按钮、列表行、菜单项之间 |
-| 4 | 紧凑图标与文字之间 |
-| 6 | 标签与字段、菜单内边距 |
-| 8 | 常规组内间距、图标与文字 |
-| 10 / 12 | 卡片内边距、设置行内边距（10 × 12） |
-| 16 | 对话框内边距、面板边距 |
-| 20 / 24 | 分区之间 |
-
-### 4.2 控件高度
-
-| 高度 | 控件 |
-|---|---|
-| 20 | 开关 |
-| 28 | 小按钮、图标按钮、发送键 |
-| 32 | 紧凑输入框、标签条项 |
-| 36 | 标准按钮、圆形按钮、输入框、侧栏行头像 |
-| 40 | 顶部胶囊、大号主按钮 |
-| 44 | 输入框卡片最小高度 |
-| 52 | 顶栏基准轨道（三栏顶部、右侧面板标签条、macOS/Windows 无边框顶带） |
-
-可点击区域必须不小于 `28 × 28`。
-
-### 4.3 布局尺寸
-
-| 区域 | 尺寸 |
-|---|---|
-| 设置对话框 | 宽 `min(1100px, 100vw - 48px)`，高 `min(780px, …)`，各页统一尺寸；左侧导航 212px；窄屏全屏并切为概览列表与返回导航 |
-| 记忆对话框 | 宽 `min(680px, 100vw - 48px)`，高 `min(760px, …)` |
-| 右侧面板 | 详情 320px；浏览器默认 520px（可拖动，最小 360px），对话列至少保留 420px |
-| 左侧栏 | 可拖右边缘调宽 264–420px；拖至 176px 以下吸附成 88px 头像窄栏（头像 44px）；支持整列收起；窄窗优先收右侧面板、再缩窄栏。桌面应用最小宽 508px |
-| 气泡 | Bot 气泡最宽 `min(var(--bt-msg-w) × 100%, 100% - 82px)`（无悬停触屏设备不预留 82px）；用户气泡最宽 `var(--bt-msg-w) × 100%`（默认 80%，50%–100% 可调） |
-| 输入框卡片 | 最宽 `min(992px, 100%)` |
-| 主 Bot 卡片 | 宽 95px |
-
-### 4.4 头像尺寸
-
-`20`（密钥卡）· `22`（消息旁、搜索结果）· `24`（顶部胶囊、命令面板）· `28`（设置列表、动作行）· `36`（侧栏行）· `40`（设置概览）· `48`（浏览器空状态）· `60`（侧栏主 Bot 卡片）· `64`（详情面板）。
-
-## 5. 圆角
-
-必须只使用以下受单测约束的圆角档位：
-
-| 值 | 用途 |
-|---|---|
-| 4 | 标签、芯片 |
-| 6 | 菜单项、迷你按钮 |
-| 8 | 输入框、下拉框、分段按钮项 |
-| 10 | 分段控件外框、侧栏行 |
-| 12 | 卡片、菜单、气泡、主 Bot 卡片、Toast、命令面板、设置卡片 |
-| 16 | 通用对话框 |
-| 18 | 多行或带附件输入框卡片 |
-| 20 | 设置、记忆对话框 |
-| 22 | 单行输入框卡片 |
-| 999px | 胶囊形：标准按钮、标签页、顶部胶囊、开关 |
-| 50% | 圆形：头像、圆形按钮、徽标、色块 |
-
-**真圆**：因 DSH 全局设 `corner-shape: superellipse(1.5)`，需要纯圆的徽标与状态点必须显式声明 `corner-shape: round`。
-
-## 6. 阴影与层级
-
-### 6.1 高度档
-
-| 档 | 阴影 | 边 | 用途 |
-|---|---|---|---|
-| 0 平面 | 无 | `1px var(--bt-line)` | 卡片、输入框 |
-| 1 浮起 | `0 2px 8px -1px rgba(0,0,0,.06), 0 1px 2px rgba(0,0,0,.04)` | `.5px var(--bt-line-2)` | 顶部胶囊、输入框卡片 |
-| 2 弹出 | `0 10px 20px -3px rgba(0,0,0,.1), 0 4px 6px -4px rgba(0,0,0,.1)` | `.5px var(--bt-line-2)` | 菜单、下拉、弹出卡 |
-| 3 提示 | `0 8px 28px rgba(0,0,0,.14)` | `1px var(--bt-line-2)` | Toast |
-| 4 对话框 | `0 24px 80px rgba(0,0,0,.24)` | `.5px var(--bt-line-2)` | 设置、记忆对话框；遮罩 `rgba(0,0,0,.32)` |
-
-### 6.2 z-index
-
-`0–8` 页面局部叠放 · `30` 顶部胶囊通知 · `40` 右侧面板 · `45` 拖动遮挡层与侧栏弹出窗格 · `60` 菜单、设置对话框、表情条、更新卡片 · `61` 记忆对话框 · `70` 头像编辑器、提示气泡、命令面板 · `1000` Toast。
-
-## 7. 图标
-
-- 必须使用 `icons.js` 中的自绘描边图标（`viewBox="0 0 20 20"`、`stroke="currentColor"`、圆头圆角），不复制其他产品图标；官方 `FishLogo` 仅表示 DSH Agent。连接第三方本地 Agent CLI 时仅用其官方 logo 并在 `NOTICE` 登记。
-- 线宽：15px 图标 1.5；16–18px 图标 1.6；箭头可用 1.8。尺寸：行内/菜单 14–15px，按钮 16px，主操作 18px。
-- **父级悬停微动（同组一致、零过冲）**：默认保持静止，**严禁孤立微动或密集小按钮抖动**（菜单、设置浮窗 `.bt-account-menu`、设置导航栏、命令面板、混合操作栏与紧排消息工具栏 `.bt-tools` 内均保持图标静止，靠底色高亮与稳态 `HoverTip` 反馈）。仅对无相邻图标干扰的独立直接动作按钮显式作用域启用纯 CSS `:hover` 零过冲微动（`SPRING_SLIDE`、保留 `color` 过渡、严禁循环与 JS 开销），并受 `@media (hover: hover) and (prefers-reduced-motion: no-preference)`、`data-bt-effects`（`reduced`/`off` 关闭）与 `:not([data-spinning])` 门控：
-  - 独立主发送 CTA（`.dsb-send` / `.bt-nc-send` / `.bt-side-send` / `.bt-mem-send` / `.bt-btask-send`）：发送箭头（`ArrowUpIcon` 上推）；
-  - 独立单图标工具按钮（滑块重置 `.bt-slider-reset` / `.bt-effort-reset`、配额刷新 `.bt-la-q-refresh` / `.bt-us-card-btn`、独立复制 `.bt-fail-copy` / `.bt-sapp-end`）：重置（`ResetIcon` 逆转）、复制（`CopyIcon` 前页轻提）。
-
-## 8. Bot 形象与动画
-
-- **原创形象**：原创三维视角纯平面剪影形象。3D 模型在 `ds-bot/src/client/avatar/models.js`，由 `ds-bot/dev/characters.mjs` 烘焙成 `characters.js` 的平面图（不手改数据，运行时不叠加暗面层，不含任何第三方厂商原型或标志）；支持用户上传自定义照片（进入可复用头像库 `bot/avatars/`）。
-- **徽标**：右下角圆形徽标直径 12px（工作中 8px），`1.5px` 侧栏底色描边 + `corner-shape: round`。工作中为绿点，等你批准 / 等你回答为琥珀色（`--bt-star`）；主 Bot 为实心星，群管理员为 `AdminStar`。详情面板与顶部胶囊大头像不显示徽标。
-- **活头像**（`ds-bot/src/client/avatar/`，设计见 [头像动效](../plans/2026-11-24-avatar-motion.md)）：没动过时只显示平面图；第一次要动时才构建同一 3D 模型并换成实时画面（网格 + 逐帧轮廓，画在 canvas 上），之后保留到头像卸载。静止姿态与平面图重合，切换无跳变；动作等模型建好再开始。身体能点头、歪头、压扁，转身不超过 5°（转圈除外），否则平面设计的形象会露出侧面、两眼挤到一边。眼睛贴在表面上随身体动；看向某处时眼睛在脸上平移，不出脸、不压到贴花。照片和插件形象没有模型，只整体平移、旋转、压扁。
-- **表情**：眼睛承载情绪。`face.js` 定义 15 种表情；带眼睑的眼睛一律圆角，不出现方眼；胶囊眼之间平滑过渡，换成弧线眼（开心、睡着、晕）时藏在一次眨眼后。
-- **状态动作**（`states.js`）：每个状态有姿态、表情和一袋随机抽取的动作片段，同一 Bot 不连续重复，不同 Bot 不同步。
-- **只靠动画就能看出状态**：不为工作状态加提示文字或角标；每个状态有自己的身体节奏和方向，在 18px 头像上也要移动至少 1px（`test/avatar-motion.test.js` 约束）。窗口休息（30 秒无输入）时状态动作照常，只是每 4–7 秒一次；指针停在头像上也一样，不算抚摸，表情和姿态按状态；空闲和睡着不动，空闲小动作、眨眼、抚摸等有输入再继续。逐状态核对用 `ds-bot/dev/avatar-board.html`（所有状态 × 18/22/28/36/60px × 明暗，可隐藏标签盲测）。
-
-  | 状态 | 什么时候 | 姿态与表情 | 动作（在小头像上看什么） |
-  |---|---|---|---|
-  | 空闲 | 没有事 | 正脸、平常 | 静止（活泼档才有小动作） |
-  | 思考 | 模型在推理 | 歪头、仰视、眯眼 | 慢慢歪向一边停住，再歪向另一边；大头像旁三个点 |
-  | 查找 | 读、搜、浏览 | 前倾、一眼睁大 | 快速左右张望，身体跟着眼睛 |
-  | 干活 | 写、跑命令 | 低头、专注 | 最快的稳定节拍：打字般连续点头 |
-  | 发给别的 Bot | 委派、发消息 | 坚定 | 往一边冲出去再弹回（单向） |
-  | 群里转发 | 群聊中传话 | 平常 | 两边来回摆（对称） |
-  | 等交出去的活 | 没在跑，交出去的活没回来 | 微侧 | 原地连点三下脚、朝一边看 |
-  | 后台任务 | 聊天空闲，后台任务在跑 | 微低头 | 干活的点头，慢一半 |
-  | 等你回答 | 有问题或审批等你 | 坐直、睁大眼看你 | 进入时跳两下，之后每 2.4–4.2 秒朝你跳两下（所有档位） |
-  | 出错 | 上一轮失败，之后没有成功的一轮 | 耷拉、担心 | 摇头、叹气 |
-  | 完成 | 一轮刚结束 | 开心闭眼 | 庆祝转圈 / 点头 / 跳一下（带闪光），约 1.6 秒后回空闲 |
-  | 有未读回复 | 完成了、你还没看 | 微笑 | 静止（未读点另有） |
-  | 睡着 | 活泼档长时间无输入 | 低头侧倒、闭眼 | 慢呼吸；大头像旁飘 z；偶尔眯一只眼偷看。窗口休息时不呼吸，只偷看 |
-
-  没在跑时按「等你回答 → 出错 → 等交出去的活 → 后台任务 → 有未读回复」取第一个（`mark.js` 的 `botState`）。工作中绿点只给正在跑的状态。
-
-- **尺寸分级**：大（≥48px）全部动作与点缀；行（28–47px）动作不减，只有一次性闪光；小（<28px）只用小动作袋（每个状态最好认的那几个动作）、幅度不减、不画点缀，最多 30fps。窗口休息时所有尺寸最多 30fps。
-- **头像动画三档**（**设置 → 外观**，`prefs.motion`）：
-  - **安静**：只有状态动作（含状态里的眨眼）。
-  - **正常（默认）**：加悬停抚摸、点击戳一下（连点逐级升级到转两圈、晕，转圈时撒彩带）、眼睛跟随指针。
-  - **活泼**：再加空闲生命感（眨眼、扫视、小动作）、长时间无输入后打盹（睡着会偷看）。
-- **全局界面动效三档**（**设置 → 外观**，`effectsOf()`）：**标准**（`full`）、**精简**（`reduced`：只播一次性动作和表情，不循环（包括眨眼）、不跟随指针）、**无**（`off`：不动，表情原地切换）；`off` 等同于触发系统 `prefers-reduced-motion: reduce`。
-- **加新动作**：在 `clips.js` 加片段（每条轨道首尾为 0，转圈为 360 的整数倍，其余转身不超过 `TURN`），在 `states.js` 的动作袋里给权重；不写 CSS 关键帧。头像引擎用自己的逐通道弹簧（角色运动），不套第 9 节的界面弹簧常量。
-
-## 9. 动效
-
-### 9.1 弹簧常量（`motion.js`）
-
-所有形状、位移与尺寸过渡必须使用 `motion.js` 中的导出常量（由 `npm test` 校验）：
-
-| 常量 | 刚度 / 阻尼 | 用途 |
-|---|---|---|
-| `SPRING_SHAPE` | `400 / 31.2` | 表面变形、对话框、开关滑块 |
-| `SPRING_TAP` | `900 / 48` | 按压缩放、弹出层入场 |
-| `SPRING_LIST` | `484 / 35.2` | 列表重排 |
-| `SPRING_STRETCH` | `320 / 20` | 拉长展开的表面（如顶部胶囊通知） |
-| `SPRING_POP` | `500 / 22` | 小标记弹出（对勾、图标） |
-| `SPRING_LEAD` / `SPRING_TRAIL` | `784 / 48.2` · `289 / 29.2` | `useGlide` 滑块前沿 / 后沿 |
-| `SPRING_GLIDE` | `1000 / 63` | 侧栏行重排 |
-| `SPRING_SLIDE` | `784 / 56` | 临界阻尼零过冲：侧栏收起/展开、窄栏吸附、主栏边距 |
-| `QUICK_EDGES` | `784 / 56` | 复用 `SPRING_SLIDE`，临界阻尼零过冲：键盘与指针跟随列表高亮 |
-
-### 9.2 固定时长
-
-仅用于颜色与透明度：`.12s ease`（悬停与边框）、`.16s`（退场淡出）、`.22s ease-out`（内容模糊淡入 `bt-veil-in` / 遮罩淡入）。
-
-### 9.3 共用件、悬停意图与入退场
-
-- 共用原语：`useGlide`、`Segmented`、`useFlip`、`useMorph`、`useLinger`、`stepMenuFocus`、`bt-veil-in`、`createHoverGroup`、`useHoverIntent`、`useScrollFade`。
-- **悬停意图延时（`HOVER_TIMING`，`ui/hover.js`）**：悬停浮层不写死统一短延时，按视觉打扰体量分级并支持同组热启动（首次悬停过滤无意划过，组内连续切换 `0ms` 即时跟手并让上一浮层立即让位，彻底离开整组后冷却重置）：
-  - 单行轻提示（`HoverTip`）：首次 `380ms`（零过冲入场）→ 组内跨缝宽限 `65ms` + `0ms` 即时稳态切换（`data-warm` 跳过上下弹跳并立即清退旧提示残影，保证同组同时最多 1 个提示）→ 离开 `400ms` 冷却；
-  - 资料卡 / 配额浮层（如 `QuotaHoverRow`）：首次 `450ms` → 组内 `0ms` → 移出缓冲 `280ms`，触发器与浮层缝隙必须配透明桥接区；
-  - 大面积预览浮层：首次 `720ms`；
-  - 触屏设备（`noHover()`）一律不触发悬停浮层。
-- 入退场：`bt-pop-drop` / `bt-pop-lift` → `bt-pop-out`（菜单与下拉）；`bt-dialog-rise` → `bt-dialog-sink`（对话框）。关键帧仅操作独立 `translate` / `scale`，不覆盖 `transform`。
-- 设置页切换（`page-transition.js`）：换页走 View Transition，旧页留在屏上直到新页渲染完（含懒加载代码块，最多等 300ms），不出现空白或「Loading…」占位。标题、返回键、页头操作、标签栏、页面各自从旧位置变形到新位置（弹簧 `SPRING_SHAPE`），画面只做透明度交叉淡化；页面按去向位移：进下一级从右推入、返回从左，沿侧栏上下 10px，沿标签左右 16px。只命名这几个元素，侧栏与对话框保持实时；减少动态效果时直接切换。
-
-### 9.4 性能与减少动态效果
-
-- 逐帧动画仅动合成属性（`transform`、`translate`、`scale`、`rotate`、`opacity`）。
-- 无限循环 CSS 动画（扫光文字等）由 `motion-rest.js`（`installMotionRest`）通过 `document.getAnimations()` 与 `IntersectionObserver` 统一管理：页面隐藏、窗口 30 秒无输入或元素离开视口时自动暂停，恢复可见或有交互时继续。
-- 活头像共用一个时钟（`avatar/live.js`）：只在有东西动时跑 `requestAnimationFrame`，否则定时到下一次动作；页面隐藏或离开视口时停下；30 秒无输入时只留状态动作（每 4–7 秒一次，最多 30fps，空闲和睡着不动），有输入再继续。3D 模型在头像第一次要动时于空闲时分步构建，按计时每步约 1ms。
-- 避免给大面积整页加模糊，避免在流式渲染路径引入重排选择器（如大范围 `:has()`）。
-- JS 动画启动前必须检查 `reducedMotion()` / `reducedEffects()`。
-
-## 10. 核心组件与唯一交互载体（`ds-bot/src/client/ui/`）
-
-所有产品交互表面（插件态与桌面端共用）必须从 `ds-bot/src/client/ui/` 组合，严禁在业务文件中重复实现同类交互外壳：
-
-| 交互族 | 唯一载体模块 | 导出组件 |
-|---|---|---|
-| **顶部弹窗 / 通知 / 状态胶囊** | `ui/island.js` | `DynamicIsland`、`IslandNotice`、`IslandPod`、`IslandPanel`、`IslandPager`（含 `ComputerIslandPod`、`MemberWorkIslandPod`、`TodoIslandPod`、`ClassicGoalIslandPod`、`LearningIslandPod`、`ApprovalIslandPod` 与带 action 的 `ErrorToast`） |
-| **所有卡片与行卡（请求 / 审批 / 确认 / 表单 / 发送失败 / 完成态 / 工具行）** | `ui/deep-view.js` + `ui/deep-view-row.js`（`deep-view-blueprint.js` 装配 `show_view` 蓝图） | **`DeepView`**、**`DeepViewRow`**、**`DeepViewFileRows`**、**`IntoTranscript`**、**`BlueprintSlot`**：全产品唯一卡片与行卡骨架，零业务依赖、零 `deep-view` 静态依赖。提问、审批、密钥、连接器、交接、应用授权、模型选择、学习提案、经典计划/提问、发送失败恢复、旁白（`/btw`）、压缩摘要都走 `DeepView`；通用工具行、变更卡、经典计划行、侧边应用卡、群失败事件都走 `DeepViewRow`。全部待处理卡留在对话流尾部（`RequestTail` + 无卸载稳定宿主 `IntoTranscript`），输入框上方只留排队消息 |
-| **声明式卡片块原语** | `ui/deep-view-blocks.js` | `DeepViewOptions`（平铺/分组/多选/自填 + 单卡字母快捷键 `useOptionKeys`）、`DeepViewFields`（含 `MaskedInput` 密码管理器防护）、`DeepViewCode`、`DeepViewDiff`、`DeepViewActions`（含异步锁 `useCardAction`） |
-| **统一请求注册表与尾宿主** | `request-registry.js` / `transcript-tail.js` | `defineRequestKinds`、`visibleKinds`、`makeTailContext`、`RequestTail`（每类独立错误边界）、`IntoTranscript`（单一持久 `display:contents` 宿主节点，blank→flow 迁移不卸载状态、不跨列全局查找、无 `.bt-tail-blank` 孤儿）。DSH 侧 `plugin-tail.js` 与桌面端 `chat-tail.js` 各自薄装配 |
-| **工具审批 / 应用授权** | `approval-card.js` / `approval-match.js` | `ToolApprovalCard`、`InlineToolApprovals`、`AppAccessCard`（基于 `DeepView` + `DeepViewCode` + `useCardAction`，统一风格与按钮条）；默认按 `callId`/`callTurn`/`sessionId` 精确内嵌在发起审批的工具调用下，通过 `approvalNoteKeys` 与 `RequestTail` / `HeaderPill` 去重（缺 `callId` 时 fail-open 画出） |
-| **连续与分档滑块** | `ui/slider.js` | `Slider`（内置弹簧轨迹、键盘、拖拽与重置） |
-| **居中模态对话框** | `ui/dialog.js` | `Dialog`（内置无边框顶栏拖拽带、Escape 栈、焦点陷阱与弹簧升降） |
-| **锚定菜单、悬停提示与折叠** | `ui/popover.js`（轻量原语拆分在 `ui/hover.js` / `ui/scroll-fade.js`） | `PopoverMenu`、`useAnchoredMenu`、`useInlineMenu`、`Collapse`、`HoverTip`、`createHoverGroup`、`useHoverIntent`、`useScrollFade` |
-| **设置与表单基础控件** | `ui/controls.js` | `Switch`、`SwitchRow`、`SettingSection`、`SettingCard`、`SettingRow`、`Choice`、`SelectMenu`、`Segmented`、`InlineText`、`StatusAlert`、`EmptyState`、`SearchInput`、`MiddleEllipsis`、`useStableBusyWidth` |
-
-- **按钮**：主按钮 `.bt-send`（高 40 / 小号 28，胶囊，强调色底）、次按钮 `.bt-soft` / `.bt-soft-sm`（高 36 / 28，`--bt-hover` 底）、圆形 `.bt-round`（36 × 36）、图标 `.bt-icon-btn`（28 × 28）、迷你 `.bt-mini`（12px，圆角 6）。危险操作用 `--bt-danger`，放菜单末尾并加分隔线，不可逆操作需二次确认。
-- **输入与选择**：`.bt-input`（高 36，圆角 8）、`.bt-select`（高 34，圆角 8）、`.bt-input-area`（最小高 80）、`Segmented`（2–4 互斥项）、`.bt-switch`（36 × 20 开关）、`.bt-swatch`（22 × 22 色块）。
-- **菜单**：`.bt-menu`（圆角 12，最小宽 200，第 2 档阴影），`Esc` 关闭，支持 `stepMenuFocus` 键盘导航。
-- **设置总控台**（详见 [设置总控台](../plans/2026-11-22-settings-console.md)）：左侧 212px 分组导航 + 顶部搜索触发（`⌘K` / `Ctrl+K` 唤起 `SettingsPalette`）；默认打开 **Overview** 概览页；多子页大类在同一滚动页内以顶部锚点跳转；**Appearance** 带实时预览；页内统一采用「分区标题 `h3` + `.bt-set-card` + `.bt-set-row`」结构。
-- **连接器页**：搜索 + 自定义入口 + 已连接计数，分类胶囊与两列网格卡片；未连接图标置灰，首次连接成功时褪色转彩、图标轻弹并掠过一道淡光（打开页面时已连接行不重复播动画）。
-- **右侧面板**：详情（320px）与浏览器/工作台（默认 520px，可拖）共用右栏；顶部 52px 标签条与左栏顶行、中栏顶部胶囊共享同一水平中轴线（`y = 26px`），配 `useGlide` 滑块，承载 Bot 详情、任务标签、浏览器页签、侧边对话页签以及 Side App 工作台（Canvas、Reader、工作区文件预览与第三方插件面板）。
-- **顶部胶囊（灵动岛）**：高 40 胶囊，承载当前会话身份、记忆更新通知、电脑操控租约（`ComputerIslandPod`）、后台任务进度、群成员与跨群工作状态（`MemberWorkIslandPod`）、会话待办清单（`TodoIslandPod`）、经典模式目标状态（`ClassicGoalIslandPod`）与待审批/追问展开（支持卡片左右切换）；语音听写提示与缺模型引导走带动作按钮的岛下 `ErrorToast`；严禁在输入框上方新增状态、进度或业务卡 Dock（由 `composer-slot-guard` 与 `ui-architecture-guard` 强制拦截）。
-- **单卡字母快捷键语义（`useOptionKeys`）**：当页面同时存在多张待处理选项卡（如收件箱或并排卡片）时，单字母快捷键（`A`–`Z`）仅在当前只有一个活跃租约时生效，避免按键串卡；`deep-view-blueprint.js` 双向桥接 `ui/deep-view-blocks.js` 与 `deep-view/react` 的快捷键计数，保证普通选项卡与 `show_view` 蓝图卡共享同一租约。
-- **侧栏**：支持折叠分组（微缩角色簇与待处理状态透出）、分组头拖动排序、置顶区拖动排序、拖拽归组、88px 窄栏吸附与置顶图钉；无单 Bot 会话切换列表。
-- **对话与反馈**：气泡圆角 12（连续堆叠内侧圆角 4）、输入框最小高 44 圆角 22、动作行高 36、长回复阅读胶囊 `.bt-reading` 高 28；报错按位置分流为行内 `.bt-error`、全局 `.bt-toast` 与空状态 `.bt-empty`。
-
-## 11. 文案与多语言
-
-- **必须**：只写用户需要的信息，不把内部讨论、计划或过程词（「马上」「下个版本」）写进界面。
-- **必须（更新日志弹窗与官网更新日志）**：`ds-bot/src/shared/release-notes.json` 面向普通用户，说人话、一屏读完——最多 7 条（建议 4–6 条），每条一句写清用户看得到的变化（中文 ≤ 48 字、英文 ≤ 130 字符，`intro` 中文 ≤ 32 字 / 英文 ≤ 110 字符），禁止分号堆砌长段落，禁止内部类名/函数名/报错栈/系统 API 等开发黑话（技术细节留在 `CHANGELOG.md`）；由 `build-release-notes.mjs` 自动校验拦截。
-- **必须**：设置项默认不加说明文字；确有必要时只写一句中性功能描述，不比较选项。
-- **必须**：源文案写英文（sentence case，标签和按钮不加句号，按钮动词开头），通过 `t()` 查表；所有新增英文源文案需同步维护 `i18n.js` 与 `locales/` 下的 8 种语言（英、简中、繁中、日、韩、西、法、德）。
-- **统一术语**：`Bot` → `Bot` · `Main Bot` → `主 Bot` · `Group chat` → `群聊` · `Group admin` → `群管理员` · `DSH Agent` → `DSH Agent` · `Memory` → `记忆` · `Connectors` → `连接器` · `Scheduled tasks` → `定时任务` · `Usage` → `用量`。
-
-## 12. 可访问性
-
-- 必须：图标按钮具 `aria-label`；菜单 `role="menu"`，对话框 `role="dialog"` + `aria-modal`，开关 `role="switch"` + `aria-checked`，分段控件 `role="group"` + `aria-pressed`。
-- 必须：`Esc` 关闭最上层浮层，`Tab` 顺序与视觉一致，可聚焦控件在 `:focus-visible` 显示 `2px solid var(--bt-accent)` 焦点环。
-- 必须：强调色上的文字和图标一律使用 `--bt-accent-ink`，并遵守 `reducedMotion()`。
-
-## 13. 决定记录
-
-| 日期 | 项 | 决定 |
-|---|---|---|
-| 2026-10-10 | 对话框、标签页与菜单动效 | 对齐顶部胶囊与用量页手感：对话框弹簧升降、标签页前后沿滑块、菜单弹簧弹出与 0.12s 退场 |
-| 2026-10-15 | 设置对话框尺寸 | 所有设置页统一使用 `min(1100px, 100vw - 48px)` × `min(780px, …)`，切页不跳变（#224） |
-| 2026-10-15 | 未读点、分隔线、新消息胶囊 | 全部跟随 `--bt-accent` 强调色（#225） |
-| 2026-10-16 | 强调色上的字色 | 在 `#141414` 与白色中按对比度取高者作为 `--bt-accent-ink`（#225） |
-| 2026-10-16 | 深色模式下的预设强调色 | 预设强调色在深色模式取 `INKS[ink][1]`，自定义色在深浅模式保持同值（#267） |
-| 2026-10-16 | 危险色统一 | 危险用途统一读 `--bt-danger`（`#e02135`），确认态底色用 `color-mix`（#268） |
-| 2026-10-23 | 思考过程与上下文行 | 思考过程默认关闭（可在外观中开启）；Bot 对话隐藏 DSH 上下文杂项行，动作行作为唯一进行中提示（#465） |
-| 2026-11-06 | 设置 → 连接器页 | 两列分类卡片网格；未连接图标置灰，首次连接成功时褪色转彩、图标轻弹并掠过淡光，打开页面时已连接行不动 |
-| 2026-11-22 | 设置总控台与浮层防线 | 设置改用 Overview 概览 + ⌘K 搜索 + 分类一页滚动锚点 + 外观实时预览（#2028）；全部浮层接入 `OverlayBoundary` 并启用 `react/rules-of-hooks` lint 门禁（#2027） |
-| 2026-11-28 | 统一交互载体与架构门禁 | 在 `ds-bot/src/client/ui/` 沉淀 6 类产品级唯一交互载体（灵动岛、卡片、滑块、对话框、弹出菜单、基础控件），插件与桌面端全面收口并新增 `ui-architecture-guard` CI 门禁 |
-| 2026-12-05 | 卡片只剩一个：`ViewCard` | show_view 蓝图改为在与提问、审批、密钥等同一个卡片外框里画内容；`ActionCard` / `SettledCard` / 手写 `.bt-q` 外框 / 私有卡片壳全部收进 `ViewCard`，门禁按「零存量」拦截第二种卡片；工具审批与应用授权在所有入口共用 `approval-card.js` |
-| 2026-12-05 | 待办清单与经典目标收口进灵动岛 | 移除输入框上方的 `TodoDock` / `ClassicGoalDock`，改为灵动岛内 `TodoIslandPod` / `ClassicGoalIslandPod`（复用 `IslandPod` + `IslandPanel`），并在 `ui-architecture-guard` 增设 `composerStatusDocks` 零存量门禁 |
-| 2026-12-08 | 真 Deep View 声明式内核与对话尾统一架构 | `ui/card.js` 升级为纯骨架 `ui/deep-view.js` + 声明式块原语 `ui/deep-view-blocks.js`，蓝图装配隔离到 `deep-view-blueprint.js`（首屏零 eager 加载 `deep-view`）；所有待处理业务卡经 `request-registry.js` + `RequestTail` + 无卸载持久宿主 `IntoTranscript` 落入对话流尾部，彻底清空输入框上方 15 个业务 dock（仅留群成员状态行与排队消息），`ComputerIndicator` 进灵动岛、听写提示进 toast、`ui-architecture-debt.json` 中 `cards` 归零 |
-| 2026-12-09 | 交互细节统一沉淀 | 在 `ui/hover.js`、`ui/popover.js` 与 `ui/controls.js` 沉淀悬停意图热启动（`HOVER_TIMING`/`HoverTip`）、滚动边缘渐隐（`useScrollFade`）、智能中间省略（`MiddleEllipsis`）与异步按钮最小稳宽（`useStableBusyWidth`）；补齐 CJK/多语言排版细节与高频动作图标纯 CSS 父级微动，并新增 `.agents/skills/ui-interaction-audit/SKILL.md` 交互巡检规程 |
-| 2026-12-10 | 群成员与跨群工作状态收口进灵动岛 | 移除输入框上方的 `MemberDock`（桌面端与 DSH 插件端），改为灵动岛内 `MemberWorkIslandPod`（单条直跳、多条展开面板，并与群审批 Pod 去重），同步收缩 `composer-slot-allowlist.json` |
+1. **一个表面在变形**：状态切换尽量让同一表面平滑变形（参考顶部胶囊 `DynamicIsland`、用量页与设置窗 `LiquidSurface`），不要旧元素突兀消失、新元素突然出现。
+2. **形状只用弹簧**：尺寸、位置、圆角变化用 `motion.js` 弹簧常量；固定时长（`.12s`–`.22s`）只用于颜色与透明度。
+3. **有进就有出**：弹层、对话框、菜单关闭时用 `useLinger` 播退场，不直接卸载；关键帧只动独立 `translate` / `scale`，不覆盖 `transform`。逐帧动画仅动合成属性，唯一例外是设置窗 `ui/liquid.js`（脱离文档流并用 `contain:layout` 隔离，内容只按最终宽度排版一次）。
+4. **没事就安静**：界面与头像只在状态变化或交互时动；无限循环动画交由 `motion-rest.js` 在隐藏或 30s 静置时暂停；JS 动画启动前检查 `reducedMotion()` / `reducedEffects()`。
+5. **内容等表面到位**：变形期间内部不重排，大块内容到位后渲染；切页走 View Transition（弹簧 `SPRING_TAP`）保持旧页直达新页就绪，不闪白或出「Loading…」。设置窗为一个输入框展开同一块玻璃，详见 [2026-12-18-settings-intent.md](../plans/2026-12-18-settings-intent.md)。
+6. **原件复用优先**：全部交互面必须组合 `ds-bot/src/client/ui/index.js` 唯一载体（`DeepView` / `DeepViewRow`、`DynamicIsland`、`Dialog`、`LiquidSurface`、`Slider`、`PopoverMenu` / `HoverTip`、`controls.js`、`LAYER`），严禁新造平行卡片、输入框上方状态 Dock 或私有弹窗壳。
+
+## 2. 交互质感、省略与零布局偏移
+
+- **悬停意图与热切换**：按视觉体量复用 `HOVER_TIMING` + `createHoverGroup` + `useHoverIntent` / `HoverTip`（轻提示 `380ms`、资料卡 `450ms`、大预览 `720ms`；组内 `0ms` 热切并清退旧提示，离开冷却重置）；可移入浮层在触发器与浮层缝隙加透明桥接区；触屏（`noHover()`）禁用悬停浮层。
+- **浮层避让与滚动渐隐**：菜单走 `PopoverMenu` / `SelectMenu` 自动翻边与限高滚动；可滚动内层接 `useScrollFade`（`data-fade` / `data-fade-x`），遮罩只加在内层滚动容器，绝不加在带边框/圆角/阴影的外壳上。
+- **字号取整数像素**：界面文字用 `11 / 12 / 13 / 14 / 15px` 阶梯（标题另用 `16 / 22px` 一类大号），不写 `12.5px` 这样的半像素档（`ui-standard-guards` 拦截；10px 以下的计数角标除外）。分组标题与其下内容的间距小于与上一组的间距。
+- **智能省略**：路径、带版本号文件名、长密钥等靠末尾区分的字符串使用 `MiddleEllipsis`（保留复制/搜索/读屏完整原文）；单行省略的 Flex 子项声明 `min-width: 0`；精确数字用 `tabular-nums` 不截断末位。
+- **零布局偏移（Layout Shift）**：① 先占位再出现（图片/头像预设尺寸）；② 同位同尺寸；③ 异步状态按钮（如 `Check for updates` → `Checking…`）用 `useStableBusyWidth` 锁进入 `busy` 时的最小宽度，空闲态释放；④ 必要结构变化走弹簧过渡。
+- **克制图标微动**：默认静止；严禁在菜单、导航栏或紧排工具栏（`.bt-tools`）里做孤立微动，仅对无邻居干扰的独立主动作按钮按纯 CSS 零过冲微动启用并门控 `hover: hover`、`prefers-reduced-motion`、`data-bt-effects` 与 `:not([data-spinning])`。
+- **视觉克制**：一屏大面积强调色不超过两处；浮起表面用 `.5px var(--bt-line-2)` 发丝边，平面卡片用 `1px var(--bt-line)`（设置窗内由 `settings-look.js` 统一去卡片边框，新页面沿用 `.bt-set-card` / `.bt-set-row` 不自画框）；危险操作用 `--bt-danger`，放菜单末尾加分隔线，不可逆操作须经 `Dialog` 二次确认。
+
+## 3. Bot 形象与状态动画
+
+- 3D 模型在 `avatar/models.js`，由 `ds-bot/dev/characters.mjs` 烘焙平面图，不手改烘焙数据，不含第三方原型。
+- **仅靠动作可辨状态**：不为工作状态加文字角标，每个状态在小尺寸（18px）也须有可区分的身体节奏（`avatar-motion.test.js`）；身体转身不超过 `5°`（转圈除外），避免剪影露侧。
+- 新动作在 `avatar/clips.js` 与 `states.js` 加多轨片段，不写 CSS 关键帧。
+
+## 4. 文案、术语与多语言
+
+- **只写用户需要的信息**：不把内部实现、计划或过程词（「马上」「下个版本」）写进界面；设置项默认不加说明文字，确有必要时仅写一句中性描述，不比较选项。
+- **更新日志**：`release-notes.json` 面向普通用户、说人话、一屏读完（由 `build-release-notes.mjs` 校验字数、句式与禁词）。
+- **源文案**：英文 sentence case，按钮动词开头不加句号，一律走 `t()` 并补齐全部 7 种非英文语言（`i18n.test.js`）。
+- **统一术语**：`Bot` → `Bot` · `Main Bot` → `主 Bot` · `Group chat` → `群聊` · `Group admin` → `群管理员` · `DSH Agent` → `DSH Agent` · `Memory` → `记忆` · `Connectors` → `连接器` · `Extensions`（插件和连接器）→ `扩展` · `Scheduled tasks` → `定时任务` · `Usage` → `用量`。
+
+## 5. 可访问性
+
+- 可点击区域不小于 `28 × 28`；图标按钮必具 `aria-label`；菜单 `role="menu"`、对话框 `role="dialog"` + `aria-modal`、开关 `role="switch"` + `aria-checked`、分段控件 `role="group"` + `aria-pressed`。
+- `Esc` 只关闭最上层浮层（遵循 `ESCAPE_PRIORITY`），`Tab` 顺序与视觉一致，`:focus-visible` 显示 `2px solid var(--bt-accent)` 焦点环，强调色上的文字和图标一律用 `--bt-accent-ink`。

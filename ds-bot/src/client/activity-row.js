@@ -83,6 +83,12 @@ export function releaseHost() {
   runningSlot = null
 }
 
+function nodeMatchesOrContains(node, selector) {
+  if (!node || node.nodeType !== 1) return false
+  if (node.matches?.(selector)) return true
+  return node.firstElementChild !== null && node.querySelector?.(selector) !== null
+}
+
 function useRunningHost(active) {
   const [host, setHost] = useState(null)
   useEffect(() => {
@@ -90,36 +96,115 @@ function useRunningHost(active) {
     let frame = 0
     let currentHost = null
     let currentSlot = null
-    let narrowMode = false
-    const attachSubtree = () => {
-      narrowMode = false
-      observer.disconnect()
-      observer.observe(document.querySelector('[data-bt-scroll]') ?? document.body, { childList: true, subtree: true })
+    let watchMode = ''
+    let watchRoot = null
+    const hasValidSlot = () => Boolean(
+      currentHost?.isConnected
+      && currentHost.hasAttribute('data-bt-flow')
+      && currentSlot?.isConnected
+      && currentSlot.hasAttribute('data-bt-running')
+      && currentHost.contains(currentSlot),
+    )
+    const observeAncestors = (node) => {
+      for (let cur = node.parentElement; cur && cur.nodeType === 1; cur = cur.parentElement) {
+        observer.observe(cur, { childList: true })
+        if (cur === document.body) break
+      }
     }
-    const attachNarrow = (node) => {
-      narrowMode = true
+    const attachSubtree = (rootNode) => {
+      watchRoot = rootNode
+      watchMode = 'global-subtree'
       observer.disconnect()
-      observer.observe(node, { childList: true })
-      if (node.parentElement) observer.observe(node.parentElement, { childList: true })
+      if (!rootNode) return
+      observer.observe(rootNode, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ['data-bt-flow', 'data-bt-running', 'data-bt-scroll'],
+      })
+      if (rootNode !== document.body && rootNode !== document.documentElement) observeAncestors(rootNode)
+    }
+    const attachNarrow = (node, slot) => {
+      watchRoot = node
+      watchMode = 'narrow'
+      observer.disconnect()
+      observer.observe(node, { childList: true, attributes: true, attributeFilter: ['data-bt-flow'] })
+      observeAncestors(node)
+      observer.observe(slot, { attributes: true, attributeFilter: ['data-bt-running'] })
+      for (let cur = slot.parentElement; cur && cur !== node; cur = cur.parentElement) {
+        observer.observe(cur, { childList: true })
+      }
+    }
+    const syncObserver = () => {
+      if (hasValidSlot()) {
+        attachNarrow(currentHost, currentSlot)
+        return
+      }
+      // Keep observing scrollRoot (not a single flow) until a valid [data-bt-running]
+      // slot exists, so sibling branches under scrollRoot can mount another flow.
+      const scrollRoot = document.querySelector('[data-bt-scroll]') ?? document.body
+      attachSubtree(scrollRoot)
     }
     const find = () => {
       frame = 0
+      const prevHost = currentHost
+      const prevSlot = currentSlot
       const node = findHost()
       currentHost = node
       currentSlot = node && runningSlot?.host === node ? runningSlot.slot : null
-      if (currentHost?.isConnected && currentSlot?.isConnected && currentSlot.hasAttribute('data-bt-running') && currentHost.contains(currentSlot)) {
-        if (!narrowMode) attachNarrow(currentHost)
-      } else if (narrowMode) {
-        attachSubtree()
+      const staleRoot = watchMode === 'global-subtree' && !watchRoot?.isConnected
+      if (!watchMode || staleRoot || node !== prevHost || currentSlot !== prevSlot || (hasValidSlot() ? watchMode !== 'narrow' : watchMode === 'narrow')) {
+        syncObserver()
       }
       setHost(prev => (prev === node ? prev : node))
     }
-    const observer = new MutationObserver(() => {
-      if (currentHost?.isConnected && currentSlot?.isConnected && currentSlot.hasAttribute('data-bt-running') && currentHost.contains(currentSlot)) return
-      if (narrowMode) attachSubtree()
+    const isRelevantAncestorChange = (record) => {
+      if (!watchRoot || watchRoot.contains?.(record.target)) return false
+      if (!watchRoot.isConnected) return true
+      for (const removed of record.removedNodes) {
+        if (removed.nodeType === 1 && removed.contains?.(watchRoot)) return true
+      }
+      for (const added of record.addedNodes) {
+        if (nodeMatchesOrContains(added, '[data-bt-flow],[data-bt-running],[data-bt-scroll]')) return true
+      }
+      return false
+    }
+    const observer = new MutationObserver((records) => {
+      if (hasValidSlot()) return
+      if (watchMode === 'global-subtree') {
+        const selector = '[data-bt-flow],[data-bt-running]'
+        let relevant = false
+        let ancestorChanged = false
+        for (const record of records) {
+          if (record.type === 'attributes') {
+            relevant = true
+            if (record.attributeName === 'data-bt-scroll') ancestorChanged = true
+          } else if (watchRoot && !watchRoot.contains?.(record.target)) {
+            if (isRelevantAncestorChange(record)) {
+              relevant = true
+              ancestorChanged = true
+            }
+          } else if (currentHost && !currentHost.isConnected) {
+            relevant = true
+          } else {
+            for (const added of record.addedNodes) {
+              if (nodeMatchesOrContains(added, selector)) { relevant = true; break }
+            }
+            if (!relevant && !currentHost) {
+              for (const removed of record.removedNodes) {
+                if (nodeMatchesOrContains(removed, selector)) { relevant = true; break }
+              }
+            }
+          }
+          if (relevant && ancestorChanged) break
+        }
+        if (!relevant) return
+        if (ancestorChanged) syncObserver()
+      } else if (watchMode === 'narrow') {
+        syncObserver()
+      }
       if (!frame) frame = requestAnimationFrame(find)
     })
-    attachSubtree()
     find()
     return () => { cancelAnimationFrame(frame); observer.disconnect(); releaseHost() }
   }, [active])
@@ -133,8 +218,12 @@ function useRowEntrances(replacing) {
   check.current = replacing
   useEffect(() => {
     const seen = new WeakSet()
+    const deferred = new Set()
+    const pendingAdded = new Set()
     const started = Date.now()
     let column = null
+    let lastSeen = null
+    let seeded = false
     let frame = 0
     let waiting = false
     const settle = (event) => {
@@ -142,12 +231,55 @@ function useRowEntrances(replacing) {
       delete event.currentTarget.dataset.btEnter
       event.currentTarget.removeEventListener('animationend', settle)
     }
+    const isAfterLastSeen = (item) => {
+      if (!lastSeen || !lastSeen.isConnected || lastSeen.parentElement !== column) return false
+      return Boolean(lastSeen.compareDocumentPosition(item) & 4)
+    }
+    // Walk backward from the tail so a 1,457-row transcript reads at most the last
+    // visible row plus any trailing 0-height placeholders (never every historical row).
+    const seedFromTail = (col) => {
+      const trailingZero = []
+      let found = null
+      for (let el = col.lastElementChild; el; el = el.previousElementSibling) {
+        if (!el.hasAttribute('data-bt-flow-key')) continue
+        if (el.offsetHeight > 0) {
+          seen.add(el)
+          found = el
+          break
+        }
+        trailingZero.push(el)
+      }
+      if (found) {
+        lastSeen = found
+        for (let i = trailingZero.length - 1; i >= 0; i -= 1) deferred.add(trailingZero[i])
+        return true
+      }
+      // If every row is still 0px high, hold only trailing placeholders until one lays out.
+      for (let i = trailingZero.length - 1; i >= 0; i -= 1) deferred.add(trailingZero[i])
+      return false
+    }
+    const recoverLastSeen = (col) => {
+      let fallback = null
+      for (let el = col.lastElementChild; el; el = el.previousElementSibling) {
+        if (!el.hasAttribute('data-bt-flow-key')) continue
+        if (seen.has(el)) return el
+        if (fallback === null && !pendingAdded.has(el) && !deferred.has(el) && el.offsetHeight > 0) {
+          fallback = el
+        }
+      }
+      if (fallback) seen.add(fallback)
+      return fallback
+    }
     const scan = () => {
       frame = 0
       const next = column?.isConnected ? column : document.querySelector('[data-bt-flow]')
       if (next !== column) {
         observer.disconnect()
         column = next
+        lastSeen = null
+        seeded = false
+        deferred.clear()
+        pendingAdded.clear()
         if (column) {
           waiting = false
           observer.observe(column, { childList: true })
@@ -156,41 +288,110 @@ function useRowEntrances(replacing) {
       if (!column) {
         if (!waiting) {
           waiting = true
-          observer.observe(document.querySelector('[data-bt-scroll]') ?? document.body, { childList: true, subtree: true })
+          observer.observe(document.querySelector('[data-bt-scroll]') ?? document.body, {
+            childList: true,
+            subtree: true,
+            attributes: true,
+            attributeFilter: ['data-bt-flow'],
+          })
         }
         return
       }
-      const items = []
-      for (const child of column.children) {
-        if (child.hasAttribute('data-bt-flow-key')) items.push(child)
+      if (reducedEffects()) {
+        pendingAdded.clear()
+        deferred.clear()
+        return
       }
-      let last = -1
-      for (let index = 0; index < items.length; index += 1) {
-        if (seen.has(items[index])) last = index
+      if (!seeded) {
+        seeded = seedFromTail(column)
+        pendingAdded.clear()
+        return
       }
-      if (reducedEffects()) return
-      if (last < 0 || Date.now() - started < 800) {
-        for (const item of items) {
-          if (!seen.has(item) && item.offsetHeight > 0) seen.add(item)
+      if (lastSeen && (!lastSeen.isConnected || lastSeen.parentElement !== column)) {
+        lastSeen = recoverLastSeen(column)
+      }
+      const candidates = new Set()
+      for (const item of deferred) {
+        if (!item.isConnected || item.parentElement !== column) { deferred.delete(item); continue }
+        if (seen.has(item)) { deferred.delete(item); continue }
+        candidates.add(item)
+      }
+      for (const item of pendingAdded) {
+        if (!item.isConnected || item.parentElement !== column) continue
+        // Filter by `data-bt-flow-key` inside rAF (after adapter-dsh's observer flushes)
+        // so observer creation order never drops newly appended rows.
+        if (!item.hasAttribute('data-bt-flow-key')) continue
+        if (seen.has(item)) continue
+        candidates.add(item)
+      }
+      pendingAdded.clear()
+      if (candidates.size === 0) return
+      const inGrace = Date.now() - started < 800
+      if (!lastSeen || inGrace) {
+        for (const item of candidates) {
+          if (item.offsetHeight > 0) {
+            seen.add(item)
+            deferred.delete(item)
+            if (!lastSeen || isAfterLastSeen(item)) lastSeen = item
+          } else {
+            deferred.add(item)
+          }
         }
         return
       }
       const fresh = []
-      for (let index = 0; index < items.length; index += 1) {
-        const item = items[index]
-        if (seen.has(item)) continue
-        if (item.offsetHeight > 0) fresh.push({ item, index })
+      for (const item of candidates) {
+        // History prepended above `lastSeen` never animates and must not linger in `deferred`.
+        if (!isAfterLastSeen(item)) {
+          deferred.delete(item)
+          seen.add(item)
+          continue
+        }
+        if (item.offsetHeight > 0) {
+          deferred.delete(item)
+          fresh.push(item)
+        } else {
+          deferred.add(item)
+        }
       }
-      for (const entry of fresh) seen.add(entry.item)
+      if (fresh.length === 0) return
+      for (const item of fresh) {
+        seen.add(item)
+        if (!lastSeen || isAfterLastSeen(item)) lastSeen = item
+      }
       if (fresh.length > 3) return
-      for (const { item, index } of fresh) {
-        if (index < last) continue
+      for (const item of fresh) {
         const reply = [undefined, 'assistant-step', 'tool-call'].includes(item.dataset.btFlowKind)
         item.dataset.btEnter = reply && check.current() ? 'after-collapse' : 'new'
         item.addEventListener('animationend', settle)
       }
     }
-    const observer = new MutationObserver(() => { if (!frame) frame = requestAnimationFrame(scan) })
+    const observer = new MutationObserver((records) => {
+      if (waiting) {
+        let foundFlow = false
+        for (const record of records) {
+          if (record.type === 'attributes') { foundFlow = true; break }
+          for (const added of record.addedNodes) {
+            if (nodeMatchesOrContains(added, '[data-bt-flow]')) { foundFlow = true; break }
+          }
+          if (foundFlow) break
+        }
+        if (!foundFlow) return
+      } else if (column) {
+        for (const record of records) {
+          for (const added of record.addedNodes) {
+            if (added.nodeType === 1 && !added.classList?.contains('bt-typing')) pendingAdded.add(added)
+          }
+          for (const removed of record.removedNodes) {
+            if (removed.nodeType !== 1) continue
+            deferred.delete(removed)
+            pendingAdded.delete(removed)
+          }
+        }
+        if (seeded && pendingAdded.size === 0 && deferred.size === 0) return
+      }
+      if (!frame) frame = requestAnimationFrame(scan)
+    })
     scan()
     return () => { cancelAnimationFrame(frame); observer.disconnect() }
   }, [])
@@ -366,7 +567,8 @@ export function ActivityIndicator({ sessionId, away = false, useRoster, useSessi
     const before = shift.current
     shift.current = null
     const scroller = document.querySelector('[data-bt-scroll]')
-    if (before === null || !scroller || reducedMotion()) return
+    // The app eases every change at the tail itself.
+    if (before === null || !scroller || scroller.dataset?.tailEase !== undefined || reducedMotion()) return
     const delta = before - scroller.scrollTop
     if (delta > 0) scroller.querySelector('[data-bt-flow]')?.animate([{ transform: `translateY(${-delta}px)` }, { transform: 'none' }], { duration: 140, easing: 'cubic-bezier(.23,1,.32,1)' })
   }, [phase])

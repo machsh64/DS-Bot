@@ -12,8 +12,9 @@ const bundle = await build({
 })
 let runtime = hookRuntime()
 const module = { exports: {} }
+const CSS = { supports: () => false }
 runInNewContext(bundle.outputFiles[0].text, {
-  module, exports: module.exports,
+  module, exports: module.exports, CSS,
   setTimeout: (...args) => setTimeout(...args),
   clearTimeout: (...args) => clearTimeout(...args),
   window: { matchMedia: () => ({ matches: true }) },
@@ -25,6 +26,7 @@ runInNewContext(bundle.outputFiles[0].text, {
 const { annotatedMessage, annotationKey, composeQuotedMessage, insertAnnotation, quoteMarkdown, quotePreviewText, TextSelectionAction } = module.exports
 function hookRuntime() {
   const values = []
+  const layoutEffects = []
   let index = 0
   return {
     react: {
@@ -35,8 +37,10 @@ function hookRuntime() {
       },
       useRef(current) { return (values[index++] ??= { current }) },
       useEffect() { index += 1 },
+      useLayoutEffect(effect) { layoutEffects.push(effect) },
     },
-    render(component, props) { index = 0; return component(props) },
+    render(component, props) { index = 0; layoutEffects.length = 0; return component(props) },
+    runLayoutEffects() { for (const effect of layoutEffects) effect() },
     reset() { values.length = 0; index = 0 },
   }
 }
@@ -215,6 +219,30 @@ test('selecting text in a Bot chat offers Copy, Quote, and Annotate without open
   await settle(t)
   assert.deepEqual(copyApp.copied, ['The selected text'])
   assert.deepEqual(copyApp.calls, { clear: 1, dismiss: 1 })
+})
+
+test('annotation sizing uses the measured content height only without native field sizing', t => {
+  const app = bench()
+  const field = findAll(app.openEditor(), 'textarea')[0]
+  const node = { scrollHeight: 68, scrollTop: 0, offsetHeight: 68, clientHeight: 66, style: {} }
+  field.props.ref.current = node
+  assert.equal(field.props.className, 'bt-annotation-field')
+  runtime.runLayoutEffects()
+  assert.equal(node.style.height, '70px')
+
+  node.scrollHeight = 180
+  node.scrollTop = 16
+  field.props.onChange({ target: { value: 'A long wrapped annotation\nwith another line' } })
+  app.render()
+  runtime.runLayoutEffects()
+  assert.equal(node.style.height, '182px')
+  assert.equal(node.scrollTop, 16)
+
+  const supports = t.mock.method(CSS, 'supports', () => true)
+  node.style.height = ''
+  runtime.runLayoutEffects()
+  assert.equal(node.style.height, '')
+  assert.deepEqual(Array.from(supports.mock.calls[0].arguments), ['field-sizing', 'content'])
 })
 
 test('adding from a Bot selection sends quote and annotation to the current composer after choosing Annotate', async t => {

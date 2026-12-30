@@ -422,7 +422,7 @@ test('GroupMessage filters null/non-object files safely and ChatRows isolates th
   assert.match(textOf(tree), /Healthy post after crash/)
 })
 
-test('ViewTail isolates a throwing pending view internally and clears cleanly once the transcript claims the callId', () => {
+test('ViewTail isolates a throwing pending view internally and clears cleanly once the transcript claims it', () => {
   const { react, render } = createRuntime()
   const { ViewTail, makeTailContext, clearClientErrors } = loadModule(react)
   clearClientErrors()
@@ -450,9 +450,9 @@ test('ViewTail isolates a throwing pending view internally and clears cleanly on
   assert.equal(fallbacks.length, 1, 'ViewTail isolates throwing view internally')
   assert.ok(collect(beforeHandoff, n => typeof n.props?.className === 'string' && n.props.className.includes('dv-view')).length >= 1, 'fallback renders through real BlueprintCard')
 
-  // Once the transcript mounts and ToolCell claims the callId (`drawn === true`), ViewTail unmounts cleanly to null
+  // Once the transcript mounts and ToolCell claims the card (`drawn === true`), ViewTail unmounts cleanly to null
   // instead of leaving a ghost error card floating in the tail.
-  cardsState = { s1: { 'call-race': 1 } }
+  cardsState = { s1: { 'v-race': 1 } }
   const afterHandoff = render(react.createElement(ViewTail, { ctx: makeCtx() }))
-  assert.equal(afterHandoff, null, 'ViewTail must unmount to null once transcript claims the callId')
+  assert.equal(afterHandoff, null, 'ViewTail must unmount to null once the transcript claims the card')
 })

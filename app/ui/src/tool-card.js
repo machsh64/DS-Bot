@@ -289,7 +289,8 @@ function ToolCallBranch({
     inlineApprovalNode,
     h('div', { className: 'dsb-tool-children' },
       subCalls.map((child, index) => h(ToolCallBranch, {
-        key: child?.callId ? `call:${child.callId}` : `sub:${index}`,
+        // An id used again goes to the new call; the earlier one stays mounted, with what was typed.
+        key: child?.callId ? `call:${child.modelCallId ?? child.callId}` : `sub:${index}`,
         block: child,
         turn: effectiveTurn,
         cwd,
@@ -322,5 +323,64 @@ export function ToolCallCard({
   return h(ToolCallBranch, {
     block: target, turn: turn ?? entry?.turn, cwd, openFile, loadImage, registry, fallback,
     sessionId, botId, roster, actions, feed, readOnly, hooks, subagentCatalog, onOpenSubagent,
+  })
+}
+
+export function ClassicToolRow({
+  row, cwd, sessionId, bot, roster, actions, registry,
+  loadImage, feed, readOnly, subagentCatalog, onOpenSubagent,
+  ToolCell, isBotTool, ComputerToolView, isComputerToolName,
+  useRoster, useUi, useWork, useHeldCards, useBrowserHolds, useBrowserTabs, useBrowserPages, useComputer,
+}) {
+  const toolHooks = useMemo(
+    () => ({ useWork, useHeldCards, useBrowserHolds, useBrowserTabs, useBrowserPages, useComputer }),
+    [useWork, useHeldCards, useBrowserHolds, useBrowserTabs, useBrowserPages, useComputer],
+  )
+  const renderToolFallback = (ownerProps) => {
+    if (typeof isComputerToolName === 'function' && isComputerToolName(ownerProps.toolName) && ComputerToolView) {
+      return h(ComputerToolView, ownerProps)
+    }
+    if (typeof isBotTool === 'function' && isBotTool(ownerProps.toolName) && ToolCell) {
+      if (ownerProps.toolName === 'show_view' && ownerProps.phase === 'preparing') {
+        return h(GenericToolCard, ownerProps)
+      }
+      return h(ToolCell, {
+        node: {
+          key: ownerProps.callId || row.key,
+          data: { root: { ...ownerProps.block, subCalls: [] } },
+          location: { turn: { turn: row.turn } },
+        },
+        sessionId,
+        useRoster,
+        useUi,
+        useWork,
+        useHeldCards,
+        useBrowserHolds,
+        useBrowserTabs,
+        useBrowserPages,
+        useComputer,
+        actions,
+      })
+    }
+    return h(GenericToolCard, ownerProps)
+  }
+
+  return h(ToolCallCard, {
+    entry: row,
+    turn: row.turn,
+    cwd,
+    openFile: actions?.openFile,
+    loadImage,
+    sessionId,
+    botId: bot?.id,
+    roster,
+    actions,
+    feed,
+    readOnly,
+    hooks: toolHooks,
+    subagentCatalog,
+    onOpenSubagent,
+    registry,
+    fallback: renderToolFallback,
   })
 }

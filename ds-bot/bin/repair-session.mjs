@@ -199,8 +199,9 @@ export function repairSessionDetailed(input, output, { inPlace = false } = {}) {
   } catch (error) {
     dshError = error
   }
+  const diag = diagnoseV4Log(parsed.header, parsed.events, { frameIssues: parsed.frameIssues })
 
-  if (dshValid && parsed.frameIssues.length === 0) {
+  if (dshValid && diag.valid && parsed.frameIssues.length === 0) {
     return {
       repaired: false,
       status: 'ok',

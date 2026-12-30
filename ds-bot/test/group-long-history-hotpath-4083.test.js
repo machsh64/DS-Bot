@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -385,20 +385,32 @@ test('a clean room recovery cache is invalidated as soon as the group ledger cha
   await rt.ledger.written(book)
   rt.readSessionEvidence = async () => ({ status: 'ok', persisted: true, events: [...events] })
 
+  let persistedChecks = 0
+  const origPersistedSnapshot = rt.ledger.persistedSnapshot.bind(rt.ledger)
+  rt.ledger.persistedSnapshot = (key) => {
+    if (key === book) persistedChecks += 1
+    return origPersistedSnapshot(key)
+  }
   const counter = instrumentLedgerScans(rt, book)
   assert.equal(await rt.recoverPendingRoomLedgerDispatches(room.id, idleAgent), 0)
   assert.equal(snapshotCalls, 1)
-  // The covered native turn makes the first recovery scan the ledger, but the result is clean.
-  assert.ok(counter.scans() >= 7, `cover check should scan the ledger once: ${counter.scans()}`)
+  // The covered native turn makes the first recovery check persistence via the indexed cache,
+  // without rescanning the full ledger history.
+  assert.ok(persistedChecks >= 1, `cover check should run reconstruction on cold cache: ${persistedChecks}`)
+  assert.ok(counter.scans() <= 1, `indexed cover check should not rescan full ledger: ${counter.scans()}`)
 
+  persistedChecks = 0
   counter.reset()
   assert.equal(await rt.recoverPendingRoomLedgerDispatches(room.id, idleAgent), 0)
+  assert.equal(persistedChecks, 0, 'an unchanged clean recovery must hit cleanLiveRoomScans')
   assert.ok(counter.scans() <= 1, `an unchanged clean recovery must reuse both caches, got ${counter.scans()} scans`)
 
+  persistedChecks = 0
   counter.reset()
   rt.ledger.append(book, { event: 'note', id: 'note-1', time: 1_733_200_000_002 })
   assert.equal(await rt.recoverPendingRoomLedgerDispatches(room.id, idleAgent), 0)
-  assert.ok(counter.scans() >= 7, `a changed ledger must invalidate the clean cache, got ${counter.scans()} scans`)
+  assert.ok(persistedChecks >= 1, `a changed ledger must invalidate the clean cache, got ${persistedChecks} checks`)
+  assert.ok(counter.scans() <= 1, `incremental advance after append should not rescan full ledger, got ${counter.scans()} scans`)
   await rt.ledger.written(book)
 })
 
@@ -515,17 +527,26 @@ test('agent/disposed clears the clean recovery cache for that room (#4083)', asy
     },
   }
   const idleAgent = { id: 'room-s1', status: 'idle', session }
+  let persistedChecks = 0
+  const origPersistedSnapshot = rt.ledger.persistedSnapshot.bind(rt.ledger)
+  rt.ledger.persistedSnapshot = (key) => {
+    if (key === book) persistedChecks += 1
+    return origPersistedSnapshot(key)
+  }
   const counter = instrumentLedgerScans(rt, book)
 
   assert.equal(await rt.recoverPendingRoomLedgerDispatches(room.id, idleAgent), 0)
-  assert.ok(counter.scans() >= 7, 'the first clean scan warms the cache')
+  assert.ok(persistedChecks >= 1, 'the first clean scan warms the cache')
+  persistedChecks = 0
   counter.reset()
   assert.equal(await rt.recoverPendingRoomLedgerDispatches(room.id, idleAgent), 0)
+  assert.equal(persistedChecks, 0, 'an unchanged live session should use the clean cache')
   assert.ok(counter.scans() <= 1, 'an unchanged live session should use the clean cache')
   ctx.emit('agent/disposed', { agent: idleAgent })
+  persistedChecks = 0
   counter.reset()
   assert.equal(await rt.recoverPendingRoomLedgerDispatches(room.id, idleAgent), 0)
-  assert.ok(counter.scans() >= 7, 'a disposed room session must not keep a clean-scan cache hit')
+  assert.ok(persistedChecks >= 1, 'a disposed room session must not keep a clean-scan cache hit')
 })
 
 test('ledger-derived caches release replaced records arrays and unloaded room sessions (#4083)', () => {
@@ -628,28 +649,32 @@ try {
 })
 
 test('room-chat durability checks do not rescan the long ledger for every native user message (#4083)', async (t) => {
-  const { rt } = await startHost(t)
+  const { rt, home } = await startHost(t)
   const { room, admin } = installRoom(rt, 'r-rpc', { sessionId: 'room-s1' })
   const book = `group-${room.id}`
   const base = 1_733_400_000_000
   const turns = 120
   const rpcIds = []
+  const lines = []
   let seq = 0
   for (let turn = 0; turn < turns; turn += 1) {
     const rpcId = `rpc-chat-${turn}`
     rpcIds.push(rpcId)
     const at = base + turn * 1000
     seq += 1
-    rt.ledger.append(book, {
+    lines.push(JSON.stringify({
       seq, who: 'User', text: `User ${turn}`, rpcId, messageId: `msg-chat-${turn}`, time: at,
-    })
+    }))
     seq += 1
-    rt.ledger.append(book, { seq, who: 'Chief', botId: admin.id, text: `Answer ${turn}`, time: at + 20 })
+    lines.push(JSON.stringify({ seq, who: 'Chief', botId: admin.id, text: `Answer ${turn}`, time: at + 20 }))
     for (let filler = 0; filler < 20; filler += 1) {
       seq += 1
-      rt.ledger.append(book, { event: 'note', id: `note-${turn}-${filler}`, time: at + 30 + filler })
+      lines.push(JSON.stringify({ event: 'note', id: `note-${turn}-${filler}`, time: at + 30 + filler }))
     }
   }
+  // Seed the persisted 2,640-record book in one write instead of 2,640 sequential fsyncs on Windows NTFS.
+  mkdirSync(join(home, 'ledger'), { recursive: true })
+  writeFileSync(join(home, 'ledger', `${book}.jsonl`), `${lines.join('\n')}\n`, 'utf8')
   room.seq = seq
   rt.roomOwners.set('room-s1', room.id)
   await rt.ledger.written(book)

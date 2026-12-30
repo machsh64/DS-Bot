@@ -107,7 +107,7 @@ function setup({ tools, services = {} } = {}) {
     agentOf,
     home: directory,
     async stop() {
-      ctx.dispose()
+      await ctx.dispose()
       rmSync(directory, { recursive: true, force: true, maxRetries: 5 })
     },
   }
@@ -939,10 +939,11 @@ test('#2553 P1-5 real DSH PtcExecutor root: local-agent bridge discovers and exe
           const logs = []
           const bindings = spec.bindings.find(binding => binding.global === 'tools').functions
           const console_ = { log: value => logs.push(String(value)) }
+          const inspect = value => logs.push(typeof value === 'string' ? value : JSON.stringify(value))
           try {
             let value
             if (format === 'function-body') {
-              value = await new AsyncFunction('tools', 'console', spec.program)(bindings, console_)
+              value = await new AsyncFunction('tools', 'console', 'inspect', spec.program)(bindings, console_, inspect)
             } else {
               // Mirror the real node-runtime REPL contract faithfully: a bare
               // top-level `return` is a parse error, a `return` nested inside a
@@ -951,6 +952,7 @@ test('#2553 P1-5 real DSH PtcExecutor root: local-agent bridge discovers and exe
               try {
                 replServer.context.tools = bindings
                 replServer.context.console = console_
+                replServer.context.inspect = inspect
                 value = await new Promise(resolve => replServer.eval(`${spec.program}\n`, replServer.context, 'ptc-repl', (error, result) => {
                   if (error) resolve({ error })
                   else resolve({ result })
@@ -961,9 +963,9 @@ test('#2553 P1-5 real DSH PtcExecutor root: local-agent bridge discovers and exe
                 replServer.close()
               }
             }
-            return { logs, ...(value === undefined ? {} : { value }) }
+            return { output: logs.map(text => ({ type: 'text', text })), ...(value === undefined ? {} : { value }) }
           } catch (error) {
-            return { logs, error: { kind: 'exception', message: error.message } }
+            return { output: logs.map(text => ({ type: 'text', text })), error: { kind: 'exception', message: error.message } }
           }
         }
       }
@@ -974,6 +976,7 @@ test('#2553 P1-5 real DSH PtcExecutor root: local-agent bridge discovers and exe
       const events = []
       const agent = {
         id: 'ptc-bot',
+        options: { provider: 'local-acp-fake' },
         session: {
           id: 'ptc-bot',
           header: { cwd: process.cwd() },
@@ -1024,14 +1027,13 @@ test('#2553 P1-5 real DSH PtcExecutor root: local-agent bridge discovers and exe
       assert.match(directAttempt.results[0].result.content.map(block => block.text).join('\n'), /run_code/)
 
       // Simulate DSH 0.2.3 PTC root where bulk enumeration returns run_code-only while
-      // tools.get(name, agent) resolves bound tools (keeping ctx.tools.schemas intact
-      // for PtcExecutor's internal binding loop).
+      // tools.registered(name, agent) resolves bound tools.
       const bridgeCtx = variant.hideBulkEnumeration
         ? {
           get: name => (name === 'agents' ? { get: id => (id === 'ptc-bot' ? agent : undefined), list: () => [agent] } : ctx.get(name)),
           tools: {
             getAll: () => [{ name: 'run_code', description: 'PTC', parameters: {} }],
-            get: (name, scope) => ctx.tools.get(name, scope),
+            getRegistration: (name, scope) => ctx.tools.getRegistration(name, scope),
           },
         }
         : {
@@ -1264,12 +1266,12 @@ test('#2576 R2b real PtcExecutor partial sandbox output still allows Allow once 
       try {
         const value = await new AsyncFunction('tools', 'console', spec.program)(bindings, { log: value => logs.push(String(value)) })
         return {
-          logs,
+          output: logs.map(text => ({ type: 'text', text })),
           ...(value === undefined ? {} : { value }),
           sandbox: { mode: 'workspace-write', denied: false, enforcement: 'partial' },
         }
       } catch (error) {
-        return { logs, error: { kind: 'exception', message: error.message }, sandbox: { mode: 'workspace-write', denied: false, enforcement: 'partial' } }
+        return { output: logs.map(text => ({ type: 'text', text })), error: { kind: 'exception', message: error.message }, sandbox: { mode: 'workspace-write', denied: false, enforcement: 'partial' } }
       }
     }
   }

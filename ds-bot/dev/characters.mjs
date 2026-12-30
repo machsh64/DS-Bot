@@ -47,7 +47,14 @@ function contours(field) {
   }
   const byEdge = new Map()
   segments.forEach(([a, b], index) => {
-    for (const [key] of [a, b]) byEdge.set(key, [...(byEdge.get(key) ?? []), index])
+    for (const [key] of [a, b]) {
+      let list = byEdge.get(key)
+      if (list === undefined) {
+        list = []
+        byEdge.set(key, list)
+      }
+      list.push(index)
+    }
   })
   const used = new Set()
   const loops = []

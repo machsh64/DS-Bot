@@ -11,15 +11,15 @@ import okhttp3.Interceptor
 object DsBotRelaySockets {
   private val ULA_IPV6 = Regex("^f[cd][0-9a-f]{2}:")
 
-  private fun normalizeHost(rawHost: String): String =
+  internal fun normalizeHost(rawHost: String): String =
     rawHost.lowercase(Locale.US).removePrefix("[").removeSuffix("]")
 
-  private fun isLoopbackHost(rawHost: String): Boolean {
+  internal fun isLoopbackHost(rawHost: String): Boolean {
     val host = normalizeHost(rawHost)
     return host == "127.0.0.1" || host == "localhost" || host == "::1"
   }
 
-  private fun isLocalRelayHost(rawHost: String): Boolean {
+  internal fun isLocalRelayHost(rawHost: String): Boolean {
     val host = normalizeHost(rawHost)
     if (host == "localhost" || host == "::1") return true
     if (ULA_IPV6.containsMatchIn(host)) return true

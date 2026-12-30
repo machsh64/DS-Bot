@@ -144,13 +144,13 @@ test('ComposerVoice routes missing-speech-model notice through island toast with
     assert.equal(notices[0].opts?.tone, 'warn')
     assert.equal(typeof notices[0].opts?.action?.run, 'function', 'notice includes actionable Voice settings callback')
     notices[0].opts.action.run()
-    assert.deepEqual(openedSettings, ['deepseek-services'])
+    assert.deepEqual(openedSettings, ['voice'])
   } finally {
     inst.unmount()
   }
 })
 
-test('ComposerVoice renders inline recording bar with waveform, timer, Cancel/Stop buttons, and auto-cancels on Esc or window blur', async () => {
+test('ComposerVoice renders inline recording bar with waveform, timer, Cancel/Stop buttons, preserves recording across window blur (#4630), and cancels on Esc', async () => {
   let recCount = 0
   let lastRec = null
   win.webkitSpeechRecognition = class FakeRecognition {
@@ -212,17 +212,15 @@ test('ComposerVoice renders inline recording bar with waveform, timer, Cancel/St
     assert.equal(lastRec.aborted, 1)
     assert.equal(all(tree, n => n.props?.className === 'bt-rec-bar').length, 0)
 
-    // 4. Window blur auto-cancels recording.
+    // 4. Window blur preserves active dictation (#4630) so switching apps to check a note doesn't discard speech.
     all(tree, n => n.type === 'button' && n.props?.className === 'bt-mic')[0].props.onClick()
     tree = inst.render()
     win.dispatch('blur', {}, false)
     tree = inst.render()
-    assert.equal(lastRec.aborted, 1)
-    assert.equal(all(tree, n => n.props?.className === 'bt-rec-bar').length, 0)
+    assert.equal(lastRec.aborted, 0)
+    assert.equal(all(tree, n => n.props?.className === 'bt-rec-bar').length, 1)
 
     // 5. Clicking Stop/Transcribe finishes dictation cleanly via stop().
-    all(tree, n => n.type === 'button' && n.props?.className === 'bt-mic')[0].props.onClick()
-    tree = inst.render()
     all(tree, n => n.type === 'button' && n.props?.className === 'bt-rec-done')[0].props.onClick()
     tree = inst.render()
     assert.equal(lastRec.stopped, 1)
@@ -280,7 +278,7 @@ test('ComposerVoice keeps the browser recognizer off in the desktop app when the
     assert.equal(notices[0].text, 'Voice input needs its speech model')
     assert.equal(notices[0].opts?.action?.label, 'Voice settings')
     notices[0].opts.action.run()
-    assert.deepEqual(openedSettings, ['deepseek-services'])
+    assert.deepEqual(openedSettings, ['voice'])
   } finally {
     inst.unmount()
     delete win.webkitSpeechRecognition
@@ -313,7 +311,7 @@ test('ComposerVoice keeps the browser recognizer off in the desktop app when the
     assert.equal(notices[0].text, 'Voice input needs its speech model')
     assert.equal(notices[0].opts?.action?.label, 'Voice settings')
     notices[0].opts.action.run()
-    assert.deepEqual(openedSettings, ['deepseek-services'])
+    assert.deepEqual(openedSettings, ['voice'])
   } finally {
     inst.unmount()
     delete win.webkitSpeechRecognition

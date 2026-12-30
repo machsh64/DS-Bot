@@ -16,15 +16,14 @@
       "cubic-bezier(.23,1,.32,1)": 1
     },
     "ds-bot/src/client/appearance-page.js": {
-      "cubic-bezier(.22,1,.36,1)": 9
+      "cubic-bezier(.22,1,.36,1)": 6
     },
     "ds-bot/src/client/browser-pane.js": {
       "cubic-bezier(.16,1,.3,1)": 2,
       "cubic-bezier(.4,0,.2,1)": 1
     },
     "ds-bot/src/client/connectors-page.js": {
-      "cubic-bezier(.25,.8,.3,1)": 1,
-      "cubic-bezier(.3,1.5,.5,1)": 1
+      "cubic-bezier(.25,.8,.3,1)": 1
     },
     "ds-bot/src/client/group-settings.js": {
       "cubic-bezier(.22,1,.36,1)": 1,
@@ -49,11 +48,10 @@
     "ds-bot/src/client/styles.js": {
       "cubic-bezier(.16,1,.3,1)": 2,
       "cubic-bezier(.2,0,0,1)": 2,
-      "cubic-bezier(.22,1,.36,1)": 9,
+      "cubic-bezier(.22,1,.36,1)": 8,
       "cubic-bezier(.23,1,.32,1)": 1,
       "cubic-bezier(.25,.8,.3,1)": 2,
       "cubic-bezier(.3,.7,.4,1)": 1,
-      "cubic-bezier(.3,1.5,.5,1)": 2,
       "cubic-bezier(.34,1.56,.64,1)": 1,
       "cubic-bezier(.4,0,1,1)": 5
     },

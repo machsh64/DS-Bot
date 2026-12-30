@@ -4,8 +4,8 @@ The Noise IK end-to-end encrypted link between DS Bot's mobile/browser clients a
 
 Design: [docs/plans/2026-10-24-mobile-app.md](../docs/plans/2026-10-24-mobile-app.md) · [remote transports](../docs/plans/2026-12-05-remote-transports.md).
 
-- `src/`: shared protocol & transport library (`RelayTransport`, `SecureTransport`, `RpcClient`, `HostLink`, `DirectHost`, `DeviceRegistry`).
-- `server/`: zero-knowledge Relay Server that forwards encrypted frames without reading them.
+- `src/`: shared protocol & transport library (`DshApiClient`, `DshHostLink`, `DshRemoteTransport`, `RelayTransport`, `SecureTransport`, `RpcClient`, `HostLink`, `DirectHost`, `DeviceRegistry`).
+- `server/`: zero-knowledge self-hosted Relay Server that forwards encrypted frames without reading them.
 
 Both ends keep an X25519 identity key (device ID is derived from the key). The computer displays its public key and a one-time pairing code as a QR code; the client sends the pairing code inside the encrypted handshake so the Relay Server never sees it.
 

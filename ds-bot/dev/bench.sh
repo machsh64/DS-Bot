@@ -87,6 +87,8 @@ write_overlay() {
     {
       printf -- '- id: llm-deepseek\n  config:\n    models:\n'
       printf -- '      - { id: deepseek-flash, contextWindow: %s, maxTokens: 8000, inputModalities: [text, image] }\n' "$CONTEXT_WINDOW"
+      # Room for a long chat that never comes near the check line.
+      printf -- '      - { id: bench-roomy, contextWindow: %s, maxTokens: 8000 }\n' "$((CONTEXT_WINDOW * 5))"
       printf -- '      - { id: deepseek-v4-pro, contextWindow: %s, maxTokens: 8000 }\n' "$CONTEXT_WINDOW"
     } >> "$overlay"
   fi

@@ -605,10 +605,10 @@ test('ComputerView formats recent step actions into human labels', () => {
 
 // The settings scroll container wraps the computer page like every other page.
 test('the computer settings page sits inside the scroll container', () => {
-  const src = new URL('../src/client/settings.js', import.meta.url)
-  const code = String((process.getBuiltinModule('node:fs')).readFileSync(src))
+  const read = name => String((process.getBuiltinModule('node:fs')).readFileSync(new URL(`../src/client/${name}.js`, import.meta.url)))
+  const code = read('settings')
   // Computer use is a part of Tools; every part renders inside the page's scroll box.
-  assert.match(code, /case 'computer': return h\(ComputerPage/)
+  assert.match(read('settings-part'), /case 'computer': return h\(ComputerPage/)
   const scroll = code.indexOf("className: 'bt-settings-scroll bt-settings-page bt-settings-parts'")
   assert.ok(scroll > 0)
   assert.ok(code.indexOf('partPage(shown)', scroll) > scroll)

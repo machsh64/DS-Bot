@@ -5,9 +5,9 @@
 // empty styled cells, or exceed JSON response budgets.
 import { posix } from 'node:path'
 import { StringDecoder } from 'node:string_decoder'
-import { createInflateRaw, inflateRawSync } from 'node:zlib'
+import { createInflateRaw } from 'node:zlib'
 import { SaxesParser } from 'saxes'
-import { readZipDirectory } from './preview-archive.js'
+import { inflateRawExact, readZipDirectory } from './preview-archive.js'
 
 export const MAX_PREVIEW_SHEETS = 20
 export const MAX_PREVIEW_ROWS = 500
@@ -61,7 +61,7 @@ function resolveWorkbookTarget(target) {
   return norm
 }
 
-function readExactEntryText(buf, entry, budget, maxEntryBytes) {
+async function readExactEntryText(buf, entry, budget, maxEntryBytes) {
   if (entry.encrypted) {
     throw new Error(`Workbook part ${entry.name} is password protected / encrypted`)
   }
@@ -82,18 +82,18 @@ function readExactEntryText(buf, entry, budget, maxEntryBytes) {
     }
     data = raw
   } else {
-    try {
-      const cap = Math.min(maxEntryBytes, Math.max(entry.uncompSize, 1))
-      data = inflateRawSync(raw, { maxOutputLength: cap })
-    } catch (err) {
-      if (err instanceof RangeError || err?.code === 'ERR_OUT_OF_RANGE') {
-        throw new Error(`Workbook part ${entry.name} inflates past its declared size`)
-      }
-      throw new Error(`Corrupt compressed data in ${entry.name}`)
-    }
-    if (data.length !== entry.uncompSize) {
-      throw new Error(`Decompressed size mismatch for ${entry.name}`)
-    }
+    data = await inflateRawExact(raw, {
+      expectedSize: entry.uncompSize,
+      maxEntryBytes,
+      budget,
+      messages: {
+        overDeclared: `Workbook part ${entry.name} inflates past its declared size`,
+        overEntryLimit: `Workbook part ${entry.name} exceeds preview size limit`,
+        overTotalLimit: 'Workbook decompressed size exceeds preview limit',
+        sizeMismatch: `Decompressed size mismatch for ${entry.name}`,
+        corrupt: `Corrupt compressed data in ${entry.name}`,
+      },
+    })
   }
   budget.inflated += data.length
   return data.toString('utf8')
@@ -882,18 +882,18 @@ export async function parseXlsxBuffer(buf, options = {}) {
   const budget = { inflated: 0, maxTotalBytes }
   const textBudget = { usedChars: 0, maxChars: maxWorkbookChars }
 
-  const workbookXml = readExactEntryText(buf, workbookEntry, budget, maxEntryBytes)
+  const workbookXml = await readExactEntryText(buf, workbookEntry, budget, maxEntryBytes)
   const { date1904, sheets: sheetDefs } = parseWorkbook(workbookXml)
   if (sheetDefs.length === 0) throw new Error('Workbook contains no sheets')
 
   const relsEntry = entries.get('xl/_rels/workbook.xml.rels')
-  const rels = relsEntry ? parseWorkbookRels(readExactEntryText(buf, relsEntry, budget, maxEntryBytes)) : new Map()
+  const rels = relsEntry ? parseWorkbookRels(await readExactEntryText(buf, relsEntry, budget, maxEntryBytes)) : new Map()
 
   const sharedEntry = entries.get('xl/sharedStrings.xml')
-  const sharedStrings = sharedEntry ? parseSharedStrings(readExactEntryText(buf, sharedEntry, budget, maxEntryBytes)) : []
+  const sharedStrings = sharedEntry ? parseSharedStrings(await readExactEntryText(buf, sharedEntry, budget, maxEntryBytes)) : []
 
   const stylesEntry = entries.get('xl/styles.xml')
-  const dateStyleIndexes = stylesEntry ? parseDateStyleIndices(readExactEntryText(buf, stylesEntry, budget, maxEntryBytes)) : new Set()
+  const dateStyleIndexes = stylesEntry ? parseDateStyleIndices(await readExactEntryText(buf, stylesEntry, budget, maxEntryBytes)) : new Set()
 
   const totalSheets = sheetDefs.length
   let truncatedSheets = totalSheets > maxSheets

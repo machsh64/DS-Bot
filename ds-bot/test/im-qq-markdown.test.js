@@ -123,3 +123,28 @@ test('a delimiter row outside a table stays text', () => {
   assert.equal(toQqMarkdown('Using pipes:\n\n--- | ---'), 'Using pipes:\n\n--- | ---')
   assert.equal(toQqMarkdown('--- | ---'), '--- | ---')
 })
+
+test('a mismatched separator column count prevents false table conversion on prose with pipes', () => {
+  const prose = 'foo | bar | baz\n--- | ---\n1 | 2'
+  assert.equal(toQqMarkdown(prose), prose)
+})
+
+test('a header-only table keeps its header labels instead of returning empty string', () => {
+  assert.equal(toQqMarkdown('| Name | State |\n| --- | --- |'), '- Name；State')
+})
+
+test('an escaped backslash before a pipe splits columns instead of escaping the pipe', () => {
+  assert.equal(
+    toQqMarkdown('| Path | Note |\n| --- | --- |\n| C:\\\\ | root |'),
+    '- Path：C:\\\\；Note：root',
+  )
+  assert.equal(
+    toQqMarkdown('| Expr | Note |\n| --- | --- |\n| a \\\\\\| b | literal |'),
+    '- Expr：a \\\\| b；Note：literal',
+  )
+})
+
+test('pre-existing NUL and SOH control bytes survive without colliding with internal placeholders', () => {
+  const input = 'raw \u00000\u0000 and \u00010\u0001 plus `code \u00000\u0000 \u00010\u0001` and\n```txt\n\u00000\u0000 \u00010\u0001\n```'
+  assert.equal(toQqMarkdown(input), input)
+})

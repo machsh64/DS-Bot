@@ -1,8 +1,10 @@
 const mathStyles = `
 .dvui-root .dvui-math { margin: 0; min-width: 0; display: flex; flex-direction: column; gap: 8px; }
-.dvui-root .dvui-math-plot { min-width: 0; overflow: hidden; border: .5px solid var(--dsw-alias-border-l2); border-radius: var(--dvui-radius-card); box-shadow: var(--dvui-shadow-card); background: var(--dsw-alias-bg-base); --mafs-bg: transparent; --mafs-fg: var(--dsw-alias-label-primary); --mafs-origin-color: var(--dsw-alias-border-l3); --mafs-line-color: var(--dsw-alias-border-l1); --mafs-axis-stroke-width: 1px; --grid-line-subdivision-color: var(--dsw-alias-border-l1); --mafs-line-stroke-dash-style: 4, 3; --mafs-pink: var(--dvui-chart-6); --mafs-blue: var(--dvui-chart-1); --mafs-green: var(--dvui-chart-2); --mafs-yellow: var(--dvui-chart-4); --mafs-red: var(--dvui-bad-fg); --mafs-violet: var(--dvui-chart-3); }
+.dvui-root .dvui-math-plot { min-width: 0; overflow: hidden; border: .5px solid var(--dsw-alias-border-l2); border-radius: var(--dvui-radius-ctl); background: var(--dsw-alias-bg-base); --mafs-bg: transparent; --mafs-fg: var(--dsw-alias-label-primary); --mafs-origin-color: var(--dsw-alias-border-l3); --mafs-line-color: var(--dsw-alias-border-l1); --mafs-axis-stroke-width: 1px; --grid-line-subdivision-color: var(--dsw-alias-border-l1); --mafs-line-stroke-dash-style: 4, 3; --mafs-pink: var(--dvui-chart-6); --mafs-blue: var(--dvui-chart-1); --mafs-green: var(--dvui-chart-2); --mafs-yellow: var(--dvui-chart-4); --mafs-red: var(--dvui-bad-fg); --mafs-violet: var(--dvui-chart-3); }
 .dvui-root .dvui-math-plot .MafsView { background: transparent; font-family: inherit; font-variant-numeric: tabular-nums; }
-.dvui-root .dvui-math-plot .MafsView text { font-size: 12px; }
+.dvui-root .dvui-math-plot:not([data-pan]) .MafsView { touch-action: auto; }
+.dvui-root .dvui-math-plot .MafsView text { font-size: 11px; }
+.dvui-root .dvui-math-plot .mafs-axis text { fill: color-mix(in srgb, var(--dsw-alias-label-primary) 45%, var(--dsw-alias-bg-layer-1)) !important; }
 .dvui-root .dvui-math-plot .MafsView:focus-visible { outline: var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary)); outline-offset: 2px; border-radius: var(--dsw-radius-sm); }
 .dvui-root .dvui-math-plot .mafs-movable-point { cursor: grab; touch-action: none; }
 .dvui-root .dvui-math-plot .mafs-movable-point-dragging { cursor: grabbing; }

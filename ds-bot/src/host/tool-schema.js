@@ -249,6 +249,118 @@ export function inlineToolSchemaRefs(parameters) {
   return inlineRefs(parameters, parameters, new Set(['#']), new WeakSet(), 0, { remaining: MAX_REF_EXPANSIONS })
 }
 
+const META_ONLY_KEYS = ['$schema', '$id', '$comment', '$vocabulary']
+
+function normalizeIdentTokens(value) {
+  return String(value ?? '')
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .replace(/[_\-\s]+/g, ' ')
+    .trim()
+    .toLowerCase()
+}
+
+function isRedundantTitle(title, propKey) {
+  if (typeof title !== 'string' || typeof propKey !== 'string') return false
+  const t = normalizeIdentTokens(title)
+  return t !== '' && t === normalizeIdentTokens(propKey)
+}
+
+function setOwn(target, key, value) {
+  Object.defineProperty(target, key, { value, enumerable: true, writable: true, configurable: true })
+}
+
+function compactNode(node, propKey, seen) {
+  if (!isSchemaObject(node) || seen.has(node)) return node
+  seen.add(node)
+  try {
+    let changed = false
+    const out = {}
+    for (const [key, value] of Object.entries(node)) {
+      if (META_ONLY_KEYS.includes(key)) {
+        changed = true
+        continue
+      }
+      if (key === 'title' && isRedundantTitle(value, propKey)) {
+        changed = true
+        continue
+      }
+      if (key === 'description' && typeof value === 'string') {
+        // Preserve intentional inline spacing (e.g. delimiter examples like `Split on "  "`)
+        // and multiline indentation; strip only trailing per-line spaces, excessive blank
+        // lines, and leading/trailing outer whitespace.
+        const cleaned = value.includes('\n')
+          ? value.replace(/[ \t]+(?=\n|$)/g, '').replace(/\n{3,}/g, '\n\n').trim()
+          : value.trim()
+        if (cleaned === '') {
+          changed = true
+          continue
+        }
+        if (cleaned !== value) changed = true
+        setOwn(out, key, cleaned)
+        continue
+      }
+      if (key === 'required' && Array.isArray(value) && value.length === 0) {
+        changed = true
+        continue
+      }
+      if (SCHEMA_UNION_KEYS.includes(key) && Array.isArray(value)) {
+        const nextList = value.map(branch => compactNode(branch, undefined, seen))
+        if (nextList.some((item, i) => item !== value[i])) changed = true
+        setOwn(out, key, nextList)
+        continue
+      }
+      if (SCHEMA_MAP_KEYS.includes(key) && isSchemaObject(value)) {
+        const nextMap = {}
+        let mapChanged = false
+        for (const [childKey, childSchema] of Object.entries(value)) {
+          const nextChild = compactNode(childSchema, key === 'properties' ? childKey : undefined, seen)
+          if (nextChild !== childSchema) mapChanged = true
+          setOwn(nextMap, childKey, nextChild)
+        }
+        if (mapChanged) changed = true
+        setOwn(out, key, mapChanged ? nextMap : value)
+        continue
+      }
+      if (key === 'dependencies' && isSchemaObject(value)) {
+        const nextDeps = {}
+        let depsChanged = false
+        for (const [depKey, depVal] of Object.entries(value)) {
+          const nextVal = isSchemaObject(depVal) ? compactNode(depVal, undefined, seen) : depVal
+          if (nextVal !== depVal) depsChanged = true
+          setOwn(nextDeps, depKey, nextVal)
+        }
+        if (depsChanged) changed = true
+        setOwn(out, key, depsChanged ? nextDeps : value)
+        continue
+      }
+      if (SCHEMA_CHILD_KEYS.includes(key) && value !== undefined) {
+        const nextVal = Array.isArray(value)
+          ? value.map(item => compactNode(item, undefined, seen))
+          : compactNode(value, undefined, seen)
+        const childChanged = Array.isArray(value)
+          ? nextVal.some((item, i) => item !== value[i])
+          : nextVal !== value
+        if (childChanged) changed = true
+        setOwn(out, key, childChanged ? nextVal : value)
+        continue
+      }
+      setOwn(out, key, value)
+    }
+    return changed ? out : node
+  } finally {
+    seen.delete(node)
+  }
+}
+
+// Losslessly strip pure JSON Schema metadata ($schema/$id/$comment/$vocabulary),
+// titles that merely repeat their property key, empty required arrays, and
+// redundant whitespace in descriptions while preserving every type, enum, const,
+// default, example, and constraint verbatim.
+export function compactToolSchema(parameters) {
+  if (!isSchemaObject(parameters)) return parameters
+  return compactNode(parameters, undefined, new WeakSet())
+}
+
 // One tool's parameters, plain enough for any provider: unions collapsed to their
 // first non-null branch, array type unions collapsed to one string, no refs or const,
 // every object typed, null out of a scalar enum. The input is never changed.

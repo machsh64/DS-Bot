@@ -3,7 +3,7 @@
 // and small inline SVG icons.
 import React, { createContext, useContext, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { getDocumentColorSchemeSnapshot, subscribeDocumentColorScheme } from './canvas/theme-bridge.js'
-export { keyLetter, useOptionKeys } from '../option-keys.js'
+export { keyLetter, stepListFocus, useOptionKeys } from '../option-keys.js'
 
 const FallbackMarkdown = ({ text }) => <span>{String(text ?? '')}</span>
 

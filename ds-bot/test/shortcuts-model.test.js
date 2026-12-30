@@ -361,7 +361,7 @@ test('saved user overrides win over changed defaults on upgrade without leaking 
   // Editing an unrelated shortcut must NOT persist derived `browser: null` to storage.
   assert.deepEqual(store.setBinding('inbox', { code: 'KeyI', mod: true, shift: true }), { ok: true })
   const savedAfterInbox = JSON.parse(storage.getItem('ds-bot.shortcuts.v1'))
-  assert.equal(Object.prototype.hasOwnProperty.call(savedAfterInbox.mac, 'browser'), false)
+  assert.equal(Object.hasOwn(savedAfterInbox.mac, 'browser'), false)
   assert.equal(store.bindingOf('browser'), null)
 
   // Resetting the conflicting shortcut (`details`) automatically restores `browser` to Mod+Shift+B
@@ -370,7 +370,7 @@ test('saved user overrides win over changed defaults on upgrade without leaking 
   assert.deepEqual(store.bindingOf('details'), { code: 'KeyD', mod: true, ctrl: false, alt: false, shift: true })
   assert.deepEqual(store.bindingOf('browser'), { code: 'KeyB', mod: true, ctrl: false, alt: false, shift: true })
   const savedAfterReset = JSON.parse(storage.getItem('ds-bot.shortcuts.v1'))
-  assert.equal(Object.prototype.hasOwnProperty.call(savedAfterReset.mac, 'browser'), false)
+  assert.equal(Object.hasOwn(savedAfterReset.mac, 'browser'), false)
 
   const reloaded = createShortcutStore({ storage, mac: true })
   assert.deepEqual(reloaded.bindingOf('browser'), { code: 'KeyB', mod: true, ctrl: false, alt: false, shift: true })

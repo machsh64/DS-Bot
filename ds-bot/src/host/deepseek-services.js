@@ -8,8 +8,12 @@ import { randomUUID } from 'node:crypto'
 import { mkdir, writeFile } from 'node:fs/promises'
 import { basename, join } from 'node:path'
 import { defineTool } from '@deepseek-ai/dsh-tools'
+import { HISTORY_TIMEOUT_MS } from './constants.js'
+import { eventAttachmentBlocks, findReceivedAttachment, receivedAttachmentAtPath } from './received-attachments.js'
 import { serviceOf } from './services.js'
 import { own } from './store.js'
+import { toolCallerBotId } from './threads.js'
+import { normalizeVoicePrefs, resolveVoicePrefs } from '../shared/voice-prefs.js'
 
 // The text answer every team tool gives (tools.js exports the same shape).
 const output = { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: String(value) }] }
@@ -64,6 +68,50 @@ export function install(rt) {
   const { ctx } = rt
   const credentials = () => ctx.get?.('credentials')
   const isRef = value => /^[A-Za-z_][A-Za-z0-9_]*$/.test(value)
+  const ENV_URL_LAYERS = ['process', 'project-env', 'user-env']
+  // The launch environment has three credential source ids: the inherited process env
+  // ('env') and the project/user .env fallbacks. A gateway base URL in any layer makes
+  // the credential from that environment its gateway's key.
+  const ENV_LAYER_CREDENTIAL_SOURCES = new Set(['env', 'project-env', 'user-env'])
+  const originOf = (raw) => {
+    if (typeof raw !== 'string' || raw.trim() === '') return undefined
+    try { return new URL(raw.trim()).origin } catch { return 'unparseable' }
+  }
+  // `launchEnvironment.get()` returns only the highest-precedence layer. The local
+  // credential provider can still fall back to a lower layer while a higher layer's
+  // official URL masks the lower layer's gateway URL, so inspect every layer:
+  // process -> 'env', project .env -> 'project-env', user .env -> 'user-env'.
+  const envUrlLayers = (env, name) => {
+    if (typeof env?.getFrom === 'function') {
+      const values = []
+      for (const layer of ENV_URL_LAYERS) {
+        const value = env.getFrom(name, [layer])?.value
+        if (typeof value === 'string' && value.trim() !== '') values.push(value)
+      }
+      return values
+    }
+    // Lightweight test doubles may expose only the aggregate get().
+    const value = env?.get?.(name)?.value
+    return typeof value === 'string' && value.trim() !== '' ? [value] : []
+  }
+  const isAllowedCredentialSource = (source, writable) => {
+    if (writable === false) return false
+    const cleanSource = typeof source === 'string' ? source.trim().toLowerCase() : ''
+    return cleanSource !== '' && !ENV_LAYER_CREDENTIAL_SOURCES.has(cleanSource)
+  }
+  const envBlockedReason = ref => `DEEPSEEK_BASE_URL in the launch environment points at a non-official DeepSeek endpoint and the ${ref} credential comes from the launch environment. Save the key in DS Bot/DSH credential storage or remove the gateway environment variable, then try again.`
+  const routeBlockedReason = blocked => `DS Bot cannot tell the DeepSeek key from another server's: ${blocked}. These services stay off until the DeepSeek model route points at api.deepseek.com or its key uses another credential name.`
+  // Mirror `launchEnvironmentOf(ctx)`: when the host does not seed the
+  // launchEnvironment slot, the DeepSeek adapter and credentials-local resolve
+  // against process.env as the inherited process layer. Only use that fallback when
+  // the slot is absent: an injected snapshot is authoritative and must not be
+  // bypassed by the host's process env.
+  const launchEnvironment = () => ctx.get?.('launchEnvironment') ?? {
+    get: name => process.env[name] === undefined ? undefined : { value: process.env[name], source: 'process' },
+    getFrom: (name, sources) => sources?.includes?.('process') === true && process.env[name] !== undefined
+      ? { value: process.env[name], source: 'process' }
+      : undefined,
+  }
 
   // The official DeepSeek route may point somewhere else — a gateway the user gave a
   // baseURL in settings, or DEEPSEEK_BASE_URL in the launch environment (the adapter's
@@ -74,29 +122,32 @@ export function install(rt) {
   const BASE_URL_ENV = 'DEEPSEEK_BASE_URL'
   function keyRoute() {
     let ref = DEFAULT_REF
+    const env = launchEnvironment()
     const entry = ctx.llm?.listConfigurableProviders?.().find(candidate => candidate.provider === PROVIDER)
-    if (entry === undefined) {
-      const rawEnvURL = ctx.get?.('launchEnvironment')?.get?.(BASE_URL_ENV)?.value
-      const envURL = typeof rawEnvURL === 'string' && rawEnvURL.trim() !== '' ? rawEnvURL : undefined
-      let envOrigin
-      try { envOrigin = envURL === undefined ? undefined : new URL(envURL).origin } catch { envOrigin = 'unparseable' }
-      // Without a route there is no profile to name another ref, so DEEPSEEK_API_KEY
-      // is the only credential an independent service could mean — unless the env
-      // points the route elsewhere: then a DEEPSEEK_API_KEY set for that env is the
-      // gateway's key under the official name.
-      if (envOrigin !== undefined && envOrigin !== OFFICIAL_ORIGIN) return { blocked: `DEEPSEEK_BASE_URL points at another endpoint and the only credential name is ${DEFAULT_REF}; DS Bot cannot tell that key from the official DeepSeek API key` }
-      return { ref: DEFAULT_REF }
-    }
-    const section = ctx.get?.('settings')?.describe?.({ redactSecrets: true })?.find(section => section.ns === entry.settingsNs)
-    const profile = entry.settingsPath.reduce((value, key) => value?.[key], section?.value)
-    if (typeof profile?.apiKeyEnv === 'string' && isRef(profile.apiKeyEnv)) ref = profile.apiKeyEnv
+    const envUrlNames = [...new Set([...(entry?.baseURLEnv ?? []), BASE_URL_ENV])]
+    const envGatewayActive = envUrlNames.some(name =>
+      envUrlLayers(env, name).some(value => {
+        const origin = originOf(value)
+        return origin !== undefined && origin !== OFFICIAL_ORIGIN
+      }))
     // The adapter's real endpoint: the profile's baseURL, then the env override
     // (the names the adapter publishes, plus the one this repo's adapter reads),
     // then the shipped default. Any origin that is not api.deepseek.com is another
     // server whose key must not leave under the official name.
-    const env = ctx.get?.('launchEnvironment')
-    const envURL = [...(entry.baseURLEnv ?? []), BASE_URL_ENV]
-      .map(name => env?.get?.(name)?.value).find(value => typeof value === 'string' && value !== '')
+    const envURL = envUrlNames
+      .map(name => env?.get?.(name)?.value).find(value => typeof value === 'string' && value.trim() !== '')
+    if (entry === undefined) {
+      // Without a route there is no profile to name another ref, so DEEPSEEK_API_KEY
+      // is the only credential an independent service could mean — unless the env
+      // points the route elsewhere: then a DEEPSEEK_API_KEY set for that env is the
+      // gateway's key under the official name.
+      const envOrigin = originOf(envURL)
+      if (envOrigin !== undefined && envOrigin !== OFFICIAL_ORIGIN) return { blocked: `DEEPSEEK_BASE_URL points at another endpoint and the only credential name is ${DEFAULT_REF}; DS Bot cannot tell that key from the official DeepSeek API key` }
+      return { ref: DEFAULT_REF, envGatewayActive }
+    }
+    const section = ctx.get?.('settings')?.describe?.({ redactSecrets: true })?.find(section => section.ns === entry.settingsNs)
+    const profile = entry.settingsPath.reduce((value, key) => value?.[key], section?.value)
+    if (typeof profile?.apiKeyEnv === 'string' && isRef(profile.apiKeyEnv)) ref = profile.apiKeyEnv
     // The descriptor carries no defaultBaseURL: the shipped endpoint is the
     // adapter's own default (dsh-llm-deepseek's PUBLIC_BASE_URL), which is
     // api.deepseek.com — used only when neither profile nor env overrides it.
@@ -106,7 +157,7 @@ export function install(rt) {
     try {
       official = baseURL !== undefined && new URL(baseURL).origin === OFFICIAL_ORIGIN
     } catch { official = false }
-    if (official) return { ref }
+    if (official) return { ref, envGatewayActive }
     // The route is not the official endpoint, so the key its profile names is the
     // other server's. A custom env name is harmless: the independent ref below still
     // resolves DEEPSEEK_API_KEY. Only when both names coincide would the other
@@ -114,16 +165,19 @@ export function install(rt) {
     if (ref === DEFAULT_REF) {
       return { blocked: `the DeepSeek model route points at another endpoint and stores its key as ${DEFAULT_REF}; DS Bot cannot tell that key from the official DeepSeek API key` }
     }
-    return { ref: DEFAULT_REF }
+    return { ref: DEFAULT_REF, envGatewayActive }
   }
 
   // A plain-string ref rides the credentials seam the same way providers.js' set does.
   async function describeKey() {
     const route = keyRoute()
-    if (route.blocked !== undefined) return { ref: DEFAULT_REF, configured: false, reason: `DS Bot cannot tell the DeepSeek key from another server's: ${route.blocked}. These services stay off until the DeepSeek model route points at api.deepseek.com or its key uses another credential name.` }
+    if (route.blocked !== undefined) return { ref: DEFAULT_REF, configured: false, reason: routeBlockedReason(route.blocked) }
     const creds = credentials()
     if (creds === undefined) return { ref: route.ref, configured: false, reason: 'This DSH has no credential store.' }
     const info = await creds.describe(route.ref).catch(() => undefined)
+    if (route.envGatewayActive === true && info?.configured === true && !isAllowedCredentialSource(info?.source, info?.writable)) {
+      return { ref: route.ref, configured: false, reason: envBlockedReason(route.ref) }
+    }
     return { ref: route.ref, configured: info?.configured === true }
   }
 
@@ -135,6 +189,12 @@ export function install(rt) {
     }
     const resolved = await credentials().resolve(key.ref).catch(() => undefined)
     if (resolved?.value === undefined) throw unavailable(`The DeepSeek API key (${key.ref}) could not be read.`)
+    const postRoute = keyRoute()
+    if (postRoute.blocked !== undefined) throw unavailable(routeBlockedReason(postRoute.blocked))
+    if (postRoute.ref !== key.ref) throw unavailable('The DeepSeek model route changed while the API key was being read. Try again.')
+    if (postRoute.envGatewayActive === true && !isAllowedCredentialSource(resolved?.source, resolved?.writable)) {
+      throw unavailable(envBlockedReason(key.ref))
+    }
     return resolved.value
   }
 
@@ -158,7 +218,11 @@ export function install(rt) {
   // body read; the caller's signal and the module unload both cancel it. Redirects
   // are refused outright — the key must never leave api.deepseek.com.
   const lifetime = new AbortController()
-  ctx.effect(() => () => { lifetime.abort(new Error('ds-bot stopped')) }, 'ds-bot: deepseek services')
+  let offStoreSync
+  ctx.effect(() => () => {
+    offStoreSync?.()
+    lifetime.abort(new Error('ds-bot stopped'))
+  }, 'ds-bot: deepseek services')
   async function requestService(path, init = {}, { timeoutMs, signal } = {}) {
     lifetime.signal.throwIfAborted()
     signal?.throwIfAborted?.()
@@ -448,10 +512,11 @@ export function install(rt) {
   const TTS_VOICES = VOICES
   async function synthesize(body, signal) {
     const prefs = servicePrefs(rt)
-    if (prefs.tts !== 'deepseek') throw unavailable('DeepSeek text-to-speech is off. Turn it on in DS Bot settings.')
+    const voicePrefs = resolveVoicePrefs(rt.state?.prefs)
+    if (voicePrefs.ttsEngine !== 'deepseek') throw unavailable('DeepSeek text-to-speech is off. Turn it on in DS Bot settings.')
     const text = typeof body?.text === 'string' ? body.text : ''
     if (text.trim() === '') throw invalid('Give the text to read')
-    const voice = body?.voice === undefined ? prefs.voice : String(body.voice)
+    const voice = body?.voice === undefined ? (voicePrefs.ttsVoice || prefs.voice) : String(body.voice)
     if (!TTS_VOICES.includes(voice)) throw invalid(`Voice must be one of ${TTS_VOICES.join(', ')}`)
     const billed = billedLength(text)
     if (billed > TTS_BILLED_MAX) throw invalid(`The text is too long to read in one go (${billed} billed characters; at most ${TTS_BILLED_MAX}). Split it into shorter parts.`)
@@ -504,26 +569,49 @@ export function install(rt) {
   const nameOfPath = value => basename(value) || 'document'
   const mimeOfName = value => OCR_MIMES[(nameOfPath(value).split('.').pop() ?? '').toLowerCase()] ?? 'application/octet-stream'
 
-  // The ref named by attachment_id must be in the calling Session's own
-  // messages — a file upload or an image upload; a guessed id reads nothing.
-  async function attachmentOf(exec, attachmentId) {
+  // The ref named by attachment_id must be in the caller's received scope (its own
+  // messages plus, for native subagents and compacted parts, its root Bot's received
+  // user/tool messages); a guessed or cross-Bot id reads nothing.
+  async function attachmentOf(exec, attachmentId, callerBotId) {
     const session = exec.agent?.session
     if (session === undefined || typeof session.eventAt !== 'function') throw refused('This file is not an upload in this conversation')
-    for (const seq of session.surface?.nodes ?? []) {
-      const event = session.eventAt(seq)
-      if (event?.type !== 'user/message' && event?.type !== 'tool/result') continue
-      const message = session.deriveEventMessage(event)
-      for (const block of message?.content ?? []) {
+    const signal = exec.signal === undefined
+      ? AbortSignal.timeout(HISTORY_TIMEOUT_MS)
+      : AbortSignal.any([exec.signal, AbortSignal.timeout(HISTORY_TIMEOUT_MS)])
+    const matchEvent = (event, deriveSession) => {
+      for (const block of eventAttachmentBlocks(event, deriveSession)) {
         if ((block?.type === 'file' || block?.type === 'image') && String(block.attachment?.attachmentId) === attachmentId) {
           return { kind: block.type, ref: block.attachment }
         }
       }
+      return undefined
     }
+    const found = await findReceivedAttachment(rt, session, callerBotId, signal, matchEvent).catch(() => undefined)
+    if (found !== undefined) return found
     throw invalid('That attachment is not in this conversation; upload the file or image to the chat, or give a path in your working folder')
   }
 
-  async function inputBytes(exec, args) {
-    const attachments = ctx.get?.('attachments')
+  async function attachmentBytes(attachments, { kind, ref }, signal) {
+    if (kind === 'image') {
+      if (typeof attachments.readImage !== 'function') throw unavailable('This DSH cannot read uploaded images')
+      const { data, ref: image } = await attachments.readImage(ref, signal)
+      if (data.byteLength > OCR_MAX_BYTES) throw invalid('The image is larger than 100 MiB')
+      const mediaType = typeof image.mediaType === 'string' && image.mediaType !== '' ? image.mediaType : 'image/png'
+      const ext = mediaType.split('/')[1]?.replace(/[^a-z]+/g, '') ?? 'png'
+      return { bytes: data, name: nameOfPath(image.name ?? `image.${ext}`), mediaType }
+    }
+    const chunks = []
+    let size = 0
+    for await (const chunk of attachments.readFileStream(ref, signal)) {
+      size += chunk.byteLength
+      if (size > OCR_MAX_BYTES) throw invalid('The file is larger than 100 MiB')
+      chunks.push(chunk)
+    }
+    return { bytes: concat(chunks), name: nameOfPath(ref.name ?? 'document'), mediaType: mimeOfName(ref.name ?? '') }
+  }
+
+  async function inputBytes(exec, args, callerBotId) {
+    const attachments = serviceOf(ctx, 'attachments')
     const path = typeof args.path === 'string' && args.path.trim() !== '' ? args.path : undefined
     const attachmentId = typeof args.attachment_id === 'string' && args.attachment_id !== '' ? args.attachment_id : undefined
     if ((path === undefined) === (attachmentId === undefined)) {
@@ -531,36 +619,30 @@ export function install(rt) {
     }
     if (attachmentId !== undefined) {
       if (attachments === undefined) throw unavailable('This DSH cannot read uploaded files')
-      const found = await attachmentOf(exec, attachmentId)
-      if (found.kind === 'image') {
-        if (typeof attachments.readImage !== 'function') throw unavailable('This DSH cannot read uploaded images')
-        const { data, ref } = await attachments.readImage(found.ref, exec.signal)
-        if (data.byteLength > OCR_MAX_BYTES) throw invalid('The image is larger than 100 MiB')
-        const mediaType = typeof ref.mediaType === 'string' && ref.mediaType !== '' ? ref.mediaType : 'image/png'
-        const ext = mediaType.split('/')[1]?.replace(/[^a-z]+/g, '') ?? 'png'
-        return { bytes: data, name: nameOfPath(ref.name ?? `image.${ext}`), mediaType }
-      }
-      const ref = found.ref
-      const chunks = []
-      let size = 0
-      for await (const chunk of attachments.readFileStream(ref, exec.signal)) {
-        size += chunk.byteLength
-        if (size > OCR_MAX_BYTES) throw invalid('The file is larger than 100 MiB')
-        chunks.push(chunk)
-      }
-      return { bytes: concat(chunks), name: nameOfPath(ref.name ?? 'document'), mediaType: mimeOfName(ref.name ?? '') }
+      return attachmentBytes(attachments, await attachmentOf(exec, attachmentId, callerBotId), exec.signal)
     }
-    const fs = ctx.get?.('fs')
+    const fs = serviceOf(ctx, 'fs')
     if (fs === undefined) throw unavailable('This DSH cannot read workspace files here')
-    const cwd = typeof ctx.get?.('workingDirectory')?.ensure === 'function' && exec.agent !== undefined
-      ? await ctx.get('workingDirectory').ensure(exec.agent, exec.signal)
+    const workingDirectory = serviceOf(ctx, 'workingDirectory')
+    const cwd = typeof workingDirectory?.ensure === 'function' && exec.agent !== undefined
+      ? await workingDirectory.ensure(exec.agent, exec.signal)
       : undefined
-    const target = await fs.resolve(path, { ...(cwd !== undefined ? { cwd } : {}), signal: exec.signal })
+    const location = cwd !== undefined ? { cwd } : {}
+    const target = await fs.resolve(path, { ...location, signal: exec.signal })
     const info = await fs.stat(target, exec.signal)
     if (info === undefined) throw invalid(`There is no file at ${path}`)
     if (info.type !== 'file') throw invalid(`${path} is not a file`)
     const processPath = typeof fs.processPath === 'function' ? fs.processPath(target) : target.displayPath
     if (typeof rt.inData === 'function' && await rt.inData(processPath)) {
+      if (attachments !== undefined) {
+        const received = await receivedAttachmentAtPath(rt, exec, processPath, callerBotId)
+        if (received !== undefined) {
+          // The resolved process path may have followed a link at the input leaf.
+          if (typeof fs.lstat !== 'function' || (await fs.lstat(path, location, exec.signal))?.type === 'file') {
+            return attachmentBytes(attachments, received, exec.signal)
+          }
+        }
+      }
       throw invalid(`${path} is inside DeepSeek Harness or team data, which Bots cannot read`)
     }
     const bytes = await fs.readBytes(target, exec.signal, OCR_MAX_BYTES)
@@ -632,17 +714,16 @@ export function install(rt) {
     }
   }
 
-  async function ocrDocument(args, exec) {
+  async function ocrDocument(args, exec, callerBotId) {
     const prefs = servicePrefs(rt)
     if (prefs.ocr !== true) throw unavailable('DeepSeek document recognition is off. Ask the user to turn it on in DS Bot settings.')
     const purpose = args.purpose === undefined ? 'text_recognition' : String(args.purpose)
     if (!PURPOSES.includes(purpose)) throw invalid(`purpose must be ${PURPOSES.join(' or ')}`)
     // Snapshot privacy ownership before the long OCR network request, so deleting
     // a private Bot while recognition is in flight cannot downgrade spill isolation.
-    const callerBotId = rt.selfOf(exec.agent?.id)
-    const callerBot = callerBotId !== undefined && typeof rt.botOf === 'function' ? rt.botOf(callerBotId) : undefined
+    const callerBot = rt.botOf?.(callerBotId)
     const isPrivateBot = callerBot?.private === true
-    const input = await inputBytes(exec, args)
+    const input = await inputBytes(exec, args, callerBotId)
     const form = new FormData()
     form.append('purpose', purpose)
     form.append('file', new Blob([input.bytes], { type: input.mediaType }), input.name)
@@ -683,14 +764,15 @@ export function install(rt) {
     description: 'Read the text of a document or scanned file — PDF, Word, PowerPoint, or an image of a page — with DeepSeek\'s document recognition (a paid call on your DeepSeek API key, enabled in DS Bot settings). Give exactly one of path or attachment_id. The text comes back page by page; a long result is also written to a file you can read.',
     parameters: {
       path: { type: 'string', description: 'Path of a file in your working folder; a relative path starts in that folder. For an uploaded file or image, use attachment_id' },
-      attachment_id: { type: 'string', description: 'attachmentId of a file or image uploaded to this conversation; the only way to read an upload with this tool' },
+      attachment_id: { type: 'string', description: 'attachmentId of a file or image uploaded to this conversation' },
       purpose: { type: 'string', enum: PURPOSES, description: '"text_recognition" (default): direct text extraction for text documents, page recognition otherwise. "rich_layout_recognition": every page recognized with layout and figure locations' },
     },
     output,
     async execute(args, exec) {
       await rt.load()
-      if (rt.selfOf(exec.agent?.id) === undefined) return 'Only Bots on the team can use read_document.'
-      return ocrDocument(args, exec)
+      const callerBotId = await toolCallerBotId(rt, exec)
+      if (callerBotId === undefined) return 'Only Bots on the team can use read_document.'
+      return ocrDocument(args, exec, callerBotId)
     },
   })
 
@@ -699,12 +781,18 @@ export function install(rt) {
     const have = rt.teamTools.some(tool => tool.name === 'read_document')
     if (want && !have) {
       if (typeof rt.addTeamTool === 'function') rt.addTeamTool(readDocument)
-      else rt.teamTools.push(readDocument)
+      else {
+        rt.teamTools.push(readDocument)
+        rt.plugins?.invalidateDeniedRules?.()
+      }
     } else if (!want && have) {
       if (typeof rt.removeTeamTool === 'function') rt.removeTeamTool('read_document')
       else {
         const at = rt.teamTools.findIndex(tool => tool.name === 'read_document')
-        if (at !== -1) rt.teamTools.splice(at, 1)
+        if (at !== -1) {
+          rt.teamTools.splice(at, 1)
+          rt.plugins?.invalidateDeniedRules?.()
+        }
       }
     }
   }
@@ -791,6 +879,7 @@ export function install(rt) {
       throw invalid('DeepSeek services config must be an object')
     }
     const previous = own(rt.state.prefs, 'deepseekServices')
+    const previousVoice = own(rt.state.prefs, 'voice')
     const current = previous ?? {}
     const next = { ...current }
     if (Object.hasOwn(body, 'ocr')) {
@@ -816,11 +905,35 @@ export function install(rt) {
     const cleaned = normalizeServices(next)
     if (Object.keys(cleaned).length === 0) delete rt.state.prefs.deepseekServices
     else rt.state.prefs.deepseekServices = cleaned
+    // Keep unified `prefs.voice` synchronized when DeepSeek TTS/voice/ASR changes here.
+    if (previousVoice && (Object.hasOwn(body, 'tts') || Object.hasOwn(body, 'voice') || Object.hasOwn(body, 'asr'))) {
+      const syncedVoice = { ...previousVoice }
+      if (Object.hasOwn(body, 'tts')) {
+        if (cleaned.tts === 'deepseek') {
+          syncedVoice.ttsEngine = 'deepseek'
+          syncedVoice.ttsVoice = cleaned.voice ?? 'stella'
+        } else if (syncedVoice.ttsEngine === 'deepseek') {
+          syncedVoice.ttsEngine = 'system'
+          delete syncedVoice.ttsVoice
+        }
+      } else if (Object.hasOwn(body, 'voice') && syncedVoice.ttsEngine === 'deepseek') {
+        if (cleaned.voice) syncedVoice.ttsVoice = cleaned.voice
+        else delete syncedVoice.ttsVoice
+      }
+      if (Object.hasOwn(body, 'asr') && cleaned.asr === false && syncedVoice.asrEngine === 'deepseek') {
+        delete syncedVoice.asrEngine
+      }
+      const cleanedVoice = normalizeVoicePrefs(syncedVoice)
+      if (Object.keys(cleanedVoice).length === 0) delete rt.state.prefs.voice
+      else rt.state.prefs.voice = cleanedVoice
+    }
     try {
       await rt.save()
     } catch (error) {
       if (previous === undefined) delete rt.state.prefs.deepseekServices
       else rt.state.prefs.deepseekServices = previous
+      if (previousVoice === undefined) delete rt.state.prefs.voice
+      else rt.state.prefs.voice = previousVoice
       throw error
     }
     syncOcrTool()
@@ -840,13 +953,15 @@ export function install(rt) {
   }
 
   syncOcrTool()
-  // Load after the rest of the plugin has installed: store.adopt needs groups'
-  // keepGroupLine, which this module precedes in MODULES. A microtask waits
-  // until createRuntime's loop (and its post-loop sync) has finished.
+  offStoreSync = rt.onStoreSync?.(() => syncOcrTool())
+  // Load after the rest of the plugin has installed: store.adopt runs adopt
+  // migrations (e.g. groups' legacy room.log truncation) that install after
+  // this module in MODULES. A microtask waits until createRuntime's loop
+  // (and its post-loop sync) has finished.
   queueMicrotask(() => {
     void Promise.resolve(rt.load?.()).then(() => { syncOcrTool() }).catch(() => {})
   })
 
   const isDeepseekAsrDisabled = () => asrRegistration === 'upstream' && servicePrefs(rt).asr === false
-  Object.assign(rt, { servicesStatus, deepseekEndpoint, servicePrefs: () => servicePrefs(rt), syncDeepseekTools: syncOcrTool, isDeepseekAsrDisabled })
+  Object.assign(rt, { servicesStatus, deepseekEndpoint, servicePrefs: () => servicePrefs(rt), isDeepseekAsrDisabled })
 }

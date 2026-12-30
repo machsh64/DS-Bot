@@ -346,3 +346,24 @@ test('controls.js primitives (Switch, SettingSection, SettingRow, StatusAlert, S
   const alert = render(ui.StatusAlert, { error: 'Offline' })
   assert.equal(findAll(alert, n => n.props?.role === 'alert').length, 1)
 })
+
+test('Dialog confirm variant defaults to ALERT layer, alertdialog role, sm size, and first-class ariaDescribedBy', () => {
+  const { ui, render } = loadUi()
+  const tree = render(ui.Dialog, {
+    open: true,
+    variant: 'confirm',
+    ariaLabelledBy: 't-id',
+    ariaDescribedBy: 'd-id',
+    title: 'Reset all?',
+    onClose: () => {},
+  })
+  const mask = findAll(tree, n => n.props?.['data-bt-dialog-mask'] === '')[0]
+  assert.equal(mask.props['data-layer'], 'ALERT')
+  assert.equal(mask.props['data-variant'], 'confirm')
+  const dlg = findAll(tree, n => n.props?.role === 'alertdialog')[0]
+  assert.ok(dlg, 'confirm variant defaults role to alertdialog')
+  assert.equal(dlg.props['aria-modal'], true)
+  assert.equal(dlg.props['aria-labelledby'], 't-id')
+  assert.equal(dlg.props['aria-describedby'], 'd-id')
+  assert.match(dlg.props.className, /\bbt-ui-dialog-sm\b/)
+})

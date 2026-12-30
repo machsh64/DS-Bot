@@ -114,13 +114,6 @@ function findAll(node, pred, out = []) {
   return out
 }
 
-function textOf(node) {
-  if (Array.isArray(node)) return node.map(textOf).join('')
-  if (typeof node === 'string' || typeof node === 'number') return String(node)
-  if (!node || typeof node !== 'object') return ''
-  return (node.children ?? []).map(textOf).join('')
-}
-
 const iconStub = () => null
 const primitivesStub = {
   IconAgentPresetOutlineMedium: iconStub,
@@ -219,11 +212,18 @@ test('searchHits finds real granular settings across pages in both Chinese and E
     ['恢复默认外观', 'restore-appearance', 'appearance', 'restore-appearance'],
     ['语言', 'language', 'general', 'language'],
     ['审批模型', 'approval-model', 'general', 'approval-model'],
+    ['Worker 路由配置', 'worker-routing', 'general', 'worker-routing'],
+    ['工作模式', 'default-work-mode', 'general', 'default-work-mode'],
+    ['执行模型', 'worker-routing', 'general', 'worker-routing'],
     ['总工作区', 'team-workspace', 'general', 'team-workspace'],
     ['数据位置', 'data-location', 'general', 'data-location'],
     ['群记忆上限', 'memory-limit-group', 'general', 'memory-limit-group'],
     ['朗读回复', 'svc-tts', 'deepseek-services', 'svc-tts'],
     ['语音识别', 'svc-asr', 'deepseek-services', 'svc-asr'],
+    ['语音', 'voice', 'voice', undefined],
+    ['麦克风测试', 'voice-mic-test', 'voice', 'voice-mic-test'],
+    ['语速', 'voice-tts-rate', 'voice', 'voice-tts-rate'],
+    ['按住说话', 'voice-live-input', 'voice', 'voice-live-input'],
     ['导入 Cookie', 'browser-cookies', 'browser', 'browser-cookies'],
     ['搜索提供方', 'ws-search-provider', 'web-search', 'ws-search-provider'],
     ['抓取提供方', 'ws-fetch-provider', 'web-search', 'ws-fetch-provider'],
@@ -311,8 +311,11 @@ test('every settingId declared in SEARCH_ENTRIES has a matching anchor in client
 
   const sourceFiles = [
     'ds-bot/src/client/settings.js',
+    'ds-bot/src/client/settings-part.js',
+    'ds-bot/src/client/worker-settings.js',
     'ds-bot/src/client/appearance-page.js',
     'ds-bot/src/client/shortcuts-page.js',
+    'ds-bot/src/client/voice-settings.js',
     'ds-bot/src/client/services-settings.js',
     'ds-bot/src/client/computer.js',
     'ds-bot/src/client/browser-settings.js',
@@ -349,14 +352,15 @@ test('SettingsDialog scrolls to exact data-setting anchor, expands collapsed sec
   const code = await loadBundle(`
     import './src/client/locales/all.js'
     export { installLocale } from './src/client/i18n.js'
-    export { SettingsDialog } from './src/client/settings.js'
+    export { SettingsPages as SettingsDialog } from './src/client/settings.js'
+    export { searchHits } from './src/client/settings-palette.js'
   `)
   const harness = makeStatefulReact()
   const mod = { exports: {} }
   new Function('module', 'exports', 'require', code)(mod, mod.exports, dep => (
     dep === '@deepseek-ai/dsh-client-ui-primitives' ? primitivesStub : dep === 'react-dom' ? { createPortal: el => el } : harness.React
   ))
-  const { SettingsDialog, installLocale } = mod.exports
+  const { SettingsDialog, installLocale, searchHits } = mod.exports
   const locale = makeTestLocale('zh')
   const uninstall = installLocale(locale)
   const hadDocument = 'document' in globalThis
@@ -423,37 +427,32 @@ test('SettingsDialog scrolls to exact data-setting anchor, expands collapsed sec
     schedules: () => Promise.resolve({ available: true, tasks: [] }),
     setPrefs: () => Promise.resolve(),
   }
+  let arrival = null
+  const frameRef = { current: {
+    querySelector: sel => (sel === '.bt-settings-scroll' ? box : null),
+    getBoundingClientRect: () => ({ left: 0, top: 0, right: 860, bottom: 720, width: 860, height: 720 }),
+    addEventListener: () => {},
+    removeEventListener: () => {},
+  } }
   const draw = () => {
-    const tree = harness.render(harness.React.createElement(SettingsDialog, {
+    const tree = harness.render(harness.React.createElement(SettingsDialog, { frameRef, arrival,
       page: currentPage, id: null, roster: baseRoster, actions, dsh: { ownWindow: true, sections: [], renderSlot: () => null }, useUpdate: sel => sel({}),
     }))
     const scroller = findAll(tree, n => typeof n.props?.className === 'string' && n.props.className.includes('bt-settings-scroll'))[0]
     if (scroller?.props?.ref) scroller.props.ref.current = box
-    const dialog = findAll(tree, n => String(n.props?.className ?? '').split(/\s+/).includes('bt-settings'))[0]
-    if (dialog?.props?.ref) {
-      dialog.props.ref.current = {
-        querySelector: sel => (sel === '.bt-settings-scroll' ? box : null),
-        getBoundingClientRect: () => ({ left: 0, top: 0, right: 860, bottom: 720, width: 860, height: 720 }),
-        addEventListener: () => {},
-        removeEventListener: () => {},
-      }
-    }
     return tree
   }
 
   let tree = draw()
-  // Open search palette, search "显示思考过程", verify highlight mark, and pick it.
-  findAll(tree, n => n.type === 'button' && n.props?.className === 'bt-set-search')[0].props.onClick()
+  // The input hands over the hit for "显示思考过程".
+  const hit = (query, title) => {
+    const found = searchHits(query, { roster: baseRoster, dsh: { ownWindow: true, sections: [], renderSlot: () => null } }).find(entry => entry.title.includes(title))
+    assert.ok(found, `${title} is found for ${query}`)
+    return { ...found }
+  }
+  arrival = hit('显示思考', '显示思考过程')
   tree = draw()
-  const input = () => findAll(tree, n => n.type === 'input' && n.props?.className === 'bt-set-search-input')[0]
-  input().props.onChange({ target: { value: '显示思考' } })
   tree = draw()
-  const marks = findAll(tree, n => n.type === 'mark' && n.props?.className === 'bt-set-search-mark')
-  assert.ok(marks.some(m => textOf(m) === '显示思考'), 'matched query text is highlighted with <mark>')
-
-  const thinkingHit = findAll(tree, n => n.type === 'button' && n.props?.role === 'option' && textOf(n).includes('显示思考过程'))[0]
-  assert.ok(thinkingHit, 'Show thinking hit rendered')
-  thinkingHit.props.onClick()
   tree = draw()
   assert.equal(currentPage, 'appearance')
   assert.ok(scrollCalls.some(top => top > 700), `expected scroll to show-thinking anchor, got ${JSON.stringify(scrollCalls)}`)
@@ -476,13 +475,8 @@ test('SettingsDialog scrolls to exact data-setting anchor, expands collapsed sec
 
   // Pick a folded color setting ("侧栏") -> expands ColorsSection more settings and scrolls to color-sidebar.
   scrollCalls.length = 0
-  findAll(tree, n => n.type === 'button' && n.props?.className === 'bt-set-search')[0].props.onClick()
+  arrival = hit('侧栏颜色', '侧栏')
   tree = draw()
-  input().props.onChange({ target: { value: '侧栏颜色' } })
-  tree = draw()
-  const sidebarHit = findAll(tree, n => n.type === 'button' && n.props?.role === 'option' && textOf(n).includes('侧栏'))[0]
-  assert.ok(sidebarHit, 'Sidebar color hit rendered')
-  sidebarHit.props.onClick()
   tree = draw()
   tree = draw()
   const moreBtn = findAll(tree, n => n.type === 'button' && typeof n.props?.className === 'string' && n.props.className.includes('bt-look-more'))[0]
@@ -491,13 +485,8 @@ test('SettingsDialog scrolls to exact data-setting anchor, expands collapsed sec
 
   // Pick a folded General → Advanced setting ("群记忆上限") -> expands Advanced and scrolls to memory-limit-group.
   scrollCalls.length = 0
-  findAll(tree, n => n.type === 'button' && n.props?.className === 'bt-set-search')[0].props.onClick()
+  arrival = hit('群记忆上限', '群记忆容量')
   tree = draw()
-  input().props.onChange({ target: { value: '群记忆上限' } })
-  tree = draw()
-  const memLimitHit = findAll(tree, n => n.type === 'button' && n.props?.role === 'option' && textOf(n).includes('群记忆容量'))[0]
-  assert.ok(memLimitHit, 'Group memory size hit rendered')
-  memLimitHit.props.onClick()
   tree = draw()
   tree = draw()
   assert.equal(currentPage, 'general')
@@ -513,13 +502,8 @@ test('SettingsDialog scrolls to exact data-setting anchor, expands collapsed sec
   filterInput().props.onChange({ target: { value: 'zzzz-hide-all' } })
   tree = draw()
   assert.equal(filterInput().props.value, 'zzzz-hide-all')
-  findAll(tree, n => n.type === 'button' && n.props?.className === 'bt-set-search')[0].props.onClick()
+  arrival = hit('打开终端', '打开终端')
   tree = draw()
-  input().props.onChange({ target: { value: '打开终端' } })
-  tree = draw()
-  const termHit = findAll(tree, n => n.type === 'button' && n.props?.role === 'option' && textOf(n).includes('打开终端'))[0]
-  assert.ok(termHit, 'Open terminal shortcut hit rendered')
-  termHit.props.onClick()
   tree = draw()
   tree = draw()
   assert.equal(filterInput().props.value, '', 'picking shortcut hit resets ShortcutsPage local filter')

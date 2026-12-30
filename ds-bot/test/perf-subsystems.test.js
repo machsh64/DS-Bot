@@ -605,6 +605,11 @@ test('connectors/mail Google OAuth callback delivers complete 200 HTML without T
               status: 200, headers: { 'content-type': 'application/json' },
             })
           }
+          if (href === 'https://openidconnect.googleapis.com/v1/userinfo') {
+            return new Response(JSON.stringify({ email: 'alice@example.com', email_verified: true }), {
+              status: 200, headers: { 'content-type': 'application/json' },
+            })
+          }
           return new Response('not found', { status: 404 })
         },
       },
