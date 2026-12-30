@@ -1,0 +1,122 @@
+name: macOS DMG package (fork)
+
+# Fork-only macOS packaging: builds the ad-hoc signed arm64 app, wraps the same .app in a DMG
+# (with an /Applications drop link) next to the zip, and attaches both to the sync prerelease.
+# Upstream ships a zip only because macOS 26+ calls a quarantined unsigned DMG "damaged"; the zip
+# here is the fallback for that case. workflow_dispatch works once Actions is on; a push to main
+# that touches the app, ds-bot or this workflow also starts it (the fork token has no
+# Actions:write for the REST dispatch call).
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/macos-dmg-fork.yml'
+      - 'app/**'
+      - 'ds-bot/**'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: macos-dmg-fork-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  mac:
+    name: Desktop app DMG + zip (macOS arm64)
+    runs-on: macos-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+        working-directory: app
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+      - name: Name the download cache
+        id: downloads-key
+        env:
+          RUNNER_OS: ${{ runner.os }}
+          RUNNER_ARCH: ${{ runner.arch }}
+          BUILDER_HASH: ${{ hashFiles('app/electron-builder.yml') }}
+        run: |
+          prefix="electron-downloads-${RUNNER_OS}-${RUNNER_ARCH}-$(node -p "const d = require('./package.json').devDependencies; 'electron-' + d.electron + '-builder-' + d['electron-builder']")-"
+          echo "prefix=$prefix" >> "$GITHUB_OUTPUT"
+          echo "key=${prefix}${BUILDER_HASH}" >> "$GITHUB_OUTPUT"
+      - name: Restore Electron and the build tools
+        id: downloads
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/Library/Caches/electron
+            ~/Library/Caches/electron-builder
+          key: ${{ steps.downloads-key.outputs.key }}
+          restore-keys: ${{ steps.downloads-key.outputs.prefix }}
+      - run: npm ci --no-fund --no-audit
+        env:
+          ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
+      - run: node scripts/seed-electron-checksums.mjs
+      - name: Restore the locked runtime archives
+        id: runtime-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: app/build/runtime-cache
+          key: runtime-cache-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('app/scripts/primary-runtime.lock.json') }}
+      - name: Build the app (ad-hoc signed, arm64)
+        run: npm run dist
+        env:
+          ELECTRON_BUILDER_COMPRESSION_LEVEL: '5'
+      - name: Verify the bundle's ad-hoc signature and architecture
+        run: |
+          set -euo pipefail
+          appdir="dist-pack/mac-arm64/DS Bot.app"
+          test -d "$appdir"
+          codesign --verify --deep --strict "$appdir"
+          file -b "$appdir/Contents/MacOS/DS Bot" | grep -F arm64
+      - name: Wrap the app in a DMG
+        run: |
+          set -euo pipefail
+          version="$(node -p "require('./package.json').version")"
+          appdir="dist-pack/mac-arm64/DS Bot.app"
+          staging="dist-pack/dmg-staging"
+          rm -rf "$staging"
+          mkdir -p "$staging"
+          cp -R "$appdir" "$staging/DS Bot.app"
+          ln -s /Applications "$staging/Applications"
+          dmg="dist-pack/DS-Bot-$version-mac-arm64.dmg"
+          hdiutil create -volname "DS Bot $version" -srcfolder "$staging" -ov -format UDZO "$dmg"
+          hdiutil verify "$dmg"
+          ls -l "$dmg" "dist-pack/DS-Bot-$version-mac-arm64.zip"
+      - name: Check the packaged app
+        run: node scripts/check-packed.mjs
+      - name: Checksums
+        run: |
+          set -euo pipefail
+          sha256sum dist-pack/DS-Bot-*-mac-arm64.dmg dist-pack/DS-Bot-*-mac-arm64.zip | tee dist-pack/macos-SHA256SUMS.txt
+      - name: Upload macOS artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: mac-arm64-dmg
+          path: |
+            app/dist-pack/DS-Bot-*-mac-arm64.dmg
+            app/dist-pack/DS-Bot-*-mac-arm64.zip
+            app/dist-pack/macos-SHA256SUMS.txt
+          retention-days: 7
+          if-no-files-found: error
+      - name: Attach to the sync prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: sync-0.5.0-alpha.3-mg-20261230
+        run: |
+          set -euo pipefail
+          version="$(node -p "require('./package.json').version")"
+          files=("dist-pack/DS-Bot-$version-mac-arm64.dmg" "dist-pack/DS-Bot-$version-mac-arm64.zip" "dist-pack/macos-SHA256SUMS.txt")
+          for f in "${files[@]}"; do test -f "$f" || { echo "missing $f"; exit 1; }; done
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --prerelease --target "$GITHUB_SHA" --title "DS Bot $version sync (main)" --notes "Fork build of DS Bot $version with the slack-im-parity features."
+          gh release upload "$TAG" "${files[@]}" --clobber
